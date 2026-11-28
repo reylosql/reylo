@@ -137,6 +137,38 @@ pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
     Ok(broken)
 }
 
+/// The value of an index's `weights` option, read as Turso's engine reads its options
+/// (`resolve_index_method_parameters`, then its full-text index's `weights`): from `with (<name> =
+/// <literal>, …)`, a name in any case, quoted or not, the last one of a name standing, and only a
+/// string's text, trimmed of every `'` and `"` at either end.
+fn weights(after_columns: &[crate::sql::Token]) -> Option<String> {
+    let t = after_columns;
+    if !t.first().is_some_and(|x| x.kind == TokenKind::Word && x.upper() == "WITH") || t.get(1).is_none_or(|x| x.text != "(") {
+        return None;
+    }
+    let mut value = None;
+    let mut k = 2;
+    while let (Some(name), Some(eq), Some(literal)) = (t.get(k), t.get(k + 1), t.get(k + 2)) {
+        if eq.text != "=" {
+            break;
+        }
+        if matches!(name.kind, TokenKind::Word | TokenKind::Quoted) && unquoted(&name.text).eq_ignore_ascii_case("weights") {
+            value = Some(if literal.kind == TokenKind::Str { unquoted_text(&literal.text).trim_matches(['\'', '"']).to_string() } else { String::new() });
+        }
+        k += 3;
+        if t.get(k).is_none_or(|x| x.text != ",") {
+            break;
+        }
+        k += 1;
+    }
+    value
+}
+
+/// A string literal's text: its quotes off, a doubled quote inside as one.
+fn unquoted_text(literal: &str) -> String {
+    literal.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or_else(|| literal.to_string(), |t| t.replace("''", "'"))
+}
+
 /// Whether SQLite reads a name as written, unquoted: a word that is no keyword.
 fn plain(name: &str) -> bool {
     let word = !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -178,10 +210,7 @@ fn breaks_on_reopen(statement: &Statement, indexes: &[String]) -> Option<String>
         if !plain(&new) {
             return Some(format!("it can't read a full-text index on a column named {}", quoted(&new)));
         }
-        // The options' `weights = '<column>=<weight>,…'`, each column named whole before its `=`.
-        let weights = (close..tokens.len()).find(|&k| tokens[k].kind == TokenKind::Word && tokens[k].upper() == "WEIGHTS" && tokens.get(k + 1).is_some_and(|x| x.text == "=")).and_then(|k| tokens.get(k + 2)).filter(|x| x.kind == TokenKind::Str);
-        let named = weights.is_some_and(|w| w.text.trim_matches('\'').replace("''", "'").split(',').any(|part| part.split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(&old))));
-        if named {
+        if weights(&tokens[close + 1..]).is_some_and(|w| w.split(',').filter_map(|part| part.trim().split_once('=')).any(|(name, _)| name.trim().eq_ignore_ascii_case(&old))) {
             return Some(format!("its full-text index names {old} in its options, which the rename leaves as they were"));
         }
     }
@@ -470,6 +499,13 @@ mod tests {
         // A weight on another column, whose name begins with this one's, names it not.
         let longer = ["CREATE INDEX docs_fts ON docs USING fts (\"café\", \"café-extra\") WITH (weights = 'café-extra=2.0')".to_string()];
         assert!(check("alter table docs rename column \"café\" to content", &longer).is_none());
+        // As Turso's engine reads its options: a quoted name, the last of a name, and a value in double quotes inside the string.
+        for options in ["(\"weights\" = 'body=2.0')", "(weights = 'title=2.0', weights = 'body=2.0')", "(weights = '\"body=2.0\"')", "(WEIGHTS = 'title=1.0, body = 2.0')"] {
+            let index = [format!("CREATE INDEX docs_fts ON docs USING fts (body, title) WITH {options}")];
+            assert!(check("alter table docs rename column body to content", &index).is_some(), "{options}");
+        }
+        let replaced = ["CREATE INDEX docs_fts ON docs USING fts (body, title) WITH (weights = 'body=2.0', weights = 'title=2.0')".to_string()];
+        assert!(check("alter table docs rename column body to content", &replaced).is_none());
     }
 
     #[tokio::test]
