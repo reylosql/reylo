@@ -1,4 +1,4 @@
--- What a DISTINCT aggregate keeps distinct that is not: a SQL NULL and the document `null`, both `null` inside JSON; a typed empty array under coalesce, the type both take, whose cast can make two elements one; a type with a cast of its own to JSON, or a domain over one, which `to_json` writes its values with; and a domain over an array, whose values nest.
+-- What a DISTINCT aggregate keeps distinct that is not: a SQL NULL and the document `null`, both `null` inside JSON; a typed empty array under coalesce, the type both take, whose cast can make two elements one; a type with a cast of its own to JSON, or a domain over one, which `to_json` writes its values with; a domain over an array, whose values nest; and a row with two fields of one name, two rows that JSON and a read by name each make one object.
 create type mood as enum ('happy', 'sad');
 create function mood_json(mood) returns json language sql immutable as $$ select '"same"'::json $$;
 create cast (mood as json) with function mood_json(mood);

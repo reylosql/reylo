@@ -246,7 +246,8 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
 pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistry, param_oids: &[u32]) -> Resolved {
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
-    let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    let (mut ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    last_of_each_name_within(&mut ty);
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
     Resolved { ty: document(ty), non_null, unresolved }
@@ -1673,7 +1674,8 @@ struct ResolveCtx<'a> {
     registry: &'a TypeRegistry,
     param_oids: &'a [u32],
     /// Whether the shape is read as JSON, where a row is an object, which keeps the last of two
-    /// fields of one name; a row at a SQL position is read by position, every field in its place.
+    /// fields of one name ([`last_of_each_name_within`], once the type is resolved); a row at a SQL
+    /// position is read by position, every field in its place.
     document: bool,
 }
 
@@ -1681,6 +1683,28 @@ struct ResolveCtx<'a> {
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
+}
+
+/// `ty` as a document holds it, at any depth: each struct with the last of each name, where the
+/// first of it stood, as JSON reads an object. Done once the whole type is resolved, so that a
+/// `DISTINCT` aggregate's elements are judged as the rows it compared, every field in its place
+/// ([`crate::postgres::with_distinct`]).
+fn last_of_each_name_within(ty: &mut Type) {
+    match &mut ty.kind {
+        Kind::Struct(record) => {
+            record.fields = last_of_each_name(std::mem::take(&mut record.fields));
+            for field in &mut record.fields {
+                last_of_each_name_within(&mut field.ty);
+            }
+            if let Some(extra) = record.extra.as_mut() {
+                last_of_each_name_within(&mut extra.ty);
+            }
+        }
+        Kind::Array(array) => last_of_each_name_within(&mut array.element.ty),
+        Kind::Map(map) => last_of_each_name_within(&mut map.value.ty),
+        Kind::Json(JsonType { content: Some(content), .. }) => last_of_each_name_within(&mut content.ty),
+        _ => {}
+    }
 }
 
 /// `fields` with the last of each name, where the first of it stood.
@@ -1754,7 +1778,8 @@ impl ResolveCtx<'_> {
                 let items: Vec<(Type, bool)> = items
                     .iter()
                     .map(|item| {
-                        let (ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
+                        let (mut ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
+                        last_of_each_name_within(&mut ty);
                         let bases = self.registry.domain_bases(&ty.names());
                         (ty.renamed(&|name| bases.get(name).cloned()), non_null)
                     })
@@ -1832,7 +1857,6 @@ impl ResolveCtx<'_> {
                             Field::new(col.name.clone(), ty, (col.nullable && present) || json_null)
                         })
                         .collect();
-                    let fields = if self.document { last_of_each_name(fields) } else { fields };
                     // An outer join can null the whole row, which is then every column NULL: a
                     // column the probe proved non-null says the row is there.
                     (Type::structure(fields), !outcome.outer_join || outcome.columns.iter().any(|c| !c.nullable))
@@ -1848,7 +1872,7 @@ impl ResolveCtx<'_> {
                 Some((true, Some(names))) => match self.node(&Shape::Row { probe: *row }, path, unresolved) {
                     (Type { kind: Kind::Struct(record), .. }, non_null) if record.fields.len() == names.len() => {
                         let fields = record.fields.into_iter().zip(names).map(|(field, name)| Field { name, ..field }).collect();
-                        (Type::structure(if self.document { last_of_each_name(fields) } else { fields }), non_null)
+                        (Type::structure(fields), non_null)
                     }
                     (Type { kind: Kind::Struct(_), .. }, _) => {
                         unresolved.push(display_path(path));
