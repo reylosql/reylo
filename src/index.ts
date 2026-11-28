@@ -113,22 +113,24 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as `.run()`. A ClickHouse query maps no values, and runs through `.run()` alone (src/standard-query.ts). */
   readonly "~standard": StandardQueryV1.Props<Params, Materialize<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Materialize<Row, C> } };
   readonly "~reylo": ReyloTypes<Params, Row, C>;
+  /** Runs the statement on the client `setDefaultClient` set, as `getUser.run({ id: 1 })`. */
+  run(...params: DefaultArgs<Params>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on the client, or on a transaction or connection taken from it. The
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
    */
   run(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<Materialize<Row, C>>;
-  /** Runs the statement on the client `setDefaultClient` set, as `getUser.run({ id: 1 })`. */
-  run(...params: ParamsArg<Params>): Promise<Materialize<Row, C>>;
+  /** `runSync` on the client `setDefaultClient` set. */
+  runSync(...params: D extends "sqlite" ? DefaultArgs<Params> : never): Materialize<Row, C>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
    * `db.transaction(fn)`, whose function cannot await.
    */
   runSync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): Materialize<Row, C>;
-  /** `runSync` on the client `setDefaultClient` set. */
-  runSync(...params: ParamsArg<Params>): Materialize<Row, C>;
+  /** `try` on the client `setDefaultClient` set. */
+  try(...params: DefaultArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /**
    * Runs the statement as `run` does, and resolves to `{ value }`, or to `{ error }` where the
    * database raised an error: its code from the database's own list, and the constraint, table or
@@ -136,18 +138,19 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Reylo cannot run on, a value Reylo refuses.
    */
   try(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
-  /** `try` on the client `setDefaultClient` set. */
-  try(...params: ParamsArg<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
+  /** `trySync` on the client `setDefaultClient` set. */
+  trySync(...params: D extends "sqlite" ? DefaultArgs<Params> : never): TryResult<Materialize<Row, C>, E>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
-  /** `trySync` on the client `setDefaultClient` set. */
-  trySync(...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
+
+/** The parameters argument of a call that runs on the default client: an object with string keys, which no client's type is. */
+type DefaultArgs<Params> = ParamsArg<Params & Record<string, unknown>>;
 
 let defaultClient: unknown;
 
@@ -161,23 +164,31 @@ export function setDefaultClient(client: ClientFor<Dialect> | SyncClientFor<"sql
 }
 
 /**
- * The client and the parameters of a call. Its one argument is the parameters where it holds data
- * rather than a client: a plain object with no function, as no parameter is, and not Effect's
- * client, which is one. A client passed as `undefined` is the default.
+ * The client and the parameters of a call: the first of two arguments is the client, and one
+ * argument is the client where it is one (or null, a client missing, as no parameters are), else
+ * the parameters, which run on the default client.
  */
 function callArgs<T>(args: readonly unknown[], where: string): [client: T, params: unknown] {
-  const [first, second] = args;
-  if (args.length === 1 ? !holdsParams(first) : first !== undefined) return [first as T, second];
+  if (args.length > 1 || (args.length === 1 && (args[0] === null || isClient(args[0])))) return [args[0] as T, args[1]];
   if (defaultClient === undefined) throw new TypeError(`${where}No client to run the query on: pass one, as .run(db, params), or set one for every query with setDefaultClient(db).`);
-  return [defaultClient as T, args.length === 1 ? first : second];
+  return [defaultClient as T, args[0]];
 }
 
-function holdsParams(v: unknown): boolean {
-  if (v === undefined) return true;
-  if (typeof v !== "object" || v === null || EFFECT_SQL in v) return false;
-  const proto = Object.getPrototypeOf(v);
-  return (proto === Object.prototype || proto === null) && !Object.values(v).some((x) => typeof x === "function");
+/**
+ * Whether a value is a client, as the drivers find one: a function (postgres.js, Bun.sql, Neon's
+ * neon(), Knex), Effect's client, or an object with a method a driver runs a statement through. Read
+ * through `get`, so a proxy (a binding in Wrangler's local dev, a pool made on first use) is one too;
+ * no parameter holds a function.
+ */
+function isClient(v: unknown): boolean {
+  if (typeof v === "function") return true;
+  if (typeof v !== "object" || v === null) return false;
+  if (EFFECT_SQL in v) return true;
+  const c = v as Record<string, unknown>;
+  return CLIENT_METHODS.some((name) => typeof c[name] === "function");
 }
+
+const CLIENT_METHODS = ["query", "execute", "unsafe", "prepare", "exec", "all", "select", "manyOrNone"];
 
 export type QueryDefinition = {
   dialect: Dialect;
@@ -313,14 +324,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       query: standardQuery(module, (rows) => materialize(rows as Row[])) as ReturnType<typeof standardQuery<D, Materialize<Row, C>>> & { readonly cardinality: C },
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
-    run: ((...args: unknown[]) => {
-      try {
-        const [client, params] = callArgs<ClientFor<D>>(args, where);
-        return run(client, (params ?? {}) as Params);
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    }) as Query<Params, Row, C, D>["run"],
+    run: ((...args: unknown[]) => runArgs(args)) as Query<Params, Row, C, D>["run"],
     runSync: ((...args: unknown[]) => {
       const [client, params] = callArgs<SyncClientFor<D>>(args, where);
       const values = (params ?? {}) as Record<string, unknown>;
@@ -335,7 +339,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       return tracing ? tracing.traceSync(runOnce, trace(client, values, true)) : runOnce();
     }) as Query<Params, Row, C, D>["runSync"],
     try: ((...args: unknown[]) =>
-      (query.run as (...args: unknown[]) => Promise<Materialize<Row, C>>)(...args).then(
+      runArgs(args).then(
         (value) => ({ value }),
         async (error) => {
           const read = await runtime.readError(error);
@@ -354,6 +358,14 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     }) as Query<Params, Row, C, D>["trySync"],
     with: ((client: ClientFor<D>) => (params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["with"],
   };
+  function runArgs(args: readonly unknown[]): Promise<Materialize<Row, C>> {
+    try {
+      const [client, params] = callArgs<ClientFor<D>>(args, where);
+      return run(client, (params ?? {}) as Params);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
   function run(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {

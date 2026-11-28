@@ -27,10 +27,15 @@ test("a query given no client runs on the default client, and one passed to the 
   // Parameters that may all be left out: one argument that holds data is the parameters, none is no parameters.
   assert.deepEqual({ ...(await optional.run({ n: 7 })) }, { n: 7 });
   assert.deepEqual({ ...(await optional.run()) }, { n: 0 });
-  // A client passed to the call, as a transaction would be, runs it; one passed as undefined is the default.
+  // A client passed to the call, as a transaction would be, runs it, a proxy of one included (a
+  // binding in Wrangler's local dev has no prototype); one passed as undefined is refused, never the default.
   assert.deepEqual({ ...(await inOther.run(other)) }, { n: 0 });
   assert.deepEqual({ ...(await optional.run(other, { n: 8 })) }, { n: 8 });
-  assert.deepEqual({ ...(await optional.run(undefined as never, { n: 9 })) }, { n: 9 });
+  const proxied = new Proxy(Object.create(null), { get: (_, key) => (typeof (other as any)[key] === "function" ? (other as any)[key].bind(other) : (other as any)[key]) });
+  assert.deepEqual({ ...(await inOther.run(proxied)) }, { n: 0 });
+  await assert.rejects(() => optional.run(undefined as never, { n: 9 }), /reylo cannot run a sqlite statement on undefined\./);
+  // Parameters that are no plain object, as a class's instance, are parameters still.
+  assert.deepEqual({ ...(await plus.run(Object.create({ unused: 1 }, { n: { value: 5, enumerable: true } }))) }, { n: 6 });
   await assert.rejects(() => inOther.run(), /no such table: marker/);
   // The database's error is read as the default client's.
   const failing = defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select * from missing", params: [], cardinality: "many" });
