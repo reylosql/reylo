@@ -1012,7 +1012,8 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let written: Vec<&str> = carried.iter().map(|(text, ..)| text.as_str()).collect();
     let (order, circular) = ordered(target, &written);
     // The old tables are dropped too, which reference each other as they were.
-    let was: Vec<&str> = children.iter().map(|(x, _)| x.create.first().map_or("", String::as_str)).collect();
+    // A child whose own change went first (`follows`) has its target text by then.
+    let was: Vec<&str> = children.iter().map(|(x, y)| if schemas.is_some_and(|(f, t)| follows(f, t, &from.id, &x.id, decided)) { y } else { x }).map(|o| o.create.first().map_or("", String::as_str)).collect();
     let (was_order, was_circular) = ordered(from.create.first().map_or("", String::as_str), &was);
     let cycle = circular || was_circular;
     // Dropped children first, by the old tables' references: each place in `family` below.
@@ -1606,7 +1607,20 @@ fn new_key(text: &str, from: &Schema, parent: &Object) -> bool {
 fn follows(from: &Schema, to: &Schema, p: &str, x: &str, decided: Renamed) -> bool {
     let (Some(was), Some(is), Some(parent)) = (from.objects.get(x), to.objects.get(x), to.objects.get(p)) else { return false };
     let rebuilds = x.strip_prefix("table ").and_then(|name| shape(was, is, decided(name))).is_some_and(|s| s.rebuild);
-    rebuilds && !defers(from, to, x, decided) && new_key(was.create.first().map_or("", String::as_str), to, parent)
+    rebuilds && !defers(from, to, x, decided) && lacks_key(was.create.first().map_or("", String::as_str), from, to, parent)
+}
+
+/// Whether `text` references table `parent` (as the target has it) by a key its target lacks: columns
+/// no key of its target covers, or, naming none, a primary key the change moves or takes away.
+fn lacks_key(text: &str, from: &Schema, to: &Schema, parent: &Object) -> bool {
+    let (keys, name) = (keys_of(to, parent), fold(&Info::of(parent).name));
+    let was = from.objects.get(&parent.id).and_then(|o| o.create.first()).and_then(|sql| primary_key(sql));
+    let is = parent.create.first().and_then(|sql| primary_key(sql));
+    let tokens = tokenize(text, Dialect::Sqlite);
+    (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES" && tokens.get(k + 1).and_then(qualifier).as_deref() == Some(name.as_str())).any(|k| match tokens.get(k + 2).filter(|t| t.text == "(") {
+        Some(_) => listed(&tokens[k + 2..]).is_none_or(|(cols, _)| !keys.contains(&cols.into_iter().map(|(c, _)| c).collect())),
+        None => is.is_none() || is != was,
+    })
 }
 
 /// Whether a table's text names a column by the table's own name, as `"users"."age"`.
