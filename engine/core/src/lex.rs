@@ -307,6 +307,10 @@ fn as_postgres(sql: &str, from: usize, upto: usize, placeholders: &[Placeholder]
     }
     let first = placeholders.partition_point(|p| p.start < from);
     for p in placeholders[first..].iter().take_while(|p| p.end <= upto) {
+        // A placeholder inside a cast already written as its parameter (`:p::json(:q)`).
+        if p.start < at {
+            continue;
+        }
         read(&sql[at..p.start]);
         let cast = crate::structured::reylo_cast_paren(sql, p.end).and_then(|(structured, open)| paren_close(sql.as_bytes(), open, opaque).map(|close| (structured, close))).filter(|&(_, close)| close < upto);
         match cast {
@@ -1522,6 +1526,8 @@ mod tests {
         // slice after a subscript's `[`, whatever the name.
         assert_eq!(names("set statement_timeout = :ms", Dialect::Postgres), ["ms"]);
         assert!(names("select tags[:end], tags[:limit] from t", Dialect::Postgres).is_empty());
+        // A placeholder inside Reylo's cast, which only the cast's own check refuses, reads on.
+        assert_eq!(names("select :p::json(:q) limit :n", Dialect::Postgres), ["p", "q", "n"]);
         // A parameter right after a name is written apart from it, which the name would otherwise take.
         let sql = "select generate_series(1, 3) limit:n";
         assert_eq!(rewrite(sql, &lex(sql, Dialect::Postgres).unwrap(), Target::Dollar).sql, "select generate_series(1, 3) limit $1");
