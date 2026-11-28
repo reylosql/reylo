@@ -739,8 +739,11 @@ impl Alterer for SqliteAlterer {
         let Some((f, t)) = schemas.as_ref() else { return Vec::new() };
         // Every table whose change makes it again, read off what that change writes.
         let tables = f.objects.values().filter(|o| o.kind == Some(Kind::Table) && o.id != from.id && t.objects.contains_key(&o.id));
-        let mut out: Vec<String> = tables.filter(|p| self.makes_again(&p.id, &from.id)).map(|p| p.id.clone()).collect();
         let decided = |name: &str| self.decided.of(name);
+        let tables: Vec<&Object> = tables.collect();
+        // But for one its own change goes before (`follows`), which then waits for it instead.
+        let mut out: Vec<String> = tables.iter().filter(|p| self.makes_again(&p.id, &from.id) && !follows(f, t, &p.id, &from.id, &decided)).map(|p| p.id.clone()).collect();
+        out.extend(tables.iter().filter(|x| self.makes_again(&from.id, &x.id) && follows(f, t, &from.id, &x.id, &decided)).map(|x| x.id.clone()));
         if !defers(f, t, &from.id, &decided) {
             for (m, target) in t.objects.iter().filter(|(m, _)| **m != from.id && self.makes_again(&from.id, m)) {
                 let carried = defers(f, t, m, &decided);
@@ -970,7 +973,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     // whose own change is a rebuild is made as the target has it, and the rest as they are.
     let mut carried: Vec<(String, Vec<String>, Vec<String>, Option<Shape>)> = Vec::new();
     for (x, y) in &children {
-        let deferring = schemas.is_some_and(|(f, t)| defers(f, t, &x.id, decided));
+        let deferring = schemas.is_some_and(|(f, t)| defers(f, t, &x.id, decided) || follows(f, t, &from.id, &x.id, decided));
         let own = x.id.strip_prefix("table ").and_then(|name| shape(x, y, decided(name))).filter(|s| deferring && s.rebuild);
         carried.push(match own {
             Some(own) => (own.target.clone(), own.copied(), own.named(), Some(own)),
@@ -1595,6 +1598,15 @@ fn new_key(text: &str, from: &Schema, parent: &Object) -> bool {
         Some(_) => listed(&tokens[k + 2..]).is_none_or(|(cols, _)| !keys.contains(&cols.into_iter().map(|(c, _)| c).collect())),
         None => primary(),
     })
+}
+
+/// Whether table `x`, whose change is a rebuild of its own, references table `p` before the plan by
+/// a key `p`'s target lacks: then its change goes first, and `p`'s rebuild makes it again as the target
+/// has it, so that no copy names a key the new `p` has not.
+fn follows(from: &Schema, to: &Schema, p: &str, x: &str, decided: Renamed) -> bool {
+    let (Some(was), Some(is), Some(parent)) = (from.objects.get(x), to.objects.get(x), to.objects.get(p)) else { return false };
+    let rebuilds = x.strip_prefix("table ").and_then(|name| shape(was, is, decided(name))).is_some_and(|s| s.rebuild);
+    rebuilds && !defers(from, to, x, decided) && new_key(was.create.first().map_or("", String::as_str), to, parent)
 }
 
 /// Whether a table's text names a column by the table's own name, as `"users"."age"`.
