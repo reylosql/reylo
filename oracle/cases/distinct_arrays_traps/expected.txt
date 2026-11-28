@@ -6,5 +6,6 @@ named_alias.sql: one () -> { docs: jsonb (public.pairs{ x: int4, y: text(¬NUL) 
 named_alias_doc.sql: many () -> { doc: jsonb { x: int4, y: text(¬NUL) } }
 repeated_names.sql: one () -> { docs: jsonb ({ x: text(¬NUL) })[]?, texts: json ({ x: text(¬NUL) })[]?, through_array: json ({ x: text(¬NUL) })[]?, rows: (record{ x: int4, x: text(¬NUL) })[]?, converted: jsonb ({ x: text(¬NUL) })[]?, inside: json { v: ({ x: text(¬NUL) })[]? } }
 repeated_names_nested.sql: one () -> { nested: jsonb ({ r: record{ x: text(¬NUL) }? })[]? }
-tuple_cast.sql: many () -> { built: json {"type":"array","prefixItems":[{}],"items":false,"minItems":1}, standard: json {"type":"array","items":{},"maxItems":1}, through_domain: json {"type":"array","prefixItems":[{}],"items":false,"minItems":1} }
+tuple_cast.sql: many () -> { built: json {"type":"array","prefixItems":[{}],"items":false,"minItems":1}, through_domain: json {"type":"array","prefixItems":[{}],"items":false,"minItems":1} }
+tuple_cast_standard.sql: many () -> { standard: json {"type":"array","items":{},"maxItems":1} }
 typed_default.sql: one () -> { floats: float8?[], rounded: float8?[], kept: {int8?}, inside: json { n: float8?[] } }
