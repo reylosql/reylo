@@ -17,3 +17,7 @@ create table scores (id bigint primary key, score double not null, rate double n
 create view swapped (title, id) as select id, title from posts;
 create table flags (id tinyint(1) primary key);
 create table codes (id int primary key, code varchar(20) character set latin1 collate latin1_bin not null unique, label varchar(20) collate utf8mb4_0900_ai_ci not null);
+create table hidden (k bigint primary key, h int invisible);
+create table shown (x bigint invisible, y double not null);
+create table shapes (id int primary key, g geometry not null);
+create table moments (id int primary key, at datetime(6) not null unique);

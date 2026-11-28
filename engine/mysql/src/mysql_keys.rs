@@ -290,6 +290,14 @@ impl<'a> From<'a> {
         }
     }
 
+    /// The columns a `*` reads of item `i`: a table's but its INVISIBLE ones.
+    fn star(&self, i: usize) -> Option<Vec<String>> {
+        match &self.items[i].source {
+            Source::Table(t) if !self.items[i].renamed => self.keys.star(t),
+            _ => self.columns(i),
+        }
+    }
+
     /// The item a qualifier names ([`crate::mysql_names::item`]).
     fn named(&self, qualifier: &str) -> Option<usize> {
         crate::mysql_names::item(self.items.iter().map(|it| it.alias.as_str()), qualifier)
@@ -951,13 +959,13 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
             SelectItem::ExprWithAlias { alias, .. } => out.push(alias.value.to_ascii_lowercase()),
             SelectItem::Wildcard(_) if !from.merged && from.refused.is_none() => {
                 for i in 0..from.items.len() {
-                    out.extend(from.columns(i)?);
+                    out.extend(from.star(i)?);
                 }
             }
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
                 let [ObjectNamePart::Identifier(q)] = name.0.as_slice() else { return None };
                 let i = from.named(&q.value)?;
-                out.extend(from.columns(i)?);
+                out.extend(from.star(i)?);
             }
             _ => return None,
         }
@@ -970,8 +978,7 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
 fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str) -> Held {
     let ctes = ctes_of(q, outer);
     let Some(s) = plain(q) else {
-        let Some(at) = body_columns(&q.body, &ctes, enclosed, keys, Reading::Names).and_then(|columns| columns.iter().position(|(n, _)| n == name)) else { return Held::default() };
-        return body_columns(&q.body, &ctes, enclosed, keys, Reading::One(at)).and_then(|mut columns| (at < columns.len()).then(|| columns.swap_remove(at).1)).unwrap_or_default();
+        return body_columns(&q.body, &ctes, enclosed, keys, Reading::All).and_then(|columns| columns.into_iter().find(|(n, _)| n == name)).map(|(_, held)| held).unwrap_or_default();
     };
     let from = From::read(s, &ctes, enclosed, keys);
     if from.refused.is_some() {
@@ -984,7 +991,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str
                 SelectItem::UnnamedExpr(e) => (e, None),
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_ascii_lowercase())),
                 SelectItem::Wildcard(_) if !from.merged => {
-                    return (0..from.items.len()).find(|i| from.columns(*i).is_some_and(|c| c.iter().any(|c| c == name))).map(|i| from.held(i, name));
+                    return (0..from.items.len()).find(|i| from.star(*i).is_some_and(|c| c.iter().any(|c| c == name))).map(|i| from.held(i, name));
                 }
                 _ => return None,
             };
@@ -1178,6 +1185,10 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
 /// both rows.
 fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'a SetExpr, right: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> Vec<Key> {
     let mut out = Vec::new();
+    let all = matches!(quantifier, ast::SetQuantifier::All | ast::SetQuantifier::AllByName);
+    if all && matches!(op, ast::SetOperator::Union) {
+        return out;
+    }
     let (Some(l), Some(r)) = (body_columns(left, ctes, enclosed, keys, Reading::All), body_columns(right, ctes, enclosed, keys, Reading::All)) else { return out };
     if l.is_empty() || l.len() != r.len() {
         return out;
@@ -1187,37 +1198,33 @@ fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'
         let unconverted = |p: &Part| l.iter().position(|(name, _)| *name == p.name).is_some_and(|at| l[at].1.ty.is_some() && l[at].1.ty == r[at].1.ty);
         out.extend(body_keys(left, ctes, enclosed, keys).into_iter().filter(|key| key.iter().all(unconverted)));
     }
-    if !matches!(quantifier, ast::SetQuantifier::All | ast::SetQuantifier::AllByName) {
+    if !all {
         out.extend(joined.into_iter().map(|(name, held)| held.class.map(|class| Part { name, class: Some(class) })).collect::<Option<Key>>());
     }
     out
 }
 
-/// Which output columns [`body_columns`] reads what they hold of: reading one passes through the
-/// derived tables it reads, and a set operation's through both its sides, so each is read only where
-/// asked.
-#[derive(Clone, Copy)]
+/// Whether [`body_columns`] reads what each column holds, through the derived tables it reads, or
+/// only the names, which [`output_origins`] reads without the catalog and with nothing kept.
+#[derive(Clone, Copy, PartialEq)]
 enum Reading {
     All,
-    One(usize),
     Names,
 }
 
-impl Reading {
-    fn holds(self, at: usize) -> bool {
-        match self {
-            Reading::All => true,
-            Reading::One(one) => one == at,
-            Reading::Names => false,
-        }
+/// The output columns of a query's body by position, each with its name in lower case and, read
+/// `All`, what it holds where it is a column; `None` where the engine cannot name them all. A set
+/// operation's are its left side's names, holding what both sides' make together
+/// ([`Held::joined`]), read once while [`at_most_one`] runs: a query reads a WITH query's or a
+/// view's set operation as often as it names it, at each level of nesting.
+fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
+    if let (SetExpr::SetOperation { .. }, Reading::All) = (body, reading) {
+        return found_at(|found| &mut found.columns, body as *const SetExpr as usize, ctes, enclosed, || body_columns_anew(body, ctes, enclosed, keys, reading));
     }
+    body_columns_anew(body, ctes, enclosed, keys, reading)
 }
 
-/// The output columns of a query's body by position, each with its name in lower case and, where
-/// `reading` reads it, what it holds where it is a column; `None` where the engine cannot name them all. A set
-/// operation's are its left side's names, holding what both sides' make together
-/// ([`Held::joined`]).
-fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
+fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     match body {
         SetExpr::Select(s) => {
             let from = From::read(s, ctes, enclosed, keys);
@@ -1225,19 +1232,19 @@ fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
                 return None;
             }
             let mut out: Vec<(String, Held)> = Vec::new();
-            let held = |out: &Vec<(String, Held)>, e: &Expr| match from.place_expr(e) {
-                Some(Placed::Item(i, c)) if reading.holds(out.len()) => from.held(i, &c),
+            let held = |e: &Expr| match from.place_expr(e) {
+                Some(Placed::Item(i, c)) if matches!(reading, Reading::All) => from.held(i, &c),
                 _ => Held::default(),
             };
             for item in &s.projection {
                 match item {
-                    SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => out.push((i.value.to_ascii_lowercase(), held(&out, e))),
-                    SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => out.push((parts.last()?.value.to_ascii_lowercase(), held(&out, e))),
-                    SelectItem::ExprWithAlias { expr, alias } => out.push((alias.value.to_ascii_lowercase(), held(&out, expr))),
+                    SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => out.push((i.value.to_ascii_lowercase(), held(e))),
+                    SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => out.push((parts.last()?.value.to_ascii_lowercase(), held(e))),
+                    SelectItem::ExprWithAlias { expr, alias } => out.push((alias.value.to_ascii_lowercase(), held(expr))),
                     SelectItem::Wildcard(_) if !from.merged => {
                         for i in 0..from.items.len() {
-                            for c in from.columns(i)? {
-                                let h = if reading.holds(out.len()) { from.held(i, &c) } else { Held::default() };
+                            for c in from.star(i)? {
+                                let h = if matches!(reading, Reading::All) { from.held(i, &c) } else { Held::default() };
                                 out.push((c, h));
                             }
                         }
@@ -1278,6 +1285,8 @@ pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
 struct Found {
     at_most_one: HashMap<Asked, Result<(), String>>,
     keys: HashMap<Asked, Vec<Key>>,
+    /// [`body_columns`] of a set operation, by its place.
+    columns: HashMap<Asked, Option<Vec<(String, Held)>>>,
 }
 
 /// A query, by its place, whether it sees an enclosing query's FROM items, and the WITH queries it
@@ -1297,11 +1306,16 @@ thread_local! {
 /// What `find` answers for `q` under `outer`, found once while an [`at_most_one`] runs, and anew
 /// outside one. `table` is where the answers of `find`'s kind are kept.
 fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, outer: &[Cte], enclosed: bool, find: impl FnOnce() -> T) -> T {
+    found_at(table, q as *const Query as usize, outer, enclosed, find)
+}
+
+/// [`found`], of what lives at `place` in the statement's tree or a view's.
+fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: usize, outer: &[Cte], enclosed: bool, find: impl FnOnce() -> T) -> T {
     let running = FOUND.with(|found| found.borrow().is_some());
     if !running {
         return find();
     }
-    let asked: Asked = (q as *const Query as usize, enclosed, outer.iter().map(|(name, body, sees, columns)| (name.clone(), body.map(|b| b as *const Query as usize), *sees, columns.clone())).collect());
+    let asked: Asked = (place, enclosed, outer.iter().map(|(name, body, sees, columns)| (name.clone(), body.map(|b| b as *const Query as usize), *sees, columns.clone())).collect());
     if let Some(answer) = FOUND.with(|found| found.borrow_mut().as_mut().and_then(|found| table(found).get(&asked).cloned())) {
         return answer;
     }
