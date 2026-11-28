@@ -1729,7 +1729,7 @@ mod tests {
             "insert into users (name, email) select posts.title, :e as title from posts group by 1 having title is not null on duplicate key update name = values(email)",
             // A key that may be the alias or a FROM table's column leaves the HAVING unread.
             "insert into users (name, email) select 'a', :e as v from posts group by v having v is not null on duplicate key update name = values(email)",
-            "insert into users (email, name, bio) select :e as title, posts.* from posts group by 2 having title is not null on duplicate key update name = values(email)",
+            "insert into users (email, name) select :e as title, p.* from (select 'a' as x) p group by 2 having title is not null on duplicate key update name = values(email)",
         ] {
             assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
         }
@@ -1747,7 +1747,7 @@ mod tests {
             // A SELECT's HAVING that keeps out the NULL, by the column's alias, which no FROM
             // item's column has.
             "insert into users (name, email) select 'a', :e as v having v is not null on duplicate key update name = values(email)",
-            "insert into users (email, name) select :e as v, posts.title, posts.* from posts group by 2 having v is not null on duplicate key update name = values(email)",
+            "insert into users (email, name, bio) select :e as v, p.x, p.* from (select 'a' as x) p group by 2 having v is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
         ] {
