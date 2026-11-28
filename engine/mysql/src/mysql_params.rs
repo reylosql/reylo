@@ -993,7 +993,10 @@ fn copied(statement: &Statement, names: &Names, positional: Option<&dyn Fn(&str)
                         Expr::Identifier(c) => named.get(&c.value.to_ascii_lowercase()).cloned(),
                         _ => None,
                     };
-                    let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(select.having.iter().map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
+                    // A name in HAVING is a FROM item's column first where one has it, so an alias
+                    // is read there only in a SELECT with no FROM.
+                    let having = select.having.as_ref().filter(|_| select.from.is_empty());
+                    let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(having.map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
                     tried.push((row, guards));
                 }
                 None if !insert.assignments.is_empty() => {
@@ -1681,6 +1684,10 @@ mod tests {
             "insert into users values (:id, 'a', :e, null) on duplicate key update name = values(email)",
             // A chain of copies through each column twice stays as small as its parameters.
             "update users set email = :e, bio = concat(email, email), name = concat(bio, bio, bio, bio, bio, bio, bio, bio) where id = :id",
+            // A constant beside the copy still settles a test that reads it.
+            "update users set bio = 1, email = :e, name = if(bio is true, email, 'x') where id = :id",
+            // A HAVING over a FROM item may read its column, not the alias.
+            "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
         ] {
             assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
         }

@@ -236,13 +236,23 @@ pub fn carries(value: &Probe, name: &str) -> bool {
     with_null(value, &format!("\0{name}")) == Known::Null
 }
 
-/// A value as small as what [`carries`] reads of it: NULL wherever one of `names` it carries is,
-/// and unknown otherwise. A statement that reads a column again stores this in its place, so a
-/// chain of copies (`c2 = c1 + c1, c3 = c2 + c2`) stays as small as its parameters, never twice
-/// the size at each step.
+/// A value as small as what a later read of it needs: NULL wherever one of `names` it carries is;
+/// otherwise what it is whatever the row holds (an integer or a boolean, a value that is never
+/// NULL, NULL), as a CASE or a test that reads it again needs; else unknown. A statement that reads
+/// a column again stores this in its place, so a chain of copies (`c2 = c1 + c1, c3 = c2 + c2`)
+/// stays as small as its parameters, never twice the size at each step.
 pub fn compact<'a>(value: &Probe, names: impl IntoIterator<Item = &'a str>) -> Probe {
     let carried: Vec<Probe> = names.into_iter().filter(|name| carries(value, name)).map(param).collect();
-    if carried.is_empty() { Probe::Unknown } else { Probe::Strict(carried) }
+    if !carried.is_empty() {
+        return Probe::Strict(carried);
+    }
+    // No column is named by the empty name, so this is the value wherever every one is unknown.
+    match with_null(value, "") {
+        Known::Int(n) => Probe::Int(n),
+        Known::Value => Probe::Value,
+        Known::Null => Probe::Null,
+        Known::Unknown => Probe::Unknown,
+    }
 }
 
 /// Whether a condition a write is made under keeps parameter `name`'s NULL from it: it is false or
@@ -267,6 +277,12 @@ mod tests {
         assert!(keeps_out(&Compare { op: Cmp::Gt, left: Box::new(param("n")), right: int(0), exact: true }, "n"));
         assert!(!keeps_out(&IsNull { arg: Box::new(param("n")), not: false }, "n"));
         assert!(!keeps_out(&Column("x".into()), "n"));
+        // Kept small, a value keeps whose NULL it carries and what it is whatever the row holds.
+        let names = ["n", "m"];
+        assert_eq!(compact(&Strict(vec![Strict(vec![param("n"), param("n")]), param("n")]), names), Strict(vec![param("n")]));
+        assert_eq!(compact(&Int(1), names), Int(1));
+        assert_eq!(compact(&Coalesce(vec![param("m"), Value]), names), Value);
+        assert_eq!(compact(&Column("x".into()), names), Unknown);
     }
 
     fn col(name: &str) -> Box<Probe> {
