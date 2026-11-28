@@ -990,21 +990,46 @@ fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) ->
                         row.insert(column.clone(), kept(&value));
                     }
                     // A name in HAVING is a GROUP BY column first, then the alias, as MySQL reads
-                    // it; names compare by case, Unicode's included.
-                    let grouped: Vec<String> = match &select.group_by {
-                        ast::GroupByExpr::Expressions(exprs, _) => exprs.iter().filter_map(|e| match e {
-                            Expr::Identifier(c) => Some(c.value.to_lowercase()),
-                            Expr::CompoundIdentifier(parts) => parts.last().map(|c| c.value.to_lowercase()),
-                            _ => None,
-                        }).collect(),
-                        ast::GroupByExpr::All(_) => Vec::new(),
-                    };
+                    // it; names compare by case, Unicode's included. A key read through parentheses
+                    // or by its place is the column it names; a key that is an expression, or a bare
+                    // name an alias has too (a FROM table's column first, which the catalog would
+                    // say), leaves the HAVING unread.
                     let named: HashMap<String, Probe> = named.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
+                    fn unwrapped(e: &Expr) -> &Expr {
+                        match e {
+                            Expr::Nested(inner) => unwrapped(inner),
+                            e => e,
+                        }
+                    }
+                    let grouped: Option<Vec<String>> = match &select.group_by {
+                        ast::GroupByExpr::Expressions(exprs, _) => exprs.iter().map(|e| {
+                            let key = match unwrapped(e) {
+                                Expr::Value(v) => match &v.value {
+                                    ast::Value::Number(n, _) => match n.parse::<usize>().ok().and_then(|i| select.projection.get(i.checked_sub(1)?)) {
+                                        Some(SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) => match unwrapped(item) {
+                                            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => unwrapped(item),
+                                            _ => return Some(None),
+                                        },
+                                        _ => return None,
+                                    },
+                                    _ => return None,
+                                },
+                                key => key,
+                            };
+                            match key {
+                                Expr::Identifier(c) if named.contains_key(&c.value.to_lowercase()) => None,
+                                Expr::Identifier(c) => Some(Some(c.value.to_lowercase())),
+                                Expr::CompoundIdentifier(parts) => parts.last().map(|c| Some(c.value.to_lowercase())),
+                                _ => None,
+                            }
+                        }).collect::<Option<Vec<Option<String>>>>().map(|keys| keys.into_iter().flatten().collect()),
+                        ast::GroupByExpr::All(_) => None,
+                    };
                     let alias = |e: &Expr| match e {
-                        Expr::Identifier(c) if !grouped.contains(&c.value.to_lowercase()) => named.get(&c.value.to_lowercase()).cloned(),
+                        Expr::Identifier(c) if !grouped.as_ref()?.contains(&c.value.to_lowercase()) => named.get(&c.value.to_lowercase()).cloned(),
                         _ => None,
                     };
-                    let having = select.having.as_ref();
+                    let having = select.having.as_ref().filter(|_| grouped.is_some());
                     let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(having.map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
                     tried.push((row, guards));
                 }
@@ -1698,6 +1723,10 @@ mod tests {
             // A name in HAVING that a GROUP BY column has is that column, not the alias.
             "insert into users (name, email) select 'a', :e as title from posts group by posts.title having title is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as `ä` from posts group by posts.`Ä` having `ä` is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as title from posts group by (posts.title) having title is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select posts.title, :e as title from posts group by 1 having title is not null on duplicate key update name = values(email)",
+            // A key that may be the alias or a FROM table's column leaves the HAVING unread.
+            "insert into users (name, email) select 'a', :e as v from posts group by v having v is not null on duplicate key update name = values(email)",
         ] {
             assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
         }
