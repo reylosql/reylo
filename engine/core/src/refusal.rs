@@ -236,6 +236,15 @@ pub fn carries(value: &Probe, name: &str) -> bool {
     with_null(value, &format!("\0{name}")) == Known::Null
 }
 
+/// A value as small as what [`carries`] reads of it: NULL wherever one of `names` it carries is,
+/// and unknown otherwise. A statement that reads a column again stores this in its place, so a
+/// chain of copies (`c2 = c1 + c1, c3 = c2 + c2`) stays as small as its parameters, never twice
+/// the size at each step.
+pub fn compact<'a>(value: &Probe, names: impl IntoIterator<Item = &'a str>) -> Probe {
+    let carried: Vec<Probe> = names.into_iter().filter(|name| carries(value, name)).map(param).collect();
+    if carried.is_empty() { Probe::Unknown } else { Probe::Strict(carried) }
+}
+
 /// Whether a condition a write is made under keeps parameter `name`'s NULL from it: it is false or
 /// NULL wherever the parameter is, as an upsert's `WHERE excluded.n IS NOT NULL` is.
 pub fn keeps_out(condition: &Probe, name: &str) -> bool {

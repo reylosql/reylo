@@ -16,3 +16,6 @@ create table rp1 partition of rp for values from (minvalue) to (maxvalue);
 create table hp (k int, v int) partition by hash (k);
 create table hp0 partition of hp for values with (modulus 1, remainder 0);
 insert into lp values (1, 1);
+-- A bound is read as SQL values: a string that holds the text NULL is no NULL.
+create table lt (k text, v int) partition by list (k);
+create table lt1 partition of lt for values in ('a', 'x(NULL)', 'y, NULL)');

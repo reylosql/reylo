@@ -1,6 +1,7 @@
 -- A parameter's NULL lands in every column the statement copies its value into, not only the one
 -- it is written to: an upsert's DO UPDATE reads the row the INSERT tried as `excluded`, and a
--- data-modifying WITH query's RETURNING hands what it wrote to the write that reads it. A bare
+-- data-modifying WITH query's RETURNING hands what it wrote to the write that reads it, the row an
+-- upsert's DO UPDATE writes included. An INSERT that names no columns fills the table's own. A bare
 -- parameter takes the refusal of each such column, so each one here copied on into `nn` or `v` is
 -- a value. One copied through `coalesce`, kept out by the write's WHERE, or read by an UPDATE's
 -- later assignment, which sees the row as it was, may be null. The oracle binds NULL to every

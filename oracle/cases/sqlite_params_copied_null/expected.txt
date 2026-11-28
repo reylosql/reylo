@@ -4,3 +4,4 @@ upsert_excluded.sql: none (id: int64, n: int64) -> {  }
 upsert_expression.sql: none (id: int64, n: int64) -> {  }
 upsert_guarded.sql: none (id: int64, n: int64?) -> {  }
 upsert_select.sql: none (id: int64, n: int64) -> {  }
+upsert_select_guarded.sql: none (id: int64, n: int64?) -> {  }

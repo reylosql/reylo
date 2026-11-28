@@ -2761,9 +2761,9 @@ impl Analyzer<'_> {
         // A parameter, bare or under the cast a `nullable(…)` one keeps: a cast of NULL is NULL.
         let param = |n: &Node| if n.op == "variable" { n.name.as_deref().map(refusal::param) } else { cast_variable(n, self.extras).map(|name| refusal::param(name)) };
         // Each row the INSERT tries, by column, and the parameters written whole to it.
-        let mut tried: Vec<HashMap<String, Probe>> = Vec::new();
+        let mut tried: Vec<(HashMap<String, Probe>, Vec<Probe>)> = Vec::new();
         let mut names: Vec<String> = Vec::new();
-        let mut row = |values: &mut dyn Iterator<Item = &Node>| {
+        let mut row = |values: &mut dyn Iterator<Item = &Node>, guards: Vec<Probe>| {
             let mut out = HashMap::new();
             for (column, value) in dml.columns.iter().zip(values) {
                 let Some(column) = column else { continue };
@@ -2775,22 +2775,25 @@ impl Analyzer<'_> {
                 }
                 out.insert(column.to_ascii_lowercase(), probe_by(value, self.extras, &param));
             }
-            tried.push(out);
+            tried.push((out, guards));
         };
         if let Some(values) = &dml.values {
-            row(&mut values.iter());
+            row(&mut values.iter(), Vec::new());
         }
+        // The SELECT that feeds the INSERT gives a row only where its WHERE and HAVING hold, in
+        // which SQLite has put each alias's expression in its place.
         if let Some(sel) = t.statement.as_ref().filter(|s| s.prior.is_none()) {
-            row(&mut sel.columns.iter().map(|c| &c.expr));
+            let guards: Vec<Probe> = sel.where_.iter().chain(&sel.having).map(|w| probe_by(w, self.extras, &param)).collect();
+            row(&mut sel.columns.iter().map(|c| &c.expr), guards);
             for values in &sel.rows {
-                row(&mut values.iter());
+                row(&mut values.iter(), Vec::new());
             }
         }
         names.sort();
         names.dedup();
         let mut out = Vec::new();
         for upsert in dml.upserts.iter().filter(|u| u.do_update) {
-            for tried in &tried {
+            for (tried, guards) in &tried {
                 let by = |n: &Node| {
                     param(n).or_else(|| {
                         let (left, right) = (n.left.as_deref()?, n.right.as_deref()?);
@@ -2798,13 +2801,13 @@ impl Analyzer<'_> {
                         excluded.then(|| right.value.as_deref().and_then(|c| tried.get(&c.to_ascii_lowercase())).cloned().unwrap_or(Probe::Unknown))
                     })
                 };
-                let guard = upsert.where_.as_ref().map(|w| probe_by(w, self.extras, &by));
+                let guards: Vec<Probe> = guards.iter().cloned().chain(upsert.where_.as_ref().map(|w| probe_by(w, self.extras, &by))).collect();
                 for item in &upsert.set {
                     let Some(column) = &item.column else { continue };
                     let value = probe_by(&item.expr, self.extras, &by);
                     for name in &names {
                         let copy = (name.clone(), column.clone());
-                        if refusal::carries(&value, name) && !guard.as_ref().is_some_and(|g| refusal::keeps_out(g, name)) && !out.contains(&copy) {
+                        if refusal::carries(&value, name) && !guards.iter().any(|g| refusal::keeps_out(g, name)) && !out.contains(&copy) {
                             out.push(copy);
                         }
                     }
@@ -4992,6 +4995,7 @@ mod tests {
             ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = excluded.email where excluded.email is not null", "id email?"),
             ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = coalesce(excluded.email, users.name), n = excluded.email", "id email?"),
             ("insert into users (id, name, email) values (:id, 'a', :email) on conflict (id) do update set name = users.email", "id email?"),
+            ("insert into users (id, name, email) select :id, 'a', :email as v where v is not null on conflict (id) do update set name = excluded.email", "id email?"),
         ] {
             assert_eq!(types(sql), want, "{sql}");
         }
