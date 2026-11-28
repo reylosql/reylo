@@ -6,10 +6,10 @@
 //! statements run. Each column has a pool of edge values for its type: NULL, case variants of one
 //! string, an empty and an unbounded range, `'infinity'`, `NaN`, an array with a NULL element, an
 //! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses
-//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets a base row of the
-//! first value of every pool, then one row per value of each pool with the rest of the base row
-//! beside it, so every edge value turns up whatever the other columns demand, and a row of NULLs
-//! where the table allows it. A row that breaks a unique key gets fresh values in the key's
+//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets
+//! a base row of the first value of every pool, then one row per value of each pool with the rest
+//! of the base row beside it, so every edge value turns up whatever the other columns demand, and
+//! a row of NULLs where the table allows it. A row that breaks a unique key gets fresh values in the key's
 //! columns and is tried again, so the same values stand twice wherever no immediate key forbids
 //! it (a deferrable key, an inheritance parent and its child). A row the table refuses otherwise
 //! is skipped (each insert sits in its own savepoint), and the passes repeat so a row that
