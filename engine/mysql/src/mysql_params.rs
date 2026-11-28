@@ -757,14 +757,6 @@ pub(crate) fn written_whole(statement: &Statement, names: &Names) -> HashSet<Str
 fn written(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&filled(statement, names, Fill::Written));
     tables.extend(written_tables(&copied(statement, names, None)));
-    // The FROM tables of the SELECT that feeds an INSERT, whose columns a name in its HAVING may be.
-    if let Statement::Insert(insert) = statement {
-        if let Some(SetExpr::Select(select)) = insert.source.as_ref().map(|q| q.body.as_ref()) {
-            if select.having.is_some() {
-                tables.extend(from_tables(&select.from).unwrap_or_default());
-            }
-        }
-    }
     tables.sort();
     tables.dedup();
     tables
@@ -993,23 +985,26 @@ fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) ->
                         let (SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }) = item else { break };
                         let value = probe_by(value, &param);
                         if let SelectItem::ExprWithAlias { alias, .. } = item {
-                            named.insert(alias.value.to_ascii_lowercase(), value.clone());
+                            named.insert(alias.value.clone(), value.clone());
                         }
                         row.insert(column.clone(), kept(&value));
                     }
-                    // A name in HAVING is a FROM item's column first where one has it, so an alias
-                    // is read there only where the catalog says no FROM table has the name.
-                    let from_columns: Option<HashSet<String>> = from_tables(&select.from).and_then(|tables| {
-                        tables.iter().try_fold(HashSet::new(), |mut all, table| {
-                            all.extend(catalog?(table)?.into_iter().map(|(c, _)| c));
-                            Some(all)
-                        })
-                    });
+                    // A name in HAVING is a GROUP BY column first, then the alias, as MySQL reads
+                    // it; names compare by case, Unicode's included.
+                    let grouped: Vec<String> = match &select.group_by {
+                        ast::GroupByExpr::Expressions(exprs, _) => exprs.iter().filter_map(|e| match e {
+                            Expr::Identifier(c) => Some(c.value.to_lowercase()),
+                            Expr::CompoundIdentifier(parts) => parts.last().map(|c| c.value.to_lowercase()),
+                            _ => None,
+                        }).collect(),
+                        ast::GroupByExpr::All(_) => Vec::new(),
+                    };
+                    let named: HashMap<String, Probe> = named.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
                     let alias = |e: &Expr| match e {
-                        Expr::Identifier(c) if !from_columns.as_ref()?.contains(&c.value.to_ascii_lowercase()) => named.get(&c.value.to_ascii_lowercase()).cloned(),
+                        Expr::Identifier(c) if !grouped.contains(&c.value.to_lowercase()) => named.get(&c.value.to_lowercase()).cloned(),
                         _ => None,
                     };
-                    let having = select.having.as_ref().filter(|_| from_columns.is_some());
+                    let having = select.having.as_ref();
                     let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(having.map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
                     tried.push((row, guards));
                 }
@@ -1132,19 +1127,6 @@ fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) ->
         }
     }
     out
-}
-
-/// The tables of the current schema FROM items name, joined or not; `None` where one is anything
-/// else, whose columns the catalog does not list.
-fn from_tables(from: &[TableWithJoins]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for twj in from {
-        for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
-            let TableFactor::Table { name, args: None, .. } = factor else { return None };
-            out.push(table_name(name)?);
-        }
-    }
-    Some(out)
 }
 
 /// What a place in the statement sees: the WITH queries in scope, by name.
@@ -1713,8 +1695,9 @@ mod tests {
             "update users set email = :e, bio = concat(email, email), name = concat(bio, bio, bio, bio, bio, bio, bio, bio) where id = :id",
             // A constant beside the copy is never NULL, which a test that reads it settles.
             "update users set bio = 1, email = :e, name = if(bio is null, 'x', email) where id = :id",
-            // A name in HAVING that a FROM item's column has is that column, not the alias.
-            "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
+            // A name in HAVING that a GROUP BY column has is that column, not the alias.
+            "insert into users (name, email) select 'a', :e as title from posts group by posts.title having title is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as `ä` from posts group by posts.`Ä` having `ä` is not null on duplicate key update name = values(email)",
         ] {
             assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
         }
@@ -1733,6 +1716,7 @@ mod tests {
             // item's column has.
             "insert into users (name, email) select 'a', :e as v having v is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
         ] {
             assert_eq!(may_be_null(sql), ["e"], "{sql}");
         }
