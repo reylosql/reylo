@@ -178,9 +178,10 @@ fn breaks_on_reopen(statement: &Statement, indexes: &[String]) -> Option<String>
         if !plain(&new) {
             return Some(format!("it can't read a full-text index on a column named {}", quoted(&new)));
         }
-        // A name in the options as Turso's engine reads one, any letter past ASCII included.
-        let options = index[tokens[close].end..].to_lowercase();
-        if options.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == old.to_lowercase()) {
+        // The options' `weights = '<column>=<weight>,…'`, each column named whole before its `=`.
+        let weights = (close..tokens.len()).find(|&k| tokens[k].kind == TokenKind::Word && tokens[k].upper() == "WEIGHTS" && tokens.get(k + 1).is_some_and(|x| x.text == "=")).and_then(|k| tokens.get(k + 2)).filter(|x| x.kind == TokenKind::Str);
+        let named = weights.is_some_and(|w| w.text.trim_matches('\'').replace("''", "'").split(',').any(|part| part.split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(&old))));
+        if named {
             return Some(format!("its full-text index names {old} in its options, which the rename leaves as they were"));
         }
     }
@@ -466,6 +467,9 @@ mod tests {
         assert!(check("alter table docs rename to \"order\"", &[]).is_none());
         let accented = ["CREATE INDEX docs_fts ON docs USING fts (café) WITH (weights = 'café=2.0')".to_string()];
         assert!(check("alter table docs rename column café to content", &accented).is_some());
+        // A weight on another column, whose name begins with this one's, names it not.
+        let longer = ["CREATE INDEX docs_fts ON docs USING fts (\"café\", \"café-extra\") WITH (weights = 'café-extra=2.0')".to_string()];
+        assert!(check("alter table docs rename column \"café\" to content", &longer).is_none());
     }
 
     #[tokio::test]
