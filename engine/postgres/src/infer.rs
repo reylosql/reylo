@@ -63,7 +63,10 @@ use std::collections::{HashMap, HashSet};
 /// shift operators, the containment and overlap of arrays, ranges, geometry, JSON and text
 /// search, JSON's key tests and path deletion, and the prefix `|/`, `||/`, `@` and `~`. Not `#`,
 /// whose geometric overloads (`line_interpt`, `lseg_interpt`, `box_intersect`) are NULL where
-/// nothing intersects, nor `->`, `->>` and `#>>`, NULL for a missing key.
+/// nothing intersects, nor `->`, `->>` and `#>>`, NULL for a missing key. One overload of `+` is
+/// NULL for non-null operands: `path + path` (`path_add`) where either path is closed, which
+/// [`Ty::Add`] stands down for. Of the built-in overloads of these names, it is the only one whose
+/// routine the PostgreSQL 18 sources let return NULL for non-null input.
 pub const POSTGRES_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "%", "||", "=", "<>", "<", ">", "<=", ">=",
     "~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*",
@@ -565,9 +568,15 @@ pub enum Ty {
     /// operator of that type for (`int4 + int4` is `int4`), `%` having none for a float: an
     /// arithmetic operator over two values of one type, or a prefix sign.
     Arith { modulo: bool },
+    /// An infix `+`: typed as [`Ty::Arith`], and NULL where every operand may be a path, since
+    /// `path + path` is NULL where either path is closed ([`May::path`]).
+    Add,
     /// Nothing the build can name.
     Unknown,
 }
+
+/// `path`, the one type a built-in `+` over non-null operands answers NULL for ([`Ty::Add`]).
+const PATH: u32 = 602;
 
 /// The two arms of a set operation at the top of a statement, as statements of their own.
 #[derive(Debug, Clone, PartialEq)]
@@ -1054,75 +1063,114 @@ impl Plan {
 
 /// One expression's answer, given the leaf probe's described columns.
 pub fn resolve(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Fact {
-    resolve_jsonb(expr, leaves).0
+    resolve_may(expr, leaves).0
 }
 
-/// One expression's answer, and whether it may hold a `jsonb` value, which [`Expr::NotJsonb`]
-/// asks of its operand: its type is `jsonb`, or one a database defined, which may be a domain
-/// over it; or the rules name no type for it and one of the values it is made of may hold one. A
-/// parameter under a cast takes the cast's type, and a function the rules read without a type
-/// returns none that is `jsonb` ([`POSTGRES_JSONB`] names the ones that do). Both come of one
-/// walk: asked apart, each cast in a chain of casts would walk the chain below it twice.
-fn resolve_jsonb(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, bool) {
+/// What a value may be where the rules name no type for it, which one walk over an expression
+/// answers beside its [`Fact`] ([`resolve_may`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct May {
+    /// Whether it may hold a `jsonb` value, which [`Expr::NotJsonb`] asks of its operand: its type
+    /// is `jsonb`, or one a database defined, which may be a domain over it; or the rules name no
+    /// type for it and one of the values it is made of may hold one. A parameter under a cast takes
+    /// the cast's type, and a function the rules read without a type returns none that is `jsonb`
+    /// ([`POSTGRES_JSONB`] names the ones that do).
+    jsonb: bool,
+    /// Whether it may be a path, which [`Ty::Add`] asks of its operands: its type is `path`, or one
+    /// a database defined; or the rules name no type for it, unless it is built-in arithmetic none
+    /// of whose operands may be one (every built-in operator that returns a path takes one), an
+    /// array, or a read of JSON.
+    path: bool,
+}
+
+impl May {
+    const ANYTHING: May = May { jsonb: true, path: true };
+
+    fn any(mays: &[May]) -> May {
+        May { jsonb: mays.iter().any(|m| m.jsonb), path: mays.iter().any(|m| m.path) }
+    }
+}
+
+/// Whether a `+` of operands that may be these is `path + path`, NULL where either path is closed.
+fn adds_paths(ty: Ty, mays: &[May]) -> bool {
+    ty == Ty::Add && mays.iter().all(|m| m.path)
+}
+
+/// One expression's answer, and what it may be ([`May`]). Both come of one walk: asked apart, each
+/// cast in a chain of casts, and each `+` in a chain of sums, would walk the chain below it again.
+fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
     const NOTHING: Fact = Fact { non_null: false, type_oid: None };
-    // The fact, and whether the value may be `jsonb` where the rules name no type for it.
+    // The fact, and what the value may be where the rules name no type for it.
     let (fact, untyped) = match expr {
-        Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, false),
-        Expr::Unknown | Expr::Unread(_) => (NOTHING, true),
+        Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, May { jsonb: false, path: true }),
+        Expr::Unknown | Expr::Unread(_) => (NOTHING, May::ANYTHING),
         Expr::Nullable(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: false, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: false, ..fact }, may)
         }
         Expr::Leaf(i) => match leaves.and_then(|l| l.get(*i)) {
-            Some(col) => (Fact { non_null: !col.nullable, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, true),
-            None => (NOTHING, true),
+            Some(col) => (Fact { non_null: !col.nullable, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, May::ANYTHING),
+            None => (NOTHING, May::ANYTHING),
         },
         Expr::Row(i, _) => match leaves.and_then(|l| l.get(*i)) {
-            Some(col) => (Fact { non_null: !col.nullable || col.own_row, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, true),
-            None => (NOTHING, true),
+            Some(col) => (Fact { non_null: !col.nullable || col.own_row, type_oid: (col.type_oid != oid::UNKNOWN).then_some(col.type_oid) }, May::ANYTHING),
+            None => (NOTHING, May::ANYTHING),
         },
         Expr::Every(operands, ty) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = operands.iter().map(|o| resolve_jsonb(o, leaves)).unzip();
-            (Fact { non_null: !facts.is_empty() && facts.iter().all(|f| f.non_null), type_oid: ty.of(&facts) }, jsonb.contains(&true))
+            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
+            let non_null = !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(*ty, &mays);
+            let may = May::any(&mays);
+            (Fact { non_null, type_oid: ty.of(&facts) }, May { path: may.path || !matches!(ty, Ty::Arith { .. } | Ty::Add), ..may })
         }
         Expr::Any(operands, ty) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = operands.iter().map(|o| resolve_jsonb(o, leaves)).unzip();
-            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, jsonb.contains(&true))
+            let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
+            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, May { path: true, ..May::any(&mays) })
         }
         Expr::Guarded(inner, types) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, may)
         }
-        Expr::Array { non_null, .. } => (Fact { non_null: *non_null, type_oid: None }, false),
+        Expr::Array { non_null, .. } => (Fact { non_null: *non_null, type_oid: None }, May { jsonb: false, path: false }),
         Expr::NotJsonb(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && !jsonb, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && !may.jsonb, ..fact }, may)
         }
         Expr::Narrowed(inner) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: true, ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: true, ..fact }, may)
         }
-        Expr::NotJsonbItems(inner) => resolve_jsonb(inner, leaves),
+        Expr::NotJsonbItems(inner) => resolve_may(inner, leaves),
         // `->` and `#>` give the column's own JSON; `->>` and `#>>` text.
         Expr::JsonPath { text, .. } => match json_read(expr, leaves) {
-            Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, !text),
-            None => (NOTHING, !text),
+            Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, May { jsonb: !text, path: false }),
+            None => (NOTHING, May { jsonb: !text, path: false }),
         },
         Expr::Call(call) => {
-            let (facts, jsonb): (Vec<Fact>, Vec<bool>) = call.args.iter().map(|a| resolve_jsonb(a, leaves)).unzip();
+            let (facts, mays): (Vec<Fact>, Vec<May>) = call.args.iter().map(|a| resolve_may(a, leaves)).unzip();
             match call.over(&facts, leaves) {
-                Some(fact) => (fact, matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && jsonb.contains(&true)),
+                Some(fact) => {
+                    let may = May::any(&mays);
+                    let (non_null, path) = match call.claim {
+                        Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may.path || !matches!(ty, Ty::Arith { .. } | Ty::Add)),
+                        _ => (fact.non_null, true),
+                    };
+                    (Fact { non_null, ..fact }, May { jsonb: matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && may.jsonb, path })
+                }
                 // A user's overload may return anything.
-                None => (NOTHING, true),
+                None => (NOTHING, May::ANYTHING),
             }
         }
-        Expr::Trusted(t) => resolve_jsonb(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
+        Expr::Trusted(t) => resolve_may(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves),
         Expr::NotRow(inner, overloads) => {
-            let (fact, jsonb) = resolve_jsonb(inner, leaves);
-            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| is_scalar(t, overloads.as_ref())), ..fact }, jsonb)
+            let (fact, may) = resolve_may(inner, leaves);
+            (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| is_scalar(t, overloads.as_ref())), ..fact }, may)
         }
     };
-    (fact, fact.type_oid.map_or(untyped, |ty| ty == oid::JSONB || ty >= FIRST_USER_OID))
+    let may = match fact.type_oid {
+        Some(ty) => May { jsonb: ty == oid::JSONB || ty >= FIRST_USER_OID, path: ty == PATH || ty >= FIRST_USER_OID },
+        None => untyped,
+    };
+    (fact, may)
 }
 
 /// The row types below `FirstGenbkiObjectId`, the same on PostgreSQL 14 to 18: `pg_type`,
@@ -1860,6 +1908,7 @@ impl Ty {
                 _ => None,
             },
             Ty::Concat => (!facts.is_empty() && facts.iter().all(|f| f.type_oid.is_some_and(|t| TEXT_TYPES.contains(&t)))).then_some(oid::TEXT),
+            Ty::Add => Ty::Arith { modulo: false }.of(facts),
             Ty::Arith { modulo } => {
                 let first = facts.first()?.type_oid?;
                 let numbers: &[u32] = if modulo { &[oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC] } else { NUMBER_TYPES };
@@ -2092,12 +2141,19 @@ impl Reader<'_> {
                     "||" => Ty::Concat,
                     "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => bool_ty,
                     m if self.dialect == Dialect::Postgres && left.is_some() && POSTGRES_MATCH_OPERATORS.contains(&m) => Ty::Is(oid::BOOL),
+                    "+" if self.dialect == Dialect::Postgres && left.is_some() => Ty::Add,
                     "+" | "-" | "*" | "/" if self.dialect == Dialect::Postgres => Ty::Arith { modulo: false },
                     "%" if self.dialect == Dialect::Postgres && left.is_some() => Ty::Arith { modulo: true },
                     _ => Ty::Unknown,
                 };
-                let mut operands: Vec<Expr> = left.into_iter().map(|l| self.read(l)).collect();
-                operands.push(self.read(right));
+                // A string literal beside `+` takes the other operand's type, a path's among them
+                // (`'((0,0))' + p`), so it names none of its own here.
+                let mut read = |n: &Node| match (ty, fixed_operand(n, self.trust)) {
+                    (Ty::Add, Some(Operand::Unknown)) => Expr::NonNull(None),
+                    _ => self.read(n),
+                };
+                let mut operands: Vec<Expr> = left.into_iter().map(&mut read).collect();
+                operands.push(read(right));
                 // A user's operator of the name proves nothing, unless the operands' types
                 // resolve the call to the built-in.
                 if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
@@ -5248,6 +5304,28 @@ mod tests {
         // A trust that says nothing of the overloads proves nothing, as before.
         let bare = Trust { shadowed: trust.shadowed.clone(), ..Trust::default() };
         assert_eq!(plan("SELECT a + 1 FROM t", Dialect::Postgres, &bare).head[0], Some(Expr::Unknown));
+    }
+
+    #[test]
+    fn a_sum_that_may_add_two_paths_is_nullable() {
+        const POINT: u32 = 600;
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
+            pg(sql).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        let (path, point, int8) = (col(false, PATH), col(false, POINT), col(false, oid::INT8));
+        // `path + path` is NULL where either path is closed, and a string literal or a typed path
+        // literal beside a path may be one.
+        assert_eq!(non_null("SELECT a + b FROM t", &[path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT a + '((0,0))' FROM t", &[path.clone()]), [false]);
+        assert_eq!(non_null("SELECT path '((0,0))' + path '[(1,1)]'", &[]), [false]);
+        // A path plus a point is a path, so adding a path to that sum may be `path + path`.
+        assert_eq!(non_null("SELECT (a + b) + c FROM t", &[path.clone(), point.clone(), path.clone()]), [false]);
+        // Any other built-in `+` answers for every pair of non-null operands.
+        assert_eq!(non_null("SELECT a + b FROM t", &[path, point.clone()]), [true]);
+        assert_eq!(non_null("SELECT a + b FROM t", &[point.clone(), point]), [true]);
+        assert_eq!(non_null("SELECT '5' + a, a + 1 FROM t", &[int8.clone(), int8.clone()]), [true, true]);
+        // Arithmetic over numbers is no path, whatever type the rules name for it.
+        assert_eq!(non_null("SELECT (a * 2) + (b * 3), (a + 1) + (b + 2) FROM t", &[int8.clone(), int8.clone(), int8.clone(), int8]), [true, true]);
     }
 
     #[test]
