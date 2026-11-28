@@ -80,8 +80,9 @@ test("a default client serves its own dialect's queries alone, and another diale
 });
 
 // The types pair each default with its own dialect's client, which `nub run typecheck` holds; never run.
-export function typesOfDefaults(pg: import("../src/execute.ts").ClientFor<"postgres">, sqlite: import("../src/execute.ts").SyncClientFor<"sqlite">, configured: "postgres" | "sqlite") {
+export function typesOfDefaults(pg: import("../src/execute.ts").ClientFor<"postgres">, sqlite: import("../src/execute.ts").SyncClientFor<"sqlite">, configured: "postgres" | "sqlite", maybe: import("../src/execute.ts").ClientFor<"postgres"> | undefined) {
   setDefaultClient(pg, "postgres");
+  setDefaultClient(maybe, "postgres");
   setDefaultClient(sqlite, "sqlite");
   setDefaultClient(undefined, configured);
   // @ts-expect-error a Postgres client under a dialect that may be SQLite

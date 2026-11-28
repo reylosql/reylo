@@ -163,10 +163,10 @@ const defaults: Partial<Record<Dialect, unknown>> = {};
  * `.trySync()` is given none, as `getUser.run({ id: 1 })`. A client passed to the call, such as a
  * transaction, still runs it. `undefined` unsets it.
  */
-export function setDefaultClient(client: ClientFor<"postgres">, dialect: "postgres"): void;
-export function setDefaultClient(client: ClientFor<"mysql">, dialect: "mysql"): void;
-export function setDefaultClient(client: ClientFor<"sqlite"> | SyncClientFor<"sqlite">, dialect: "sqlite"): void;
-export function setDefaultClient(client: ClientFor<"clickhouse">, dialect: "clickhouse"): void;
+export function setDefaultClient(client: ClientFor<"postgres"> | undefined, dialect: "postgres"): void;
+export function setDefaultClient(client: ClientFor<"mysql"> | undefined, dialect: "mysql"): void;
+export function setDefaultClient(client: ClientFor<"sqlite"> | SyncClientFor<"sqlite"> | undefined, dialect: "sqlite"): void;
+export function setDefaultClient(client: ClientFor<"clickhouse"> | undefined, dialect: "clickhouse"): void;
 /** Unsets the dialect's default client. */
 export function setDefaultClient(client: undefined, dialect: Dialect): void;
 export function setDefaultClient(client: unknown, dialect: Dialect): void {
