@@ -3902,7 +3902,9 @@ fn range_offset_reaches(offset: &Node, trust: &Trust) -> bool {
         },
         Some(NodeEnum::ParamRef(p)) => matches!(trust.param(p.number), Operand::Param(Some(oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC | oid::FLOAT4 | oid::FLOAT8))),
         Some(NodeEnum::TypeCast(t)) => {
-            let Some(target) = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty()).and_then(|n| builtin_name(&n.names)) else { return false };
+            // The grammar writes `interval`, `int`, `numeric` and `double precision` as
+            // `pg_catalog`'s; a bare name may be a type of a schema searched before it.
+            let Some(target) = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && n.names.len() == 2 && last_string(&n.names[..1]).as_deref() == Some("pg_catalog")).and_then(|n| last_string(&n.names)) else { return false };
             NUMBER_TYPES.contains(&target.as_str()) || (target == "interval" && t.arg.as_deref().and_then(string).is_some_and(|s| counts_only(&s)))
         }
         _ => false,
@@ -5789,6 +5791,8 @@ mod tests {
             "RANGE BETWEEN INTERVAL 'P1M613566.2e3W3D' PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN 'one month'::frame_step PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN '1 day'::public.interval PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day'::\"interval\" PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN 'one month'::int4 PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN '1 day 1:00' PRECEDING AND CURRENT ROW",
         ] {
             assert!(!holds(frame), "{frame}");
