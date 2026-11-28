@@ -14,10 +14,10 @@ test("a query given no client runs on the default client, and one passed to the 
   const other = new DatabaseSync(":memory:");
   other.exec("create table marker (x)");
   const inOther = defineQuery<{}, { n: number }, "one", "sqlite">({ dialect: "sqlite", sql: "select count(*) as n from marker", params: [], cardinality: "one" });
-  t.after(() => setDefaultClient(undefined));
-  await assert.rejects(() => plus.run({ n: 1 }), { name: "TypeError", message: /^No client to run the query on: pass one, as \.run\(db, params\), or set one for every query with setDefaultClient\(db\)\.$/ });
+  t.after(() => setDefaultClient(undefined, "sqlite"));
+  await assert.rejects(() => plus.run({ n: 1 }), { name: "TypeError", message: /^No client to run the query on: pass one, as \.run\(db, params\), or set one for every sqlite query with setDefaultClient\(db, "sqlite"\)\.$/ });
   assert.throws(() => one.runSync(), { name: "TypeError", message: /^No client to run the query on/ });
-  setDefaultClient(db);
+  setDefaultClient(db, "sqlite");
   assert.deepEqual({ ...(await plus.run({ n: 1 })) }, { n: 2 });
   assert.deepEqual({ ...plus.runSync({ n: 2 }) }, { n: 3 });
   assert.deepEqual({ ...(await one.run()) }, { n: 1 });
@@ -34,6 +34,11 @@ test("a query given no client runs on the default client, and one passed to the 
   const proxied = new Proxy(Object.create(null), { get: (_, key) => (typeof (other as any)[key] === "function" ? (other as any)[key].bind(other) : (other as any)[key]) });
   assert.deepEqual({ ...(await inOther.run(proxied)) }, { n: 0 });
   await assert.rejects(() => optional.run(undefined as never, { n: 9 }), /reylo cannot run a sqlite statement on undefined\./);
+  // A lone undefined is a client missing, as a transaction not yet made would be, and never the default: on each method.
+  await assert.rejects(() => optional.run(undefined as never), /reylo cannot run a sqlite statement on undefined\./);
+  await assert.rejects(() => optional.try(undefined as never), /reylo cannot run a sqlite statement on undefined\./);
+  assert.throws(() => optional.runSync(undefined as never), /^TypeError: runSync takes a synchronous SQLite client/);
+  assert.throws(() => optional.trySync(undefined as never), /^TypeError: runSync takes a synchronous SQLite client/);
   // Parameters that are no plain object, as a class's instance, are parameters still.
   assert.deepEqual({ ...(await plus.run(Object.create({ unused: 1 }, { n: { value: 5, enumerable: true } }))) }, { n: 6 });
   await assert.rejects(() => inOther.run(), /no such table: marker/);
@@ -51,13 +56,25 @@ test("postgres: a query given no client runs on a default pg pool or postgres.js
   const pool = new pg.Pool({ connectionString: PG });
   const js = driver("postgres")(PG, { max: 1 });
   t.after(async () => {
-    setDefaultClient(undefined);
+    setDefaultClient(undefined, "postgres");
     await pool.end();
     await js.end();
     await closeSessions();
   });
   for (const db of [pool, js]) {
-    setDefaultClient(db);
+    setDefaultClient(db, "postgres");
     assert.deepEqual(await add.run({ n: 1 }), { n: 2 });
   }
+});
+
+test("a default client serves its own dialect's queries alone, and another dialect's is refused before anything reaches it", async (t) => {
+  // A client every dialect's run time would take a statement through: it answers unsafe(), as postgres.js and Bun.sql do.
+  const calls: string[] = [];
+  const shared = Object.assign(async (text: string) => (calls.push(text), []), { unsafe: async (text: string) => (calls.push(text), []) });
+  const write = defineQuery<{}, undefined, "none", "sqlite">({ dialect: "sqlite", sql: "insert into t values (1)", params: [], cardinality: "none" });
+  t.after(() => setDefaultClient(undefined, "postgres"));
+  setDefaultClient(shared as never, "postgres");
+  await assert.rejects(() => write.run(), /^TypeError: No client to run the query on: pass one, as \.run\(db, params\), or set one for every sqlite query with setDefaultClient\(db, "sqlite"\)\.$/);
+  assert.throws(() => write.runSync(), /No client to run the query on/);
+  assert.deepEqual(calls, []);
 });

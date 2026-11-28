@@ -149,29 +149,35 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
 
-/** The parameters argument of a call that runs on the default client: an object with string keys, which no client's type is. */
-type DefaultArgs<Params> = ParamsArg<Params & Record<string, unknown>>;
+/**
+ * The parameters argument of a call that runs on the default client: an object with string keys,
+ * which no client's type is, or nothing, never `undefined` written out, which a missing client is.
+ */
+type DefaultArgs<Params> = {} extends Params ? [] | [params: Params & Record<string, unknown>] : [params: Params & Record<string, unknown>];
 
-let defaultClient: unknown;
+/** Each dialect's default client: a client of one dialect's driver may take another's statements, so a query runs only on its own dialect's. */
+const defaults: Partial<Record<Dialect, unknown>> = {};
 
 /**
- * Sets the client a query runs on when `.run()`, `.runSync()`, `.try()` or `.trySync()` is given
- * none, as `getUser.run({ id: 1 })`, for every query in the process. A client passed to the call,
- * such as a transaction, still runs it. `undefined` unsets it.
+ * Sets the client a query of the dialect runs on when `.run()`, `.runSync()`, `.try()` or
+ * `.trySync()` is given none, as `getUser.run({ id: 1 })`. A client passed to the call, such as a
+ * transaction, still runs it. `undefined` unsets it.
  */
-export function setDefaultClient(client: ClientFor<Dialect> | SyncClientFor<"sqlite"> | undefined): void {
-  defaultClient = client;
+export function setDefaultClient<D extends Dialect>(client: ClientFor<D> | SyncClientFor<D> | undefined, dialect: D): void {
+  defaults[dialect] = client;
 }
 
 /**
  * The client and the parameters of a call: the first of two arguments is the client, and one
- * argument is the client where it is one (or null, a client missing, as no parameters are), else
- * the parameters, which run on the default client.
+ * argument is the client where it is one (or `undefined` or null, a client missing, as no
+ * parameters are), else the parameters, which run on the dialect's default client, as no
+ * argument does.
  */
-function callArgs<T>(args: readonly unknown[], where: string): [client: T, params: unknown] {
-  if (args.length > 1 || (args.length === 1 && (args[0] === null || isClient(args[0])))) return [args[0] as T, args[1]];
-  if (defaultClient === undefined) throw new TypeError(`${where}No client to run the query on: pass one, as .run(db, params), or set one for every query with setDefaultClient(db).`);
-  return [defaultClient as T, args[0]];
+function callArgs<T>(dialect: Dialect, args: readonly unknown[], where: string): [client: T, params: unknown] {
+  if (args.length > 1 || (args.length === 1 && (args[0] == null || isClient(args[0])))) return [args[0] as T, args[1]];
+  const client = defaults[dialect];
+  if (client === undefined) throw new TypeError(`${where}No client to run the query on: pass one, as .run(db, params), or set one for every ${dialect} query with setDefaultClient(db, "${dialect}").`);
+  return [client as T, args[0]];
 }
 
 /**
@@ -326,7 +332,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((...args: unknown[]) => runArgs(args)) as Query<Params, Row, C, D>["run"],
     runSync: ((...args: unknown[]) => {
-      const [client, params] = callArgs<SyncClientFor<D>>(args, where);
+      const [client, params] = callArgs<SyncClientFor<D>>(dialect, args, where);
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
@@ -360,7 +366,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   };
   function runArgs(args: readonly unknown[]): Promise<Materialize<Row, C>> {
     try {
-      const [client, params] = callArgs<ClientFor<D>>(args, where);
+      const [client, params] = callArgs<ClientFor<D>>(dialect, args, where);
       return run(client, (params ?? {}) as Params);
     } catch (error) {
       return Promise.reject(error);
