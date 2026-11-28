@@ -2765,22 +2765,17 @@ fn named_entry<'a>(s: &'a SelectStmt, name: &str) -> Named<'a> {
     for t in &s.target_list {
         let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Named::Unknown };
         let Some(value) = r.val.as_deref() else { return Named::Unknown };
-        if expands(value) {
-            if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) {
-                return Named::Unknown;
-            }
-            continue;
-        }
-        let own = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        match own {
-            Some(own) if own == name => {
+        match entry_name(r) {
+            EntryName::Expands if matches!(value.node.as_ref(), Some(NodeEnum::AIndirection(_))) => return Named::Unknown,
+            EntryName::Expands => {}
+            EntryName::Named(own) if own == name => {
                 if !matches!(found, Named::None) {
                     return Named::Unknown;
                 }
                 found = Named::One(r);
             }
-            Some(_) => {}
-            None => return Named::Unknown,
+            EntryName::Named(_) => {}
+            EntryName::Unread => return Named::Unknown,
         }
     }
     found
@@ -2828,6 +2823,27 @@ fn expands(node: &protobuf::Node) -> bool {
         Some(NodeEnum::ColumnRef(c)) => last_is_star(&c.fields),
         Some(NodeEnum::AIndirection(i)) => last_is_star(&i.indirection),
         _ => false,
+    }
+}
+
+/// The name an entry of a select list gives its output column, as Postgres names it.
+enum EntryName {
+    /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
+    /// ignored (`t.* as x`).
+    Expands,
+    /// An alias, or the name Postgres gives an entry without one ([`implicit_name`]).
+    Named(String),
+    /// An expression whose name the engine does not read, which may be any.
+    Unread,
+}
+
+/// The name entry `r` of a select list gives its output column ([`EntryName`]).
+fn entry_name(r: &protobuf::ResTarget) -> EntryName {
+    match r.val.as_deref() {
+        Some(value) if expands(value) => EntryName::Expands,
+        _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
+        Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
+        None => EntryName::Unread,
     }
 }
 
@@ -3342,14 +3358,10 @@ fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
         .iter()
         .map(|t| {
             let Some(NodeEnum::ResTarget(r)) = t.node.as_ref() else { return Some(None) };
-            if !r.name.is_empty() {
-                return Some(Some(r.name.clone()));
-            }
-            if r.val.as_deref().is_some_and(expands) {
-                return None;
-            }
-            match r.val.as_deref().and_then(|v| v.node.as_ref()) {
-                Some(NodeEnum::ColumnRef(c)) => Some(c.fields.iter().filter_map(field_name).last().map(String::from)),
+            let column = matches!(r.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(_)));
+            match entry_name(r) {
+                EntryName::Expands => None,
+                EntryName::Named(name) if column || !r.name.is_empty() => Some(Some(name)),
                 _ => Some(None),
             }
         })
@@ -3436,19 +3448,19 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, catalog: &Catalog) -> boo
     s.target_list.iter().any(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return false };
         let Some(value) = r.val.as_deref() else { return false };
-        if let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() {
-            if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
+        match (entry_name(r), value.node.as_ref()) {
+            (EntryName::Expands, Some(NodeEnum::ColumnRef(c))) => {
                 // `*` over one item, or `q.*`, keeps that item's column of the name.
                 let i = match c.fields.len() {
                     1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
                     2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
                     _ => None,
                 };
-                return i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog));
+                i.is_some_and(|i| from.item_column_is_deterministic(i, name, catalog))
             }
+            (EntryName::Named(out), _) => out == name && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog)),
+            _ => false,
         }
-        let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-        out.as_deref() == Some(name) && !mentions(value, "CollateClause") && serde_json::to_value(value).is_ok_and(|tree| !from.may_bring_collation(&tree, catalog))
     })
 }
 
@@ -3471,31 +3483,30 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
     // Each entry that may give the name, with the table column it passes through, if one.
     let mut giving = s.target_list.iter().filter_map(|target| {
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return Some(None) };
-        let value = r.val.as_deref()?;
-        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
-            // `(composite).*` may give any name.
-            if expands(value) {
-                return Some(None);
-            }
-            let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
-            return (out.as_deref() == Some(name)).then_some(None);
+        let column = match r.val.as_deref().and_then(|v| v.node.as_ref()) {
+            Some(NodeEnum::ColumnRef(c)) => Some(c),
+            _ => None,
         };
-        if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
-            let i = match c.fields.len() {
-                1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
-                2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
-                _ => None,
-            };
-            return match i {
-                Some(i) if from.columns_known(i, catalog) && !from.has_column(i, name, catalog) => None,
-                Some(i) => Some(from.base(i, name, dialect, trust, catalog)),
-                None => Some(None),
-            };
+        match (entry_name(r), column) {
+            (EntryName::Named(out), Some(c)) if out == name => Some(from.place_column(c, catalog).and_then(|(i, column)| from.base(i, &column, dialect, trust, catalog))),
+            (EntryName::Named(out), _) if out == name => Some(None),
+            (EntryName::Named(_), _) => None,
+            // `(composite).*`, and an expression the engine does not name, may give any name.
+            (EntryName::Unread, _) | (EntryName::Expands, None) => Some(None),
+            (EntryName::Expands, Some(c)) => {
+                // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
+                let i = match c.fields.len() {
+                    1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                    2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
+                    _ => None,
+                };
+                match i {
+                    Some(i) if from.columns_known(i, catalog) && !from.has_column(i, name, catalog) => None,
+                    Some(i) => Some(from.base(i, name, dialect, trust, catalog)),
+                    None => Some(None),
+                }
+            }
         }
-        let placed = from.place_column(c, catalog);
-        let out = if r.name.is_empty() { c.fields.iter().filter_map(field_name).last().map(String::from) } else { Some(r.name.clone()) };
-        (out.as_deref() == Some(name)).then(|| placed.and_then(|(i, column)| from.base(i, &column, dialect, trust, catalog)))
     });
     match (giving.next(), giving.next()) {
         (Some(base), None) => base,

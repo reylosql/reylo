@@ -32,8 +32,10 @@ left_join.sql: many () -> { id: int4? }
 pinned_distinct.sql: many () -> { d: text(¬NUL) } key (d)
 pinned_group.sql: many () -> { d: text(¬NUL), n: int8 } key (d)
 relabeled.sql: many () -> { id: int4 } key (id)
+renamed_after_composite.sql: many () -> { chosen: text(¬NUL) }
 scalar_subquery.sql: many () -> { id: int4 } key (id)
 set_operation.sql: many () -> { code: text(¬NUL) }
+set_operation_aliased_star.sql: many () -> { code: text(¬NUL) }
 set_operation_composite.sql: many () -> { code: text(¬NUL) }
 set_operation_derived_right.sql: many () -> { code: text(¬NUL) }
 set_operation_duplicate_names.sql: many () -> { code: text(¬NUL) }
