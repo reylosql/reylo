@@ -1013,10 +1013,19 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let (order, circular) = ordered(target, &written);
     // The old tables are dropped too, which reference each other as they were: a child whose own
     // change goes first (`follows`) by either text, whichever it has when this rebuild runs.
+    // Where those two texts make a circle, the target text it has once its change goes first.
     let text = |o: &Object| o.create.first().cloned().unwrap_or_default();
-    let then: Vec<String> = children.iter().map(|(x, y)| if schemas.is_some_and(|(f, t)| follows(f, t, &from.id, &x.id, decided)) { format!("{} {}", text(x), text(y)) } else { text(x) }).collect();
-    let was: Vec<&str> = then.iter().map(String::as_str).collect();
-    let (was_order, was_circular) = ordered(from.create.first().map_or("", String::as_str), &was);
+    let early: Vec<bool> = children.iter().map(|(x, _)| schemas.is_some_and(|(f, t)| follows(f, t, &from.id, &x.id, decided))).collect();
+    let either: Vec<String> = children.iter().zip(&early).map(|((x, y), &e)| if e { format!("{} {}", text(x), text(y)) } else { text(x) }).collect();
+    let first: Vec<String> = children.iter().zip(&early).map(|((x, y), &e)| text(if e { y } else { x })).collect();
+    let root = from.create.first().map_or("", String::as_str);
+    let (was_order, was_circular) = match ordered(root, &either.iter().map(String::as_str).collect::<Vec<_>>()) {
+        (_, true) if early.iter().any(|e| *e) => match ordered(root, &first.iter().map(String::as_str).collect::<Vec<_>>()) {
+            (order, false) => (order, false),
+            _ => ordered(root, &either.iter().map(String::as_str).collect::<Vec<_>>()),
+        },
+        answer => answer,
+    };
     let cycle = circular || was_circular;
     // Dropped children first, by the old tables' references: each place in `family` below.
     let drops: Vec<usize> = std::iter::once(0).chain(was_order.iter().filter_map(|k| order.iter().position(|o| o == k).map(|at| at + 1))).rev().collect();
