@@ -6344,8 +6344,9 @@ mod tests {
         // query returns the row its DO UPDATE writes too.
         assert_eq!(nullable("INSERT INTO users VALUES (:id, 'a', :email) ON CONFLICT (id) DO UPDATE SET name = excluded.email"), "id email");
         assert_eq!(nullable("WITH a AS (INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET email = :email RETURNING email) INSERT INTO users (id, name) SELECT 2, email FROM a"), "email");
-        // A constant in the row the INSERT tried still settles a test that reads it.
-        assert_eq!(nullable("INSERT INTO users (id, email, n) VALUES (:id, :email, 1) ON CONFLICT (id) DO UPDATE SET name = CASE WHEN excluded.n = 1 THEN excluded.email ELSE 'x' END"), "id email");
+        // A constant in the row the INSERT tried is stored as its column's type makes it, which
+        // may round it, so a test of its value keeps nothing out.
+        assert_eq!(nullable("INSERT INTO users (id, email, n) VALUES (:id, :email, 1) ON CONFLICT (id) DO UPDATE SET name = excluded.email WHERE excluded.n = 0"), "id email");
         // What RETURNING reads as `old` (PostgreSQL 18) is the row before the write.
         assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING old.email AS e) INSERT INTO users (id, name) SELECT 2, e FROM a"), "email? id");
         assert_eq!(nullable("WITH a AS (UPDATE users SET email = :email WHERE id = :id RETURNING new.email AS e) INSERT INTO users (id, name) SELECT 2, e FROM a"), "email id");

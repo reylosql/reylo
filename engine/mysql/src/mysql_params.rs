@@ -505,11 +505,11 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     }
     // A parameter written somewhere takes the refusal of every column its NULL lands in from
     // there ([`copied`]), the writes [`filled`] lists already left out.
-    let positional = |table: &str| -> Option<Vec<String>> {
+    let catalog = |table: &str| -> Option<Vec<(String, bool)>> {
         let known = columns.get(table).or_else(|| columns.get(answers.name(table)?))?;
-        Some(known.iter().filter(|(_, _, invisible)| !invisible).map(|(c, _, _)| c.clone()).collect::<Vec<String>>())
+        Some(known.iter().map(|(c, _, invisible)| (c.clone(), *invisible)).collect())
     };
-    let copies: Vec<(String, String, Target)> = copied(statement, names, Some(&positional as &dyn Fn(&str) -> Option<Vec<String>>)).into_iter().filter(|copy| !filled_all.contains(copy)).collect();
+    let copies: Vec<(String, String, Target)> = copied(statement, names, Some(&catalog as &dyn Fn(&str) -> Option<Vec<(String, bool)>>)).into_iter().filter(|copy| !filled_all.contains(copy)).collect();
     let bare_params: HashSet<String> = bare.iter().map(|(param, _, _)| param.clone()).collect();
     let written_params: HashSet<String> = filled_all.iter().map(|(param, _, _)| param.clone()).collect();
     for copy in copies {
@@ -757,6 +757,14 @@ pub(crate) fn written_whole(statement: &Statement, names: &Names) -> HashSet<Str
 fn written(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&filled(statement, names, Fill::Written));
     tables.extend(written_tables(&copied(statement, names, None)));
+    // The FROM tables of the SELECT that feeds an INSERT, whose columns a name in its HAVING may be.
+    if let Statement::Insert(insert) = statement {
+        if let Some(SetExpr::Select(select)) = insert.source.as_ref().map(|q| q.body.as_ref()) {
+            if select.having.is_some() {
+                tables.extend(from_tables(&select.from).unwrap_or_default());
+            }
+        }
+    }
     tables.sort();
     tables.dedup();
     tables
@@ -924,7 +932,7 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
 /// carries out its assignments in no order MySQL promises, so there a column reads what any
 /// assignment writes to it. A value carries a parameter's NULL where it is NULL wherever the
 /// parameter is ([`refusal::carries`]): `n` and `n + 0`, not `coalesce(n, 0)`.
-fn copied(statement: &Statement, names: &Names, positional: Option<&dyn Fn(&str) -> Option<Vec<String>>>) -> Vec<(String, String, Target)> {
+fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) -> Option<Vec<(String, bool)>>>) -> Vec<(String, String, Target)> {
     let mut params: Vec<&str> = names.values().map(String::as_str).collect();
     params.sort();
     params.dedup();
@@ -959,7 +967,7 @@ fn copied(statement: &Statement, names: &Names, positional: Option<&dyn Fn(&str)
             // The columns a VALUES row or the SELECT fills, in order: those the INSERT names, else
             // the table's own that are not INVISIBLE, where the catalog has answered.
             let columns: Vec<String> = if insert.columns.is_empty() {
-                positional.and_then(|of| of(&table)).unwrap_or_default()
+                catalog.and_then(|of| of(&table)).map(|known| known.into_iter().filter(|(_, invisible)| !invisible).map(|(c, _)| c).collect()).unwrap_or_default()
             } else {
                 insert.columns.iter().filter_map(lower).collect()
             };
@@ -989,13 +997,19 @@ fn copied(statement: &Statement, names: &Names, positional: Option<&dyn Fn(&str)
                         }
                         row.insert(column.clone(), kept(&value));
                     }
+                    // A name in HAVING is a FROM item's column first where one has it, so an alias
+                    // is read there only where the catalog says no FROM table has the name.
+                    let from_columns: Option<HashSet<String>> = from_tables(&select.from).and_then(|tables| {
+                        tables.iter().try_fold(HashSet::new(), |mut all, table| {
+                            all.extend(catalog?(table)?.into_iter().map(|(c, _)| c));
+                            Some(all)
+                        })
+                    });
                     let alias = |e: &Expr| match e {
-                        Expr::Identifier(c) => named.get(&c.value.to_ascii_lowercase()).cloned(),
+                        Expr::Identifier(c) if !from_columns.as_ref()?.contains(&c.value.to_ascii_lowercase()) => named.get(&c.value.to_ascii_lowercase()).cloned(),
                         _ => None,
                     };
-                    // A name in HAVING is a FROM item's column first where one has it, so an alias
-                    // is read there only in a SELECT with no FROM.
-                    let having = select.having.as_ref().filter(|_| select.from.is_empty());
+                    let having = select.having.as_ref().filter(|_| from_columns.is_some());
                     let guards: Vec<Probe> = select.selection.iter().map(|w| probe_by(w, &param)).chain(having.map(|h| probe_by(h, &|e| param(e).or_else(|| alias(e))))).collect();
                     tried.push((row, guards));
                 }
@@ -1118,6 +1132,19 @@ fn copied(statement: &Statement, names: &Names, positional: Option<&dyn Fn(&str)
         }
     }
     out
+}
+
+/// The tables of the current schema FROM items name, joined or not; `None` where one is anything
+/// else, whose columns the catalog does not list.
+fn from_tables(from: &[TableWithJoins]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for twj in from {
+        for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+            let TableFactor::Table { name, args: None, .. } = factor else { return None };
+            out.push(table_name(name)?);
+        }
+    }
+    Some(out)
 }
 
 /// What a place in the statement sees: the WITH queries in scope, by name.
@@ -1684,10 +1711,10 @@ mod tests {
             "insert into users values (:id, 'a', :e, null) on duplicate key update name = values(email)",
             // A chain of copies through each column twice stays as small as its parameters.
             "update users set email = :e, bio = concat(email, email), name = concat(bio, bio, bio, bio, bio, bio, bio, bio) where id = :id",
-            // A constant beside the copy still settles a test that reads it.
-            "update users set bio = 1, email = :e, name = if(bio is true, email, 'x') where id = :id",
-            // A HAVING over a FROM item may read its column, not the alias.
-            "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
+            // A constant beside the copy is never NULL, which a test that reads it settles.
+            "update users set bio = 1, email = :e, name = if(bio is null, 'x', email) where id = :id",
+            // A name in HAVING that a FROM item's column has is that column, not the alias.
+            "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
         ] {
             assert!(!may_be_null(sql).contains(&"e".to_string()), "{sql}: {:?}", may_be_null(sql));
         }
@@ -1702,8 +1729,10 @@ mod tests {
             "insert into users (name, email) values ('a', :e) on duplicate key update bio = values(email)",
             // A table's own assignments read it left to right in a multiple-table UPDATE too.
             "update users u join posts p on p.user_id = u.id set u.name = u.email, u.email = :e where p.id = 1",
-            // A SELECT's HAVING that keeps out the NULL, by the column's alias.
+            // A SELECT's HAVING that keeps out the NULL, by the column's alias, which no FROM
+            // item's column has.
             "insert into users (name, email) select 'a', :e as v having v is not null on duplicate key update name = values(email)",
+            "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
         ] {
             assert_eq!(may_be_null(sql), ["e"], "{sql}");
         }
