@@ -1625,10 +1625,12 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
                 Expr::Call(call) => call.args.as_slice(),
                 _ => &[],
             };
-            // `array_remove(a, NULL)` removes every NULL the conversion makes, where its NULL is
-            // not itself converted, through a function that may make it a value.
-            let types: Vec<Option<u32>> = operands.iter().map(|o| resolve(o, leaves).type_oid).collect();
-            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true)) && !c.conversion.may_convert(1, &types, false);
+            // `array_remove(a, NULL)` removes every NULL the conversion makes, where its NULL
+            // stays NULL: an untyped one, which no cast converts, or one of a type no cast of a
+            // user's converts from, since a function that is not strict may make it a value.
+            let stays_null = c.conversion.roles.get(1) == Some(&Role::Apart)
+                || operands.get(1).and_then(|o| resolve(o, leaves).type_oid).is_some_and(|t| c.conversion.casts.as_ref().is_some_and(|casts| !casts.0.may_convert_elements(Some(t), [None])));
+            let removes_null = matches!(&c.values, Expr::Call(call) if call.claim == Claim::Removed(true)) && stays_null;
             if !removes_null && converted_operand_items(operands, &c.conversion, leaves, is_array) {
                 return Some(true);
             }

@@ -15,3 +15,5 @@ create cast (text as target_value) with function text_target(text) as implicit;
 create type maybe_value as enum ('m');
 create function maybe_target(maybe_value) returns target_value language sql immutable as 'select ''b''::target_value';
 create cast (maybe_value as target_value) with function maybe_target(maybe_value) as implicit;
+create table stored_arrays (id int primary key, v target_value[] not null);
+insert into stored_arrays values (1, array[null::target_value]);
