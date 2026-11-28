@@ -3882,28 +3882,92 @@ fn frame(w: &protobuf::WindowDef, trust: &Trust) -> Option<Frame> {
 /// calendar: `'1 month -29 days'` is one day by that measure, yet March 1 less a month and plus 29
 /// days is March 2, past the row, and a day across a change to daylight saving time is 23 or 25
 /// hours. A field that is not negative can only move the bound away from the row, so an interval
-/// written with no minus sign and no `ago` reaches it, unless a backslash spells a minus sign
-/// (`'\055'`, where `standard_conforming_strings` is off) or a number of more than eight digits
-/// wraps a field negative (`'613566752 weeks'` on PostgreSQL 14, which adds without checking).
+/// whose every field is a plain count reaches it ([`counts_only`]).
+///
 /// So the offsets that reach are a number literal, a cast to a number type, a parameter the
-/// describe types a number, and a string, bare or cast, written with none of those; any other
-/// parameter or expression may be an interval with a negative field.
+/// describe types a number, and a string, bare or cast to `interval`, that [`counts_only`]
+/// accepts. A string cast to any other type may reach `interval` through a user's implicit cast,
+/// and any other parameter or expression may be an interval with a negative field.
 fn range_offset_reaches(offset: &Node, trust: &Trust) -> bool {
     const NUMBER_TYPES: &[&str] = &["int2", "int4", "int8", "numeric", "float4", "float8"];
-    let text_reaches = |s: &str| !s.contains(['-', '\\']) && !s.to_ascii_lowercase().contains("ago") && !s.split(|c: char| !c.is_ascii_digit()).any(|run| run.len() > 8);
+    let string = |n: &Node| match n.node.as_ref() {
+        Some(NodeEnum::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) => Some(s.sval.clone()),
+        _ => None,
+    };
     match offset.node.as_ref() {
         Some(NodeEnum::AConst(c)) => match c.val.as_ref() {
             Some(protobuf::a_const::Val::Ival(_) | protobuf::a_const::Val::Fval(_)) => true,
-            Some(protobuf::a_const::Val::Sval(s)) => text_reaches(&s.sval),
+            Some(protobuf::a_const::Val::Sval(s)) => counts_only(&s.sval),
             _ => false,
         },
         Some(NodeEnum::ParamRef(p)) => matches!(trust.param(p.number), Operand::Param(Some(oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC | oid::FLOAT4 | oid::FLOAT8))),
         Some(NodeEnum::TypeCast(t)) => {
-            let to_number = t.type_name.as_ref().is_some_and(|n| n.array_bounds.is_empty() && builtin_name(&n.names).is_some_and(|n| NUMBER_TYPES.contains(&n.as_str())));
-            to_number || t.arg.as_deref().is_some_and(|a| matches!(a.node.as_ref(), Some(NodeEnum::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Sval(s)), .. })) if text_reaches(&s.sval)))
+            let Some(target) = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty()).and_then(|n| builtin_name(&n.names)) else { return false };
+            NUMBER_TYPES.contains(&target.as_str()) || (target == "interval" && t.arg.as_deref().and_then(string).is_some_and(|s| counts_only(&s)))
         }
         _ => false,
     }
+}
+
+/// Whether a string, read as a number or an interval, is a value every field of which is a plain
+/// count that cannot be negative: `infinity`, a number, `[@] <number> <unit> …` with units of
+/// PostgreSQL's own (`'1 month 2 days'`), or ISO 8601 designators (`'P1M2DT3H'`). Each number is
+/// at most six digits, with at most six after a point: PostgreSQL 14 adds the fields without
+/// checking for overflow, so `'4294967 millennia'` wraps to a negative month and `'613566752
+/// weeks'` to a negative day, and its ISO numbers take an exponent (`'P61356675.2e1W'`), while the
+/// largest six-digit fields together stay within range. A minus sign, `ago`, a backslash (a minus
+/// sign where `standard_conforming_strings` is off spells `'\055'`), a `:` time and any other
+/// spelling are refused.
+fn counts_only(text: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "microsecond", "microseconds", "us", "usec", "usecs", "millisecond", "milliseconds", "ms", "msec", "msecs", "second", "seconds", "s", "sec", "secs", "minute", "minutes", "m", "min", "mins",
+        "hour", "hours", "h", "hr", "hrs", "day", "days", "d", "week", "weeks", "w", "month", "months", "mon", "mons", "year", "years", "y", "yr", "yrs", "decade", "decades", "dec", "decs", "century",
+        "centuries", "c", "cent", "millennium", "millennia", "mil", "mils",
+    ];
+    // A number of at most six digits, with at most six after a point, at the start of `s`, and
+    // what follows it.
+    fn number(s: &str) -> Option<&str> {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let whole = digits(s);
+        let rest = &s[whole..];
+        let (fraction, rest) = match rest.strip_prefix('.') {
+            Some(after) => (digits(after), &after[digits(after)..]),
+            None => (0, rest),
+        };
+        (whole + fraction > 0 && whole <= 6 && fraction <= 6).then_some(rest)
+    }
+    let text = text.trim().to_ascii_lowercase();
+    if text == "infinity" || text == "+infinity" || number(&text) == Some("") {
+        return true;
+    }
+    if let Some(mut rest) = text.strip_prefix('p') {
+        let (mut designators, mut time) = ("ymwd", false);
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix('t').filter(|_| !time) {
+                (designators, time) = ("hms", true);
+                rest = after;
+                continue;
+            }
+            let Some(after) = number(rest) else { return false };
+            let Some(d) = after.chars().next().filter(|d| designators.contains(*d)) else { return false };
+            designators = &designators[designators.find(d).unwrap_or_default() + 1..];
+            rest = &after[1..];
+        }
+        return true;
+    }
+    let mut rest = text.strip_prefix('@').unwrap_or(&text).trim_start();
+    let mut fields = 0;
+    while !rest.is_empty() {
+        let Some(after) = number(rest) else { return false };
+        let after = after.trim_start();
+        let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if !UNITS.contains(&&after[..unit_len]) {
+            return false;
+        }
+        rest = after[unit_len..].trim_start();
+        fields += 1;
+    }
+    fields > 0
 }
 
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
@@ -5700,6 +5764,9 @@ mod tests {
             "RANGE BETWEEN INTERVAL '1 month 2 days' PRECEDING AND '3 hours'::interval FOLLOWING",
             "RANGE BETWEEN '1 day' PRECEDING AND INTERVAL '1' DAY FOLLOWING",
             "RANGE INTERVAL 'P1M' PRECEDING",
+            "RANGE BETWEEN INTERVAL 'P1Y2M3W4DT5H6M7.5S' PRECEDING AND '@ 999999 millennia 999999.999999 weeks' FOLLOWING",
+            "RANGE BETWEEN '2 Days 3 HRS' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN CAST('1.5' AS interval) PRECEDING AND CURRENT ROW",
         ] {
             assert!(holds(frame), "{frame}");
         }
@@ -5717,6 +5784,12 @@ mod tests {
             "RANGE INTERVAL '1 month -29 days' PRECEDING",
             "RANGE BETWEEN INTERVAL '1 month \\05529 days' PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN INTERVAL '1 month 613566752 weeks 3 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL '4294967 millennia 3551 months 30 days' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL 'P1M61356675.2e1W3D' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN INTERVAL 'P1M613566.2e3W3D' PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN 'one month'::frame_step PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day'::public.interval PRECEDING AND CURRENT ROW",
+            "RANGE BETWEEN '1 day 1:00' PRECEDING AND CURRENT ROW",
         ] {
             assert!(!holds(frame), "{frame}");
         }
