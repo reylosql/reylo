@@ -662,6 +662,11 @@ pub struct Trust {
     /// Whether the database holds no nondeterministic collation, so no value can bring one to a
     /// comparison. A host that did not ask leaves it unset.
     pub deterministic_only: bool,
+    /// Whether a user's implicit cast converts some type to `path`, so that a `+` of a path and a
+    /// value of another type may be `path + path`, which is NULL where either path is closed
+    /// ([`Ty::Add`]): every `+` is then nullable. A host that did not ask leaves it unset, as it
+    /// trusts every cast target.
+    pub paths_cast_implicitly: bool,
     /// Whether the statement compares a value with a bare NULL by `=` ([`compares_with_null`]),
     /// which `transform_null_equals` turns into `IS NULL`: no such comparison is then a strict
     /// test, which a probe's NULL in place of a parameter stands for otherwise.
@@ -2075,7 +2080,10 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Opaque, |(_, o)| Ty::Is(*o)))
+                        // A cast to a built-in type the rules do not name is no path but for a
+                        // cast to `path`, or where no catalog says the name is a built-in's.
+                        let unnamed = if name == "path" || self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
+                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(unnamed, |(_, o)| Ty::Is(*o)))
                     }
                     // A type a user's cast function targets: the cast is a built-in one where the
                     // operand's type is none of that function's sources.
@@ -2175,12 +2183,17 @@ impl Reader<'_> {
                 }
                 // A user's operator of the name proves nothing, unless the operands' types
                 // resolve the call to the built-in.
-                if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
+                let sum = if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
                     let nodes: Vec<&Node> = left.into_iter().chain([right]).collect();
                     let kind = if left.is_some() { Kind::Infix } else { Kind::Prefix };
-                    return self.shadowed_call(kind, &op, &nodes, operands, Claim::Every(None, ty));
+                    self.shadowed_call(kind, &op, &nodes, operands, Claim::Every(None, ty))
+                } else {
+                    Expr::Every(operands, ty)
+                };
+                if ty == Ty::Add && self.trust.paths_cast_implicitly {
+                    return Expr::Nullable(Box::new(sum));
                 }
-                Expr::Every(operands, ty)
+                sum
             }
             Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.read(a)).collect(), bool_ty),
             Some(NodeEnum::NullTest(_)) | Some(NodeEnum::BooleanTest(_)) => Expr::NonNull(Some(oid::BOOL)),
@@ -5354,7 +5367,17 @@ mod tests {
         let path = col(false, PATH);
         assert_eq!(non_null("SELECT coalesce(a, '((0,0))') + b FROM t", &[path.clone(), path.clone()]), [false]);
         assert_eq!(non_null("SELECT CASE WHEN true THEN a ELSE b END + c FROM t", &[path.clone(), path.clone(), path.clone()]), [false]);
-        assert_eq!(non_null("SELECT a::path + b FROM t", &[col(false, 604), path]), [false]);
+        assert_eq!(non_null("SELECT a::path + b FROM t", &[col(false, 604), path.clone()]), [false]);
+        // Where the catalog names the built-in cast targets, a cast to one other than `path` is no
+        // path; and where a user's implicit cast converts some type to `path`, no `+` is non-null.
+        let named = Trust { cast_targets: Some(["point".to_string(), "path".to_string()].into_iter().collect()), ..Trust::default() };
+        let under = |sql: &str, trust: &Trust, leaves: &[DescribedColumn]| -> Vec<bool> {
+            plan(sql, Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        assert_eq!(under("SELECT a + point '(1,2)', a + b::path FROM t", &named, &[path.clone(), path.clone(), col(false, 604)]), [true, false]);
+        let casts = Trust { paths_cast_implicitly: true, ..Trust::default() };
+        assert_eq!(under("SELECT a + b FROM t", &Trust::default(), &[path.clone(), col(false, oid::TEXT)]), [true]);
+        assert_eq!(under("SELECT a + b, c + 1 FROM t", &casts, &[path, col(false, oid::TEXT), col(false, oid::INT4)]), [false, false]);
     }
 
     #[test]
