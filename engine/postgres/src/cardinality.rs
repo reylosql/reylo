@@ -2571,32 +2571,27 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
 
 /// The keys of a set operation's rows. Without ALL every operator returns distinct rows, so the
 /// whole row is a key, where each column passes one table column through on both sides and the
-/// two are of one type, whose equality the row's columns then compare under. INTERSECT returns only
-/// rows of its left side, and EXCEPT a subset of them, with ALL or without, so those keep its keys.
-/// UNION ALL has none.
+/// two are of one type ([`passed_through`]): the rows are distinct under the operation's collation,
+/// and so under any as strict. INTERSECT returns only rows of its left side, and EXCEPT a subset of
+/// them, with ALL or without, so those keep its keys, where each of their columns is its left
+/// side's column unchanged ([`unchanged`]). UNION ALL has none.
 fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
     use protobuf::SetOperation as Op;
     let mut keys = Vec::new();
+    let names = output_names(left);
     if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
-        let names = output_names(left).unwrap_or_default();
-        let unconverted = |p: &Part| names.iter().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unconverted(left, right, at, dialect, trust, catalog));
-        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(unconverted)));
+        let kept = |p: &Part| names.iter().flatten().position(|n| n.as_deref() == Some(p.name.as_str())).is_some_and(|at| unchanged(left, right, at, dialect, trust, catalog));
+        keys.extend(output_keys(left, dialect, trust, catalog).into_iter().filter(|key| key.iter().all(kept)));
     }
     if !s.all {
         let whole = || -> Option<Key> {
-            let (names, others) = (output_names(left)?, output_names(right)?);
-            if names.len() != others.len() {
-                return None;
-            }
             names
+                .as_ref()?
                 .iter()
-                .zip(&others)
-                .map(|(name, other)| {
-                    let (name, other) = (name.as_deref()?, other.as_deref()?);
-                    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
-                    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
-                    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
-                    (ty(&relation, &column).is_some() && ty(&relation, &column) == ty(&other_relation, &other_column)).then(|| Part { name: name.to_string(), relation, column })
+                .enumerate()
+                .map(|(at, name)| {
+                    let ((relation, column), _) = passed_through(left, right, at, dialect, trust, catalog)?;
+                    Some(Part { name: name.clone()?, relation, column })
                 })
                 .collect()
         };
@@ -2605,16 +2600,38 @@ fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dial
     keys
 }
 
-/// Whether output column `at` of a set operation is its left side's column unconverted: each side
-/// passes one table column through, both of one type. Otherwise the operation may convert the left
-/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), and
-/// the left side's keys hold no more.
-fn unconverted(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
-    let (Some(names), Some(others)) = (output_names(left), output_names(right)) else { return false };
-    let (Some(Some(name)), Some(Some(other))) = (names.get(at), others.get(at)) else { return false };
-    let ty = |s: &SelectStmt, name: &str| output_base(s, name, dialect, trust, catalog).and_then(|(r, c)| catalog.column_types.get(&r).and_then(|t| t.get(&c)).copied());
-    let left_type = ty(left, name);
-    names.len() == others.len() && left_type.is_some() && left_type == ty(right, other)
+/// The table columns behind output column `at` of a set operation, the left side's and the right
+/// side's, where each side passes one table column through, both of one type. A name another column
+/// of its side also has is refused: the column it finds by name may be the other one.
+fn passed_through(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<((String, String), (String, String))> {
+    let (names, others) = (output_names(left)?, output_names(right)?);
+    if names.len() != others.len() {
+        return None;
+    }
+    let (name, other) = (names.get(at)?.as_deref()?, others.get(at)?.as_deref()?);
+    let once = |list: &[Option<String>], name: &str| list.iter().filter(|n| n.as_deref() == Some(name)).count() == 1;
+    if !once(&names, name) || !once(&others, other) {
+        return None;
+    }
+    let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
+    let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
+    let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
+    let left_type = ty(&relation, &column);
+    (left_type.is_some() && left_type == ty(&other_relation, &other_column)).then_some(((relation, column), (other_relation, other_column)))
+}
+
+/// Whether output column `at` of a set operation is its left side's column unchanged: both sides
+/// pass a column of one type through ([`passed_through`]), and the right side's brings no
+/// nondeterministic collation the left side's lacks. Otherwise the operation may convert the left
+/// side's values to a type in which two of them are equal (two `bigint` keys to one `float8`), or
+/// compare them under the right side's collation, which an implicit one takes over the default and
+/// under which two of them may be equal ('a' and 'A' under a case-insensitive one), and the left
+/// side's keys hold no more.
+fn unchanged(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
+    passed_through(left, right, at, dialect, trust, catalog).is_some_and(|((relation, column), (other_relation, other_column))| {
+        let deterministic = |r: &str, c: &str| relation_column_is_deterministic(catalog, r, c);
+        deterministic(&other_relation, &other_column) || !deterministic(&relation, &column)
+    })
 }
 
 /// The result keys of one rewritten SELECT: each set of output columns, by name, no two of its rows
@@ -2675,11 +2692,11 @@ fn select_keys(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(Str
         if !s.all {
             keys.push(whole);
         }
-        // A set operation's columns are its left side's, by position and by name, where neither
-        // side's values are converted to a common type.
+        // A set operation's columns are its left side's, by position and by name, where each is
+        // the left side's column unchanged ([`unchanged`]).
         if s.op == Op::SetopIntersect as i32 || s.op == Op::SetopExcept as i32 {
             let scoped = catalog.scoped(s.with_clause.as_ref(), None);
-            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unconverted(left, right, at, Dialect::Postgres, trust, &scoped)));
+            let kept = select_keys(left, trust, &scoped, columns).into_iter().filter(|key| key.iter().all(|&at| unchanged(left, right, at, Dialect::Postgres, trust, &scoped)));
             keys.extend(kept.collect::<Vec<_>>());
         }
         return keys;
@@ -4753,6 +4770,43 @@ mod tests {
         c.nondeterministic.clear();
         c.deterministic_only = true;
         assert_eq!(at("select id from ck_u where code = my_value()", &c), Ok(()));
+    }
+
+    #[test]
+    fn a_set_operation_keeps_no_key_its_right_side_compares_under_a_nondeterministic_collation() {
+        let mut c = catalog();
+        c.unique_keys.insert("ck_u".into(), vec![vec!["code".into()], vec!["id".into()]]);
+        c.unique_keys.insert("ck_t".into(), vec![vec!["id".into()], vec!["ci".into()]]);
+        let columns = |cols: &[(&str, u32)]| cols.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        c.column_types.insert("ck_u".into(), columns(&[("id", oid::INT4), ("code", oid::TEXT)]));
+        c.column_types.insert("ck_t".into(), columns(&[("id", oid::INT4), ("ci", oid::TEXT), ("plain", oid::TEXT)]));
+        c.nondeterministic.insert("ck_t".into(), ["ci".to_string()].into_iter().collect());
+        c.functions.insert("upper".to_string());
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        // The right side's case-insensitive collation is the operation's, so 'a' and 'A', two keys
+        // of `code`, both come through and both equal 'a'.
+        for sql in [
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u intersect all select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select s.ci from (select t.ci from ck_t t) s) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q join ck_u u on u.code = q.code where u.id = 1",
+            // The right side's second `ci` compares under the collation; its first does not.
+            "select q.code from (select upper(u.code) as c, u.code from ck_u u except all select t.plain as ci, t.ci from ck_t t) q where q.code = 'a'",
+        ] {
+            refused(at(sql), "", sql);
+        }
+        for sql in [
+            // Without ALL the rows are distinct under the right side's collation, and so bytewise.
+            "select q.code from (select u.code from ck_u u except select t.ci from ck_t t) q where q.code = 'a'",
+            "select q.code from (select u.code from ck_u u except all select t.plain from ck_t t) q where q.code = 'a'",
+            // A key under the collation itself holds under it, beside a side under the default.
+            "select q.ci from (select t.ci from ck_t t except all select u.code from ck_u u) q where q.ci = 'a'",
+        ] {
+            assert_eq!(at(sql), Ok(()), "{sql}");
+        }
+        let key_of = |sql: &str| result_keys(sql, &Trust::default(), &c, &[("code".to_string(), false)], &[true]);
+        assert_eq!(key_of("select u.code from ck_u u except all select t.ci from ck_t t"), Vec::<Vec<String>>::new());
+        assert_eq!(key_of("select u.code from ck_u u except all select t.plain from ck_t t"), vec![vec!["code".to_string()]]);
     }
 
     fn at_most(sql: &str) -> Result<(), String> {
