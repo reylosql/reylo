@@ -25,4 +25,6 @@ create table ci_plain (code text not null);
 create table ci_many (c text collate ci not null);
 insert into ci_plain values ('a');
 insert into ci_many values ('a'), ('A');
+create type plain_pair as (p text, q text);
+create type ci_pair as (id int, code text collate ci);
 create view ci_except as select code from u except all select c from ci_many where false;

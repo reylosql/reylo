@@ -34,6 +34,7 @@ pinned_group.sql: many () -> { d: text(¬NUL), n: int8 } key (d)
 relabeled.sql: many () -> { id: int4 } key (id)
 scalar_subquery.sql: many () -> { id: int4 } key (id)
 set_operation.sql: many () -> { code: text(¬NUL) }
+set_operation_composite.sql: many () -> { code: text(¬NUL) }
 set_operation_derived_right.sql: many () -> { code: text(¬NUL) }
 set_operation_duplicate_names.sql: many () -> { code: text(¬NUL) }
 set_operation_intersect.sql: many () -> { code: text(¬NUL) }

@@ -3333,7 +3333,7 @@ pub fn sort_probe(sql: &str, columns: &[String]) -> Option<(Option<String>, Vec<
 
 /// The names of a SELECT's output columns by position: an alias, or a column's own name, and
 /// `None` for an entry the engine does not name. `None` for the whole where the list holds `*`,
-/// whose width the statement does not say. A set operation's are its first arm's.
+/// `t.*` or `(composite).*`, whose width the statement does not say. A set operation's are its first arm's.
 fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
     if let Some(left) = s.larg.as_deref() {
         return output_names(left);
@@ -3345,8 +3345,10 @@ fn output_names(s: &SelectStmt) -> Option<Vec<Option<String>>> {
             if !r.name.is_empty() {
                 return Some(Some(r.name.clone()));
             }
+            if r.val.as_deref().is_some_and(expands) {
+                return None;
+            }
             match r.val.as_deref().and_then(|v| v.node.as_ref()) {
-                Some(NodeEnum::ColumnRef(c)) if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
                 Some(NodeEnum::ColumnRef(c)) => Some(c.fields.iter().filter_map(field_name).last().map(String::from)),
                 _ => Some(None),
             }
@@ -3471,6 +3473,10 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
         let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return Some(None) };
         let value = r.val.as_deref()?;
         let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
+            // `(composite).*` may give any name.
+            if expands(value) {
+                return Some(None);
+            }
             let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
             return (out.as_deref() == Some(name)).then_some(None);
         };
@@ -4802,6 +4808,8 @@ mod tests {
             "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q join ck_u u on u.code = q.code where u.id = 1",
             // The right side's second `ci` compares under the collation; its first does not.
             "select q.code from (select upper(u.code) as c, u.code from ck_u u except all select t.plain as ci, t.ci from ck_t t) q where q.code = 'a'",
+            // `(composite).*` gives columns the statement does not name, and shifts those after it.
+            "select q.code from (select u.id, u.code, (row('x', 'y')::plain_pair).* from ck_u u except all select (row(1, 'a')::ci_pair).*, t.plain, t.plain as tail from ck_t t) q where q.code = 'a'",
             // A column list renames the second `code` alone, which a lookup by name would read as the first.
             "select q.code from (select u.code from ck_u u except all select s.chosen from (select t.plain as code, t.ci as code from ck_t t) s (plain, chosen)) q where q.code = 'a'",
         ] {
