@@ -78,3 +78,16 @@ test("a default client serves its own dialect's queries alone, and another diale
   assert.throws(() => write.runSync(), /No client to run the query on/);
   assert.deepEqual(calls, []);
 });
+
+// The types pair each default with its own dialect's client, which `nub run typecheck` holds; never run.
+export function typesOfDefaults(pg: import("../src/execute.ts").ClientFor<"postgres">, sqlite: import("../src/execute.ts").SyncClientFor<"sqlite">, configured: "postgres" | "sqlite") {
+  setDefaultClient(pg, "postgres");
+  setDefaultClient(sqlite, "sqlite");
+  setDefaultClient(undefined, configured);
+  // @ts-expect-error a Postgres client under a dialect that may be SQLite
+  setDefaultClient(pg, configured);
+  // @ts-expect-error a SQLite client as Postgres's default
+  setDefaultClient(sqlite, "postgres");
+  // @ts-expect-error a missing client written out, which never runs on the default
+  void plus.run(undefined);
+}
