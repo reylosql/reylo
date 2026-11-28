@@ -156,7 +156,8 @@ const POSTGRES_SET_RETURNING: &[&str] = &["generate_series", "generate_subscript
 /// Built-in types none of which is an array: the cast targets [`POSTGRES_CASTS`] names.
 const POSTGRES_SCALARS: &[u32] = &[
     oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC, oid::FLOAT4, oid::FLOAT8, oid::BOOL,
-    oid::UUID, oid::BYTEA, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSON, oid::JSONB,
+    oid::UUID, oid::BYTEA, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSON, oid::JSONB, MONEY, 600, 601, PATH, 603, 604,
+    628, 718,
 ];
 /// Postgres built-ins that are [`POSTGRES_TOTAL`] only for some types of their first argument:
 /// `lower` and `upper` of an empty or unbounded range are NULL, and so is `to_char` of an
@@ -350,6 +351,15 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("interval", oid::INTERVAL),
     ("json", oid::JSON),
     ("jsonb", oid::JSONB),
+    ("money", MONEY),
+    // The geometric types, whose casts a `+` reads ([`May::path`]).
+    ("point", 600),
+    ("lseg", 601),
+    ("path", PATH),
+    ("box", 603),
+    ("polygon", 604),
+    ("line", 628),
+    ("circle", 718),
 ];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
@@ -416,6 +426,10 @@ pub enum Expr {
     /// `then` where every check of one of the sets in `when` holds, `otherwise` elsewhere: a
     /// column a strict test narrows, where the test calls a name a user also defined.
     Trusted(Box<Trusted>),
+    /// An operand of a `+`, which may be a path where its type is one of these, which a user's
+    /// implicit cast converts to `path` ([`Trust::paths_cast_from`]), or where the rules name no
+    /// type for it. Its fact is the inner one's.
+    CastsToPath(Box<Expr>, Vec<u32>),
 }
 
 /// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where the
@@ -662,11 +676,11 @@ pub struct Trust {
     /// Whether the database holds no nondeterministic collation, so no value can bring one to a
     /// comparison. A host that did not ask leaves it unset.
     pub deterministic_only: bool,
-    /// Whether a user's implicit cast converts some type to `path`, so that a `+` of a path and a
-    /// value of another type may be `path + path`, which is NULL where either path is closed
-    /// ([`Ty::Add`]): every `+` is then nullable. A host that did not ask leaves it unset, as it
-    /// trusts every cast target.
-    pub paths_cast_implicitly: bool,
+    /// The types a user's implicit cast converts to `path`, of any method, so that a `+` of a path
+    /// and a value of one of them may be `path + path`, which is NULL where either path is closed
+    /// ([`Expr::CastsToPath`]). A host that did not ask leaves it empty, as it trusts every cast
+    /// target.
+    pub paths_cast_from: Vec<u32>,
     /// Whether the statement compares a value with a bare NULL by `=` ([`compares_with_null`]),
     /// which `transform_null_equals` turns into `IS NULL`: no such comparison is then a strict
     /// test, which a probe's NULL in place of a parameter stands for otherwise.
@@ -1032,6 +1046,7 @@ fn unsure_elements(expr: Expr) -> Expr {
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(unsure_elements(*inner))),
         Expr::NotJsonbItems(inner) => Expr::NotJsonbItems(Box::new(unsure_elements(*inner))),
         Expr::NotRow(inner, shared) => Expr::NotRow(Box::new(unsure_elements(*inner)), shared),
+        Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(unsure_elements(*inner)), types),
         Expr::Every(operands, ty) => Expr::Every(each(operands), ty),
         Expr::Any(operands, ty) => Expr::Any(each(operands), ty),
         Expr::Call(_) | Expr::Trusted(_) => Expr::Unknown,
@@ -1161,6 +1176,11 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
             (Fact { non_null: true, ..fact }, may)
         }
         Expr::NotJsonbItems(inner) => resolve_may(inner, leaves),
+        Expr::CastsToPath(inner, types) => {
+            let (fact, may) = resolve_may(inner, leaves);
+            // A value the rules name no type for may be of one of them.
+            return (fact, May { path: may.path || fact.type_oid.is_none_or(|t| types.contains(&t)), ..may });
+        }
         // `->` and `#>` give the column's own JSON; `->>` and `#>>` text.
         Expr::JsonPath { text, .. } => match json_read(expr, leaves) {
             Some(read) => (Fact { non_null: read.non_null, type_oid: Some(read.type_oid) }, May { jsonb: !text, path: false }),
@@ -1310,7 +1330,7 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
 pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> Option<bool> {
     match expr {
         Expr::Array { items, .. } => array_items(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => items_nullable(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
         // A JSON null among the elements becomes NULL in the cast, which a CHECK that keeps out
         // SQL NULL lets through.
         Expr::NotJsonbItems(inner) => match items_nullable(inner, leaves, is_array) {
@@ -1361,7 +1381,7 @@ impl Nesting {
 pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> Option<bool>) -> Option<Nesting> {
     let nested = match expr {
         Expr::Array { items, .. } => items_nesting(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => nesting(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
             (Some(_), Claim::Array(_)) => items_nesting(&call.args, leaves, is_array),
             _ => None,
@@ -1425,7 +1445,7 @@ fn array_items(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &dy
 fn reads_unread(expr: &Expr) -> bool {
     match expr {
         Expr::Unread(_) => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => reads_unread(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
         Expr::JsonPath { base, .. } => reads_unread(base),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_unread),
         Expr::Array { items, .. } => items.iter().any(reads_unread),
@@ -1471,7 +1491,7 @@ fn spelled_array(expr: &Expr) -> bool {
 fn builds_array(expr: &Expr) -> bool {
     match expr {
         Expr::Array { .. } => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => builds_array(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
         Expr::Call(call) => matches!(call.claim, Claim::Array(_)),
         _ => false,
     }
@@ -1722,6 +1742,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(elements_not_jsonb(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(elements_not_jsonb(*inner))),
         Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
+        Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
         Expr::Call(mut call) => {
             call.args = match call.claim {
                 Claim::Array(_) => call.args.into_iter().map(|item| match item {
@@ -2080,9 +2101,9 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        // A cast to a built-in type the rules do not name is no path but for a
-                        // cast to `path`, or where no catalog says the name is a built-in's.
-                        let unnamed = if name == "path" || self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
+                        // A cast to a built-in type the rules do not name is no path, where a
+                        // catalog says the name is a built-in's.
+                        let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
                         Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(unnamed, |(_, o)| Ty::Is(*o)))
                     }
                     // A type a user's cast function targets: the cast is a built-in one where the
@@ -2178,6 +2199,8 @@ impl Reader<'_> {
                     for (operand, node) in operands.iter_mut().zip(left.into_iter().chain([right])) {
                         if fixed_operand(node, self.trust) == Some(Operand::Unknown) {
                             *operand = Expr::NonNull(None);
+                        } else if !self.trust.paths_cast_from.is_empty() {
+                            *operand = Expr::CastsToPath(Box::new(std::mem::replace(operand, Expr::Unknown)), self.trust.paths_cast_from.clone());
                         }
                     }
                 }
@@ -2190,9 +2213,6 @@ impl Reader<'_> {
                 } else {
                     Expr::Every(operands, ty)
                 };
-                if ty == Ty::Add && self.trust.paths_cast_implicitly {
-                    return Expr::Nullable(Box::new(sum));
-                }
                 sum
             }
             Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.read(a)).collect(), bool_ty),
@@ -4623,7 +4643,7 @@ fn reads_leaf(expr: &Expr) -> bool {
         Expr::Leaf(_) | Expr::Row(..) => true,
         Expr::Nullable(inner) => reads_leaf(inner),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_leaf),
-        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) => reads_leaf(inner),
+        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_leaf(inner),
         Expr::JsonPath { base, .. } => reads_leaf(base),
         Expr::Array { items, .. } => items.iter().any(reads_leaf),
         Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) => false,
@@ -5375,9 +5395,9 @@ mod tests {
             plan(sql, Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
         };
         assert_eq!(under("SELECT a + point '(1,2)', a + b::path FROM t", &named, &[path.clone(), path.clone(), col(false, 604)]), [true, false]);
-        let casts = Trust { paths_cast_implicitly: true, ..Trust::default() };
+        let casts = Trust { paths_cast_from: vec![oid::TEXT], ..Trust::default() };
         assert_eq!(under("SELECT a + b FROM t", &Trust::default(), &[path.clone(), col(false, oid::TEXT)]), [true]);
-        assert_eq!(under("SELECT a + b, c + 1 FROM t", &casts, &[path, col(false, oid::TEXT), col(false, oid::INT4)]), [false, false]);
+        assert_eq!(under("SELECT a + b, c + 1, a + d, a + lower(b) FROM t", &casts, &[path.clone(), col(false, oid::TEXT), col(false, oid::INT4), path.clone(), col(false, POINT), path, col(false, oid::TEXT)]), [false, true, true, false]);
     }
 
     #[test]
