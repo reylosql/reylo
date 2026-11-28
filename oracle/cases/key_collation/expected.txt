@@ -37,6 +37,7 @@ set_operation.sql: many () -> { code: text(¬NUL) }
 set_operation_derived_right.sql: many () -> { code: text(¬NUL) }
 set_operation_duplicate_names.sql: many () -> { code: text(¬NUL) }
 set_operation_intersect.sql: many () -> { code: text(¬NUL) }
+set_operation_renamed_duplicate.sql: many () -> { code: text(¬NUL) }
 set_operation_view.sql: many () -> { code: text(¬NUL) }
 update_from.sql: many () -> { id: int4 }
 using_merged.sql: many () -> { id: int4 } key (id)

@@ -2601,18 +2601,13 @@ fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dial
 }
 
 /// The table columns behind output column `at` of a set operation, the left side's and the right
-/// side's, where each side passes one table column through, both of one type. A name another column
-/// of its side also has is refused: the column it finds by name may be the other one.
+/// side's, where each side passes one table column through, both of one type.
 fn passed_through(left: &SelectStmt, right: &SelectStmt, at: usize, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<((String, String), (String, String))> {
     let (names, others) = (output_names(left)?, output_names(right)?);
     if names.len() != others.len() {
         return None;
     }
     let (name, other) = (names.get(at)?.as_deref()?, others.get(at)?.as_deref()?);
-    let once = |list: &[Option<String>], name: &str| list.iter().filter(|n| n.as_deref() == Some(name)).count() == 1;
-    if !once(&names, name) || !once(&others, other) {
-        return None;
-    }
     let (relation, column) = output_base(left, name, dialect, trust, catalog)?;
     let (other_relation, other_column) = output_base(right, other, dialect, trust, catalog)?;
     let ty = |r: &str, c: &str| catalog.column_types.get(r).and_then(|t| t.get(c)).copied();
@@ -3460,7 +3455,9 @@ fn relation_column_is_deterministic(catalog: &Catalog, relation: &str, column: &
     catalog.column_types.get(relation).is_some_and(|types| types.contains_key(column)) && !catalog.nondeterministic.get(relation).is_some_and(|n| n.contains(column))
 }
 
-/// The table column behind output column `name` of a SELECT, passed through unchanged.
+/// The table column behind output column `name` of a SELECT, passed through unchanged. A name two
+/// entries of the select list may give is refused, as a reader of it gets one of them and which is
+/// not certain: `select p.code, m.c as code` has a `code` under each side's collation.
 fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Option<(String, String)> {
     if s.larg.is_some() || s.rarg.is_some() || !s.values_lists.is_empty() {
         return None;
@@ -3469,22 +3466,35 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
     if from.refused.is_some() {
         return None;
     }
-    s.target_list.iter().find_map(|target| {
-        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return None };
-        let Some(NodeEnum::ColumnRef(c)) = r.val.as_deref().and_then(|v| v.node.as_ref()) else { return None };
+    // Each entry that may give the name, with the table column it passes through, if one.
+    let mut giving = s.target_list.iter().filter_map(|target| {
+        let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return Some(None) };
+        let value = r.val.as_deref()?;
+        let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
+            let out = if r.name.is_empty() { implicit_name(value).map(|(n, _)| n) } else { Some(r.name.clone()) };
+            return (out.as_deref() == Some(name)).then_some(None);
+        };
         if c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
-            // `*` over one item, or `q.*`, keeps that item's column of the name.
+            // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
             let i = match c.fields.len() {
-                1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => 0,
-                2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name))?,
-                _ => return None,
+                1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
+                _ => None,
             };
-            return from.base(i, name, dialect, trust, catalog);
+            return match i {
+                Some(i) if from.columns_known(i, catalog) && !from.has_column(i, name, catalog) => None,
+                Some(i) => Some(from.base(i, name, dialect, trust, catalog)),
+                None => Some(None),
+            };
         }
-        let (i, column) = from.place_column(c, catalog)?;
-        let out = if r.name.is_empty() { column.as_str() } else { r.name.as_str() };
-        (out == name).then(|| from.base(i, &column, dialect, trust, catalog)).flatten()
-    })
+        let placed = from.place_column(c, catalog);
+        let out = if r.name.is_empty() { c.fields.iter().filter_map(field_name).last().map(String::from) } else { Some(r.name.clone()) };
+        (out.as_deref() == Some(name)).then(|| placed.and_then(|(i, column)| from.base(i, &column, dialect, trust, catalog)))
+    });
+    match (giving.next(), giving.next()) {
+        (Some(base), None) => base,
+        _ => None,
+    }
 }
 
 fn not_key_shaped(s: &SelectStmt) -> Option<&'static str> {
@@ -4792,6 +4802,8 @@ mod tests {
             "select q.code from (select u.code from ck_u u except all select t.ci from ck_t t) q join ck_u u on u.code = q.code where u.id = 1",
             // The right side's second `ci` compares under the collation; its first does not.
             "select q.code from (select upper(u.code) as c, u.code from ck_u u except all select t.plain as ci, t.ci from ck_t t) q where q.code = 'a'",
+            // A column list renames the second `code` alone, which a lookup by name would read as the first.
+            "select q.code from (select u.code from ck_u u except all select s.chosen from (select t.plain as code, t.ci as code from ck_t t) s (plain, chosen)) q where q.code = 'a'",
         ] {
             refused(at(sql), "", sql);
         }
