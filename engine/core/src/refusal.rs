@@ -221,10 +221,44 @@ pub fn refused_by_generated(columns: &[String], generated: &[(String, bool, Prob
     refused
 }
 
+/// A parameter's value as a [`Probe`] reads it, by a name no column has: a write lowered with its
+/// parameters as these and each column it reads as the value the statement wrote there before is
+/// what the column holds, so [`carries`] says whether a NULL passed for the parameter lands in it.
+pub fn param(name: &str) -> Probe {
+    Probe::Column(format!("\0{name}"))
+}
+
+/// Whether `value`, written to a column, is NULL wherever parameter `name` is ([`param`]): the
+/// parameter itself, a column the statement wrote it to before, or an expression NULL wherever one
+/// of those is (`n + 0`, not `coalesce(n, 0)`). A column that refuses NULL then refuses the
+/// parameter's NULL too.
+pub fn carries(value: &Probe, name: &str) -> bool {
+    with_null(value, &format!("\0{name}")) == Known::Null
+}
+
+/// Whether a condition a write is made under keeps parameter `name`'s NULL from it: it is false or
+/// NULL wherever the parameter is, as an upsert's `WHERE excluded.n IS NOT NULL` is.
+pub fn keeps_out(condition: &Probe, name: &str) -> bool {
+    matches!(with_null(condition, &format!("\0{name}")), Known::Null | Known::Int(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Probe::*;
+
+    #[test]
+    fn a_parameter_reaches_a_column_its_null_lands_in() {
+        // `nn = n` after `n = :n`, `nn = n + 0`, and not `nn = coalesce(n, 0)`.
+        assert!(carries(&param("n"), "n"));
+        assert!(carries(&Strict(vec![param("n"), Int(0)]), "n"));
+        assert!(!carries(&Coalesce(vec![param("n"), Int(0)]), "n"));
+        assert!(!carries(&param("m"), "n"));
+        assert!(keeps_out(&IsNull { arg: Box::new(param("n")), not: true }, "n"));
+        assert!(keeps_out(&Compare { op: Cmp::Gt, left: Box::new(param("n")), right: int(0), exact: true }, "n"));
+        assert!(!keeps_out(&IsNull { arg: Box::new(param("n")), not: false }, "n"));
+        assert!(!keeps_out(&Column("x".into()), "n"));
+    }
 
     fn col(name: &str) -> Box<Probe> {
         Box::new(Column(name.into()))
