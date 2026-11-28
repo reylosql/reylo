@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, compares_as_is, const_limit, deterministic, is_dual, is_variable, one_before_limit, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -539,7 +539,13 @@ impl<'a> From<'a> {
     /// one value for every row.
     fn compares(&self, class: Option<Class>, value: &Expr) -> bool {
         if !reads_column(value) {
-            return deterministic(value) && compares_as_is(class, value_class(value));
+            let read = value_class(value);
+            // Any number read from a placeholder, not only one computed ([`Class::Fine`]); a string
+            // or a date is converted to a DATETIME.
+            if class == Some(Class::Fine) && read.is_some_and(|v| !matches!(v, Class::Text | Class::Other)) && has_placeholder(value) {
+                return false;
+            }
+            return deterministic(value) && compares_as_is(class, read);
         }
         // Another column: both must be exact numbers.
         match self.place_expr(value) {
@@ -675,8 +681,10 @@ impl<'a> From<'a> {
         }
     }
 
-    /// The output name of column `column` of item `i`, where the select list keeps it unchanged.
+    /// The output name of column `column` of item `i`, where the select list keeps it unchanged. A
+    /// `*` keeps no INVISIBLE column.
     fn output(&self, s: &Select, i: usize, column: &str) -> Option<String> {
+        let starred = || self.star(i).is_some_and(|c| c.iter().any(|c| c == column));
         s.projection.iter().find_map(|item| match item {
             SelectItem::UnnamedExpr(e) => match self.place_expr(e)? {
                 Placed::Item(j, c) if j == i && c == column => Some(c),
@@ -686,9 +694,9 @@ impl<'a> From<'a> {
                 Placed::Item(j, c) if j == i && c == column => Some(alias.value.to_ascii_lowercase()),
                 _ => None,
             },
-            SelectItem::Wildcard(_) if !self.merged => Some(column.to_string()),
+            SelectItem::Wildcard(_) if !self.merged && starred() => Some(column.to_string()),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => match name.0.as_slice() {
-                [ObjectNamePart::Identifier(q)] if self.named(&q.value) == Some(i) => Some(column.to_string()),
+                [ObjectNamePart::Identifier(q)] if self.named(&q.value) == Some(i) && starred() => Some(column.to_string()),
                 _ => None,
             },
             _ => None,

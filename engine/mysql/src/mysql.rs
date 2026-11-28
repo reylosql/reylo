@@ -3115,11 +3115,12 @@ pub(crate) enum Class {
     /// and is a number here.
     Real,
     /// A date or time, which a constant is converted to, or a value of another class, as a constant
-    /// is. A double holds each of its values apart, to a hundredth of a second.
+    /// is. A double holds each of its values apart, to a tenth of a second.
     Other,
-    /// A DATETIME to a thousandth of a second or finer: a date and time, which a constant is
-    /// converted to, but whose values a double holds apart only to about 0.004 seconds, so that
-    /// `.000001` and `.000002` are one double.
+    /// A DATETIME to a hundredth of a second or finer: a date and time, which a constant is
+    /// converted to, but whose values a double holds apart only to about 0.004 seconds, or 0.016
+    /// past the year 7036, so that `.000001` and `.000002` are one double. A number may be read from
+    /// a placeholder (`cast(? as decimal(20, 6))`), which it is compared with as a double.
     Fine,
     /// A JSON, spatial or other column a value is compared with as it is, a string or a double,
     /// unconverted: `g = 0` compares a GEOMETRY's bytes as a double, every one of them 0. No
@@ -3691,7 +3692,7 @@ fn class_of(column_type: &str) -> Class {
     let lower = column_type.to_ascii_lowercase();
     let data_type = lower.split(['(', ' ']).next().unwrap_or_default();
     let digits = lower.split_once('(').and_then(|(_, rest)| rest.split_once(')')).and_then(|(n, _)| n.parse::<u32>().ok());
-    if data_type == "datetime" && digits.is_some_and(|fsp| fsp >= 3) {
+    if data_type == "datetime" && digits.is_some_and(|fsp| fsp >= 2) {
         return Class::Fine;
     }
     match data_type {
@@ -3826,7 +3827,7 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 /// class. A date or time column converts a constant to its own type. A FLOAT or DOUBLE key compared
 /// with an exact number converts the number, and its own values stay apart, and so do a narrow
 /// number's beside a number computed from a placeholder, which may be a double; a DATETIME's
-/// thousandths are lost in one. A key column whose class the engine cannot tell, as a derived table's
+/// hundredths are lost in one. A key column whose class the engine cannot tell, as a derived table's
 /// computed one, compares as it is with a placeholder alone: a wide number's with a double, or a
 /// string's with a number, would not.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
@@ -3834,8 +3835,9 @@ pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
         (Some(Class::Instant | Class::Opaque), _) => false,
         (_, None) => true,
         (None, _) => false,
-        // A number computed from a placeholder may be a double, which a DATETIME(6)'s microseconds
-        // are lost in: `20200101000000.000001` and `.000002` are one double.
+        // A DATETIME(6) compared with a number read from a placeholder compares as a double, which
+        // its microseconds are lost in: `20200101000000.000001` and `.000002` are one. A constant
+        // number is converted to a DATETIME first.
         (Some(Class::Fine), Some(Class::Computed | Class::Real)) => false,
         (Some(Class::Other | Class::Fine), _) => true,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
@@ -3966,7 +3968,7 @@ fn bound_number(e: &Expr) -> bool {
 }
 
 /// Whether an expression reads a placeholder anywhere the walk reaches.
-fn has_placeholder(e: &Expr) -> bool {
+pub(crate) fn has_placeholder(e: &Expr) -> bool {
     match e {
         Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } => has_placeholder(inner),
@@ -4148,12 +4150,12 @@ mod tests {
     #[test]
     fn a_set_operation_keeps_a_key_only_where_its_columns_keep_their_type() {
         let mut k = keys_of(
-            [("posts", "PRIMARY", "id", "bigint"), ("posts", "small", "small", "int"), ("codes", "code", "code", "varchar"), ("hidden", "PRIMARY", "k", "bigint"), ("events", "at", "at", "datetime(6)"), ("days", "at", "at", "datetime")]
+            [("posts", "PRIMARY", "id", "bigint"), ("posts", "small", "small", "int"), ("codes", "code", "code", "varchar"), ("hidden", "PRIMARY", "k", "bigint"), ("events", "at", "at", "datetime(6)"), ("days", "at", "at", "datetime"), ("veiled", "PRIMARY", "k", "int")]
                 .into_iter()
                 .map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)])
                 .collect(),
         );
-        let tables: [(&str, &[(&str, &str, &str)]); 7] = [
+        let tables: [(&str, &[(&str, &str, &str)]); 8] = [
             ("posts", &[("id", "bigint", "bigint"), ("small", "int", "int"), ("score", "double", "double")]),
             ("codes", &[("code", "varchar", "varchar(20) latin1_bin"), ("other", "varchar", "varchar(20) latin1_bin"), ("label", "varchar", "varchar(20) utf8mb4_0900_ai_ci")]),
             ("hidden", &[("k", "bigint", "bigint"), ("h", "int", "int")]),
@@ -4161,6 +4163,7 @@ mod tests {
             ("shapes", &[("id", "int", "int"), ("g", "geometry", "geometry")]),
             ("events", &[("id", "int", "int"), ("at", "datetime(6)", "datetime(6)")]),
             ("days", &[("id", "int", "int"), ("at", "datetime", "datetime")]),
+            ("veiled", &[("k", "int", "int"), ("a", "int", "int")]),
         ];
         for (table, columns) in tables {
             k.columns.insert(table.into(), columns.iter().map(|(c, ty, _)| (c.to_string(), class_of(ty))).collect());
@@ -4168,6 +4171,7 @@ mod tests {
         }
         k.invisible.insert("hidden".into(), HashSet::from(["h".to_string()]));
         k.invisible.insert("shown".into(), HashSet::from(["x".to_string()]));
+        k.invisible.insert("veiled".into(), HashSet::from(["k".to_string()]));
         let rows = |sql: &str| {
             let mut v = parse(&SessionDialect::default(), sql).unwrap();
             let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
@@ -4183,6 +4187,8 @@ mod tests {
             "select * from (select * from hidden except all select * from hidden where k < 0) s where s.k = 1",
             "select id from events where at = ?",
             "select id from days where at = ? + 0",
+            "select id from events where at = '2020-01-01 00:00:00.000001'",
+            "select * from (select veiled.k, a from veiled) d where d.k = ?",
         ] {
             assert_eq!(rows(sql), "at_most_one", "{sql}");
         }
@@ -4205,6 +4211,10 @@ mod tests {
             "select * from (select g from shapes union select g from shapes) s where s.g = 0",
             "select * from (select distinct g from shapes) s where s.g = ?",
             "select id from events where at = ? + 0",
+            "select id from events where at = cast(? as decimal(20, 6))",
+            // `veiled.*` reads no INVISIBLE `k`, so `d.k` is `a`.
+            "select * from (select veiled.*, a as k from veiled) d where d.k = 0",
+            "select * from (select * from veiled) d where d.k = 0",
         ] {
             assert_eq!(rows(sql), "many", "{sql}");
         }

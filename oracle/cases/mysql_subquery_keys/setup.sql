@@ -21,3 +21,4 @@ create table hidden (k bigint primary key, h int invisible);
 create table shown (x bigint invisible, y double not null);
 create table shapes (id int primary key, g geometry not null);
 create table moments (id int primary key, at datetime(6) not null unique);
+create table veiled (k int primary key invisible, a int not null);

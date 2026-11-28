@@ -17,6 +17,7 @@ except_left_keys.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 expression.sql: many (id: int32) -> { id: bigint, title: text(≤65535) }
 filtered_inside.sql: at_most_one (a: bigint, id: bigint) -> { id: bigint, title: text(≤65535) }
 fraction_computed.sql: many (v: int32) -> { id: int }
+fraction_decimal.sql: many (v: decimal) -> { id: int }
 fraction_pinned.sql: at_most_one (v: datetime) -> { id: int }
 group_by.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
 group_by_ordinal.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
@@ -58,6 +59,7 @@ self_join_nonkey.sql: many (id: bigint) -> { id: bigint }
 star.sql: at_most_one (id: bigint) -> { id: bigint, author_id: bigint, title: text(≤65535) }
 star_invisible.sql: at_most_one (k: int32) -> { k: bigint }
 star_invisible_converted.sql: many (k: double) -> { k: double }
+star_invisible_key.sql: many (k: int32) -> { a: int, k: int }
 straight_join.sql: at_most_one (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
 subquery.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535) }
 two_subqueries.sql: at_most_one (id: bigint) -> { title: text(≤65535), name: varchar(≤200) }
