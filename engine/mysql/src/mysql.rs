@@ -4192,6 +4192,8 @@ mod tests {
             "select * from (select posts.* from posts except all select posts.* from posts where id < 0) s where s.id = ?",
             "select * from (select id, score from posts except all select id, abs(score) from posts where id < 0) s where s.id = ?",
             "select id from events where at = cast(? as char)",
+            "select id from events where at = cast(? as datetime(6))",
+            "select id from events where at = cast(? as date)",
         ] {
             assert_eq!(rows(sql), "at_most_one", "{sql}");
         }

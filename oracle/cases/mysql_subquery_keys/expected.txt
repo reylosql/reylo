@@ -22,6 +22,7 @@ fraction_coalesce.sql: many (v: decimal) -> { id: int }
 fraction_computed.sql: many (v: int32) -> { id: int }
 fraction_decimal.sql: many (v: decimal) -> { id: int }
 fraction_pinned.sql: at_most_one (v: datetime) -> { id: int }
+fraction_temporal_cast.sql: at_most_one (v: datetime) -> { id: int }
 group_by.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
 group_by_ordinal.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
 group_key_hidden.sql: many (n: int32) -> { author_id: bigint, n: bigint }

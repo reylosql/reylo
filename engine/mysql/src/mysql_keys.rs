@@ -541,13 +541,15 @@ impl<'a> From<'a> {
         if !reads_column(value) {
             let read = value_class(value);
             // Any value read from a placeholder that may be a number, not only one computed
-            // ([`Class::Fine`]); a string, as a cast to one is, is converted to a DATETIME.
+            // ([`Class::Fine`]); a string, as a cast to one is, is converted to a DATETIME, and a
+            // cast to a date or time compares as one.
             let mut top = value;
             while let Expr::Nested(inner) = top {
                 top = inner;
             }
+            let temporal = matches!(top, Expr::Cast { data_type, .. } if ["date", "time"].iter().any(|t| data_type.to_string().to_ascii_lowercase().starts_with(t)));
             let string = read == Some(Class::Text) || (matches!(top, Expr::Cast { .. } | Expr::Convert { .. }) && casts_to_text(top));
-            if class == Some(Class::Fine) && read.is_some() && !string && has_placeholder(value) {
+            if class == Some(Class::Fine) && read.is_some() && !string && !temporal && has_placeholder(value) {
                 return false;
             }
             return deterministic(value) && compares_as_is(class, read);
