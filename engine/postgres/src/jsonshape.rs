@@ -246,11 +246,19 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
 pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistry, param_oids: &[u32]) -> Resolved {
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
-    let (mut ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
+    Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
+}
+
+/// A resolved type as JSON holds its values, at any depth: each struct with the last of two
+/// fields of one name, a type with a cast of its own to JSON as the JSON that cast writes, and a
+/// slot that may hold JSON's null nullable. Applied once a whole type is resolved, to a document
+/// and to each item of a tuple, whose JSON Schema is written from it.
+fn as_json_holds(mut ty: Type, registry: &TypeRegistry) -> Type {
     last_of_each_name_within(&mut ty);
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
-    Resolved { ty: document(ty), non_null, unresolved }
+    ty
 }
 
 /// Make every slot inside a document's content, at any depth, that may hold JSON's null nullable:
@@ -1778,8 +1786,8 @@ impl ResolveCtx<'_> {
                 let items: Vec<(Type, bool)> = items
                     .iter()
                     .map(|item| {
-                        let (mut ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
-                        last_of_each_name_within(&mut ty);
+                        let (ty, non_null) = self.node(item, &join(path, "[]"), unresolved);
+                        let ty = as_json_holds(ty, self.registry);
                         let bases = self.registry.domain_bases(&ty.names());
                         (ty.renamed(&|name| bases.get(name).cloned()), non_null)
                     })
