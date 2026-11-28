@@ -504,6 +504,16 @@ impl Db {
         }
     }
 
+    /// The rows that break a foreign key, as `pragma foreign_key_check` counts them: on Turso's engine,
+    /// whose pragma answers with no rows before 0.9, counted from each key's declaration.
+    pub async fn broken_keys(&mut self) -> Result<usize, Error> {
+        #[cfg(feature = "cli")]
+        if self.turso().is_some() {
+            return crate::turso::broken_keys(self).await;
+        }
+        Ok(self.rows("pragma foreign_key_check").await?.len())
+    }
+
     /// Whether the database runs libSQL: a libSQL server's, or one on libSQL's engine here.
     pub fn is_libsql(&self) -> bool {
         #[cfg(feature = "cli")]

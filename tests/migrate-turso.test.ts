@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -72,6 +72,19 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   assert.match(generated.out, /Generated columns require/);
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, content text not null, title text);\ncreate index docs_fts on docs using fts (content);\ncreate index docs_title_fts on docs using fts (title);\n");
 
+  // A migration that leaves a row with no parent is refused and rolled back, though Turso's engine before 0.9 checks no foreign key.
+  writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, doc_id integer references docs (id));\ninsert into notes (doc_id) values (999);\n");
+  const orphan = reylo(root, ["migrate", "dev"]);
+  assert.notEqual(orphan.status, 0);
+  assert.match(orphan.out, /1 rows break a foreign key after this migration/);
+  // A rename Turso's engine would write back as a file it can't open is refused before it runs.
+  writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "alter table docs rename column title to \"title text\";\n");
+  const rename = reylo(root, ["migrate", "dev"]);
+  assert.notEqual(rename.status, 0);
+  assert.match(rename.out, /would leave a file Turso's engine can't open again/);
+  rmSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"));
+  ok(reylo(root, ["migrate", "status"]));
+
   // reylo run reads through Turso's engine too, and the index answers a search.
   const ran = reylo(root, ["run", "select content from docs where fts_match(content, 'kiwi')"]);
   ok(ran);
@@ -92,6 +105,17 @@ test("reylo migrate init reads a file that already holds a full-text index", asy
   const schema = readFileSync(join(root, "reylo", "schema.sql"), "utf8");
   assert.match(schema, /using fts \(body\)/i);
   assert.doesNotMatch(schema, /__turso_internal/);
+  ok(reylo(root, ["migrate", "status"]));
+});
+
+test("reylo migrate init reads a file in Turso's MVCC journal, which SQLite can't open at all", async () => {
+  const root = project("reylo-migrate-turso-mvcc-");
+  const made = await connect(join(root, "dev.db"), { experimental: ["index_method"] });
+  await made.exec("pragma journal_mode = 'mvcc'");
+  await made.exec("create table docs (id integer primary key, body text); create index docs_fts on docs using fts (body)");
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  assert.match(readFileSync(join(root, "reylo", "schema.sql"), "utf8"), /using fts \(body\)/i);
   ok(reylo(root, ["migrate", "status"]));
 });
 

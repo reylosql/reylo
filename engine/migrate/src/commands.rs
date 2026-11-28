@@ -1034,9 +1034,9 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
         }
         db.script_or_wait(&m.sql).await?;
         if d == Dialect::Sqlite {
-            let broken = db.rows("pragma foreign_key_check").await?;
-            if !broken.is_empty() {
-                return Err(Ran::Failed(Error(format!("{} rows break a foreign key after this migration", broken.len()))));
+            let broken = db.broken_keys().await?;
+            if broken > 0 {
+                return Err(Ran::Failed(Error(format!("{broken} rows break a foreign key after this migration"))));
             }
             crate::catalog::keep_turso_sequences(db).await?;
         }
@@ -10941,7 +10941,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     db.exec("begin").await?;
     let result = async {
         db.script(&statements.join("\n")).await?;
-        if d == Dialect::Sqlite && !db.rows("pragma foreign_key_check").await?.is_empty() {
+        if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
             return Err(Error("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
@@ -11017,7 +11017,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
             }
             committed |= s == crate::diff::COMMIT;
         }
-        if d == Dialect::Sqlite && !db.rows("pragma foreign_key_check").await?.is_empty() {
+        if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
             return Err(Error("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;

@@ -23,14 +23,19 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 /// The access methods of Turso's engine that a project's index may name.
 const METHODS: &[&str] = &["fts", "toy_vector_sparse_ivf"];
 
-/// Whether the SQLite file at `path` holds Turso's own SQL, which SQLite refuses it for, or a
-/// runtime already hosts it for this command.
+/// Whether the SQLite file at `path` holds Turso's own SQL, which SQLite refuses it for, is in
+/// Turso's MVCC journal, or a runtime already hosts it for this command.
 pub fn holds_own_sql(path: &str) -> bool {
     if hosted(path).is_some() {
         return true;
     }
     if path == ":memory:" || !Path::new(path).exists() {
         return false;
+    }
+    // A file in Turso's MVCC journal: its header's read and write versions, 255, are no SQLite's, which refuses it before its schema.
+    let mut header = [0u8; 20];
+    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok() && header.starts_with(b"SQLite format 3\0") && header[18] == 255 && header[19] == 255 {
+        return true;
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     let Ok(db) = rusqlite::Connection::open_with_flags(path, flags) else { return false };
@@ -54,6 +59,136 @@ fn method_index(s: &Statement) -> Option<String> {
     let using = (on..t.len()).find(|&k| word(k, "USING"))?;
     let method = t.get(using + 1).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted))?;
     t.get(using + 2).is_some_and(|x| x.text == "(").then(|| method.text.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
+}
+
+/// A name as SQLite writes it quoted.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A name as written, without its quotes.
+fn unquoted(text: &str) -> String {
+    let inner = |open: char, close: char| text.strip_prefix(open).and_then(|t| t.strip_suffix(close));
+    match (inner('"', '"'), inner('`', '`'), inner('[', ']')) {
+        (Some(t), ..) => t.replace("\"\"", "\""),
+        (_, Some(t), _) => t.replace("``", "`"),
+        (.., Some(t)) => t.to_string(),
+        _ => text.to_string(),
+    }
+}
+
+/// The rows of every table that break one of its foreign keys, as `pragma foreign_key_check`
+/// counts them, read from each key's declaration: a row whose key columns are all set and that no
+/// parent row matches, compared as a key compares, by the parent column's affinity and collation.
+/// As that pragma does, it fails on a key whose parent columns aren't the parent's primary key or a
+/// unique index on them, or whose parent is a view. Turso's engine answers the pragma with no rows
+/// before 0.9, so a file on it is held this way; `migrate(db)` holds an app's connection the same
+/// way (`brokenKeys` in src/migrate.ts).
+pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
+    let same = |a: &[String], b: &[String]| {
+        let sorted = |c: &[String]| {
+            let mut v: Vec<String> = c.iter().map(|n| n.to_lowercase()).collect();
+            v.sort();
+            v
+        };
+        a.len() == b.len() && sorted(a) == sorted(b)
+    };
+    let mut broken = 0;
+    for table in db.rows("select name from sqlite_schema where type = 'table' and name not like 'sqlite!_%' escape '!'").await? {
+        let name = table.text("name").to_string();
+        let mut keys: std::collections::BTreeMap<i64, Vec<(i64, String, String, Option<String>)>> = Default::default();
+        for c in db.rows(&format!("pragma foreign_key_list({})", quoted(&name))).await? {
+            let number = |k: &str| c.get(k).and_then(|v| v.parse::<i64>().ok()).unwrap_or_default();
+            keys.entry(number("id")).or_default().push((number("seq"), c.text("table").to_string(), c.text("from").to_string(), c.get("to").filter(|t| !t.is_empty()).map(String::from)));
+        }
+        for key in keys.values_mut() {
+            key.sort_by_key(|k| k.0);
+            let parent = key[0].1.clone();
+            let mismatch = || Error(format!("foreign key mismatch - {} referencing {}", quoted(&name), quoted(&parent)));
+            let set = key.iter().map(|k| format!("c.{} is not null", quoted(&k.2))).collect::<Vec<_>>().join(" and ");
+            let kind = db.rows(&format!("select type from sqlite_schema where type in ('table', 'view') and name = {} collate nocase", crate::db::literal(&parent))).await?;
+            let mut unmatched = String::new();
+            match kind.first().map(|r| r.text("type").to_string()).as_deref() {
+                Some("view") => return Err(mismatch()),
+                // A parent table that doesn't exist matches no row.
+                None => {}
+                Some(_) => {
+                    let mut pk: Vec<(i64, String)> = db.rows(&format!("pragma table_info({})", quoted(&parent))).await?.iter().filter_map(|c| c.get("pk").and_then(|p| p.parse::<i64>().ok()).filter(|p| *p > 0).map(|p| (p, c.text("name").to_string()))).collect();
+                    pk.sort();
+                    let primary: Vec<String> = pk.into_iter().map(|(_, n)| n).collect();
+                    // A key that names no columns takes the parent's primary key.
+                    let to: Vec<String> = if key.iter().all(|k| k.3.is_some()) { key.iter().map(|k| k.3.clone().unwrap_or_default()).collect() } else { primary.clone() };
+                    let mut unique = same(&to, &primary);
+                    if !unique {
+                        for index in db.rows(&format!("pragma index_list({})", quoted(&parent))).await? {
+                            if index.text("unique") == "1" && index.text("partial") != "1" {
+                                let columns: Vec<String> = db.rows(&format!("pragma index_info({})", quoted(index.text("name")))).await?.iter().map(|c| c.text("name").to_string()).collect();
+                                unique |= same(&to, &columns);
+                            }
+                        }
+                    }
+                    if !unique || to.len() != key.len() {
+                        return Err(mismatch());
+                    }
+                    // `+` takes the child's affinity off its value, so the parent column's affinity and collation decide the match.
+                    let on = key.iter().zip(&to).map(|(k, t)| format!("p.{} = +c.{}", quoted(t), quoted(&k.2))).collect::<Vec<_>>().join(" and ");
+                    unmatched = format!(" and not exists (select 1 from {} as p where {on})", quoted(&parent));
+                }
+            }
+            let count = db.rows(&format!("select count(*) as n from {} as c where {set}{unmatched}", quoted(&name))).await?;
+            broken += count.first().and_then(|r| r.text("n").parse::<usize>().ok()).unwrap_or_default();
+        }
+    }
+    Ok(broken)
+}
+
+/// Whether SQLite reads a name as written, unquoted: a word that is no keyword.
+fn plain(name: &str) -> bool {
+    let word = !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // SAFETY: a pointer and a length of bytes that outlive the call, which only reads them.
+    word && unsafe { rusqlite::ffi::sqlite3_keyword_check(name.as_ptr().cast(), name.len() as std::ffi::c_int) } == 0
+}
+
+/// Why Turso's engine couldn't open its file again after `statement`, a rename of a table or a
+/// column that one of its full-text indexes holds, where it writes the index back in a form it
+/// can't read: a new name that needs quotes, or a column the index's options name (`with (weights
+/// = …)`), which the rename leaves as they were. None where it can.
+fn breaks_on_reopen(statement: &Statement, indexes: &[String]) -> Option<String> {
+    let t = &statement.tokens;
+    let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
+    if !word(0, "ALTER") || !word(1, "TABLE") {
+        return None;
+    }
+    let at = if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 };
+    let rename = at + 1;
+    if !word(rename, "RENAME") {
+        return None;
+    }
+    let name = |k: usize| t.get(k).map(|x| unquoted(&x.text));
+    if word(rename + 1, "TO") {
+        let new = name(rename + 2)?;
+        return (!plain(&new) && !indexes.is_empty()).then(|| format!("it can't read a full-text index on a table named {}", quoted(&new)));
+    }
+    let from = if word(rename + 1, "COLUMN") { rename + 2 } else { rename + 1 };
+    let (old, new) = (name(from)?, name(from + 2)?);
+    for index in indexes {
+        let statements = split_statements(index, Dialect::Sqlite);
+        let tokens = &statements.first()?.tokens;
+        let using = tokens.iter().position(|x| x.kind == TokenKind::Word && x.upper() == "USING")?;
+        let close = (using..tokens.len()).find(|&k| tokens[k].text == ")")?;
+        let columns: Vec<String> = tokens[using + 2..close].iter().filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted)).map(|x| unquoted(&x.text).to_lowercase()).collect();
+        if !columns.contains(&old.to_lowercase()) {
+            continue;
+        }
+        if !plain(&new) {
+            return Some(format!("it can't read a full-text index on a column named {}", quoted(&new)));
+        }
+        let options = index[tokens[close].end..].to_lowercase();
+        if options.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == old.to_lowercase()) {
+            return Some(format!("its full-text index names {old} in its options, which the rename leaves as they were"));
+        }
+    }
+    None
 }
 
 /// The script the JavaScript runtime runs: it opens the file through the project's own
@@ -269,7 +404,21 @@ impl Session for Host {
     }
 
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-        Box::pin(async move { self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ()) })
+        Box::pin(async move {
+            // A rename Turso's engine would write back as a file it can't open again is refused before it runs.
+            if sql.to_ascii_lowercase().contains("rename") {
+                for statement in split_statements(sql, Dialect::Sqlite) {
+                    let t = &statement.tokens;
+                    let Some(table) = t.get(if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 }).filter(|_| t.first().is_some_and(|x| x.upper() == "ALTER")) else { continue };
+                    let answer = self.call(serde_json::json!({ "op": "rows", "sql": format!("select sql from sqlite_schema where type = 'index' and tbl_name = {} collate nocase and sql like '%using fts%'", crate::db::literal(&unquoted(&table.text))) })).await?;
+                    let indexes: Vec<String> = answer["rows"].as_array().into_iter().flatten().filter_map(|r| r[0].as_str().map(String::from)).collect();
+                    if let Some(why) = breaks_on_reopen(&statement, &indexes) {
+                        return Err(Error(format!("{} would leave a file Turso's engine can't open again, since {why}: drop the index before the rename, and create it again after", statement.text)));
+                    }
+                }
+            }
+            self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ())
+        })
     }
 
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
@@ -299,6 +448,70 @@ mod tests {
         assert!(!uses_own_sql("create virtual table t using fts5 (a); select 'using fts (a)';"));
         assert!(!uses_own_sql("create index t_a on t (a)"));
         assert!(!uses_own_sql("create index t_x on t using ftx (a)"));
+    }
+
+    #[test]
+    fn a_rename_turso_s_engine_couldn_t_open_its_file_after_is_found() {
+        let index = ["CREATE INDEX docs_fts ON docs USING fts (body, title) WITH (weights = 'body=2.0,title=1.0')".to_string()];
+        let plain_index = ["CREATE INDEX docs_fts ON docs USING fts (body)".to_string()];
+        let check = |sql: &str, indexes: &[String]| breaks_on_reopen(&split_statements(sql, Dialect::Sqlite)[0], indexes);
+        assert!(check("alter table docs rename column body to content", &index).is_some_and(|w| w.contains("names body in its options")));
+        assert!(check("alter table docs rename body to \"body text\"", &plain_index).is_some());
+        assert!(check("alter table docs rename column body to \"select\"", &plain_index).is_some());
+        assert!(check("alter table docs rename to \"order\"", &plain_index).is_some());
+        assert!(check("alter table docs rename column body to content", &plain_index).is_none());
+        assert!(check("alter table docs rename column other to \"x y\"", &plain_index).is_none());
+        assert!(check("alter table docs rename to articles", &plain_index).is_none());
+        assert!(check("alter table docs rename to \"order\"", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_key_check_counts_the_rows_sqlite_s_foreign_key_check_counts_on_the_same_schemas() {
+        let schemas = [
+            "create table p (id text primary key); create table c (p int references p (id)); insert into p values ('01'); insert into c values (1);",
+            "create table p (id primary key); create table c (p int references p (id)); insert into p values ('1'); insert into c values (1);",
+            "create table p (id int primary key); create table c (p text references p (id)); insert into p values (1); insert into c values ('1'), ('2');",
+            "create table p (name text collate nocase unique); create table c (p text references p (name)); insert into p values ('Ada'); insert into c values ('ADA'), ('Grace');",
+            "create table p (a int, b int, primary key (a, b)) without rowid; create table c (x int, y int, foreign key (x, y) references p); insert into p values (1, 2); insert into c values (1, 2), (1, 3), (null, 3);",
+            "create table t (id integer primary key, up int references t (id)); insert into t values (1, null), (2, 1), (3, 9);",
+            "create table \"odd \"\"name\" (id integer primary key); create table c (p int references \"odd \"\"name\" (id), q int references gone (id)); insert into c values (1, 1);",
+        ];
+        for schema in schemas {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("pragma foreign_keys = off; {schema}")).unwrap();
+            let expected = conn.prepare("pragma foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count();
+            let mut db = crate::db::Db::Sqlite(conn);
+            assert_eq!(broken_keys(&mut db).await.unwrap(), expected, "{schema}");
+        }
+        // A key SQLite can't hold fails its check, and this one.
+        for schema in [
+            "create table p (a int, b int); create table c (x references p (a)); insert into c values (1);",
+            "create table p (a int, b int, primary key (a, b)); create table c (x references p); insert into c values (1);",
+            "create table p (a int, b int, unique (a, b)); create table c (x int, y int, foreign key (x, y) references p (a, a)); insert into c values (1, 1);",
+            "create table t (id integer primary key); create view v as select id from t; create table c (x references v (id)); insert into c values (1);",
+        ] {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("pragma foreign_keys = off; {schema}")).unwrap();
+            let refused = conn.prepare("pragma foreign_key_check").and_then(|mut s| s.query([]).and_then(|mut r| r.next().map(|_| ())));
+            assert!(refused.is_err_and(|e| e.to_string().contains("foreign key mismatch")), "{schema}");
+            let mut db = crate::db::Db::Sqlite(conn);
+            assert!(broken_keys(&mut db).await.unwrap_err().0.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_turso_s_mvcc_journal_is_turso_s() {
+        let dir = std::env::temp_dir().join(format!("reylo-turso-mvcc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (a)").unwrap();
+        assert!(!holds_own_sql(&path.to_string_lossy()));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[18] = 255;
+        bytes[19] = 255;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(holds_own_sql(&path.to_string_lossy()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
