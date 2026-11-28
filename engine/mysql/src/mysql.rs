@@ -3913,7 +3913,7 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
 
 /// Whether an expression is, or reads through the functions and operators that keep its
 /// collation, a cast or a CONVERT to a character type, a string in a collation of its own.
-fn casts_to_text(e: &Expr) -> bool {
+pub(crate) fn casts_to_text(e: &Expr) -> bool {
     let character = |data_type: &ast::DataType| {
         let target = data_type.to_string().to_ascii_lowercase();
         ["char", "nchar", "varchar", "nvarchar", "text", "national"].iter().any(|p| target.starts_with(p))
@@ -4189,6 +4189,9 @@ mod tests {
             "select id from days where at = ? + 0",
             "select id from events where at = '2020-01-01 00:00:00.000001'",
             "select * from (select veiled.k, a from veiled) d where d.k = ?",
+            "select * from (select posts.* from posts except all select posts.* from posts where id < 0) s where s.id = ?",
+            "select * from (select id, score from posts except all select id, abs(score) from posts where id < 0) s where s.id = ?",
+            "select id from events where at = cast(? as char)",
         ] {
             assert_eq!(rows(sql), "at_most_one", "{sql}");
         }
@@ -4212,6 +4215,8 @@ mod tests {
             "select * from (select distinct g from shapes) s where s.g = ?",
             "select id from events where at = ? + 0",
             "select id from events where at = cast(? as decimal(20, 6))",
+            "select id from events where at = coalesce(cast(? as decimal(20, 6)), 0)",
+            "select id from events where at = length(cast(? as char))",
             // `veiled.*` reads no INVISIBLE `k`, so `d.k` is `a`.
             "select * from (select veiled.*, a as k from veiled) d where d.k = 0",
             "select * from (select * from veiled) d where d.k = 0",

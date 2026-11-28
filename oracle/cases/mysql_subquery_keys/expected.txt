@@ -12,10 +12,13 @@ double_key_exact_literal.sql: at_most_one () -> { id: bigint }
 except_all_collation.sql: many (code: varchar) -> { code: varchar }
 except_all_converted.sql: many (id: double) -> { id: double }
 except_all_double_literal.sql: many (id: double) -> { id: double }
+except_all_qualified_star.sql: at_most_one (id: int32) -> { id: bigint, author_id: bigint, title: text }
 except_all_same_collation.sql: at_most_one (code: varchar) -> { code: varchar }
+except_all_unnamed_right.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 except_left_keys.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
 expression.sql: many (id: int32) -> { id: bigint, title: text(≤65535) }
 filtered_inside.sql: at_most_one (a: bigint, id: bigint) -> { id: bigint, title: text(≤65535) }
+fraction_coalesce.sql: many (v: decimal) -> { id: int }
 fraction_computed.sql: many (v: int32) -> { id: int }
 fraction_decimal.sql: many (v: decimal) -> { id: int }
 fraction_pinned.sql: at_most_one (v: datetime) -> { id: int }

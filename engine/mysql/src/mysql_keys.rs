@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_placeholder, is_dual, is_variable, one_before_limit, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -540,9 +540,14 @@ impl<'a> From<'a> {
     fn compares(&self, class: Option<Class>, value: &Expr) -> bool {
         if !reads_column(value) {
             let read = value_class(value);
-            // Any number read from a placeholder, not only one computed ([`Class::Fine`]); a string
-            // or a date is converted to a DATETIME.
-            if class == Some(Class::Fine) && read.is_some_and(|v| !matches!(v, Class::Text | Class::Other)) && has_placeholder(value) {
+            // Any value read from a placeholder that may be a number, not only one computed
+            // ([`Class::Fine`]); a string, as a cast to one is, is converted to a DATETIME.
+            let mut top = value;
+            while let Expr::Nested(inner) = top {
+                top = inner;
+            }
+            let string = read == Some(Class::Text) || (matches!(top, Expr::Cast { .. } | Expr::Convert { .. }) && casts_to_text(top));
+            if class == Some(Class::Fine) && read.is_some() && !string && has_placeholder(value) {
                 return false;
             }
             return deterministic(value) && compares_as_is(class, read);
@@ -1257,6 +1262,16 @@ fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, ke
                             }
                         }
                     }
+                    SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                        let [ObjectNamePart::Identifier(q)] = name.0.as_slice() else { return None };
+                        let i = from.named(&q.value)?;
+                        for c in from.star(i)? {
+                            let h = if matches!(reading, Reading::All) { from.held(i, &c) } else { Held::default() };
+                            out.push((c, h));
+                        }
+                    }
+                    // An expression the server names by its text: no key's column, and of no known type.
+                    SelectItem::UnnamedExpr(_) => out.push((String::new(), Held::default())),
                     _ => return None,
                 }
             }
