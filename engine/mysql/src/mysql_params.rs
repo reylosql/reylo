@@ -993,7 +993,7 @@ fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) ->
                     // it; names compare by case, Unicode's included. A key read through parentheses
                     // or by its place is the column it names; a key that is an expression, or a bare
                     // name an alias has too (a FROM table's column first, which the catalog would
-                    // say), or a place beside a wildcard, leaves the HAVING unread.
+                    // say), or a place at or past a wildcard, leaves the HAVING unread.
                     let named: HashMap<String, Probe> = named.into_iter().map(|(name, value)| (name.to_lowercase(), value)).collect();
                     fn unwrapped(e: &Expr) -> &Expr {
                         match e {
@@ -1005,8 +1005,8 @@ fn copied(statement: &Statement, names: &Names, catalog: Option<&dyn Fn(&str) ->
                         ast::GroupByExpr::Expressions(exprs, _) => exprs.iter().map(|e| {
                             let key = match unwrapped(e) {
                                 Expr::Value(v) => match &v.value {
-                                    // A wildcard before the place moves which column it is.
-                                    ast::Value::Number(_, _) if select.projection.iter().any(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) => return None,
+                                    // A wildcard at or before the place moves which column it is.
+                                    ast::Value::Number(n, _) if n.parse::<usize>().map_or(true, |i| select.projection.iter().take(i).any(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)))) => return None,
                                     ast::Value::Number(n, _) => match n.parse::<usize>().ok().and_then(|i| select.projection.get(i.checked_sub(1)?)) {
                                         Some(SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) => match unwrapped(item) {
                                             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => unwrapped(item),
@@ -1747,6 +1747,7 @@ mod tests {
             // A SELECT's HAVING that keeps out the NULL, by the column's alias, which no FROM
             // item's column has.
             "insert into users (name, email) select 'a', :e as v having v is not null on duplicate key update name = values(email)",
+            "insert into users (email, name) select :e as v, posts.title, posts.* from posts group by 2 having v is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as v from posts group by posts.id having v is not null on duplicate key update name = values(email)",
             "insert into users (name, email) select 'a', :e as title from posts group by posts.id having title is not null on duplicate key update name = values(email)",
         ] {
