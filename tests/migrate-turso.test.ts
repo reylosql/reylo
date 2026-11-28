@@ -82,6 +82,9 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   const rename = reylo(root, ["migrate", "dev"]);
   assert.notEqual(rename.status, 0);
   assert.match(rename.out, /would leave a file Turso's engine can't open again/);
+  // An index the same migration makes before the rename is held to the guard too, and the migration rolls back whole.
+  writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text);\ncreate index notes_fts on notes using fts (body);\nalter table notes rename column body to \"note body\";\n");
+  assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso's engine can't open again/);
   rmSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"));
   ok(reylo(root, ["migrate", "status"]));
 

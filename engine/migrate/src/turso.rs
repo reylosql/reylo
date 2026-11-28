@@ -80,19 +80,14 @@ fn unquoted(text: &str) -> String {
 /// The rows of every table that break one of its foreign keys, as `pragma foreign_key_check`
 /// counts them, read from each key's declaration: a row whose key columns are all set and that no
 /// parent row matches, compared as a key compares, by the parent column's affinity and collation.
-/// As that pragma does, it fails on a key whose parent columns aren't the parent's primary key or a
-/// unique index on them, or whose parent is a view. Turso's engine answers the pragma with no rows
-/// before 0.9, so a file on it is held this way; `migrate(db)` holds an app's connection the same
+/// As Turso's engine does, it fails on a key whose parent columns aren't the parent's primary key or
+/// a unique index on them, in their order, or whose parent is a view. Turso's engine answers the
+/// pragma with no rows before 0.9, so a file on it is held this way; `migrate(db)` holds an app's connection the same
 /// way (`brokenKeys` in src/migrate.ts).
 pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
-    let same = |a: &[String], b: &[String]| {
-        let sorted = |c: &[String]| {
-            let mut v: Vec<String> = c.iter().map(|n| n.to_lowercase()).collect();
-            v.sort();
-            v
-        };
-        a.len() == b.len() && sorted(a) == sorted(b)
-    };
+    // The same columns in the same order: Turso's engine refuses a key whose columns are the parent
+    // key's in another order, which SQLite takes.
+    let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y));
     let mut broken = 0;
     for table in db.rows("select name from sqlite_schema where type = 'table' and name not like 'sqlite!_%' escape '!'").await? {
         let name = table.text("name").to_string();
@@ -183,8 +178,9 @@ fn breaks_on_reopen(statement: &Statement, indexes: &[String]) -> Option<String>
         if !plain(&new) {
             return Some(format!("it can't read a full-text index on a column named {}", quoted(&new)));
         }
+        // A name in the options as Turso's engine reads one, any letter past ASCII included.
         let options = index[tokens[close].end..].to_lowercase();
-        if options.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == old.to_lowercase()) {
+        if options.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == old.to_lowercase()) {
             return Some(format!("its full-text index names {old} in its options, which the rename leaves as they were"));
         }
     }
@@ -405,19 +401,24 @@ impl Session for Host {
 
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
         Box::pin(async move {
-            // A rename Turso's engine would write back as a file it can't open again is refused before it runs.
-            if sql.to_ascii_lowercase().contains("rename") {
-                for statement in split_statements(sql, Dialect::Sqlite) {
-                    let t = &statement.tokens;
-                    let Some(table) = t.get(if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 }).filter(|_| t.first().is_some_and(|x| x.upper() == "ALTER")) else { continue };
+            // A rename Turso's engine would write back as a file it can't open again is refused before
+            // it runs, read against the schema the statements before it left: a script that holds a
+            // rename runs a statement at a time, in the transaction it runs in.
+            if !sql.to_ascii_lowercase().contains("rename") {
+                return self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ());
+            }
+            for statement in split_statements(sql, Dialect::Sqlite) {
+                let t = &statement.tokens;
+                if let Some(table) = t.get(if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 }).filter(|_| t.first().is_some_and(|x| x.upper() == "ALTER")) {
                     let answer = self.call(serde_json::json!({ "op": "rows", "sql": format!("select sql from sqlite_schema where type = 'index' and tbl_name = {} collate nocase and sql like '%using fts%'", crate::db::literal(&unquoted(&table.text))) })).await?;
                     let indexes: Vec<String> = answer["rows"].as_array().into_iter().flatten().filter_map(|r| r[0].as_str().map(String::from)).collect();
                     if let Some(why) = breaks_on_reopen(&statement, &indexes) {
                         return Err(Error(format!("{} would leave a file Turso's engine can't open again, since {why}: drop the index before the rename, and create it again after", statement.text)));
                     }
                 }
+                self.call(serde_json::json!({ "op": "exec", "sql": statement.text })).await?;
             }
-            self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ())
+            Ok(())
         })
     }
 
@@ -463,6 +464,8 @@ mod tests {
         assert!(check("alter table docs rename column other to \"x y\"", &plain_index).is_none());
         assert!(check("alter table docs rename to articles", &plain_index).is_none());
         assert!(check("alter table docs rename to \"order\"", &[]).is_none());
+        let accented = ["CREATE INDEX docs_fts ON docs USING fts (café) WITH (weights = 'café=2.0')".to_string()];
+        assert!(check("alter table docs rename column café to content", &accented).is_some());
     }
 
     #[tokio::test]
@@ -496,6 +499,13 @@ mod tests {
             assert!(refused.is_err_and(|e| e.to_string().contains("foreign key mismatch")), "{schema}");
             let mut db = crate::db::Db::Sqlite(conn);
             assert!(broken_keys(&mut db).await.unwrap_err().0.starts_with("foreign key mismatch - \"c\" referencing "), "{schema}");
+        }
+        // Turso's engine, unlike SQLite, refuses a key whose columns are the parent key's in another order.
+        for schema in ["create table p (a int, b int, primary key (a, b)); create table c (x int, y int, foreign key (x, y) references p (b, a));", "create table p (a int, b int, unique (b, a)); create table c (x int, y int, foreign key (x, y) references p (a, b));"] {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(schema).unwrap();
+            let mut db = crate::db::Db::Sqlite(conn);
+            assert!(broken_keys(&mut db).await.is_err(), "{schema}");
         }
     }
 
