@@ -573,6 +573,9 @@ pub enum Ty {
     Add,
     /// Nothing the build can name.
     Unknown,
+    /// Nothing the build can name, of a value that may be of any type whatever its operands are: a
+    /// cast to a type the build does not name ([`May::path`]).
+    Opaque,
 }
 
 /// `path`, the one type a built-in `+` over non-null operands answers NULL for ([`Ty::Add`]).
@@ -1077,9 +1080,10 @@ struct May {
     /// ([`POSTGRES_JSONB`] names the ones that do).
     jsonb: bool,
     /// Whether it may be a path, which [`Ty::Add`] asks of its operands: its type is `path`, or one
-    /// a database defined; or the rules name no type for it, unless it is built-in arithmetic none
-    /// of whose operands may be one (every built-in operator that returns a path takes one), an
-    /// array, or a read of JSON.
+    /// a database defined; or the rules name no type for it and it may be of any type, as a value
+    /// the rules do not read and a cast to a type they do not name ([`Ty::Opaque`]) may; or it is
+    /// made of values that may be ([`may_be_path`]). No function the rules read returns a path but
+    /// of an argument that is one, and every built-in operator that returns a path takes one.
     path: bool,
 }
 
@@ -1094,6 +1098,19 @@ impl May {
 /// Whether a `+` of operands that may be these is `path + path`, NULL where either path is closed.
 fn adds_paths(ty: Ty, mays: &[May]) -> bool {
     ty == Ty::Add && mays.iter().all(|m| m.path)
+}
+
+/// Whether a value the rules name no type for, made of operands with these facts, may be a path
+/// ([`May::path`]). Operands Postgres resolves to one type (`coalesce`, a `CASE`'s results) are no
+/// path where one of them is of another type for certain, but for a string literal, which the rules
+/// read as `text` and which takes the others' type; anything else may be a path where an operand
+/// may.
+fn may_be_path(ty: Ty, facts: &[Fact], mays: &[May]) -> bool {
+    match ty {
+        Ty::Opaque => true,
+        Ty::Shared | Ty::Common => mays.iter().zip(facts).all(|(m, f)| m.path || f.type_oid == Some(oid::TEXT)),
+        _ => mays.iter().any(|m| m.path),
+    }
 }
 
 /// One expression's answer, and what it may be ([`May`]). Both come of one walk: asked apart, each
@@ -1119,12 +1136,11 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
         Expr::Every(operands, ty) => {
             let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
             let non_null = !facts.is_empty() && facts.iter().all(|f| f.non_null) && !adds_paths(*ty, &mays);
-            let may = May::any(&mays);
-            (Fact { non_null, type_oid: ty.of(&facts) }, May { path: may.path || !matches!(ty, Ty::Arith { .. } | Ty::Add), ..may })
+            (Fact { non_null, type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
         }
         Expr::Any(operands, ty) => {
             let (facts, mays): (Vec<Fact>, Vec<May>) = operands.iter().map(|o| resolve_may(o, leaves)).unzip();
-            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, May { path: true, ..May::any(&mays) })
+            (Fact { non_null: facts.iter().any(|f| f.non_null), type_oid: ty.of(&facts) }, May { path: may_be_path(*ty, &facts, &mays), ..May::any(&mays) })
         }
         Expr::Guarded(inner, types) => {
             let (fact, may) = resolve_may(inner, leaves);
@@ -1151,7 +1167,7 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
                 Some(fact) => {
                     let may = May::any(&mays);
                     let (non_null, path) = match call.claim {
-                        Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may.path || !matches!(ty, Ty::Arith { .. } | Ty::Add)),
+                        Claim::Every(_, ty) => (fact.non_null && !adds_paths(ty, &mays), may_be_path(ty, &facts, &mays)),
                         _ => (fact.non_null, true),
                     };
                     (Fact { non_null, ..fact }, May { jsonb: matches!(call.claim, Claim::Every(..) | Claim::Nullable(_)) && may.jsonb, path })
@@ -1881,7 +1897,7 @@ impl Ty {
     fn of(self, facts: &[Fact]) -> Option<u32> {
         match self {
             Ty::Is(o) => Some(o),
-            Ty::Unknown | Ty::Appends => None,
+            Ty::Unknown | Ty::Opaque | Ty::Appends => None,
             Ty::Shared => {
                 let first = facts.first()?.type_oid?;
                 facts.iter().all(|f| f.type_oid == Some(first)).then_some(first)
@@ -2059,13 +2075,13 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o)))
+                        Expr::Every(vec![operand], POSTGRES_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Opaque, |(_, o)| Ty::Is(*o)))
                     }
                     // A type a user's cast function targets: the cast is a built-in one where the
                     // operand's type is none of that function's sources.
                     Dialect::Postgres => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
-                        self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Unknown))
+                        self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                     }
                     Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
                         let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
@@ -2148,12 +2164,15 @@ impl Reader<'_> {
                 };
                 // A string literal beside `+` takes the other operand's type, a path's among them
                 // (`'((0,0))' + p`), so it names none of its own here.
-                let mut read = |n: &Node| match (ty, fixed_operand(n, self.trust)) {
-                    (Ty::Add, Some(Operand::Unknown)) => Expr::NonNull(None),
-                    _ => self.read(n),
-                };
-                let mut operands: Vec<Expr> = left.into_iter().map(&mut read).collect();
-                operands.push(read(right));
+                let mut operands: Vec<Expr> = left.into_iter().map(|l| self.read(l)).collect();
+                operands.push(self.read(right));
+                if ty == Ty::Add {
+                    for (operand, node) in operands.iter_mut().zip(left.into_iter().chain([right])) {
+                        if fixed_operand(node, self.trust) == Some(Operand::Unknown) {
+                            *operand = Expr::NonNull(None);
+                        }
+                    }
+                }
                 // A user's operator of the name proves nothing, unless the operands' types
                 // resolve the call to the built-in.
                 if self.dialect == Dialect::Postgres && self.trust.checked(&op) {
@@ -5325,7 +5344,17 @@ mod tests {
         assert_eq!(non_null("SELECT a + b FROM t", &[point.clone(), point]), [true]);
         assert_eq!(non_null("SELECT '5' + a, a + 1 FROM t", &[int8.clone(), int8.clone()]), [true, true]);
         // Arithmetic over numbers is no path, whatever type the rules name for it.
-        assert_eq!(non_null("SELECT (a * 2) + (b * 3), (a + 1) + (b + 2) FROM t", &[int8.clone(), int8.clone(), int8.clone(), int8]), [true, true]);
+        assert_eq!(non_null("SELECT (a * 2) + (b * 3), (a + 1) + (b + 2) FROM t", &[int8.clone(), int8.clone(), int8.clone(), int8.clone()]), [true, true]);
+        // Nor is a function the rules read of values that are none, nor a `coalesce` with a number.
+        let text = col(false, oid::TEXT);
+        assert_eq!(non_null("SELECT length(a) + length(b) FROM t", &[text.clone(), text]), [true]);
+        assert_eq!(non_null("SELECT coalesce(sum(a), 0) + coalesce(sum(b), 0) FROM t", &[int8.clone(), int8]), [true]);
+        // A `coalesce` or a `CASE` of paths may be one, a string literal among them taking their
+        // type, and so may a cast to a type the rules do not name.
+        let path = col(false, PATH);
+        assert_eq!(non_null("SELECT coalesce(a, '((0,0))') + b FROM t", &[path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT CASE WHEN true THEN a ELSE b END + c FROM t", &[path.clone(), path.clone(), path.clone()]), [false]);
+        assert_eq!(non_null("SELECT a::path + b FROM t", &[col(false, 604), path]), [false]);
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! so a deferrable unique constraint lets the duplicates it would refuse at commit stand while the
 //! statements run. Each column has a pool of edge values for its type: NULL, case variants of one
 //! string, an empty and an unbounded range, `'infinity'`, `NaN`, an array with a NULL element, an
-//! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses is dropped from its pool,
-//! and a column left with NULL alone is named in a note. Each table gets a base row of the
+//! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses
+//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets a base row of the
 //! first value of every pool, then one row per value of each pool with the rest of the base row
 //! beside it, so every edge value turns up whatever the other columns demand, and a row of NULLs
 //! where the table allows it. A row that breaks a unique key gets fresh values in the key's
@@ -284,7 +284,7 @@ fn scalars(col: &Column, scenario: Scenario) -> Vec<String> {
         (_, "G", "path") => &["'[(0,0),(1,1)]'", "'((0,0),(1,1),(1,0))'", "'[(2,2)]'"],
         (_, "G", "polygon") => &["'((0,0),(1,1),(1,0))'", "'((2,2))'"],
         (_, "G", "circle") => &["'<(0,0),1>'", "'<(1,1),0>'"],
-        (_, "U", "macaddr") =>&["'08:00:2b:01:02:03'", "'00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff'"],
+        (_, "U", "macaddr") => &["'08:00:2b:01:02:03'", "'00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff'"],
         (_, "U", "macaddr8") => &["'08:00:2b:01:02:03:04:05'", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff:ff:ff'"],
         // No key, one key, a NULL value, and a key that needs quoting.
         (_, "U", "hstore") => &["''", "'a=>1'", "'a=>1, b=>NULL'", "'\"k e\"=>\"v\"'"],
