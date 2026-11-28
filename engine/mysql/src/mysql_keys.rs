@@ -61,6 +61,35 @@ pub(crate) struct Part {
 
 type Key = Vec<Part>;
 
+/// What a column holds, where the engine can tell: what it compares as, and its type as the catalog
+/// writes it with its collation (`bigint`, `varchar(10) latin1_bin`), where it passes a column of a
+/// table or a view through.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Held {
+    class: Option<Class>,
+    ty: Option<String>,
+}
+
+impl Held {
+    /// What a set operation's column holds, of a left side's column that holds `self` and a right
+    /// side's that holds `other`. Both of one type, the column is the left side's as it is.
+    /// Otherwise the server converts both sides' values to a type that takes either, in which two of
+    /// one side's may be one value: `BIGINT` and `DOUBLE` make a `DOUBLE`, `latin1_bin` and
+    /// `utf8mb4_0900_ai_ci` text an `utf8mb4_0900_ai_ci` one, `TIMESTAMP` and `DATETIME` a
+    /// `DATETIME`. Of that type only two exact numbers say what it compares as: an exact number, wide
+    /// where either is.
+    fn joined(&self, other: &Held) -> Held {
+        if self.ty.is_some() && self.ty == other.ty {
+            return self.clone();
+        }
+        let class = match (self.class, other.class) {
+            (Some(a), Some(b)) if a.exact() && b.exact() => Some(if a == Class::Wide || b == Class::Wide { Class::Wide } else { Class::Number }),
+            _ => None,
+        };
+        Held { class, ty: None }
+    }
+}
+
 enum Source<'a> {
     /// A table, by the name the statement gives it.
     Table(String),
@@ -362,11 +391,16 @@ impl<'a> From<'a> {
 
     /// What column `column` of item `i` compares as.
     fn class(&self, i: usize, column: &str) -> Option<Class> {
+        self.held(i, column).class
+    }
+
+    /// What column `column` of item `i` holds.
+    fn held(&self, i: usize, column: &str) -> Held {
         match &self.items[i].source {
-            Source::Table(t) => self.keys.class_of(t, column),
-            Source::Query(q, ctes, enclosed) => output_class(q, ctes, *enclosed, self.keys, &inner_name(column, &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys))?),
-            Source::Lateral(q, ctes) => output_class(q, ctes, true, self.keys, column),
-            Source::Other => None,
+            Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column).map(str::to_string) },
+            Source::Query(q, ctes, enclosed) => inner_name(column, &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)).map_or_else(Held::default, |inner| output_held(q, ctes, *enclosed, self.keys, &inner)),
+            Source::Lateral(q, ctes) => output_held(q, ctes, true, self.keys, column),
+            Source::Other => Held::default(),
         }
     }
 
@@ -931,28 +965,35 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
     Some(out)
 }
 
-/// What output column `name` of a query compares as: that of the column it passes through.
-fn output_class(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str) -> Option<Class> {
-    let s = plain(q)?;
+/// What output column `name` of a query holds: what the column it passes through holds, and a set
+/// operation's what its two sides' make together ([`Held::joined`]).
+fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str) -> Held {
     let ctes = ctes_of(q, outer);
+    let Some(s) = plain(q) else {
+        let Some(at) = body_columns(&q.body, &ctes, enclosed, keys, Reading::Names).and_then(|columns| columns.iter().position(|(n, _)| n == name)) else { return Held::default() };
+        return body_columns(&q.body, &ctes, enclosed, keys, Reading::One(at)).and_then(|mut columns| (at < columns.len()).then(|| columns.swap_remove(at).1)).unwrap_or_default();
+    };
     let from = From::read(s, &ctes, enclosed, keys);
     if from.refused.is_some() {
-        return None;
+        return Held::default();
     }
-    s.projection.iter().find_map(|item| {
-        let (expr, out) = match item {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_ascii_lowercase())),
-            SelectItem::Wildcard(_) if !from.merged => {
-                return (0..from.items.len()).find(|i| from.columns(*i).is_some_and(|c| c.iter().any(|c| c == name))).and_then(|i| from.class(i, name));
+    s.projection
+        .iter()
+        .find_map(|item| {
+            let (expr, out) = match item {
+                SelectItem::UnnamedExpr(e) => (e, None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_ascii_lowercase())),
+                SelectItem::Wildcard(_) if !from.merged => {
+                    return (0..from.items.len()).find(|i| from.columns(*i).is_some_and(|c| c.iter().any(|c| c == name))).map(|i| from.held(i, name));
+                }
+                _ => return None,
+            };
+            match from.place_expr(expr)? {
+                Placed::Item(i, c) if out.as_deref().unwrap_or(&c) == name => Some(from.held(i, &c)),
+                _ => None,
             }
-            _ => return None,
-        };
-        match from.place_expr(expr)? {
-            Placed::Item(i, c) if out.as_deref().unwrap_or(&c) == name => from.class(i, &c),
-            _ => None,
-        }
-    })
+        })
+        .unwrap_or_default()
 }
 
 /// The table columns that output column `name` (lower case) of a query passes through unchanged,
@@ -973,8 +1014,8 @@ fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
         SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, name),
         SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, name),
         SetExpr::SetOperation { left, right, .. } => {
-            let at = body_columns(left, ctes, enclosed, keys)?.iter().position(|(n, _)| n == name)?;
-            let other = body_columns(right, ctes, enclosed, keys)?.get(at)?.0.clone();
+            let at = body_columns(left, ctes, enclosed, keys, Reading::Names)?.iter().position(|(n, _)| n == name)?;
+            let other = body_columns(right, ctes, enclosed, keys, Reading::Names)?.get(at)?.0.clone();
             let mut out = body_origins(left, ctes, enclosed, keys, name)?;
             out.extend(body_origins(right, ctes, enclosed, keys, &other)?);
             Some(out)
@@ -1129,51 +1170,75 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a 
     out
 }
 
-/// The keys of a set operation's rows. Without ALL every operator returns distinct rows, so the
-/// whole row is a key, where every column is an exact number on both sides, which compare alike
-/// however the server joins their types. INTERSECT returns only rows of its left side, and EXCEPT a
-/// subset of them, with ALL or without, so those keep its keys. UNION ALL has none.
+/// The keys of a set operation's rows, each column compared as the operation's column is
+/// ([`Held::joined`]). Without ALL every operator returns distinct rows, so the whole row is a key,
+/// where the engine can tell what every column compares as. INTERSECT returns only rows of its left
+/// side, and EXCEPT a subset of them, with ALL or without, so those keep its keys whose every column
+/// both sides give one type: a conversion to another may make two of its values one, and ALL keeps
+/// both rows.
 fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'a SetExpr, right: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> Vec<Key> {
     let mut out = Vec::new();
+    let (Some(l), Some(r)) = (body_columns(left, ctes, enclosed, keys, Reading::All), body_columns(right, ctes, enclosed, keys, Reading::All)) else { return out };
+    if l.is_empty() || l.len() != r.len() {
+        return out;
+    }
+    let joined: Vec<(String, Held)> = l.iter().zip(&r).map(|((name, a), (_, b))| (name.clone(), a.joined(b))).collect();
     if matches!(op, ast::SetOperator::Intersect | ast::SetOperator::Except) {
-        out.extend(body_keys(left, ctes, enclosed, keys));
+        let unconverted = |p: &Part| l.iter().position(|(name, _)| *name == p.name).is_some_and(|at| l[at].1.ty.is_some() && l[at].1.ty == r[at].1.ty);
+        out.extend(body_keys(left, ctes, enclosed, keys).into_iter().filter(|key| key.iter().all(unconverted)));
     }
     if !matches!(quantifier, ast::SetQuantifier::All | ast::SetQuantifier::AllByName) {
-        if let (Some(l), Some(r)) = (body_columns(left, ctes, enclosed, keys), body_columns(right, ctes, enclosed, keys)) {
-            let exact = !l.is_empty() && l.len() == r.len() && l.iter().zip(&r).all(|((_, a), (_, b))| a.is_some_and(Class::exact) && b.is_some_and(Class::exact));
-            if exact {
-                out.push(l.into_iter().map(|(name, class)| Part { name, class }).collect());
-            }
-        }
+        out.extend(joined.into_iter().map(|(name, held)| held.class.map(|class| Part { name, class: Some(class) })).collect::<Option<Key>>());
     }
     out
 }
 
-/// The output columns of a query's body by position, each with its name in lower case and what
-/// it compares as where it is a column; `None` where the engine cannot name them all. A set
-/// operation's are its left side's names, and a class both sides share.
-fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys) -> Option<Vec<(String, Option<Class>)>> {
+/// Which output columns [`body_columns`] reads what they hold of: reading one passes through the
+/// derived tables it reads, and a set operation's through both its sides, so each is read only where
+/// asked.
+#[derive(Clone, Copy)]
+enum Reading {
+    All,
+    One(usize),
+    Names,
+}
+
+impl Reading {
+    fn holds(self, at: usize) -> bool {
+        match self {
+            Reading::All => true,
+            Reading::One(one) => one == at,
+            Reading::Names => false,
+        }
+    }
+}
+
+/// The output columns of a query's body by position, each with its name in lower case and, where
+/// `reading` reads it, what it holds where it is a column; `None` where the engine cannot name them all. A set
+/// operation's are its left side's names, holding what both sides' make together
+/// ([`Held::joined`]).
+fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     match body {
         SetExpr::Select(s) => {
             let from = From::read(s, ctes, enclosed, keys);
             if from.refused.is_some() {
                 return None;
             }
-            let class = |e: &Expr| match from.place_expr(e) {
-                Some(Placed::Item(i, c)) => from.class(i, &c),
-                _ => None,
+            let mut out: Vec<(String, Held)> = Vec::new();
+            let held = |out: &Vec<(String, Held)>, e: &Expr| match from.place_expr(e) {
+                Some(Placed::Item(i, c)) if reading.holds(out.len()) => from.held(i, &c),
+                _ => Held::default(),
             };
-            let mut out = Vec::new();
             for item in &s.projection {
                 match item {
-                    SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => out.push((i.value.to_ascii_lowercase(), class(e))),
-                    SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => out.push((parts.last()?.value.to_ascii_lowercase(), class(e))),
-                    SelectItem::ExprWithAlias { expr, alias } => out.push((alias.value.to_ascii_lowercase(), class(expr))),
+                    SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => out.push((i.value.to_ascii_lowercase(), held(&out, e))),
+                    SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => out.push((parts.last()?.value.to_ascii_lowercase(), held(&out, e))),
+                    SelectItem::ExprWithAlias { expr, alias } => out.push((alias.value.to_ascii_lowercase(), held(&out, expr))),
                     SelectItem::Wildcard(_) if !from.merged => {
                         for i in 0..from.items.len() {
                             for c in from.columns(i)? {
-                                let k = from.class(i, &c);
-                                out.push((c, k));
+                                let h = if reading.holds(out.len()) { from.held(i, &c) } else { Held::default() };
+                                out.push((c, h));
                             }
                         }
                     }
@@ -1182,10 +1247,10 @@ fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
             }
             Some(out)
         }
-        SetExpr::Query(q) => body_columns(&q.body, &ctes_of(q, ctes), enclosed, keys),
+        SetExpr::Query(q) => body_columns(&q.body, &ctes_of(q, ctes), enclosed, keys, reading),
         SetExpr::SetOperation { left, right, .. } => {
-            let (l, r) = (body_columns(left, ctes, enclosed, keys)?, body_columns(right, ctes, enclosed, keys)?);
-            (l.len() == r.len()).then(|| l.into_iter().zip(r).map(|((name, a), (_, b))| (name, if a == b { a } else { None })).collect())
+            let (l, r) = (body_columns(left, ctes, enclosed, keys, reading)?, body_columns(right, ctes, enclosed, keys, reading)?);
+            (l.len() == r.len()).then(|| l.into_iter().zip(r).map(|((name, a), (_, b))| (name, a.joined(&b))).collect())
         }
         _ => None,
     }

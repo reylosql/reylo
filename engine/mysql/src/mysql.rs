@@ -103,9 +103,9 @@ const UNIQUE_KEYS_QUERY: &str = "select s.table_name, s.index_name, s.column_nam
     left join information_schema.columns c on c.table_schema = s.table_schema and c.table_name = s.table_name and c.column_name = s.column_name \
     where s.table_schema = database() and s.non_unique = 0 and s.table_name = ? order by s.table_name, s.index_name, s.seq_in_index";
 
-/// One row per column of a table or a view of the current schema, in order, with its type. `?` is
-/// its name.
-const KEY_COLUMNS_QUERY: &str = "select c.table_name, c.column_name, c.data_type from information_schema.columns c \
+/// One row per column of a table or a view of the current schema, in order, with its type, its full
+/// type and its collation. `?` is its name.
+const KEY_COLUMNS_QUERY: &str = "select c.table_name, c.column_name, c.data_type, c.column_type, c.collation_name from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The view of the current schema of a name, if it is one: its name, its defining SELECT as the
@@ -3072,6 +3072,9 @@ pub(crate) struct Keys {
     class: HashMap<String, HashMap<String, Class>>,
     /// Per table and view, its columns in order, each with what it compares as.
     columns: HashMap<String, Vec<(String, Class)>>,
+    /// Per table and view, each column's full type with its collation where it has one
+    /// (`bigint unsigned`, `varchar(10) latin1_bin`): two columns of one hold their values alike.
+    types: HashMap<String, HashMap<String, String>>,
     /// Per view, its defining SELECT, which names its tables with the view's schema.
     views: HashMap<String, Query>,
     /// The text of each view's definition the engine's parser does not read.
@@ -3534,16 +3537,25 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
         // A round answers for each table whole, and a table fetched again under another case, where
         // the server folds names, answers again: its columns replace the ones it had.
         let mut answered: HashMap<String, Vec<(String, Class)>> = HashMap::new();
+        let mut types: HashMap<String, HashMap<String, String>> = HashMap::new();
         let (columns, answers) = columns.unwrap_or_default();
         keys.answers.extend(answers);
         for row in columns {
             if let (Some(table), Some(column), Some(ty)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) {
                 keys.years |= ty.eq_ignore_ascii_case("year");
                 answered.entry(table.to_string()).or_default().push((column.to_ascii_lowercase(), class_of(ty)));
+                if let Some(full) = row.get(3).and_then(as_str) {
+                    let full = match row.get(4).and_then(as_str) {
+                        Some(collation) => format!("{full} {collation}"),
+                        None => full.to_string(),
+                    };
+                    types.entry(table.to_string()).or_default().insert(column.to_ascii_lowercase(), full.to_ascii_lowercase());
+                }
             }
         }
         keys.years |= names.iter().any(|name| !answered.keys().any(|table| table.eq_ignore_ascii_case(name)));
         keys.columns.extend(answered);
+        keys.types.extend(types);
         let mut next = Vec::new();
         for row in views.unwrap_or_default() {
             let (Some(name), Some(definition), Some(schema)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
@@ -3638,6 +3650,11 @@ impl Keys {
             return Some(*class);
         }
         self.columns(table)?.iter().find(|(c, _)| c == column).map(|(_, class)| *class)
+    }
+
+    /// A column's full type with its collation ([`Keys::types`]).
+    pub(crate) fn type_of(&self, table: &str, column: &str) -> Option<&str> {
+        self.get(&self.types, table)?.get(column).map(String::as_str)
     }
 
     /// A view's defining SELECT.
@@ -3778,11 +3795,14 @@ pub(crate) fn is_dual(s: &Select) -> bool {
 /// it is: a placeholder the caller binds with the column's own type, or a value of the column's
 /// class. A date or time column converts a constant to its own type. A FLOAT or DOUBLE key compared
 /// with an exact number converts the number, and its own values stay apart, and so do a narrow
-/// number's beside a number computed from a placeholder, which may be a double.
+/// number's beside a number computed from a placeholder, which may be a double. A key column whose
+/// class the engine cannot tell, as a derived table's computed one, compares as it is with a
+/// placeholder alone: a wide number's with a double, or a string's with a number, would not.
 pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
     match (key, value) {
         (Some(Class::Instant), _) => false,
-        (_, None) | (None | Some(Class::Other), _) => true,
+        (_, None) | (Some(Class::Other), _) => true,
+        (None, _) => false,
         (Some(Class::Real), Some(Class::Number | Class::Computed)) | (Some(Class::Number), Some(Class::Computed)) | (Some(Class::Wide), Some(Class::Number)) => true,
         (Some(k), Some(v)) => k == v,
     }
@@ -4088,6 +4108,55 @@ mod tests {
         let mut v = parse(&SessionDialect::default(), sql).unwrap();
         let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
         cardinality(&q, &keys()).0.as_str().to_string()
+    }
+
+    #[test]
+    fn a_set_operation_keeps_a_key_only_where_its_columns_keep_their_type() {
+        let mut k = keys_of(
+            [("posts", "PRIMARY", "id", "bigint"), ("posts", "small", "small", "int"), ("codes", "code", "code", "varchar")]
+                .into_iter()
+                .map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)])
+                .collect(),
+        );
+        let tables: [(&str, &[(&str, &str, &str)]); 2] = [
+            ("posts", &[("id", "bigint", "bigint"), ("small", "int", "int"), ("score", "double", "double")]),
+            ("codes", &[("code", "varchar", "varchar(20) latin1_bin"), ("other", "varchar", "varchar(20) latin1_bin"), ("label", "varchar", "varchar(20) utf8mb4_0900_ai_ci")]),
+        ];
+        for (table, columns) in tables {
+            k.columns.insert(table.into(), columns.iter().map(|(c, ty, _)| (c.to_string(), class_of(ty))).collect());
+            k.types.insert(table.into(), columns.iter().map(|(c, _, full)| (c.to_string(), full.to_string())).collect());
+        }
+        let rows = |sql: &str| {
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        for sql in [
+            "select * from (select id from posts except all select id from posts where id < 0) s where s.id = ?",
+            "select * from (select code from codes intersect all select other from codes) s where s.code = ?",
+            "select * from (select small from posts union select id from posts) s where s.small = ?",
+            "select * from (select small from posts union select small from posts) s where s.small = ? + 1",
+            "select * from (select code from codes union select other from codes) s where s.code = ?",
+            "select * from (select distinct x from (select small as x from posts union select small from posts) d) u where u.x = ? + 1",
+        ] {
+            assert_eq!(rows(sql), "at_most_one", "{sql}");
+        }
+        for sql in [
+            // EXCEPT ALL and INTERSECT ALL keep both rows of two left keys a conversion makes one.
+            "select * from (select id from posts except all select score from posts) s where s.id = 9007199254740992",
+            "select * from (select id from posts except all select 0e0) s where s.id = 1",
+            "select * from (select id from posts intersect all select cast(id as double) from posts) s where s.id = 1",
+            "select * from (select code from codes except all select label from codes) s where s.code = ?",
+            // A distinct row of an INT and a BIGINT is a BIGINT, which a double does not pin.
+            "select * from (select small from posts union select id from posts) s where s.small = ? + 1",
+            "select * from (select distinct x from (select small as x from posts union select id from posts) d) u where u.x = ? + 1",
+            // Of a key whose type the engine cannot tell, only a placeholder pins it.
+            "select * from (select distinct x from (select id + 0 as x from posts) d) u where u.x = ? + 1",
+            "select * from (select distinct x from (select concat(code, '') as x from codes) d) u where u.x = 5",
+            "select * from (select code from codes union select label from codes) s where s.code = 'a'",
+        ] {
+            assert_eq!(rows(sql), "many", "{sql}");
+        }
     }
 
     #[test]
