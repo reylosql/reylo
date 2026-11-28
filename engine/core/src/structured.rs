@@ -199,14 +199,14 @@ impl Server {
 /// differently than the lexer alone writes them.
 pub fn present(sql: &str, dialect: Dialect) -> bool {
     let Ok(lexed) = lex::lex(sql, dialect) else { return false };
-    lexed.placeholders.iter().any(|p| reylo_cast_at(sql, p.end) || (!reads_casts(dialect) && plain_cast_at(sql, p.end).is_some()))
+    lexed.placeholders.iter().any(|p| cast_at(sql, p.end).is_some() || json_cast_at(sql, p.end).is_some() || nullable_cast_at(sql, p.end).is_some() || (!reads_casts(dialect) && plain_cast_at(sql, p.end).is_some()))
 }
 
-/// Whether Reylo's own cast follows a placeholder ending at `end`: `::rows(…)`, `::row(…)`,
-/// `::jsonb(…)`, `::json(…)` or `::nullable(…)`. No column takes one, so the lexer reads the name
-/// before it as a placeholder wherever it stands.
-pub(crate) fn reylo_cast_at(sql: &str, end: usize) -> bool {
-    cast_at(sql, end).is_some() || json_cast_at(sql, end).is_some() || nullable_cast_at(sql, end).is_some()
+/// Whether a structured parameter's cast follows a placeholder ending at `end`: `::rows(…)` or
+/// `::row(…)`. Postgres has no type `row`, and no column is cast to a list of columns, so the
+/// lexer reads the name before it as a placeholder wherever it stands.
+pub(crate) fn structured_cast_at(sql: &str, end: usize) -> bool {
+    cast_at(sql, end).is_some()
 }
 
 /// Whether the database reads a `::type` cast itself: Postgres does, MySQL and SQLite do not.

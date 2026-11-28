@@ -530,10 +530,9 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     last = Last::Other;
                     continue;
                 }
-                // A placeholder that Reylo's own cast follows (`:p::rows(…)`, `:p::nullable(…)`),
-                // which no column takes, opens a parameter wherever it stands on Postgres
-                // (`insert into "T":p::rows(…)`).
-                let reylo_cast = dialect == Dialect::Postgres && b.get(i + 1).is_some_and(|&n| is_name_start(n)) && crate::structured::reylo_cast_at(sql, dotted_name_end(b, i + 1));
+                // A structured parameter (`:p::rows(…)`, `:p::row(…)`), whose cast no column
+                // takes, opens a parameter wherever it stands on Postgres (`insert into "T":p::rows(…)`).
+                let structured = dialect == Dialect::Postgres && b.get(i + 1).is_some_and(|&n| is_name_start(n)) && crate::structured::structured_cast_at(sql, dotted_name_end(b, i + 1));
                 match b.get(i + 1) {
                     // A colon that opens a Postgres subscript is a slice with no lower bound
                     // (`tags[:n]` is `tags[1:n]`), since no expression starts with a colon there,
@@ -551,7 +550,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     // a colon separates only right after a name, which may be a keyword
                     // (`select :a`), a quoted name or a `)` (`insert into "T" (a) :p::rows(…)`). A
                     // Postgres name may end in `$` or a byte past ASCII (`x[café:fin]`).
-                    _ if dialect == Dialect::Postgres && !reylo_cast && (matches!(last, Last::Operand | Last::Type) || (i > 0 && (rules.name_part(b[i - 1]) || (last == Last::Word && matches!(b[i - 1], b'"' | b')'))))) => {
+                    _ if dialect == Dialect::Postgres && !structured && (matches!(last, Last::Operand | Last::Type) || (i > 0 && (rules.name_part(b[i - 1]) || (last == Last::Word && matches!(b[i - 1], b'"' | b')'))))) => {
                         i += 1;
                         last = Last::Other;
                     }
@@ -571,7 +570,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                             last = Last::Other;
                         }
                     }
-                    Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || reylo_cast) => {
+                    Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || structured) => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
                         push(sql[i + 1..end].to_string(), i, end, &mut params);
@@ -1331,10 +1330,15 @@ mod tests {
         ends(&["k", "\"k\"", "f(x)", "(a)", "f(x)::text", "public.operator(1)", "t.on", "t.with"], &[""]);
         assert_eq!(names("select json_object(k :a), json_object(\"k\" :b), json_object(f(x) /* c */ :c) from t", Dialect::Postgres), ["a", "b", "c"]);
         assert_eq!(names("insert into \"T\" (a) :p::rows(a int)", Dialect::Postgres), ["p"]);
-        // Reylo's own cast, which no column takes, makes a parameter of the name before it, even
-        // right after a name, a quoted name or a `)`.
-        for sql in ["insert into \"T\":p::rows(a int)", "insert into t:p::rows(a int)", "insert into t (a):p:: rows (a int)", "select json_object('k':p::nullable(text))", "select json_object(f(x):p::jsonb('{}'))", "select json_object(k:p.q::row(a int))"] {
+        // A structured parameter's cast, which no column takes, makes a parameter of the name
+        // before it, even right after a name, a quoted name or a `)`. Any other cast is a
+        // column's there, a type of Postgres's own that shares a name with Reylo's
+        // (`v::nullable(4)`) included.
+        for sql in ["insert into \"T\":p::rows(a int)", "insert into t:p::rows(a int)", "insert into t (a):p:: rows (a int)", "select json_object(k:p.q::row(a int))"] {
             assert_eq!(lex(sql, Dialect::Postgres).map(|l| l.placeholders.len()), Ok(1), "{sql}");
+        }
+        for sql in ["select json_object(k:v::nullable(4)) from t", "select json_object('k':v::jsonb) from t"] {
+            assert_eq!(lex(sql, Dialect::Postgres).map(|l| l.params), Ok(Vec::new()), "{sql}");
         }
         // After a placeholder too.
         assert_eq!(names("select json_object(:k:v), json_object(:j :w) from t", Dialect::Postgres), ["k", "j"]);
