@@ -2261,7 +2261,7 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
     let mut said = Vec::new();
     let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
         Ok(Ok(text)) => text,
-        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
     assert_eq!(said.first().map(String::as_str), Some("» Reading other too, which a publication names"), "{}", said.join("\n"));
     assert!(text.contains("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE ONLY other.x, TABLE ONLY public.a), ALL SEQUENCES"), "{text}");
@@ -6177,14 +6177,14 @@ mod adversarial {
         p.exec("create table users (id int primary key)").await;
         let opts = p.opts();
         let e = reylo_migrate::init(&opts, &[], &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
         assert!(!p.dir.join("schema.sql").exists(), "init left schema.sql");
         assert!(!p.dir.join(reylo_migrate::lock::LOCK).exists(), "init left the lock");
         assert!(p.files().is_empty(), "init left {:?}", p.files());
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&opts, &[], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_has!(text, "(?i)create table");
         assert_has!(said.join("\n"), r"^» Printing (pg_dump's output|the database's own dump), not Reylo's own SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
@@ -6199,7 +6199,7 @@ mod adversarial {
         p.schema("create table users (id int primary key);");
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
         let e = reylo_migrate::dry_run(&opts, &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
     }
 
     /// Where no shadow can be made, the schema is the dump, which makes each extension's schema before
@@ -6285,7 +6285,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_eq!(said.join("\n"), "» Reading billing too, which public refers to");
         assert_has!(text.clone(), r"create table billing\.invoices \(");
@@ -6510,7 +6510,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &public, &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert!(text.contains("CREATE TABLE public.users") && !text.contains("scratch") && !text.contains("empty"), "{text}");
     }
@@ -6545,7 +6545,7 @@ mod adversarial {
         let opts = p.opts();
         let mut out = Vec::new();
         let result = reylo_migrate::deploy(&opts, &mut |l: &str| out.push(l.to_string())).await;
-        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.0.clone()).unwrap_or_default());
+        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default());
         assert!(!matches!(result, Ok(0)), "{said}");
         // Postgres 19 moves "No function matches …" into a detail of its own, and both end the hint the same way.
         assert_has!(said, r"function lower\(integer\) does not exist\b.*You might need to add explicit type casts");
@@ -10311,7 +10311,7 @@ async fn a_turso_connection_left_idle_opens_again_outside_a_transaction() {
     assert_eq!(idle.rows("pragma foreign_keys").await.unwrap()[0].text("foreign_keys"), "0", "the new stream keeps the connection's pragmas");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0");
     let e = open.exec("commit").await.unwrap_err();
-    assert!(e.0.contains("idle too long"), "{e}");
+    assert!(e.message.contains("idle too long"), "{e}");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0", "the transaction was rolled back");
 }
 

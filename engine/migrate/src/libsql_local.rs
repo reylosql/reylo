@@ -65,7 +65,7 @@ pub fn version() -> String {
 }
 
 fn c_string(text: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error("SQL holding a NUL character can't run".into()))
+    CString::new(text).map_err(|_| Error::new("SQL holding a NUL character can't run".into()))
 }
 
 impl Local {
@@ -89,10 +89,10 @@ impl Local {
 
     fn error(&self) -> Error {
         if self.db.is_null() {
-            return Error("libSQL's engine is out of memory".into());
+            return Error::new("libSQL's engine is out of memory".into());
         }
         // SAFETY: an open handle's message is NUL-terminated and valid until the next call on it.
-        Error(unsafe { CStr::from_ptr(reylo_libsql_errmsg(self.db)) }.to_string_lossy().into_owned())
+        Error::new(unsafe { CStr::from_ptr(reylo_libsql_errmsg(self.db)) }.to_string_lossy().into_owned())
     }
 
     /// Runs `sql`, one statement or several, in order, stopping at the first that fails.
@@ -109,7 +109,7 @@ impl Local {
     pub fn exec_with(&mut self, sql: &str, params: &[&str]) -> Result<(), Error> {
         let statement = self.prepare(sql)?;
         for (i, param) in params.iter().enumerate() {
-            let len = c_int::try_from(param.len()).map_err(|_| Error("a parameter too long to bind".into()))?;
+            let len = c_int::try_from(param.len()).map_err(|_| Error::new("a parameter too long to bind".into()))?;
             // SAFETY: a live statement; the engine copies the text (SQLITE_TRANSIENT) before returning.
             if unsafe { reylo_libsql_bind_text(statement.0, i as c_int + 1, param.as_ptr().cast(), len) } != SQLITE_OK {
                 return Err(self.error());
@@ -176,7 +176,7 @@ impl Local {
     pub fn backup_to(&self, to: &mut Local) -> Result<(), Error> {
         // SAFETY: two open handles, neither used elsewhere during the copy.
         if unsafe { reylo_libsql_backup(to.db, self.db) } != SQLITE_OK {
-            return Err(Error(format!("the libSQL backup failed: {}", to.error())));
+            return Err(Error::new(format!("the libSQL backup failed: {}", to.error())));
         }
         Ok(())
     }
@@ -189,7 +189,7 @@ impl Local {
             return Err(self.error());
         }
         if stmt.is_null() {
-            return Err(Error("no SQL statement to run".into()));
+            return Err(Error::new("no SQL statement to run".into()));
         }
         Ok(Statement(stmt))
     }

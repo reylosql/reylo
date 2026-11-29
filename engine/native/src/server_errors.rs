@@ -62,14 +62,14 @@ pub fn postgres(sqlstate: &str) -> bool {
 /// a statement the server does not prepare, beside `ER_LOCK_WAIT_TIMEOUT`, and 42000 holds
 /// `ER_MAX_PREPARED_STMT_COUNT_REACHED`, a limit every session's prepared statements count toward). A
 /// number MySQL 8.4 sends a client is the statement's unless [`MYSQL_SERVER`] lists it, or it is
-/// `ER_UNKNOWN_ERROR` with a `message` of Vitess's about a tablet's or the cluster's state
-/// ([`vitess_state`]). A number MySQL 8.4 does not send, as a newer server's, is the statement's
+/// `ER_UNKNOWN_ERROR`, which is the statement's only under one of Vitess's codes for a statement's
+/// error ([`vitess_statement`]). A number MySQL 8.4 does not send, as a newer server's, is the statement's
 /// only where the server's `sqlstate` is of a class a statement's error has: 42 (syntax and access),
 /// 22 (data), 21 (a row's degree), 0A (not supported) or 3D (no database). Without the SQLSTATE such
 /// a number is not the statement's.
 pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool {
     if known(MYSQL_NUMBERS, number) {
-        return MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() && !(number == UNKNOWN_ERROR && message.is_some_and(vitess_state));
+        return if number == UNKNOWN_ERROR { message.is_some_and(vitess_statement) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
     }
     sqlstate.is_some_and(|s| s.len() == 5 && matches!(s.get(..2), Some("42" | "22" | "21" | "0A" | "3D")))
 }
@@ -78,12 +78,21 @@ pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool
 /// most of its own failures.
 const UNKNOWN_ERROR: u16 = 1105;
 
-/// Whether a Vitess message is about a tablet's or the cluster's state rather than the statement:
-/// no healthy tablet, a tablet not serving or shutting down, a reparent or a reshard in progress, by
-/// the words Vitess writes them in (`go/vt/vtgate/tabletgateway.go`, `go/vt/vterrors/constants.go`,
-/// `go/vt/vtgate/buffer/buffer.go`), or a tablet a gRPC call found unavailable.
-pub fn vitess_state(message: &str) -> bool {
-    ["no healthy tablet available", "found no available tablet", "operation not allowed in state", "there may be a reparent operation in progress", "current keyspace is being resharded", "tx engine can't accept new connections", "code = Unavailable"].iter().any(|words| message.contains(words))
+/// Whether an `ER_UNKNOWN_ERROR` is Vitess's refusal of the statement: its message opens with the
+/// code Vitess gives each error it raises itself, `VT` and five digits and a colon
+/// (`go/vt/vterrors/code.go`), whose first two digits are the gRPC code it is raised under, and that
+/// code is one a statement's error has: 03 an argument that is not valid (syntax, a name), 05 not
+/// found, 09 a precondition the statement does not meet (the keyspace's vschema), 12 not
+/// implemented. Every other is of the moment (10 aborted, 13 internal, 14 unavailable), and so is an
+/// error with no such code: a tablet's, as a shard with no healthy tablet, and MySQL's own.
+pub fn vitess_statement(message: &str) -> bool {
+    vitess_code(message).is_some_and(|code| matches!(&code[2..4], "03" | "05" | "09" | "12"))
+}
+
+/// The code a message of Vitess's own opens with, as `VT12001`.
+pub fn vitess_code(message: &str) -> Option<&str> {
+    let code = message.get(..7)?;
+    (code.starts_with("VT") && code[2..].bytes().all(|b| b.is_ascii_digit()) && message[7..].starts_with(':')).then_some(code)
 }
 
 /// ClickHouse: by the error's number, which carries no class of its own. A number ClickHouse 26.10
@@ -458,9 +467,15 @@ mod tests {
         for number in [1213, 1205, 1317, 1461, 1615, 1412, 1037, 3024, 3169, 1812, 4082, 1815] {
             assert!(!mysql(number, Some("HY000"), None), "{number}");
         }
-        // Vitess's own failures, which it answers with the unknown error too.
-        for message in ["target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", "operation not allowed in state NOT_SERVING", "primary is not serving, there may be a reparent operation in progress"] {
+        // Vitess's own failures, which it answers with the unknown error too: a tablet's, which carry
+        // no code of Vitess's, and those whose code is of the moment. So is MySQL's own unknown error.
+        for message in ["target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", "operation not allowed in state NOT_SERVING", "primary is not serving, there may be a reparent operation in progress", "VT14001: connection error", "VT13001: [BUG] unexpected", "VT10001: foreign key cascade", "VT1200: unsupported", "Unknown error"] {
             assert!(!mysql(1105, Some("HY000"), Some(message)), "{message}");
+        }
+        assert!(!mysql(1105, Some("HY000"), None));
+        // Vitess's refusals of a statement, each of a class of the statement's.
+        for message in ["VT03019: column x not found", "VT05007: no table info", "VT09015: schema tracking required", "VT12001: unsupported: subquery in GROUP BY"] {
+            assert!(mysql(1105, Some("HY000"), Some(message)), "{message}");
         }
         // A newer server's number, by its SQLSTATE's class.
         assert!(mysql(6999, Some("42000"), None));

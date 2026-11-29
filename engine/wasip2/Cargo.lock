@@ -1249,6 +1249,7 @@ dependencies = [
  "reylo-engine-mysql",
  "reylo-engine-postgres",
  "reylo-engine-sqlite",
+ "reylo-sql",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

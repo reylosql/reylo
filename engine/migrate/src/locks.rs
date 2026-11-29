@@ -928,7 +928,8 @@ pub struct Hazard {
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
-/// The file then runs as written.
+/// The file then runs as written. A statement whose try MySQL refuses, for whatever reason, is taken
+/// to block: one refused for its own reasons fails the same way as written, so the file fails.
 async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error> {
     let statements = crate::sql::split_statements(&m.sql, Dialect::Mysql);
     let there = mysql_tables(db).await?;
@@ -945,7 +946,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
             // Where no copy can be made to try it on, it is taken to block.
             let refused = match db.exec(&format!("create table {copy} like `{}`", table.replace('`', "``"))).await {
                 Ok(()) => {
-                    let refused = matches!(db.script(&tried).await, Err(e) if e.0.contains("ALGORITHM=INSTANT is not supported"));
+                    let refused = db.script(&tried).await.is_err();
                     db.exec(&format!("drop table {copy}")).await?;
                     refused
                 }
@@ -978,15 +979,11 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
         Some(_) => written.clone(),
         None => tried,
     };
-    match db.script(&tried).await {
-        Ok(()) => Ok(vec![]),
-        Err(e) if e.0.contains("LOCK=NONE is not supported") => {
-            run(db, m).await?;
-            Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }])
-        }
-        // A statement that fails for its own reasons fails the same way as written.
-        Err(_) => run(db, m).await.map(|()| vec![]),
+    if db.script(&tried).await.is_ok() {
+        return Ok(vec![]);
     }
+    run(db, m).await?;
+    Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }])
 }
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.

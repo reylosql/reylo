@@ -23,7 +23,8 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
       return code === "55000" || code === "26000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
     case "mysql": {
       const name = /^\d+$/.test(code) ? mysqlNames().get(Number(code)) : undefined;
-      if (name !== undefined) return !MYSQL_SERVER.has(name) && !(name === "ER_UNKNOWN_ERROR" && message !== undefined && vitessState(message));
+      if (name === "ER_UNKNOWN_ERROR") return message !== undefined && vitessStatement(message);
+      if (name !== undefined) return !MYSQL_SERVER.has(name);
       return /^\d+$/.test(code) && sqlState !== undefined && /^(42|22|21|0A|3D)...$/.test(sqlState);
     }
     case "clickhouse": {
@@ -44,9 +45,9 @@ export function keptError(dialect: Dialect, code: string, message?: string): boo
   return true;
 }
 
-/** Whether a Vitess message is about a tablet's or the cluster's state rather than the statement (engine/native/src/server_errors.rs, `vitess_state`). */
-function vitessState(message: string): boolean {
-  return ["no healthy tablet available", "found no available tablet", "operation not allowed in state", "there may be a reparent operation in progress", "current keyspace is being resharded", "tx engine can't accept new connections", "code = Unavailable"].some((words) => message.includes(words));
+/** Whether an `ER_UNKNOWN_ERROR` is Vitess's refusal of the statement: its message opens with one of Vitess's own codes whose gRPC class is a statement's (engine/native/src/server_errors.rs, `vitess_statement`). */
+function vitessStatement(message: string): boolean {
+  return /^VT(03|05|09|12)\d{3}:/.test(message);
 }
 
 let mysqlByNumber: Map<number, string> | undefined;
