@@ -355,7 +355,8 @@ impl Session for Host {
             // (a column renamed to a name that needs quotes, or one the index's weights name, which the
             // rename leaves as they were) would leave a file it can't open: after each, every such index
             // is made again from its new text, on an empty table of its own in a database of Turso's
-            // own, and one it refuses fails the statement, so the migration rolls back.
+            // own, and one it refuses fails the statement, so the migration rolls back. An index's table
+            // is matched in any case: Turso's engine writes its name lowercase where SQLite made it.
             if !sql.to_ascii_lowercase().contains("alter") {
                 return self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ());
             }
@@ -364,7 +365,7 @@ impl Session for Host {
                 if !statement.tokens.first().is_some_and(|x| x.upper() == "ALTER") {
                     continue;
                 }
-                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name where i.type = 'index' and i.sql like '%using fts%'" })).await?;
+                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using fts%'" })).await?;
                 for pair in pairs["rows"].as_array().into_iter().flatten() {
                     let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
