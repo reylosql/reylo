@@ -304,12 +304,13 @@ pub(crate) fn cannot_create(e: Error, may_create: bool) -> Error {
 /// Whether a MySQL server's error for `create database` is a refusal to make one, and if so
 /// whether the role may create databases elsewhere on it: ER_DBACCESS_DENIED_ERROR and
 /// ER_SPECIFIC_ACCESS_DENIED_ERROR are the role's missing CREATE; Vitess refuses every
-/// `create database` itself, as VT12001 under the generic error code 1105.
+/// `create database` itself, as VT12001, under ER_NOT_SUPPORTED_YET (1235), or under the generic
+/// error code 1105, as older releases send it.
 #[cfg(feature = "cli")]
 fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
     match code {
         1044 | 1227 => Some(false),
-        1105 if reylo_engine::server_errors::vitess_code(message) == Some("VT12001") => Some(true),
+        1105 | 1235 if reylo_engine::server_errors::vitess_code(message) == Some("VT12001") => Some(true),
         _ => None,
     }
 }
@@ -2458,6 +2459,7 @@ mod url_tests {
         assert_eq!(mysql_create_refused(1044, "Access denied for user 'app'@'%' to database 'reylo_shadow_1'"), Some(false));
         assert_eq!(mysql_create_refused(1227, "Access denied; you need (at least one of) the CREATE privilege(s) for this operation"), Some(false));
         assert_eq!(mysql_create_refused(1105, "VT12001: unsupported: create database by failDBDDL"), Some(true));
+        assert_eq!(mysql_create_refused(1235, "VT12001: unsupported: create database by failDBDDL"), Some(true));
         assert_eq!(mysql_create_refused(1105, "VT14001: connection error"), None);
         assert_eq!(mysql_create_refused(1007, "Can't create database 'reylo_shadow_1'; database exists"), None);
     }

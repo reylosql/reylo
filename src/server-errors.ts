@@ -23,7 +23,7 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
       return code === "55000" || code === "26000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
     case "mysql": {
       const name = /^\d+$/.test(code) ? mysqlNames().get(Number(code)) : undefined;
-      if (name === "ER_UNKNOWN_ERROR") return message !== undefined && vitessStatement(message);
+      if (name === "ER_UNKNOWN_ERROR") return ["03", "05", "09", "12", undefined].includes(vitessClass(message));
       if (name !== undefined) return !MYSQL_SERVER.has(name);
       return /^\d+$/.test(code) && sqlState !== undefined && /^(42|22|21|0A|3D)...$/.test(sqlState);
     }
@@ -40,14 +40,14 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
 export function keptError(dialect: Dialect, code: string, message?: string): boolean {
   if (!statementError(dialect, code, undefined, message)) return false;
   if (dialect === "postgres") return code !== "42501";
-  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!);
+  if (dialect === "mysql") return !MYSQL_PRIVILEGE.has(mysqlNames().get(Number(code))!) && (code !== "1105" || ["03", "12"].includes(vitessClass(message) ?? ""));
   if (dialect === "clickhouse") return ![CLICKHOUSE_PRIVILEGE, CLICKHOUSE_INFERRED].some((list) => list.has(clickhouseNames().get(Number(code))!));
   return true;
 }
 
-/** Whether an `ER_UNKNOWN_ERROR` is Vitess's refusal of the statement: its message opens with one of Vitess's own codes whose gRPC class is a statement's (engine/native/src/server_errors.rs, `vitess_statement`). */
-function vitessStatement(message: string): boolean {
-  return /^VT(03|05|09|12)\d{3}:/.test(message);
+/** The class of the Vitess code a message opens with, as `12` of `VT12001`, which tells an `ER_UNKNOWN_ERROR` of the statement's from one of the moment (engine/native/src/server_errors.rs, `UNKNOWN_ERROR`). */
+function vitessClass(message: string | undefined): string | undefined {
+  return message === undefined ? undefined : /^VT(\d\d)\d{3}:/.exec(message)?.[1];
 }
 
 let mysqlByNumber: Map<number, string> | undefined;

@@ -421,6 +421,8 @@ impl Program for Postgres {
                             "params": stmt.params().iter().map(tokio_postgres::types::Type::oid).collect::<Vec<_>>(),
                             "columns": stmt.columns().iter().map(|col| json!({ "name": col.name(), "oid": col.type_().oid(), "table": col.table_oid().unwrap_or(0), "attnum": col.column_id().map_or(0, i32::from), "typmod": col.type_modifier() })).collect::<Vec<_>>(),
                         }),
+                        // The session shared between clients, which says nothing of the statement.
+                        Err(e) if e.as_db_error().is_some_and(|d| answers::pooled(d, Some(sql))) => json!({ "status": "error", "message": answers::shared(&e).message }),
                         Err(e) => failure(&e),
                     }
                 }

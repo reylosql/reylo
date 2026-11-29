@@ -47,7 +47,7 @@ async fn replay<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync>(sql: 
     }
 }
 
-/// A replay's answers, and the lock timeout one of its describes answered with.
+/// A replay's answers, and the lock timeout one of them answered with.
 struct Watched<A> {
     answers: A,
     locked: OnceLock<HostError>,
@@ -59,22 +59,29 @@ impl<A: ConcurrentAnswerer<Describe, Error = HostError> + Sync> ConcurrentAnswer
     fn describe(&self, sql: &str) -> impl Future<Output = Result<Result<Describe, DbError>, HostError>> + Send {
         let asked = self.answers.describe(sql);
         async move {
-            let answered = asked.await;
-            if let Err(e) = &answered {
-                if e.kind == Kind::Locked {
-                    let _ = self.locked.set(e.clone());
-                }
-            }
-            answered
+            self.watch(asked.await)
         }
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
-        self.answers.query(sql, params)
+        let asked = self.answers.query(sql, params);
+        async move { self.watch(asked.await) }
     }
 
     fn ends_session(&self, error: &HostError) -> bool {
         self.answers.ends_session(error)
+    }
+}
+
+impl<A> Watched<A> {
+    /// `answered`, its lock timeout kept.
+    fn watch<T>(&self, answered: Result<T, HostError>) -> Result<T, HostError> {
+        if let Err(e) = &answered {
+            if e.kind == Kind::Locked {
+                let _ = self.locked.set(e.clone());
+            }
+        }
+        answered
     }
 }
 
@@ -358,7 +365,7 @@ const LOCKED: &str = "A table this statement names is locked by another session,
 /// (42P05), which no statement raises of its own, or one gone (26000), which a statement raises of
 /// its own only where it is an `EXECUTE` of a name the session never prepared. `described` is the
 /// statement a describe was asked of, and `None` for a catalog query, which is Reylo's own.
-fn pooled(d: &::tokio_postgres::error::DbError, described: Option<&str>) -> bool {
+pub(crate) fn pooled(d: &::tokio_postgres::error::DbError, described: Option<&str>) -> bool {
     match d.code() {
         c if *c == SqlState::DUPLICATE_PSTATEMENT => true,
         c if *c == SqlState::INVALID_SQL_STATEMENT_NAME => !described.is_some_and(executes),
@@ -372,7 +379,7 @@ fn executes(sql: &str) -> bool {
 }
 
 /// The error of a session shared between clients ([`pooled`]).
-fn shared(e: &::tokio_postgres::Error) -> HostError {
+pub(crate) fn shared(e: &::tokio_postgres::Error) -> HostError {
     let error = HostError::new(Kind::Shared, format!("The server's session is shared between clients, as a transaction pooler shares it, so the statements the analysis prepares do not stay on it: point direct_url in .reylo.yaml at a session pooler or the direct connection. The server answered: {}", pg_message(e)));
     HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..error }
 }

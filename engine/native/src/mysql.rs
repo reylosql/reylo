@@ -88,9 +88,9 @@ impl Connection {
         }
         match result {
             Ok(analysis) => Ok(analysis),
-            // The connection went while the engine asked: the database cannot be reached.
             // Another session's lock: the database answers, and the next analysis asks again.
             Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
+            // The connection went while the engine asked: the database cannot be reached.
             Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
                 Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
             }
