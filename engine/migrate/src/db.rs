@@ -1102,6 +1102,7 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     command.env("PGPASSFILE", std::env::temp_dir().join("reylo-no-password-file").join("none"));
     // What the engine's connection takes for what the URL leaves out, which libpq would take
     // elsewhere: a Unix socket for no host.
+    #[cfg(feature = "cli")]
     for (name, value) in reylo_engine::postgres::libpq_defaults(url).map_err(Error)? {
         command.env(name, value);
     }
