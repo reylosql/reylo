@@ -1,1 +1,1 @@
-times.sql: many () -> { of_timestamp: time?, of_timestamptz: time?, of_text: time, literal: time, each: time?[] }
+times.sql: many () -> { of_timestamp: time?, of_timestamptz: time?, zoned: timetz(offset)?, of_text: time, literal: time, clock: time, each: time?[] }

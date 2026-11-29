@@ -38,7 +38,7 @@
 //!
 //! A run with a Postgres case also holds every built-in overload, on its server, of the operators,
 //! functions and casts the rules read to `oracle/overloads.txt`, and fails on one the file does not
-//! list (`overloads.rs`); `--bless` adds them.
+//! list (`overloads.rs`); `--bless` adds them, noted unchecked until they are read.
 //!
 //! `--analyses` names a JSON object of analyses keyed `<case>/<file>`, which the seeding checks
 //! in place of the engine's own: how a check that passes shows it can fail, run on the answers of

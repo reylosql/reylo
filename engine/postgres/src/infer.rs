@@ -371,10 +371,13 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("line", 628),
     ("circle", 718),
 ];
-/// The types a cast to `time` keeps the nullability of: every source of one but `timestamp` and
-/// `timestamptz`, whose infinities have no time of day and cast to NULL
-/// (`'infinity'::timestamp::time`).
+/// The types a cast to `time` or `timetz` keeps the nullability of: every source of one but
+/// `timestamp` and `timestamptz`, whose infinities have no time of day and cast to NULL
+/// (`'infinity'::timestamp::time`, `'infinity'::timestamptz::timetz`).
 const TIME_CAST_SOURCES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::TIME, TIMETZ, oid::INTERVAL];
+/// The arrays of [`TIME_CAST_SOURCES`], whose cast to an array of `time` or `timetz` keeps every
+/// element's nullability: `_text`, `_varchar`, `_bpchar`, `_name`, `_time`, `_timetz` and `_interval`.
+const TIME_CAST_SOURCE_ARRAYS: &[u32] = &[1009, 1015, 1014, 1003, 1183, 1270, 1187];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
 const SQLITE_TOTAL_CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text", "varchar"];
@@ -2411,9 +2414,7 @@ impl Reader<'_> {
                 }
                 let Some(name) = builtin_name(&target.names) else { return Expr::Unknown };
                 let operand = self.read(arg);
-                // A literal or a parameter is read as a `time` itself; any other operand may be an
-                // infinite timestamp.
-                let infinite = self.dialect == Dialect::Postgres && name == "time" && fixed_operand(arg, self.trust).is_none();
+                let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&name.as_str()) && !finite_time(arg, self.trust);
                 // A cast to an array of a built-in type casts each element: an array stays an
                 // array (`ARRAY[]::int[]`, `'{}'::text[]`), and NULL only where it was NULL. A
                 // user's cast to the array type is listed under that type's own name, `_int4`.
@@ -4121,6 +4122,24 @@ pub(crate) fn fixed_operand(node: &Node, trust: &Trust) -> Option<Operand> {
         }),
         NodeEnum::ParamRef(p) => Some(trust.param(p.number)),
         _ => None,
+    }
+}
+
+/// Whether the operand of a cast to `time` or `timetz` is no infinite timestamp for certain: a
+/// literal, which is read as the time itself; a parameter of a type [`TIME_CAST_SOURCES`] names, or
+/// of an array of one; and
+/// the clock, which is never infinite (`now()::time`, `current_timestamp::time`).
+fn finite_time(node: &Node, trust: &Trust) -> bool {
+    match fixed_operand(node, trust) {
+        Some(Operand::Unknown | Operand::Opaque) => return true,
+        Some(Operand::Param(ty)) => return ty.is_some_and(|t| TIME_CAST_SOURCES.contains(&t) || TIME_CAST_SOURCE_ARRAYS.contains(&t)),
+        Some(Operand::Is(t)) => return TIME_CAST_SOURCES.contains(&t),
+        None => {}
+    }
+    match node.node.as_ref() {
+        Some(NodeEnum::SqlvalueFunction(_)) => true,
+        Some(NodeEnum::FuncCall(f)) => f.args.is_empty() && builtin_name(&f.funcname).is_some_and(|n| ["now", "clock_timestamp", "statement_timestamp", "transaction_timestamp"].contains(&n.as_str()) && trust.builtin(&n)),
+        _ => false,
     }
 }
 
@@ -5906,7 +5925,18 @@ mod tests {
         };
         // An infinite timestamp has no time of day, and casts to NULL.
         let (ts, tz, interval) = (col(false, oid::TIMESTAMP), col(false, oid::TIMESTAMPTZ), col(false, oid::INTERVAL));
-        assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time FROM t", &[ts.clone(), tz, interval]), [false, false, true, true]);
+        assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time, b::timetz FROM t", &[ts.clone(), tz.clone(), interval, tz]), [false, false, true, true, false]);
+        // The clock is never infinite.
+        assert_eq!(non_null("SELECT now()::time, current_timestamp::timetz, localtimestamp::time", &[]), [true, true, true]);
+        // A parameter the describe types as a timestamp may be an infinite one.
+        let typed = |types: Vec<u32>| Trust { param_types: types, non_null_params: true, ..Trust::default() };
+        let params = |trust: &Trust| -> Vec<bool> { plan("SELECT $1::time", Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(&[])).non_null).collect() };
+        assert_eq!(params(&typed(vec![oid::TIME])), [true]);
+        assert_eq!(params(&typed(vec![oid::TIMESTAMP])), [false]);
+        // A parameter of an array of times is cast element by element, none of them infinite.
+        let array = |types: Vec<u32>| items_nullable(plan("SELECT $1::time[]", Dialect::Postgres, &typed(types)).head[0].as_ref().expect("a claim"), Some(&[]), &|_| true);
+        assert_ne!(array(vec![1183]), Some(true));
+        assert_eq!(array(vec![1115]), Some(true));
         // An array of them may hold a NULL element, though it is never NULL itself.
         let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
         assert!(resolve(&items, Some(&[col(false, oid::TIMESTAMP)])).non_null);
