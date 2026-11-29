@@ -1082,12 +1082,6 @@ pub(crate) fn find_pg_dump(major: i64) -> Result<std::path::PathBuf, NoPgDump> {
     Err(NoPgDump { major, older })
 }
 
-/// libpq's variables, which pg_dump would read for what its URL leaves out.
-const LIBPQ_VARIABLES: [&str; 20] = [
-    "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS", "PGAPPNAME", "PGSSLMODE", "PGSSLROOTCERT",
-    "PGSSLCERT", "PGSSLKEY", "PGSSLCRL", "PGCHANNELBINDING", "PGTARGETSESSIONATTRS", "PGCONNECT_TIMEOUT", "PGSSLNEGOTIATION",
-];
-
 /// pg_dump against `url`, with `args`, its password in its environment rather than on its command
 /// line, with the pg_dump [`find_pg_dump`] finds for the server's `major` version.
 pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, Error> {
@@ -1095,11 +1089,15 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     let (bare, password) = without_password(url);
     let mut command = std::process::Command::new(binary);
     command.args(args).arg(bare);
-    // pg_dump is libpq's, which would read its variables for what the URL leaves out: the URL alone
-    // names the connection, as every other Reylo connection's does.
-    for name in LIBPQ_VARIABLES {
-        command.env_remove(name);
+    // pg_dump is libpq's, which would read its variables (every one named `PG…`, in any case on
+    // Windows) and its password file for what the URL leaves out: the URL alone names the
+    // connection, as every other Reylo connection's does.
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("PG"))) {
+            command.env_remove(name);
+        }
     }
+    command.env("PGPASSFILE", if cfg!(windows) { "NUL" } else { "/dev/null" });
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
     }

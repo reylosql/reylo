@@ -2,8 +2,8 @@
 // Postgres URL names (`sslrootcert`, `sslcert`, `sslkey`) are resolved as libpq resolves them, from
 // this process's working directory, so that the engine, a process of its own, reads the same file;
 // and a URL that names a Unix socket (Postgres's `host=/dir` and mysql2's `socketPath`) is opened
-// through a bridge, a TCP port on the loopback
-// interface that this thread pipes to the socket, since the engine connects over TCP alone
+// through a bridge, a TCP port on the loopback interface that this thread pipes to the socket,
+// since the engine connects over TCP alone
 // (engine/native). The server sees a connection on its socket, which peer authentication
 // (Postgres's `peer`, MySQL's `auth_socket`) trusts as this process's user, so the bridge admits the
 // engine's own connections alone: each carries the bridge's token, which only the engine is given

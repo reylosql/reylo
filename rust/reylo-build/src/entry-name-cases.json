@@ -24,5 +24,10 @@
   { "case": "the header in any case, as HTTP compares a header's name", "url": "clickhouse+http://default@127.0.0.1:8123/?http_header_x-clickhouse-database=b", "server": "clickhouse+http://default@127.0.0.1:8123/?http_header_x-clickhouse-database=b" },
   { "case": "a ClickHouse database with a +, which ClickHouse reads as a space", "url": "clickhouse+http://default@127.0.0.1:8123/?ch_database=a+b", "server": "clickhouse+http://default@127.0.0.1:8123/?ch_database=a+b" },
   { "case": "a ClickHouse database with an escaped +, which ClickHouse reads as a plus", "url": "clickhouse+http://default@127.0.0.1:8123/?ch_database=a%2Bb", "server": "clickhouse+http://default@127.0.0.1:8123/?ch_database=a%2Bb" },
+  { "case": "a URL with no user, its parts as written", "url": "postgres://db.internal/", "server": "postgres://@db.internal/" },
+  { "case": "libpq's own form for a Unix socket, which the URL parser refuses, with the password left out", "url": "postgres://app:secret@/shop?host=/var/run/postgresql", "server": "postgres://app@/shop?host=/var/run/postgresql" },
+  { "case": "several hosts with their ports, which the URL parser refuses", "url": "postgres://app@a:5432,b:5433/shop", "server": "postgres://app@a:5432,b:5433/shop" },
+  { "case": "several hosts with no port", "url": "postgres://app@a,b/shop", "server": "postgres://app@a,b/shop" },
+  { "case": "a part its parameters name", "url": "postgres:///?dbname=shop&host=h&port=1&user=u", "server": "postgres://@/?dbname=shop&host=h&port=1&user=u" },
   { "case": "no variable of the environment names a part, whatever the URL leaves out", "env": { "PGHOST": "elsewhere", "PGPORT": "6543", "PGUSER": "ci", "PGDATABASE": "other", "PGOPTIONS": "-c search_path=other" }, "url": "postgres:///", "server": "postgres://@/" }
 ]

@@ -513,7 +513,10 @@ test("an entry is named by its server and the URL's parameters that choose the d
 test("a connection that fails names the PG variables set for what its URL leaves out, which Reylo never reads", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-unread-variables-"));
   writeFileSync(join(root, "package.json"), "{}");
-  const saved = { PGDATABASE: process.env.PGDATABASE, PGPASSWORD: process.env.PGPASSWORD };
+  // Only these two of libpq's variables, whatever the machine sets.
+  const variables = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"];
+  const saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
+  for (const name of variables) delete process.env[name];
   process.env.PGDATABASE = "shop";
   process.env.PGPASSWORD = "s3cret";
   // A port nothing listens on: the URL names no database and no password, which the variables would.
@@ -521,7 +524,7 @@ test("a connection that fails names the PG variables set for what its URL leaves
   try {
     const failed = await session.analyze("select 1");
     assert.ok(!failed.ok);
-    assert.match(failed.message, /; PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: write them into it, as direct_url: postgres:\/\/\$\{PGUSER\}:\$\{PGPASSWORD\}@\$\{PGHOST\}:\$\{PGPORT\}\/\$\{PGDATABASE\} in \.reylo\.yaml does/);
+    assert.ok(failed.message.includes("; PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: name them in it, as direct_url: ${DATABASE_URL}?password=${PGPASSWORD}&dbname=${PGDATABASE} in .reylo.yaml does"), failed.message);
   } finally {
     await session.close();
     for (const [name, value] of Object.entries(saved)) {
