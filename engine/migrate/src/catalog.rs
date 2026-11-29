@@ -372,8 +372,8 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
     )
 }
 
-/// The schemas of the project's, but `public`, that hold a relation or a routine every comparison
-/// leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
+/// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
+/// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
 /// them, and the migrations make it again, which it refuses while it stands.
 #[cfg(feature = "cli")]
 pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
@@ -382,11 +382,13 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
     }
     let rows = db
         .rows(&format!(
-            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {}
+            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {} and {}
               and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
             not_extension("pg_namespace", "n"),
+            // As a reset plans its drops: a platform's schema is none of the project's.
+            not_platform_schema("n"),
             pg_not_history_schema("n"),
             pg_not_history("lc"),
             pg_tool_function("lp")

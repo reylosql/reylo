@@ -161,16 +161,15 @@ async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, 
         if let Some(set) = crate::exclude::pg_settings(&opts.exclude, true) {
             db.exec(&set).await?;
         }
-        if !opts.exclude.tables.is_empty() {
-            let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_named_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
-            if let Some(refusal) = crate::exclude::partition_refusal(&named) {
-                return Err(Error::new(refusal));
-            }
-        }
     }
-    // Boxed, so that a host's own stack holds none of the run.
-    let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
-    let result = crate::exclude::scope(opts.exclude.clone(), run).await;
+    let result = match partitions_named_alone(db, opts).await {
+        Ok(()) => {
+            // Boxed, so that a host's own stack holds none of the run.
+            let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
+            crate::exclude::scope(opts.exclude.clone(), run).await
+        }
+        Err(e) => Err(e),
+    };
     if pg && !opts.exclude.is_empty() {
         if let Some(clear) = crate::exclude::pg_settings(&Default::default(), true) {
             let cleared = db.exec(&clear).await;
@@ -180,6 +179,19 @@ async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, 
         }
     }
     result
+}
+
+/// The refusal of a partition the project's `tables` list names without its partitioned table
+/// ([`crate::exclude::pg_partitions_named_alone`]), on a Postgres host's session.
+async fn partitions_named_alone(db: &mut Db, opts: &Options) -> Result<(), Error> {
+    if db.dialect() != Dialect::Postgres || opts.exclude.tables.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_named_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
+    match crate::exclude::partition_refusal(&named) {
+        Some(refusal) => Err(Error::new(refusal)),
+        None => Ok(()),
+    }
 }
 
 /// The host's runs are `Send`, so an app can spawn one, or await it in a handler.
@@ -7854,7 +7866,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         }
         let problem = problem
             .note("A reset drops every schema of the project's and the migrations make it again, which Postgres refuses while it holds them.")
-            .fix("Move them to a schema of their own, or leave that schema out under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
+            .fix("Move them to a schema of their own that no migration makes, name it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
         return Ok(refuse(&[problem], log));
     }
     let counts = table_rows(db).await?;
