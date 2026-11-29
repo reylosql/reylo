@@ -36,8 +36,12 @@ pub(crate) const CACHE_PREFIX: &str = "reylo_cache_";
 /// prefix it starts from, the prefix it ends at, `schema.sql`'s), and a draft on Supabase two more
 /// (`schema.sql`'s and the migrations' on shadows that take no default privileges).
 const KEEP: usize = 5;
-/// The database caches kept on one server, whatever their targets.
+/// The database caches kept on one server, whatever their targets, beside those [`BUSY_MS`] keeps.
 const KEEP_ON_SERVER: usize = 32;
+/// How recently a run used a cache that no other target's runs may drop for the server's limit: the
+/// run that made or used it may be about to use it again (a check reads the prefix it starts from
+/// more than once), and projects busy on one server at once would otherwise take each other's.
+const BUSY_MS: u128 = 10 * 60 * 1000;
 /// The lines kept in a project, and its SQLite databases.
 const KEEP_LINES: usize = 16;
 const KEEP_SQLITE: usize = 3;
@@ -705,7 +709,8 @@ async fn write_meta(admin: &tokio_postgres::Client, name: &str, targets: &BTreeM
 }
 
 /// Marks `used` as used by `target` now, then keeps the target's newest `KEEP` and the server's
-/// newest `KEEP_ON_SERVER`; a cache no target keeps is dropped.
+/// newest `KEEP_ON_SERVER`, with every cache used in the last [`BUSY_MS`]; a cache no target keeps is
+/// dropped.
 #[cfg(feature = "cli")]
 async fn evict(admin: &tokio_postgres::Client, target: &str, used: &[String]) -> Result<(), Error> {
     let now = now_ms();
@@ -729,12 +734,18 @@ async fn evict(admin: &tokio_postgres::Client, target: &str, used: &[String]) ->
             write_meta(admin, name, targets).await;
         }
     }
-    let mut kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
-    kept.sort_by(|a, b| b.cmp(a));
-    for (_, name) in kept.iter().skip(KEEP_ON_SERVER) {
-        drop_cache(admin, name).await;
+    let kept: Vec<(u128, String)> = all.iter().filter_map(|(n, t)| Some((t.as_ref()?.values().max().copied()?, n.clone()))).collect();
+    for name in over_the_server_limit(kept, now) {
+        drop_cache(admin, &name).await;
     }
     Ok(())
+}
+
+/// The caches the server's limit drops, of `kept`, each with when a run last used it: all but the
+/// `KEEP_ON_SERVER` used last, and none used in the last [`BUSY_MS`].
+fn over_the_server_limit(mut kept: Vec<(u128, String)>, now: u128) -> Vec<String> {
+    kept.sort_by(|a, b| b.cmp(a));
+    kept.into_iter().skip(KEEP_ON_SERVER).filter(|(used, _)| now.saturating_sub(*used) > BUSY_MS).map(|(_, name)| name).collect()
 }
 
 /// Drops the caches no run will use: one whose comment is missing (a run cut off between making it
@@ -795,6 +806,16 @@ mod tests {
         assert_eq!(split.finish(), Sha256::new().update(long).finish());
         let million = vec![b'a'; 1_000_000];
         assert_eq!(hex(&Sha256::new().update(&million).finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn the_server_limit_spares_a_cache_in_use() {
+        let now = 100 * BUSY_MS;
+        // The limit's worth used a moment ago, by other projects, and two older caches.
+        let mut kept: Vec<(u128, String)> = (0..KEEP_ON_SERVER).map(|k| (now - k as u128, format!("busy{k}"))).collect();
+        kept.push((now - BUSY_MS / 2, "mine".to_string()));
+        kept.push((now - 2 * BUSY_MS, "idle".to_string()));
+        assert_eq!(over_the_server_limit(kept, now), ["idle"]);
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
