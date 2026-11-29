@@ -18,7 +18,6 @@ pub mod database;
 pub mod dialect;
 pub mod errors;
 pub mod fingerprint;
-pub mod frame;
 pub mod fresh;
 pub mod host;
 pub mod lex;
