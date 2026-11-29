@@ -568,7 +568,7 @@ With [`.try()`](/docs/typescript#try), an error MySQL raised comes back as `{ er
 
 | Field | What it holds |
 | --- | --- |
-| `errno` | The error's number, as `1062`: one of the 1,777 that MySQL 8.4 sends a client, or one a `signal` sets |
+| `errno` | The error's number, as `1062` |
 | `sqlState` | The SQLSTATE, as `"23000"` |
 | `message` | The server's message |
 | `key` | On a duplicate entry, the key as the message names it, as `users.email` |

@@ -455,7 +455,7 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   } else {
     myNarrowed.key satisfies string | undefined;
   }
-  // @ts-expect-error: a number MySQL does not define, which only a signal statement sets
+  // @ts-expect-error: a number MySQL 8.4 sends no client, where the statement runs no trigger and no stored function
   if (myNarrowed.errno === 45001) {}
   const liteNarrowed = null as unknown as SqliteQueryError<{ SQLITE_CONSTRAINT_UNIQUE: { table: "posts"; columns: readonly ["email"] | readonly ["slug", "lang"] } }>;
   if (liteNarrowed.code === "SQLITE_CONSTRAINT_UNIQUE") {
@@ -492,4 +492,14 @@ test("every MySQL message of the shared list names what the oracle reads", async
     const read = Object.fromEntries(["key", "constraint", "table", "column"].filter((f) => error[f] !== undefined).map((f) => [f, error[f]]));
     assert.deepEqual(read, names, message);
   }
+});
+
+test("every name the MySQL engine narrows an error by is on MySQL's list, so the type check keys its narrowing by that error's number", () => {
+  const source = readFileSync(join(ROOT, "engine", "mysql", "src", "errors.rs"), "utf8");
+  const names = new Set([...source.matchAll(/['"]((?:ER|WARN)_[A-Z0-9_]+)['"]/g)].map((m) => m[1]!));
+  assert.ok(names.size >= 12, `read ${names.size} names`);
+  const listed = new Set(Object.values(mysqlErrors));
+  for (const name of names) assert.ok(listed.has(name as never), `${name} is not in src/error-codes-mysql.ts`);
+  assert.equal(queryErrorType("mysql", { ER_DUP_ENTRY: { key: ["users.email"] } }), `import("reylo").MysqlQueryError<{\n  1062: { key: "users.email" };\n}>`);
+  assert.throws(() => queryErrorType("mysql", { ER_NOT_A_NAME: { key: ["users.email"] } }), /narrows a MySQL error named ER_NOT_A_NAME, which src\/error-codes-mysql\.ts doesn't list/);
 });

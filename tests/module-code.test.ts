@@ -56,3 +56,12 @@ test("a module imports each piece its parameters and columns need, and no other:
   assert.deepEqual(of([], [pg("float8")]), ["nonFiniteCheck"]);
   assert.deepEqual(of([], [pg("numeric")]), ["nonFiniteCheck"]);
 });
+
+test("a Postgres module with an array column and no hold of its dimensions is refused when it's defined, before its statement can run", async () => {
+  const { definePostgresQuery } = await import("../src/index.ts");
+  const { pgDriver } = await import("../src/decode.ts");
+  const def = { sql: "insert into t (tags) values ('{a}') returning tags", params: [], cardinality: "one" as const, columns: [["tags", "text[]"]] as const, readers: {}, drivers: [pgDriver], source: "t.sql" };
+  assert.throws(() => definePostgresQuery(def as never), { name: "TypeError", message: /^t\.sql: This query needs arrayDimensions, which holds each array column to its dimensions, which its module doesn't pass/ });
+  // Under allow_nested_arrays, an array of no JSON nests freely and needs none.
+  definePostgresQuery({ ...def, nestedArrays: true } as never);
+});

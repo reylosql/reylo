@@ -42,9 +42,14 @@ export function queryErrorType(dialect: Dialect, errors: Analysis["errors"]): st
   const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError" }[dialect];
   const names = (field: string, list: string[]) => list.map((n) => (field === "columns" ? `readonly [${n.split(", ").map((c) => JSON.stringify(c)).join(", ")}]` : JSON.stringify(n))).join(" | ");
   // MySQL's error is keyed by its number, which the engine names by its name.
-  const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? JSON.stringify(code)) : JSON.stringify(code));
+  const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? unknownMysqlName(code)) : JSON.stringify(code));
   const codes = Object.entries(errors).map(([code, fields]) => `  ${key(code)}: { ${Object.entries(fields).map(([field, list]) => `${field}: ${names(field, list)}`).join("; ")} };`);
   return codes.length ? `import("reylo").${name}<{\n${codes.join("\n")}\n}>` : `import("reylo").${name}<{}>`;
+}
+
+/** A name the engine narrows a MySQL error by that MySQL's list lacks, whose narrowing would key nothing: the engine and the list disagree. */
+function unknownMysqlName(name: string): never {
+  throw new Error(`The engine narrows a MySQL error named ${name}, which src/error-codes-mysql.ts doesn't list: write the list again (scripts/error-codes.ts) from the MySQL the engine is checked against.`);
 }
 
 let mysqlNumbers: Map<string, number> | undefined;

@@ -9,7 +9,7 @@ import type { Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
 import { allValueChecks, type ValueChecks } from "./value-checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
@@ -256,6 +256,9 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
 export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> {
   checkReaders(def.columns, def.readers, def.source);
+  // An array column is held to its dimensions after the statement answers, so a module without the
+  // hold is refused here, before a write it returns from could commit.
+  if (!def.dimensions && (def.columns ?? []).some(([, kind]) => (def.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)))) throw stale(def.source, "arrayDimensions, which holds each array column to its dimensions");
   return define(postgres, def);
 }
 
