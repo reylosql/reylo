@@ -3925,19 +3925,14 @@ mod tests {
             cardinality(&q, &k).0.as_str()
         };
         for sql in [
-            "select * from (select id from posts except all select id from posts where id < 0) s where s.id = ?",
-            "select * from (select code from codes intersect all select other from codes) s where s.code = ?",
             "select * from (select small from posts union select id from posts) s where s.small = ?",
             "select * from (select small from posts union select small from posts) s where s.small = ? + 1",
             "select * from (select code from codes union select other from codes) s where s.code = ?",
             "select * from (select distinct x from (select small as x from posts union select small from posts) d) u where u.x = ? + 1",
-            "select * from (select * from hidden except all select * from hidden where k < 0) s where s.k = 1",
             "select id from events where at = ?",
             "select id from days where at = ? + 0",
             "select id from events where at = '2020-01-01 00:00:00.000001'",
             "select * from (select veiled.k, a from veiled) d where d.k = ?",
-            "select * from (select posts.* from posts except all select posts.* from posts where id < 0) s where s.id = ?",
-            "select * from (select id, score from posts except all select id, abs(score) from posts where id < 0) s where s.id = ?",
             "select id from events where at = cast(? as char)",
             "select id from events where at = cast(? as datetime(6))",
             "select id from events where at = cast(? as date)",
@@ -3945,6 +3940,12 @@ mod tests {
             assert_eq!(rows(sql), "at_most_one", "{sql}");
         }
         for sql in [
+            // EXCEPT ALL and INTERSECT ALL carry no key of either side.
+            "select * from (select id from posts except all select id from posts where id < 0) s where s.id = ?",
+            "select * from (select code from codes intersect all select other from codes) s where s.code = ?",
+            "select * from (select * from hidden except all select * from hidden where k < 0) s where s.k = 1",
+            "select * from (select posts.* from posts except all select posts.* from posts where id < 0) s where s.id = ?",
+            "select * from (select id, score from posts except all select id, abs(score) from posts where id < 0) s where s.id = ?",
             // EXCEPT ALL and INTERSECT ALL keep both rows of two left keys a conversion makes one.
             "select * from (select id from posts except all select score from posts) s where s.id = 9007199254740992",
             "select * from (select id from posts except all select 0e0) s where s.id = 1",
