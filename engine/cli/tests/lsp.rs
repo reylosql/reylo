@@ -455,7 +455,8 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     }
     assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
 
-    let _ = holder.kill();
+    // The holding session ends, which a client stopped mid-`pg_sleep` would not end until it woke.
+    run_in(&project.0, &format!("select pg_terminate_backend(pid) from pg_locks where relation = '{table}'::regclass and mode = 'AccessExclusiveLock'"));
     let _ = holder.wait();
     let until = Instant::now() + Duration::from_secs(40);
     loop {
