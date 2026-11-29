@@ -623,16 +623,15 @@ pub fn conversions(lines: &[&str]) -> Option<Vec<bool>> {
     Some((0..count).map(|c| tree.converted(0, c, &mut HashSet::new())).collect())
 }
 
-/// What the statement's `SETTINGS` clauses set the setting `name` to, as its tree writes them:
-/// whether a clause turns it on, to any value but 0, a subquery's included, and whether the top
-/// query's own turns it off, which every part of the statement then has. `None` where the lines
-/// are no query's tree, which may set it either way.
-pub fn setting(lines: &[&str], name: &str) -> Option<(bool, bool)> {
+/// Whether a `SETTINGS` clause of the statement turns the setting `name` on, to any value but 0, as
+/// its tree writes them, a subquery's included. The tree writes a text a setting is given as it
+/// is, so a clause may seem to set a setting it does not: one that seems to turn it on only adds a
+/// refusal, and none is read as turning it off. `None` where the lines are no query's tree, which
+/// may set it either way.
+pub fn setting(lines: &[&str], name: &str) -> Option<bool> {
     let tree = Tree::read(lines, &[])?;
-    let set = |i: usize| tree.nodes[i].1.strip_prefix("SETTINGS ").into_iter().flat_map(pairs).filter(|&(key, _)| key == name).map(|(_, value)| value).collect::<Vec<_>>();
-    let on = (0..tree.nodes.len()).filter(|&i| !tree.names[i]).any(|i| set(i).into_iter().any(|value| value != "0"));
-    let off = tree.kind(0) == "QUERY" && tree.children(0).into_iter().any(|i| set(i).contains(&"0"));
-    Some((on, off))
+    let set = |i: usize| tree.nodes[i].1.strip_prefix("SETTINGS ").into_iter().flat_map(pairs).any(|(key, value)| key == name && value != "0");
+    Some((0..tree.nodes.len()).any(|i| !tree.names[i] && set(i)))
 }
 
 /// How many `SETTINGS` clauses the tree shows of the statement's own query, or of the queries of
@@ -1349,17 +1348,17 @@ mod tests {
     fn a_setting_is_what_the_tree_s_settings_clauses_set_it_to() {
         let set = |tree: &str| setting(&tree.lines().collect::<Vec<_>>(), "cast_keep_nullable");
         let query = |settings: &str| format!("QUERY id: 0\n  PROJECTION COLUMNS\n    n UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 3, table_name: system.one{settings}");
-        // Off at the top, on in a clause, which a text another setting is given may only seem to be.
-        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable=0")), Some((false, true)));
-        assert_eq!(set(&query("\n  SETTINGS max_threads=1 cast_keep_nullable=1")), Some((true, false)));
-        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable=0 log_comment=x cast_keep_nullable=1")), Some((true, true)));
-        // A subquery's own clause is the subquery's: off there leaves the rest as the session has it.
+        // Off, and on in a clause, which a text another setting is given may only seem to be.
+        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable=0")), Some(false));
+        assert_eq!(set(&query("\n  SETTINGS max_threads=1 cast_keep_nullable=1")), Some(true));
+        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable=0 log_comment=x cast_keep_nullable=1")), Some(true));
+        // A subquery's own clause, off and on.
         let inner = |value: &str| query("").replace("    TABLE id: 3, table_name: system.one", &format!("    QUERY id: 3, alias: __table1, is_subquery: 1\n      PROJECTION COLUMNS\n        n UInt8\n      PROJECTION\n        LIST id: 4, nodes: 1\n          CONSTANT id: 5, constant_value: UInt64_1, constant_value_type: UInt8\n      JOIN TREE\n        TABLE id: 6, table_name: system.one\n      SETTINGS cast_keep_nullable={value}"));
-        assert_eq!(set(&inner("0")), Some((false, false)));
-        assert_eq!(set(&inner("1")), Some((true, false)));
+        assert_eq!(set(&inner("0")), Some(false));
+        assert_eq!(set(&inner("1")), Some(true));
         // Another setting of a name it begins, a text it holds, and none at all say nothing.
-        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable_x=1")), Some((false, false)));
-        assert_eq!(set(&query("")), Some((false, false)));
+        assert_eq!(set(&query("\n  SETTINGS cast_keep_nullable_x=1")), Some(false));
+        assert_eq!(set(&query("")), Some(false));
         // A text with a line break in it parts the clause's line, and what follows reads as no tree's.
         assert_eq!(set(&query("\n  SETTINGS log_comment=a\nb cast_keep_nullable=0")), None);
         // The statement's own clause, and no subquery's.

@@ -1453,7 +1453,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // server refuses the SELECT, or answers with what the engine does not read.
     // The third, what its SETTINGS set the two settings to, as its tree says: none where the
     // tree shows fewer of its clauses than its parse has.
-    type Flows = (Vec<Told>, Option<Vec<bool>>, Option<[Option<(bool, bool)>; 2]>);
+    type Flows = (Vec<Told>, Option<Vec<bool>>, Option<[Option<bool>; 2]>);
     let placeholder_types = parameters.named();
     let read = |described: &Described, tree: &Described, ast: &Described, whole: bool| -> Option<Flows> {
         let rows = described.as_ref().ok()?;
@@ -1594,9 +1594,10 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     let infers = held.iter().any(|value| matches!((typed_column(&value.column), &value.ty), (Some((_, column)), Some(ty)) if text_to_dynamic(ty, &column)));
     // And a conversion names its value's type where a CAST keeps no nullability of its own.
     let converts = held.iter().any(|value| value.converted);
-    // A setting is on where a SETTINGS clause of the statement turns it on, or where the session
-    // has it so and the statement's own does not turn it off, as the tree of each SELECT the
-    // statement is checked as says: one the engine cannot ask, or a tree it does not read, may have.
+    // A setting is on where the session has it so, or where a SETTINGS clause of the statement
+    // turns it on, as the tree of each SELECT the statement is checked as says: one the engine
+    // cannot ask, or a tree it does not read, may have. A clause that turns it off is none the
+    // tree tells from a text another setting is given, so it leaves the session's.
     let session: Option<Described> = match conversions.filter(|_| infers || converts) {
         Some(answer) => Some(answer?),
         None => None,
@@ -1610,7 +1611,7 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
             Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
             Err(_) => true,
         });
-        answers.is_empty() || answers.iter().any(|(_, _, set)| set.as_ref().is_none_or(|set| set[at].is_none_or(|(on, off)| on || (by_session && !off))))
+        by_session || answers.is_empty() || answers.iter().any(|(_, _, set)| set.as_ref().is_none_or(|set| set[at].unwrap_or(true)))
     };
     let (inferred, keeps_nullable) = (infers && on(0), converts && on(1));
     // A value of a type the column does not keep that stands all the same, where it is of the
@@ -1964,7 +1965,7 @@ struct Parse {
 /// ([`write`]), so a node is a line; a parse whose nodes do not have the children they count,
 /// or stand where no node can, is none it reads. `None` there.
 fn target(lines: &[&str]) -> Option<Parse> {
-    let nodes: Vec<(usize, &str)> = lines.iter().map(|line| (line.len() - line.trim_start_matches(' ').len(), line.trim_start_matches(' ').trim_end())).collect();
+    let nodes: Vec<(usize, &str)> = lines.iter().map(|line| (line.len() - line.trim_start_matches(' ').len(), line.trim_start_matches(' '))).collect();
     let end = |i: usize| (i + 1..nodes.len()).find(|&j| nodes[j].0 <= nodes[i].0).unwrap_or(nodes.len());
     let children = |i: usize| (i + 1..end(i)).filter(|&j| nodes[j].0 == nodes[i].0 + 1).collect::<Vec<_>>();
     let counted = |i: usize| nodes[i].1.rsplit_once(" (children ").map_or(Some(0), |(_, count)| count.strip_suffix(')')?.parse().ok()) == Some(children(i).len());
@@ -3412,8 +3413,10 @@ mod tests {
         let keeping = |sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(KEEPS_NULLABLE), json!("1")]]) } else { constant("CAST", ["UInt8", "UInt8"], true)(sent) };
         assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8)", &keeping), ["{n:UInt8} is in a value that is written to the column id, of the type UInt8. ClickHouse reads a parameter of this statement as a constant, and the type of a value computed with one may change with the parameter's value. A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on for this statement: turn it off."]);
         assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 1", &constant("CAST", ["UInt8", "UInt8"], true)).len(), 1);
-        // The statement's own clause turns the session's setting off, and a setting it only names is none it sets.
-        assert!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 0", &keeping).is_empty());
+        // A clause that turns it off leaves the session's on, since the tree tells it from no text another
+        // setting is given; it is off where the session has it so, and a setting the statement only names is none it sets.
+        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 0", &keeping).len(), 1);
+        assert!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 0", &constant("CAST", ["UInt8", "UInt8"], true)).is_empty());
         assert!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) -- cast_keep_nullable is off\n", &constant("CAST", ["UInt8", "UInt8"], true)).is_empty());
         let either = messages("INSERT INTO u (id) SELECT CAST(x AS {n:UInt8})", &constant("CAST", ["UInt8", "UInt16"], true));
         assert_eq!(either.len(), 1, "{either:?}");
@@ -3541,6 +3544,9 @@ mod tests {
         assert_eq!((update.table.as_deref(), update.assigned.clone(), update.lightweight), (Some("`it's`"), vec!["a'b".to_string(), "c\\d".to_string()], true));
         let altered = read("AlterQuery  t (children 2)\n ExpressionList (children 1)\n  AlterCommand UPDATE (children 2)\n   Literal UInt64_1\n   ExpressionList (children 1)\n    Assignment a\\'b (children 1)\n     Literal UInt64_1\n Identifier t");
         assert_eq!((altered.table.as_deref(), altered.assigned.clone(), altered.lightweight), (Some("`t`"), vec!["a'b".to_string()], false));
+        // A name's spaces are its own, at its end too.
+        let spaced = read("InsertQuery   (children 2)\n Identifier t\n ExpressionList (children 2)\n  Identifier a \n  Identifier a");
+        assert!(matches!(&spaced.listed, Listed::Names(names) if names == &["a ", "a"]));
         // A node with other children than it counts is no parse the engine reads.
         assert!(target(&["InsertQuery   (children 2)", " Identifier t"]).is_none());
     }
