@@ -1342,6 +1342,12 @@ fn array_has_null(text: &str, delimiter: char) -> bool {
     found
 }
 
+/// The fields as JSON parses an object that names one twice: the last of each name. An analysis
+/// that types such an object carries the naming rules' error, and the values are still checked.
+fn last_of_each_name(fields: &[reylo_engine_core::types::Field]) -> impl Iterator<Item = &reylo_engine_core::types::Field> {
+    fields.iter().enumerate().filter(move |(k, f)| !fields[k + 1..].iter().any(|g| g.name == f.name)).map(|(_, f)| f)
+}
+
 fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
     let at = if path.is_empty() { "the top" } else { path };
     match &ty.kind {
@@ -1366,7 +1372,7 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
         // A row value inside a document is an object of its fields, each key there.
         Kind::Struct(record) if !written_as_text(ty) => {
             let Some(obj) = json.as_object() else { return Some(format!("holds {json} at {at}, typed an object")) };
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else { return Some(format!("has no key {path}.{}", f.name)) };
                 // A null where the field's own schema admits one is the column's value.
                 if v.is_null() && !f.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, v)) {
@@ -1965,7 +1971,7 @@ fn built_value(ty: &Type, json: &Value, path: &str) -> Option<String> {
             if let Some(extra) = obj.keys().find(|k| !record.fields.iter().any(|f| &f.name == *k)) {
                 return Some(format!("has the key {extra:?} at {at}, which its type lacks"));
             }
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else { return Some(format!("lacks the key {:?} at {at}", f.name)) };
                 if v.is_null() {
                     if !f.nullable && !admits_null(&f.ty) {
