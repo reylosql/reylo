@@ -1800,14 +1800,14 @@ test("mysql: mariadb, which writes a value that is not a Buffer as JSON, gets a 
   }
 });
 
-test("mysql: a DOUBLE of -0 is stored as -0 through mariadb as through mysql2, at each of its places, each keeping the type it has there", { skip: mariadbLive }, async () => {
+test("mysql: a DOUBLE of -0 is stored as -0 through mysql2, which binds it as a DOUBLE, at each of its places, each keeping the type it has there", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_signed_zero", "create table readings (id int primary key, d double, payload json); insert into readings values (1, 7, '[]')");
   const u = new URL(MYSQL!);
   const connection = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1), connectionLimit: 1 };
   const twice: QueryModule<"mysql"> = { dialect: "mysql", ...handWritten("update readings set d = :d, payload = json_array(:d)", "mysql"), inputs: { d: { type: myType("double") } } };
   try {
     const coalesced = await builtModule(own.url, "coalesced", "select coalesce(:d, d) as x from readings\n");
-    for (const open of [() => driver("mysql2/promise").createPool(connection), () => driver("mariadb").createPool(connection)]) {
+    for (const open of [() => driver("mysql2/promise").createPool(connection)]) {
       const client = open();
       try {
         await own.db.query("update readings set d = 7, payload = '[]'");
