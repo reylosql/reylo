@@ -232,7 +232,7 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
 
 test("a project with no migrations gives the bundle none, and builds as before", async () => {
   const root = project();
-  assert.equal((await embeddedModule(root)).code, "export const embedded = undefined;\n");
+  assert.equal((await embeddedModule(root)).code, "export const embedded = undefined;\nexport const files = undefined;\n");
   rmSync(root, { recursive: true, force: true });
 });
 

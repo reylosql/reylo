@@ -36,6 +36,10 @@ export type BuildTime = {
   migrate(options: MigrateOptions): Promise<string[]>;
   /** The project's migrations in the order a deploy runs them, or the deploy's refusal of them, for `migrate(db)` (src/embedded-module.ts). */
   migrations(): Promise<{ list?: { name: string; sql: string }[]; error?: string }>;
+  /** The project's files a deploy reads, as they are: each entry of its migrations directory, its lock and its schema.sql, for `migrate(client)` (src/embedded-module.ts). */
+  migrationFiles(): Promise<{ files?: { files: [string, string][]; lock?: string; schema?: string }; error?: string }>;
+  /** The deploy's WebAssembly module a checkout built, for `migrate(client)` where the package holds none (src/migrate-module.ts). */
+  migrateModule(): Promise<Uint8Array>;
 };
 
 type NodeRequire = ((id: string) => unknown) & { resolve?(id: string): string };

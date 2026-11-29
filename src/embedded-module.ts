@@ -210,9 +210,30 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   return { list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
 }
 
+/** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
+export async function projectFiles(root: string): Promise<{ files?: { files: [string, string][]; lock?: string; schema?: string }; watched: string[] }> {
+  const project = resolveProject(await anyEngine(), root);
+  const dir = dirname(project.cache);
+  const migrationsDir = join(dir, "migrations");
+  const lockPath = join(dir, "reylo.lock");
+  const schemaPath = join(dir, "schema.sql");
+  const watched = [...(project.file ? [project.file] : []), lockPath, migrationsDir, schemaPath];
+  if (!existsSync(migrationsDir)) return { watched };
+  const names = readdirSync(migrationsDir, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const files: [string, string][] = names.map((e) => [e.name, e.isFile() ? readFileSync(join(migrationsDir, e.name), "utf8") : ""]);
+  return {
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }) },
+    watched: [...watched, ...names.map((e) => join(migrationsDir, e.name))],
+  };
+}
+
 /** The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what the build watches. */
 export async function embeddedModule(root: string): Promise<{ code: string; watched: string[] }> {
   const { list, error, watched } = await projectMigrations(root);
+  const raw = await projectFiles(root);
   const value = error !== undefined ? { error } : list;
-  return { code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\n`, watched };
+  return {
+    code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
+    watched: [...new Set([...watched, ...raw.watched])],
+  };
 }

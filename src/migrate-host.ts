@@ -1,0 +1,136 @@
+// `migrate(client)` on Postgres and MySQL (src/migrate.ts): Reylo Migrate's own deploy, the Rust of
+// engine/migrate built to WebAssembly (engine/migrate-wasm), run on one connection of the app's own
+// client, so that a server migrates as it starts with no native binary in its install. The module
+// waits on nothing itself: each time a run stops, it asks for the rows of a statement, a statement
+// run, or a pause, and the connection here answers before it is polled again. What it runs, and
+// what it refuses, is what `reylo migrate deploy` runs and refuses, from the same code.
+import { buildTime } from "./build-time.ts";
+import { DEPLOY_MODULE } from "./migrate-module.ts";
+
+/** One result set of a statement: its columns, and each row's values as text, NULL as null. */
+export type RowSet = { columns: string[]; values: (string | null)[][] };
+
+/** A connection a deploy runs on: one session for the whole run, since the run's lock is the session's. */
+export interface HostConnection {
+  readonly dialect: "postgres" | "mysql";
+  /** The database's URL as a message shows it, with no password, and as the pooler check reads it. */
+  readonly url: string;
+  /** The result sets of the statements in `sql`, every value as text. */
+  rows(sql: string): Promise<RowSet[]>;
+  /** Runs `sql`: one statement, or on Postgres several. */
+  exec(sql: string): Promise<void>;
+  /** Runs one statement with text parameters, `$1` on Postgres and `?` on MySQL. */
+  execWith(sql: string, params: readonly string[]): Promise<void>;
+}
+
+/** A failure the connection gives the deploy, with the server's code where it gave one (a SQLSTATE, a MySQL error number). */
+export class HostFailure extends Error {
+  readonly code: string | undefined;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** The project's files a deploy reads: each entry of its migrations directory with its text, its lock and its schema.sql. */
+export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined };
+
+/** What a run answered: the command's exit code, what it printed, each problem it found, and its result. */
+export type DeployRun = {
+  code: number;
+  lines: string[];
+  problems: { code: string; title: string; detail?: string[]; notes?: string[]; fixes?: { what: string; commands: string[] }[] }[];
+  result?: { migrations?: { name: string; state: string; error?: string }[] } | null;
+};
+
+// WebAssembly's global, which every runtime `migrate` runs on has, typed as far as this uses it: the
+// project's TypeScript lib leaves it out.
+type Wasm = {
+  compile(bytes: Uint8Array): Promise<object>;
+  instantiate(module: object, imports: object): Promise<{ exports: unknown }>;
+};
+const wasm = (): Wasm => (globalThis as unknown as { WebAssembly: Wasm }).WebAssembly;
+
+// The rest of what this reads of every runtime `migrate` runs on (Node, Bun, Deno, Workers), typed as
+// far as it uses each, since a project's own TypeScript lib may have none of them: the root module
+// is type-checked with the project.
+type Globals = {
+  atob(base64: string): string;
+  Blob: new (parts: Uint8Array[]) => { stream(): { pipeThrough(transform: object): object } };
+  DecompressionStream: new (format: "gzip") => object;
+  Response: new (body: object) => { arrayBuffer(): Promise<ArrayBuffer> };
+  TextEncoder: new () => { encode(text: string): Uint8Array };
+  TextDecoder: new () => { decode(bytes: Uint8Array): string };
+  setTimeout(done: () => void, ms: number): unknown;
+};
+const runtime = (): Globals => globalThis as unknown as Globals;
+
+type Exports = {
+  memory: { buffer: ArrayBuffer };
+  reylo_alloc(len: number): number;
+  reylo_start(ptr: number, len: number): number;
+  reylo_poll(handle: number): number;
+  reylo_request(handle: number): bigint;
+  reylo_answer(handle: number, ptr: number, len: number): void;
+  reylo_result(handle: number): bigint;
+  reylo_end(handle: number): void;
+};
+
+let compiled: Promise<object> | undefined;
+
+/** The deploy's module, compiled once a process: from the bytes the package holds, else the one a checkout built. */
+function deployModule(): Promise<object> {
+  compiled ??= (async () => wasm().compile(DEPLOY_MODULE !== undefined ? await inflate(DEPLOY_MODULE) : await buildTime().migrateModule()))();
+  compiled.catch(() => (compiled = undefined));
+  return compiled;
+}
+
+/** Bytes from their gzipped base64, with what every runtime `migrate` runs on has: Node, Bun, Deno, Workers. */
+async function inflate(base64: string): Promise<Uint8Array> {
+  const { atob, Blob, DecompressionStream, Response } = runtime();
+  const text = atob(base64);
+  const zipped = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) zipped[i] = text.charCodeAt(i);
+  const stream = new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** Runs `reylo migrate deploy`, or `status`, on `connection` with the project's `files`, and answers as the command does. */
+export async function runOnHost(connection: HostConnection, files: DeployFiles, command: "deploy" | "status" = "deploy"): Promise<DeployRun> {
+  const instance = await wasm().instantiate(await deployModule(), { reylo: { reylo_now_ms: () => Date.now() } });
+  const x = instance.exports as unknown as Exports;
+  const { TextEncoder, TextDecoder, setTimeout } = runtime();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  // A text into the module's memory, which it owns from then on.
+  const put = (text: string): [number, number] => {
+    const bytes = encoder.encode(text);
+    const at = x.reylo_alloc(bytes.length);
+    new Uint8Array(x.memory.buffer, at, bytes.length).set(bytes);
+    return [at, bytes.length];
+  };
+  // A text the module gave: its pointer in the high 32 bits, its length in the low.
+  const read = (given: bigint): string => decoder.decode(new Uint8Array(x.memory.buffer, Number(given >> 32n), Number(given & 0xffffffffn)));
+  const handle = x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, ...files })));
+  try {
+    while (x.reylo_poll(handle) === 0) {
+      const request = JSON.parse(read(x.reylo_request(handle))) as { op: string; sql: string; params: string[]; ms: number };
+      let answer: object;
+      try {
+        if (request.op === "rows") answer = { sets: await connection.rows(request.sql) };
+        else if (request.op === "exec") answer = (await connection.exec(request.sql), {});
+        else if (request.op === "execWith") answer = (await connection.execWith(request.sql, request.params), {});
+        else if (request.op === "sleep") answer = (await new Promise<void>((done) => setTimeout(done, request.ms)), {});
+        else answer = { error: `reylo: the deploy asked for ${request.op}, which this reylo doesn't answer` };
+      } catch (e) {
+        answer = { error: e instanceof Error ? e.message : String(e), ...(e instanceof HostFailure && e.code !== undefined && { code: e.code }) };
+      }
+      x.reylo_answer(handle, ...put(JSON.stringify(answer)));
+    }
+    const outcome = JSON.parse(read(x.reylo_result(handle))) as DeployRun | { error: string };
+    if ("error" in outcome) throw new Error(`reylo: ${outcome.error}`);
+    return outcome;
+  } finally {
+    x.reylo_end(handle);
+  }
+}
