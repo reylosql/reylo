@@ -146,7 +146,7 @@ test("reylo migrate refuses an index method no engine has, and says what it need
   after.close();
 });
 
-test("reylo migrate says Turso's engine is reached from JavaScript projects alone, in a project of another language", async () => {
+test("reylo migrate says what reaches Turso's engine, and advises no install, in a project of another language", async () => {
   const root = project("reylo-migrate-turso-other-", false, false);
   const plain = new DatabaseSync(join(root, "dev.db"));
   plain.exec("create table docs (id integer primary key, body text)");
@@ -155,7 +155,7 @@ test("reylo migrate says Turso's engine is reached from JavaScript projects alon
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, in a JavaScript project\. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, which Node resolves from the project\. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine/);
   assert.doesNotMatch(dev.out, /install/);
 
   // A file Turso's engine made says what in it needs the engine.
