@@ -1,5 +1,5 @@
 create table new_b (id integer primary key, code int unique);
-create table new_a (id integer primary key, aid int references z, bid int);
+create table new_a (id integer primary key, aid int references z (id), bid int references new_b (code));
 insert into new_b (id, code) select id, code from b;
 insert into new_a (id, aid, bid) select id, aid, bid from a;
 drop table a;

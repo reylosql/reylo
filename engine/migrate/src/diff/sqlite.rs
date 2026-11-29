@@ -1074,10 +1074,19 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             let (was, is) = (f.objects.get(&id)?, t.objects.get(&id)?);
             Some((keys(f, was), Some((keys(t, is), was, is))))
         };
-        let same_columns = |was: &Object, is: &Object, cols: &[String]| -> bool {
-            let find = |o: &Object, c: &str| o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c))).map(|p| p.definition());
-            cols.iter().all(|c| find(was, c).is_some() && find(was, c) == find(is, c))
+        // What a foreign key compares a column's values by: its type's affinity and its collation,
+        // the last outside parentheses, BINARY where it names none.
+        let compared = |o: &Object, c: &str| -> Option<(super::TypeClass, String)> {
+            let part = o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c)))?;
+            let mut depth = 0;
+            let at = part.tokens.iter().enumerate().filter(|(_, t)| {
+                depth += i32::from(t.text == "(") - i32::from(t.text == ")");
+                depth == 0 && t.upper() == "COLLATE"
+            }).map(|(k, _)| k).last();
+            let collation = at.and_then(|k| part.tokens.get(k + 1)).map_or_else(|| "BINARY".to_string(), |t| unquote(t).to_uppercase());
+            Some((affinity(&part.definition()), collation))
         };
+        let same_columns = |was: &Object, is: &Object, cols: &[String]| -> bool { cols.iter().all(|c| compared(was, c).is_some() && compared(was, c) == compared(is, c)) };
         let stands = |text: &str| -> bool {
             let tokens = tokenize(text, Dialect::Sqlite);
             (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES").all(|k| {
