@@ -441,8 +441,16 @@ pub(crate) async fn pg_rows(client: &tokio_postgres::Client, sql: &str) -> Resul
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
     let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error(failure.to_string()))?;
     // What the running command leaves out, for the catalog's queries on this session to read.
-    if let Some(set) = crate::exclude::pg_settings(&crate::exclude::current(), false) {
+    let exclude = crate::exclude::current();
+    if let Some(set) = crate::exclude::pg_settings(&exclude, false) {
         client.batch_execute(&set).await.map_err(pg_error)?;
+    }
+    if !exclude.tables.is_empty() {
+        let rows = client.query(&crate::exclude::pg_partitions_named_alone(), &[]).await.map_err(pg_error)?;
+        let named: Vec<(String, String)> = rows.iter().map(|r| (r.get::<_, String>("part"), r.get::<_, String>("root"))).collect();
+        if let Some(refusal) = crate::exclude::partition_refusal(&named) {
+            return Err(Error(refusal));
+        }
     }
     Ok(client)
 }

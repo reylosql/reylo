@@ -10446,10 +10446,13 @@ async fn init_leaves_out_what_the_project_excludes_on_sqlite() {
     p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*", "tool_fts"]), ..Default::default() };
     let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;
         create virtual table tool_fts using fts5(body);";
-    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;";
-    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state|tool_fts", &["orders", "flowers"], "select * from flow_state").await;
+    let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;
+        create virtual table tool_fts_archive using fts5(body);";
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)flow_state|tool_fts\b|tool_fts using", &["orders", "flowers"], "select * from flow_state").await;
     let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
-    assert!(has(&schema, "tracker"), "{schema}");
+    for kept in ["tracker", "tool_fts_archive"] {
+        assert!(has(&schema, kept), "{kept}: {schema}");
+    }
 }
 
 /// What of the project's uses a table every comparison leaves out (a view over another tool's table
@@ -10482,6 +10485,41 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
         "diagnostic_summary",
     )
     .await;
+    forget(&url).await;
+}
+
+/// A partition goes with its partitioned table, which a wipe empties and a reset drops, so a list
+/// that names a partition alone is refused before anything reads the database.
+#[tokio::test(flavor = "current_thread")]
+async fn a_partition_excluded_alone_is_refused() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exec("create table orders (id integer) partition by list (id); create table orders_external partition of orders for values in (1); insert into orders values (1);").await;
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["public.orders_ext*"]), ..Default::default() };
+    let opts = p.opts();
+    let mut log = |_: &str| {};
+    let refused = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await.unwrap_err();
+    assert_eq!(refused.0, "migrate.exclude.tables names public.orders_external, a partition of public.orders: a partition goes with its partitioned table, so name public.orders or neither");
+    assert!(!p.dir.join("schema.sql").exists());
+    forget(&url).await;
+}
+
+/// A reset drops every schema of the project's, so it refuses one that holds what the project file
+/// leaves out, which Postgres wouldn't drop, and changes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["audit.tool_queue"]), ..Default::default() };
+    p.exec("create table orders (id integer primary key); create schema audit; create table audit.tool_queue (id integer); insert into audit.tool_queue values (1);").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, "This database's schemas hold objects Reylo leaves out");
+    assert_has!(&out, "schema audit holds");
+    assert_eq!(p.rows("select * from audit.tool_queue").await.len(), 1);
+    assert_eq!(p.rows("select * from orders").await.len(), 0);
     forget(&url).await;
 }
 

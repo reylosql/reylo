@@ -161,6 +161,12 @@ async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, 
         if let Some(set) = crate::exclude::pg_settings(&opts.exclude, true) {
             db.exec(&set).await?;
         }
+        if !opts.exclude.tables.is_empty() {
+            let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_named_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
+            if let Some(refusal) = crate::exclude::partition_refusal(&named) {
+                return Err(Error(refusal));
+            }
+        }
     }
     // Boxed, so that a host's own stack holds none of the run.
     let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
@@ -7848,6 +7854,17 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     .await;
     shadows.finish().await;
     let (lines, target) = empty?;
+    let shared = crate::catalog::pg_schemas_holding_left_out(db).await?;
+    if !shared.is_empty() {
+        let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
+        for schema in &shared {
+            problem = problem.note(format!("schema {schema} holds another tool's objects, or what migrate.exclude in .reylo.yaml names"));
+        }
+        let problem = problem
+            .note("A reset drops every schema of the project's and the migrations make it again, which Postgres refuses while it holds them.")
+            .fix("Move them to a schema of their own, or leave that schema out under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
+        return Ok(refuse(&[problem], log));
+    }
     let counts = table_rows(db).await?;
     let d = db.dialect();
     // The extensions the project's files create go too: they create them again.

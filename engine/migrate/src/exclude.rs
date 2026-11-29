@@ -56,6 +56,25 @@ pub(crate) fn pg_named(key: &str, name: &str) -> String {
     format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
 }
 
+/// The partitions the project's `tables` list names on a Postgres session whose partitioned table it
+/// doesn't, each with that table: a wipe empties a partitioned table, and a reset drops it, with every
+/// partition, so the list names the partitioned table or none of it.
+pub(crate) fn pg_partitions_named_alone() -> String {
+    format!(
+        "select format('%I.%I', n.nspname, c.relname) as part, format('%I.%I', rn.nspname, r.relname) as root
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = pg_partition_root(c.oid) join pg_namespace rn on rn.oid = r.relnamespace
+        where c.relispartition and {} and not {} order by 1",
+        pg_named("tables", "(n.nspname || '.' || c.relname)"),
+        pg_named("tables", "(rn.nspname || '.' || r.relname)")
+    )
+}
+
+/// The refusal of a partition named alone ([`pg_partitions_named_alone`]), from its rows.
+pub(crate) fn partition_refusal(rows: &[(String, String)]) -> Option<String> {
+    let (part, root) = rows.first()?;
+    Some(format!("migrate.exclude.tables names {part}, a partition of {root}: a partition goes with its partitioned table, so name {root} or neither"))
+}
+
 /// `pattern`, a name with `*` for any run of characters and `?` for any one, as a LIKE pattern
 /// escaped with `\`.
 pub(crate) fn like(pattern: &str) -> String {

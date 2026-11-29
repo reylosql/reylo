@@ -372,6 +372,29 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
     )
 }
 
+/// The schemas of the project's, but `public`, that hold a relation or a routine every comparison
+/// leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
+/// them, and the migrations make it again, which it refuses while it stands.
+#[cfg(feature = "cli")]
+pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
+    if db.dialect() != Dialect::Postgres {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .rows(&format!(
+            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {}
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
+                or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
+            order by 1",
+            not_extension("pg_namespace", "n"),
+            pg_not_history_schema("n"),
+            pg_not_history("lc"),
+            pg_tool_function("lp")
+        ))
+        .await?;
+    Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
+}
+
 /// A condition on a `sqlite_schema` or `pragma_table_list` row's `name` that holds for every object
 /// but those a libSQL vector index keeps for itself: `<index>_shadow`, the table the index is kept in,
 /// with its index `<index>_shadow_idx`, and `libsql_vector_meta_shadow`, every vector index's
@@ -423,14 +446,15 @@ fn wrangler_history() -> String {
 const SQLITE_TOOL_TABLES: &[&str] = &["_litestream_seq", "_litestream_lock"];
 
 /// Whether `tbl` names a table the project's list names, or a table SQLite keeps for one of those
-/// that is a virtual table (FTS5's `<table>_data`, `_idx` and the rest), which goes with it.
+/// that is a virtual table (FTS5's `<table>_data`, `_idx` and the rest), which goes with it: SQLite
+/// reads a shadow table's own as the name up to its last `_`.
 fn sqlite_listed(tbl: &str, tables: &[String]) -> String {
     if tables.is_empty() {
         return "false".into();
     }
     format!(
         "({} or {tbl} in (select st.name from pragma_table_list st where st.type = 'shadow' and exists (select 1 from sqlite_schema vt where vt.type = 'table' and vt.sql like 'create virtual table%' and {}
-           and substr(st.name, 1, length(vt.name) + 1) = vt.name || '_')))",
+           and substr(st.name, 1, length(vt.name) + 1) = vt.name || '_' and instr(substr(st.name, length(vt.name) + 2), '_') = 0)))",
         crate::exclude::named(tbl, tables),
         crate::exclude::named("vt.name", tables)
     )
