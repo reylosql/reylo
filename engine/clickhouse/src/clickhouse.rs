@@ -587,6 +587,30 @@ fn name_length(text: &str) -> Option<usize> {
     }
 }
 
+/// How many `SETTINGS` clauses the server's parse of a SELECT (`EXPLAIN AST`, a node a line, a
+/// space a level) has of its own query, or of the queries of its set operation: each is a node of
+/// its own, `Set`, under a query no subquery's or expression's node holds.
+fn set_clauses(rows: &[Vec<Value>]) -> usize {
+    let lines = node_lines(rows);
+    let depth = |i: usize| lines[i].len() - lines[i].trim_start_matches(' ').len();
+    let parent = |i: usize| (0..i).rev().find(|&j| depth(j) + 1 == depth(i));
+    let kind = |i: usize| lines[i].trim_start().split(' ').next().unwrap_or_default();
+    let top = |i: usize| {
+        let mut at = parent(i);
+        while let Some(j) = at {
+            if !matches!(kind(j), "SelectWithUnionQuery" | "ExpressionList" | "SelectQuery") {
+                return false;
+            }
+            at = parent(j);
+        }
+        true
+    };
+    (0..lines.len()).filter(|&i| lines[i].trim() == "Set" && top(i)).count()
+}
+
+/// Why a statement whose tree shows fewer `SETTINGS` clauses than its parse has is refused.
+const HIDDEN: &str = "The server's description of this statement leaves out a SETTINGS clause it holds, as it does where one sets limit or offset, so Reylo cannot read what the clause changes: write LIMIT and OFFSET in the statement instead.";
+
 /// The lines of a tree the server answers with, a row a line.
 fn node_lines(rows: &[Vec<Value>]) -> Vec<&str> {
     rows.iter().filter_map(|row| row.first().and_then(as_str)).flat_map(str::lines).collect()
@@ -740,9 +764,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let described = describe(&parameters, &parameters.columns(&first));
     let tree = host.query(&format!("{TREE}{}", asked.sql), Vec::new(), Scope::Statement);
     let parsed = host.query(&format!("{PARSED}{}", asked.sql), Vec::new(), Scope::Statement);
+    let ast = host.query(&format!("{AST}{}", asked.sql), Vec::new(), Scope::Statement);
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
-    let (described, tree, parsed, settings) = (described?, tree?, parsed?, settings?);
+    let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
     let (rows, tree, varying) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
@@ -805,7 +830,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // A limit a parameter gives is the caller's: the tree shows it folded from the value it was
     // read with, which is no number the statement fixes.
     let lines: Vec<&str> = tree.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
-    // What a result in rows cannot carry, or a setting of the statement's own would write otherwise.
+    // What a result in rows cannot carry, or a setting of the statement's own would write otherwise,
+    // where the tree shows each SETTINGS clause the statement has.
+    if ast.as_ref().is_ok_and(|ast| crate::tree::clauses(&lines).is_some_and(|shown| shown < set_clauses(ast))) {
+        return refuse(vec![whole(sql, HIDDEN, 10, None)]);
+    }
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
@@ -1341,9 +1370,9 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     };
     // What the server is asked of that SELECT: its columns' types, and its tree, which says the
     // columns that depend on a parameter, and on which.
-    let flow = |choice: &Choice| -> Option<(Lazy<Described>, Lazy<Described>)> {
+    let flow = |choice: &Choice| -> Option<(Lazy<Described>, Lazy<Described>, Lazy<Described>)> {
         let select = flowing(choice)?;
-        Some((own_columns(ask(format!("{DESCRIBE}{select}\n)"))), ask(format!("{TREE}{select}"))))
+        Some((own_columns(ask(format!("{DESCRIBE}{select}\n)"))), ask(format!("{TREE}{select}")), ask(format!("{AST}{select}"))))
     };
     let flowed = flow(&columns);
     // The table's columns, as the parse names the table: of an INSERT … VALUES, whose rows VALUES
@@ -1422,9 +1451,11 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     // one's type, the parameters it depends on and the values it chooses between, and, of a
     // `whole` answer, whether it is a conversion to a type the statement names. None where the
     // server refuses the SELECT, or answers with what the engine does not read.
-    type Flows = (Vec<Told>, Option<Vec<bool>>, [Option<(bool, bool)>; 2]);
+    // The third, what its SETTINGS set the two settings to, as its tree says: none where the
+    // tree shows fewer of its clauses than its parse has.
+    type Flows = (Vec<Told>, Option<Vec<bool>>, Option<[Option<(bool, bool)>; 2]>);
     let placeholder_types = parameters.named();
-    let read = |_: &Choice, described: &Described, tree: &Described, whole: bool| -> Option<Flows> {
+    let read = |described: &Described, tree: &Described, ast: &Described, whole: bool| -> Option<Flows> {
         let rows = described.as_ref().ok()?;
         // A column's name with a line break in it parts a line of the tree.
         if rows.iter().any(|row| text(row, 0).chars().any(char::is_control)) {
@@ -1457,30 +1488,25 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         let chosen = lines.as_ref().map(|lines| crate::tree::choices(lines)).filter(|chosen| chosen.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
         let computed_from = lines.as_ref().map(|lines| crate::tree::operands(lines, &placeholder_types)).filter(|operands| operands.len() == rows.len()).unwrap_or_else(|| vec![None; rows.len()]);
         // What its SETTINGS set the settings that change what a conversion gives to, where its tree says.
-        let set = SETTINGS_READ.map(|name| lines.as_ref().and_then(|lines| crate::tree::setting(lines, name)));
+        let hidden = lines.as_ref().zip(ast.as_ref().ok()).is_some_and(|(lines, ast)| crate::tree::clauses(lines).is_some_and(|shown| shown < set_clauses(ast)));
+        let set = (!hidden).then(|| SETTINGS_READ.map(|name| lines.as_ref().and_then(|lines| crate::tree::setting(lines, name))));
         (flows.len() == rows.len()).then(|| (rows.iter().zip(flows).zip(chosen).zip(computed_from).map(|(((row, flow), choices), operands)| Told { ty: text(row, 1), flow, operands, choices }).collect(), converted, set))
     };
     // Why the server's answer says nothing, where it does not.
     let mut untyped: Option<Option<DbError>> = None;
     let mut answers: Vec<Flows> = Vec::new();
-    if let Some((described, tree)) = flowed {
-        let (described, tree) = (described?, tree?);
-        match read(&columns, &described, &tree, false) {
+    if let Some((described, tree, ast)) = flowed {
+        let (described, tree, ast) = (described?, tree?, ast?);
+        match read(&described, &tree, &ast, false) {
             Some(found) => answers.push(found),
             None => {
                 // The server takes a parameter as a constant alone: the SELECT is asked with each
                 // constant tried, of every parameter at once, and each answer is held.
-                let asks: Vec<(Choice, Option<(Lazy<Described>, Lazy<Described>)>)> = (0..most)
-                    .map(|j| {
-                        let choice = parameters.joint(j);
-                        let asked = flow(&choice);
-                        (choice, asked)
-                    })
-                    .collect();
-                for (choice, asked) in asks {
-                    let Some((described, tree)) = asked else { continue };
-                    let (described, tree) = (described?, tree?);
-                    if let Some(answer) = read(&choice, &described, &tree, true).filter(|answer| !answers.contains(answer)) {
+                let asks: Vec<Option<(Lazy<Described>, Lazy<Described>, Lazy<Described>)>> = (0..most).map(|j| flow(&parameters.joint(j))).collect();
+                for asked in asks {
+                    let Some((described, tree, ast)) = asked else { continue };
+                    let (described, tree, ast) = (described?, tree?, ast?);
+                    if let Some(answer) = read(&described, &tree, &ast, true).filter(|answer| !answers.contains(answer)) {
                         answers.push(answer);
                     }
                 }
@@ -1575,13 +1601,16 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
         Some(answer) => Some(answer?),
         None => None,
     };
+    if (infers || converts) && answers.iter().any(|(_, _, set)| set.is_none()) {
+        return refuse(vec![whole(sql, HIDDEN, 10, None)]);
+    }
     let on = |at: usize| {
         let setting = SETTINGS_READ[at];
         let by_session = session.as_ref().is_some_and(|answer| match answer {
             Ok(rows) => rows.iter().any(|row| text(row, 0) == setting && text(row, 1) != "0"),
             Err(_) => true,
         });
-        answers.is_empty() || answers.iter().any(|(_, _, set)| set[at].is_none_or(|(on, off)| on || (by_session && !off)))
+        answers.is_empty() || answers.iter().any(|(_, _, set)| set.as_ref().is_none_or(|set| set[at].is_none_or(|(on, off)| on || (by_session && !off))))
     };
     let (inferred, keeps_nullable) = (infers && on(0), converts && on(1));
     // A value of a type the column does not keep that stands all the same, where it is of the
@@ -1945,19 +1974,30 @@ fn target(lines: &[&str]) -> Option<Parse> {
     }
     let text = |i: usize| nodes[i].1.rsplit_once(" (children ").map_or(nodes[i].1, |(text, _)| text);
     let kind = |i: usize| text(i).split(' ').next().unwrap_or_default();
-    let name = |i: usize| text(i).strip_prefix("Identifier ");
-    let quoted = |names: &[&str]| names.iter().map(|name| format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))).collect::<Vec<_>>().join(".");
-    let table = |names: &[&str]| matches!(names.len(), 1 | 2).then(|| quoted(names));
+    // An INSERT's and an ALTER's parse write a quote and a backslash in a name after a backslash,
+    // and an UPDATE's as they are.
+    let escaped = kind(0) != "UpdateQuery";
+    let unescaped = |name: &str| {
+        let mut out = String::with_capacity(name.len());
+        let mut chars = name.chars();
+        while let Some(c) = chars.next() {
+            out.extend(if c == '\\' && escaped { chars.next() } else { Some(c) });
+        }
+        out
+    };
+    let name = |i: usize| text(i).strip_prefix("Identifier ").map(unescaped);
+    let quoted = |names: &[String]| names.iter().map(|name| format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))).collect::<Vec<_>>().join(".");
+    let table = |names: &[String]| matches!(names.len(), 1 | 2).then(|| quoted(names));
     let root = children(0);
     let settings = root.iter().any(|&child| kind(child) == "Set");
     match kind(0) {
         // Its database and its table, or a table function; the columns it lists; its SELECT; its settings.
         "InsertQuery" => {
-            let names: Vec<&str> = root.iter().map_while(|&child| name(child)).collect();
+            let names: Vec<String> = root.iter().map_while(|&child| name(child)).collect();
             let function = root.first().is_some_and(|&child| kind(child) == "Function");
             let listed = match root.iter().find(|&&child| kind(child) == "ExpressionList") {
                 None => Listed::Table,
-                Some(&list) => children(list).into_iter().map(|column| name(column).map(String::from)).collect::<Option<Vec<_>>>().map_or(Listed::Unread, Listed::Names),
+                Some(&list) => children(list).into_iter().map(name).collect::<Option<Vec<_>>>().map_or(Listed::Unread, Listed::Names),
             };
             Some(Parse { table: if function { None } else { table(&names[..]) }, listed, assigned: Vec::new(), settings, lightweight: false })
         }
@@ -1971,12 +2011,12 @@ fn target(lines: &[&str]) -> Option<Parse> {
                 (named.iter().map(|&child| name(child)).collect::<Option<Vec<_>>>()?, rest.last().copied())
             } else {
                 let commands = children(*root.first()?);
-                let names: Vec<&str> = root[1..].iter().filter_map(|&child| name(child)).collect();
+                let names: Vec<String> = root[1..].iter().filter_map(|&child| name(child)).collect();
                 // An UPDATE's assignments are its command's last child: after its partition and its WHERE.
                 (names, commands.into_iter().find(|&command| text(command) == "AlterCommand UPDATE").and_then(|command| children(command).last().copied()))
             };
             let assigned = match list {
-                Some(list) => children(list).into_iter().map(|assignment| text(assignment).strip_prefix("Assignment ").map(String::from)).collect::<Option<Vec<_>>>()?,
+                Some(list) => children(list).into_iter().map(|assignment| text(assignment).strip_prefix("Assignment ").map(unescaped)).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
             Some(Parse { table: table(&names[..]), listed: Listed::Table, assigned, settings, lightweight })
@@ -3488,6 +3528,21 @@ mod tests {
         let temporary = run("ALTER TEMPORARY TABLE t UPDATE a = 1 WHERE id = 1", &parse(""));
         assert!(temporary.diagnostics.is_empty(), "{:?}", temporary.diagnostics);
         assert!(asked.borrow().iter().any(|s| s == "DESCRIBE (\nFROM t SELECT a , CAST( 1, toTypeName(a)) WHERE id = 1\n)"), "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn a_write_s_parse_names_its_table_its_columns_and_its_assignments() {
+        let read = |ast: &str| target(&ast.lines().collect::<Vec<_>>()).unwrap();
+        // An INSERT's parse writes a quote and a backslash in a name after a backslash, and an UPDATE's as they are.
+        let insert = read("InsertQuery   (children 3)\n Identifier db\n Identifier it\\'s\n ExpressionList (children 2)\n  Identifier a\\'b\n  Identifier c\\\\d");
+        assert_eq!(insert.table.as_deref(), Some("`db`.`it's`"));
+        assert!(matches!(&insert.listed, Listed::Names(names) if names == &["a'b", "c\\d"]), "{:?}", insert.table);
+        let update = read("UpdateQuery  it's (children 3)\n Identifier it's\n Literal UInt64_1\n ExpressionList (children 2)\n  Assignment a'b (children 1)\n   Literal UInt64_1\n  Assignment c\\d (children 1)\n   Literal UInt64_2");
+        assert_eq!((update.table.as_deref(), update.assigned.clone(), update.lightweight), (Some("`it's`"), vec!["a'b".to_string(), "c\\d".to_string()], true));
+        let altered = read("AlterQuery  t (children 2)\n ExpressionList (children 1)\n  AlterCommand UPDATE (children 2)\n   Literal UInt64_1\n   ExpressionList (children 1)\n    Assignment a\\'b (children 1)\n     Literal UInt64_1\n Identifier t");
+        assert_eq!((altered.table.as_deref(), altered.assigned.clone(), altered.lightweight), (Some("`t`"), vec!["a'b".to_string()], false));
+        // A node with other children than it counts is no parse the engine reads.
+        assert!(target(&["InsertQuery   (children 2)", " Identifier t"]).is_none());
     }
 
     #[test]

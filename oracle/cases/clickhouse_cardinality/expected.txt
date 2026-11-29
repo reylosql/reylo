@@ -37,3 +37,4 @@ limit_ties.sql: many () -> { id: UInt64 }
 limit_two.sql: many () -> { id: UInt64 }
 no_table.sql: many (n: UInt8) -> { one: UInt8, next: UInt16 }
 one_value.sql: one () -> { sum(balance): Decimal(39,4) } value
+unused_cte_settings.sql: many () -> { n: UInt8 }

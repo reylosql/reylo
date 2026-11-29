@@ -635,6 +635,27 @@ pub fn setting(lines: &[&str], name: &str) -> Option<(bool, bool)> {
     Some((on, off))
 }
 
+/// How many `SETTINGS` clauses the tree shows of the statement's own query, or of the queries of
+/// its set operation, and not a subquery's. Where that clause sets `limit` or `offset`, the server
+/// writes them as the query's own LIMIT and OFFSET and shows none of the clause, so this is held to
+/// how many its parse has; a subquery's clause it keeps, and writes again at each place the
+/// subquery is read. `None` where the lines are no query's tree.
+pub fn clauses(lines: &[&str]) -> Option<usize> {
+    let tree = Tree::read(lines, &[])?;
+    let parent = |i: usize| (0..i).rev().find(|&j| tree.nodes[j].0 + 2 == tree.nodes[i].0);
+    let top = |i: usize| {
+        let mut at = parent(i);
+        while let Some(j) = at {
+            if !matches!(tree.kind(j), "QUERY" | "UNION" | "QUERIES" | "LIST") {
+                return false;
+            }
+            at = parent(j);
+        }
+        true
+    };
+    Some((0..tree.nodes.len()).filter(|&i| !tree.names[i] && tree.kind(i) == "SETTINGS" && top(i)).count())
+}
+
 /// What each item of a SELECT's list is, from the server's tree of the statement as it parses it,
 /// before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`): that tree keeps each alias on
 /// its node, right after the node's id, keeps a `*` a matcher, and has a column read as it is be
@@ -1341,6 +1362,11 @@ mod tests {
         assert_eq!(set(&query("")), Some((false, false)));
         // A text with a line break in it parts the clause's line, and what follows reads as no tree's.
         assert_eq!(set(&query("\n  SETTINGS log_comment=a\nb cast_keep_nullable=0")), None);
+        // The statement's own clause, and no subquery's.
+        let count = |tree: &str| clauses(&tree.lines().collect::<Vec<_>>());
+        assert_eq!((count(&query("")), count(&query("\n  SETTINGS max_threads=1")), count(&inner("1")), count(&format!("{}\n  SETTINGS max_threads=1", inner("1")))), (Some(0), Some(1), Some(0), Some(1)));
+        let union = "UNION id: 0, union_mode: UNION_ALL\n  QUERIES\n    LIST id: 1, nodes: 1\n      QUERY id: 2\n        PROJECTION\n          LIST id: 3, nodes: 0\n        SETTINGS max_threads=1";
+        assert_eq!(count(union), Some(1));
     }
 
     /// The server's tree before it reads any name, of ClickHouse 26.9, of `WITH 1 AS w SELECT count() "row count", id, t.n, n AS m, * EXCEPT (s), t.*, COLUMNS('i'), untuple(tup), tup.a, 2, 'x, alias: y', (n + 1 AS k) FROM t LIMIT 3`.
