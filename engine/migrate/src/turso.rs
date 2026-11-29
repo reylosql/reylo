@@ -66,17 +66,6 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// A name as written, without its quotes.
-fn unquoted(text: &str) -> String {
-    let inner = |open: char, close: char| text.strip_prefix(open).and_then(|t| t.strip_suffix(close));
-    match (inner('"', '"'), inner('`', '`'), inner('[', ']')) {
-        (Some(t), ..) => t.replace("\"\"", "\""),
-        (_, Some(t), _) => t.replace("``", "`"),
-        (.., Some(t)) => t.to_string(),
-        _ => text.to_string(),
-    }
-}
-
 /// The rows of every table that break one of its foreign keys, as `pragma foreign_key_check`
 /// counts them, read from each key's declaration: a row whose key columns are all set and that no
 /// parent row matches, compared as a key compares, by the parent column's affinity and collation.
@@ -137,103 +126,6 @@ pub async fn broken_keys(db: &mut crate::db::Db) -> Result<usize, Error> {
     Ok(broken)
 }
 
-/// The value of an index's `weights` option, read as Turso's engine reads its options
-/// (`resolve_index_method_parameters`, then its full-text index's `weights`): from `with (<name> =
-/// <literal>, …)`, a name in any case, quoted or not, the last one of a name standing, and only a
-/// string's text, trimmed of every `'` and `"` at either end.
-fn weights(after_columns: &[crate::sql::Token]) -> Option<String> {
-    let t = after_columns;
-    if !t.first().is_some_and(|x| x.kind == TokenKind::Word && x.upper() == "WITH") || t.get(1).is_none_or(|x| x.text != "(") {
-        return None;
-    }
-    let mut value = None;
-    let mut k = 2;
-    while let (Some(name), Some(eq)) = (t.get(k), t.get(k + 1)) {
-        if eq.text != "=" {
-            break;
-        }
-        // The value, whole: every token to the `,` or the `)` that ends it (a blob, `X'00'`, and a
-        // number with an exponent are several).
-        let start = k + 2;
-        let mut depth = 0;
-        let mut end = start;
-        while let Some(x) = t.get(end) {
-            match x.text.as_str() {
-                "(" => depth += 1,
-                ")" if depth == 0 => break,
-                ")" => depth -= 1,
-                "," if depth == 0 => break,
-                _ => {}
-            }
-            end += 1;
-        }
-        if matches!(name.kind, TokenKind::Word | TokenKind::Quoted) && unquoted(&name.text).eq_ignore_ascii_case("weights") {
-            value = Some(match &t[start..end] {
-                [literal] if literal.kind == TokenKind::Str => unquoted_text(&literal.text).trim_matches(['\'', '"']).to_string(),
-                _ => String::new(),
-            });
-        }
-        if t.get(end).is_none_or(|x| x.text != ",") {
-            break;
-        }
-        k = end + 1;
-    }
-    value
-}
-
-/// A string literal's text: its quotes off, a doubled quote inside as one.
-fn unquoted_text(literal: &str) -> String {
-    literal.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map_or_else(|| literal.to_string(), |t| t.replace("''", "'"))
-}
-
-/// Whether SQLite reads a name as written, unquoted: a word that is no keyword.
-fn plain(name: &str) -> bool {
-    let word = !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    // SAFETY: a pointer and a length of bytes that outlive the call, which only reads them.
-    word && unsafe { rusqlite::ffi::sqlite3_keyword_check(name.as_ptr().cast(), name.len() as std::ffi::c_int) } == 0
-}
-
-/// Why Turso's engine couldn't open its file again after `statement`, a rename of a table or a
-/// column that one of its full-text indexes holds, where it writes the index back in a form it
-/// can't read: a new name that needs quotes, or a column the index's options name (`with (weights
-/// = …)`), which the rename leaves as they were. None where it can.
-fn breaks_on_reopen(statement: &Statement, indexes: &[String]) -> Option<String> {
-    let t = &statement.tokens;
-    let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
-    if !word(0, "ALTER") || !word(1, "TABLE") {
-        return None;
-    }
-    let at = if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 };
-    let rename = at + 1;
-    if !word(rename, "RENAME") {
-        return None;
-    }
-    let name = |k: usize| t.get(k).map(|x| unquoted(&x.text));
-    if word(rename + 1, "TO") {
-        let new = name(rename + 2)?;
-        return (!plain(&new) && !indexes.is_empty()).then(|| format!("it can't read a full-text index on a table named {}", quoted(&new)));
-    }
-    let from = if word(rename + 1, "COLUMN") { rename + 2 } else { rename + 1 };
-    let (old, new) = (name(from)?, name(from + 2)?);
-    for index in indexes {
-        let statements = split_statements(index, Dialect::Sqlite);
-        let tokens = &statements.first()?.tokens;
-        let using = tokens.iter().position(|x| x.kind == TokenKind::Word && x.upper() == "USING")?;
-        let close = (using..tokens.len()).find(|&k| tokens[k].text == ")")?;
-        let columns: Vec<String> = tokens[using + 2..close].iter().filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted)).map(|x| unquoted(&x.text).to_lowercase()).collect();
-        if !columns.contains(&old.to_lowercase()) {
-            continue;
-        }
-        if !plain(&new) {
-            return Some(format!("it can't read a full-text index on a column named {}", quoted(&new)));
-        }
-        if weights(&tokens[close + 1..]).is_some_and(|w| w.split(',').filter_map(|part| part.trim().split_once('=')).any(|(name, _)| name.trim().eq_ignore_ascii_case(&old))) {
-            return Some(format!("its full-text index names {old} in its options, which the rename leaves as they were"));
-        }
-    }
-    None
-}
-
 /// The script the JavaScript runtime runs: it opens the file through the project's own
 /// `@tursodatabase/database`, says it is ready (or why it can't be), and answers each request, a
 /// line of JSON on its input, with a line of JSON on its output that carries the request's number,
@@ -250,6 +142,8 @@ const SCRIPT: &str = r#"
   const send = (m) => process.stdout.write("\u001ereylo " + JSON.stringify(m) + "\n");
   const text = (v) => (v === null || v === undefined ? null : typeof v === "object" ? Buffer.from(v).toString("utf8") : String(v));
   let db;
+  let connect;
+  let experimental;
   try {
     let entry;
     try {
@@ -258,11 +152,11 @@ const SCRIPT: &str = r#"
       send({ id: 0, missing: true, error: String((e && e.message) || e).split("\n")[0] });
       return;
     }
-    const { connect } = await import(pathToFileURL(entry).href);
+    ({ connect } = await import(pathToFileURL(entry).href));
     // The features Turso's engine opens only when asked to: those it names, or the index methods and
     // what else the file already uses, which it says as it refuses to open it, so that a migration
     // can't use a feature the app doesn't open the file with.
-    let experimental = wanted === "" ? ["index_method"] : JSON.parse(wanted);
+    experimental = wanted === "" ? ["index_method"] : JSON.parse(wanted);
     for (;;) {
       try {
         db = await connect(file, { experimental });
@@ -287,6 +181,15 @@ const SCRIPT: &str = r#"
       } else if (r.op === "run") {
         await (await db.prepare(r.sql)).run(...r.params);
         send({ id: r.id });
+      } else if (r.op === "probe") {
+        // Whether Turso's engine takes these statements on an empty database of its own, with the file's features.
+        const probe = await connect(":memory:", { experimental });
+        try {
+          for (const sql of r.sql) await probe.exec(sql);
+          send({ id: r.id });
+        } finally {
+          await probe.close();
+        }
       } else {
         const s = await db.prepare(r.sql);
         if (s.safeIntegers) s.safeIntegers(true);
@@ -448,22 +351,26 @@ impl Session for Host {
 
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
         Box::pin(async move {
-            // A rename Turso's engine would write back as a file it can't open again is refused before
-            // it runs, read against the schema the statements before it left: a script that holds a
-            // rename runs a statement at a time, in the transaction it runs in.
-            if !sql.to_ascii_lowercase().contains("rename") {
+            // An alter table Turso's engine writes back into a full-text index as SQL it can't read again
+            // (a column renamed to a name that needs quotes, or one the index's weights name, which the
+            // rename leaves as they were) would leave a file it can't open: after each, every such index
+            // is made again from its new text, on an empty table of its own in a database of Turso's
+            // own, and one it refuses fails the statement, so the migration rolls back.
+            if !sql.to_ascii_lowercase().contains("alter") {
                 return self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ());
             }
             for statement in split_statements(sql, Dialect::Sqlite) {
-                let t = &statement.tokens;
-                if let Some(table) = t.get(if t.get(3).is_some_and(|x| x.text == ".") { 4 } else { 2 }).filter(|_| t.first().is_some_and(|x| x.upper() == "ALTER")) {
-                    let answer = self.call(serde_json::json!({ "op": "rows", "sql": format!("select sql from sqlite_schema where type = 'index' and tbl_name = {} collate nocase and sql like '%using fts%'", crate::db::literal(&unquoted(&table.text))) })).await?;
-                    let indexes: Vec<String> = answer["rows"].as_array().into_iter().flatten().filter_map(|r| r[0].as_str().map(String::from)).collect();
-                    if let Some(why) = breaks_on_reopen(&statement, &indexes) {
-                        return Err(Error(format!("{} would leave a file Turso's engine can't open again, since {why}: drop the index before the rename, and create it again after", statement.text)));
+                self.call(serde_json::json!({ "op": "exec", "sql": statement.text })).await?;
+                if !statement.tokens.first().is_some_and(|x| x.upper() == "ALTER") {
+                    continue;
+                }
+                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name where i.type = 'index' and i.sql like '%using fts%'" })).await?;
+                for pair in pairs["rows"].as_array().into_iter().flatten() {
+                    let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
+                    if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
+                        return Err(Error(format!("{} would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: {}: drop the index before the change, and create it again after", statement.text, e.0)));
                     }
                 }
-                self.call(serde_json::json!({ "op": "exec", "sql": statement.text })).await?;
             }
             Ok(())
         })
@@ -496,35 +403,6 @@ mod tests {
         assert!(!uses_own_sql("create virtual table t using fts5 (a); select 'using fts (a)';"));
         assert!(!uses_own_sql("create index t_a on t (a)"));
         assert!(!uses_own_sql("create index t_x on t using ftx (a)"));
-    }
-
-    #[test]
-    fn a_rename_turso_s_engine_couldn_t_open_its_file_after_is_found() {
-        let index = ["CREATE INDEX docs_fts ON docs USING fts (body, title) WITH (weights = 'body=2.0,title=1.0')".to_string()];
-        let plain_index = ["CREATE INDEX docs_fts ON docs USING fts (body)".to_string()];
-        let check = |sql: &str, indexes: &[String]| breaks_on_reopen(&split_statements(sql, Dialect::Sqlite)[0], indexes);
-        assert!(check("alter table docs rename column body to content", &index).is_some_and(|w| w.contains("names body in its options")));
-        assert!(check("alter table docs rename body to \"body text\"", &plain_index).is_some());
-        assert!(check("alter table docs rename column body to \"select\"", &plain_index).is_some());
-        assert!(check("alter table docs rename to \"order\"", &plain_index).is_some());
-        assert!(check("alter table docs rename column body to content", &plain_index).is_none());
-        assert!(check("alter table docs rename column other to \"x y\"", &plain_index).is_none());
-        assert!(check("alter table docs rename to articles", &plain_index).is_none());
-        assert!(check("alter table docs rename to \"order\"", &[]).is_none());
-        let accented = ["CREATE INDEX docs_fts ON docs USING fts (café) WITH (weights = 'café=2.0')".to_string()];
-        assert!(check("alter table docs rename column café to content", &accented).is_some());
-        // A weight on another column, whose name begins with this one's, names it not.
-        let longer = ["CREATE INDEX docs_fts ON docs USING fts (\"café\", \"café-extra\") WITH (weights = 'café-extra=2.0')".to_string()];
-        assert!(check("alter table docs rename column \"café\" to content", &longer).is_none());
-        // As Turso's engine reads its options: a quoted name, the last of a name, and a value in double quotes inside the string.
-        for options in ["(\"weights\" = 'body=2.0')", "(weights = 'title=2.0', weights = 'body=2.0')", "(weights = '\"body=2.0\"')", "(WEIGHTS = 'title=1.0, body = 2.0')", "(tokenizer = X'00', weights = 'body=2.0')", "(weights = 1e+0, weights = 'body=2.0')", "(weights = X'00', weights = 'body=2.0')"] {
-            let index = [format!("CREATE INDEX docs_fts ON docs USING fts (body, title) WITH {options}")];
-            assert!(check("alter table docs rename column body to content", &index).is_some(), "{options}");
-        }
-        for options in ["(weights = 'body=2.0', weights = 'title=2.0')", "(weights = 'body=2.0', weights = X'00')"] {
-            let index = [format!("CREATE INDEX docs_fts ON docs USING fts (body, title) WITH {options}")];
-            assert!(check("alter table docs rename column body to content", &index).is_none(), "{options}");
-        }
     }
 
     #[tokio::test]
