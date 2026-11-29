@@ -1,1 +1,2 @@
 returning_domain.sql: many () -> { id: int4 } key (id)
+wrapped_returning_domain.sql: many () -> { id: int4 } key (id)

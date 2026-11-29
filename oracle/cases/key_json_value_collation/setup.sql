@@ -7,3 +7,6 @@ create domain ci_text as text collate ci;
 create table t (id int primary key, doc jsonb);
 create unique index t_e on t ((json_value(doc, '$.e' returning ci_text)) collate "C");
 insert into t values (1, '{"e":"a"}'), (2, '{"e":"A"}');
+-- The same type under a function that returns text, which takes the collation of its argument.
+create function collated_text(value anyelement) returns text language sql immutable as $$ select value::text $$;
+create unique index t_wrapped on t ((collated_text(json_value(doc, '$.e' returning ci_text))) collate "C");

@@ -830,6 +830,19 @@ fn catalog_rows(host: &Host, functions: &[String], relations: &[String]) -> Lazy
     Some(CatalogRows { keys: keys.unwrap_or_default(), columns: columns.unwrap_or_default(), functions: functions.unwrap_or_default(), triggers })
 }
 
+/// Whether an index's expression part, as the server prints it, holds a SQL/JSON output clause
+/// (`RETURNING`), or does not parse.
+fn returns_sql_json(part: &str) -> bool {
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.get("output").is_some_and(|o| o.get("type_name").is_some_and(|t| !t.is_null())) || map.values().any(walk),
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    crate::stack::parse(&format!("SELECT {part}")).ok().and_then(|parsed| serde_json::to_value(&parsed.protobuf).ok()).is_none_or(|tree| walk(&tree))
+}
+
 /// The rows of the row-count proof's catalog queries, as the host answered them.
 struct CatalogRows {
     keys: Vec<Vec<Value>>,
@@ -5030,6 +5043,12 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
     }
     for row in rows.keys {
         if let (Some(rel), Some(parts)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
+            // SQL/JSON's RETURNING (`JSON_VALUE(doc, '$.e' RETURNING ci_text)`) converts to its type
+            // with no dependency of the index on it, at any depth, so the catalog cannot say which
+            // collation the part compares under: a part that holds one is no key.
+            if parts.iter().any(|part| part.starts_with('(') && returns_sql_json(part)) {
+                continue;
+            }
             // An expression part's type goes under the part's own name (`(lower(email))`), beside
             // the relation's columns, for the comparison with it.
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();

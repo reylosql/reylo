@@ -425,8 +425,8 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
 /// function and operator they call, whose result type's collation is the call's where its
 /// arguments have none; each of those must be deterministic (a deterministic equality is
 /// identity, which every collation's equality holds to). The part's own type, which the index's
-/// column holds, is read too: `JSON_VALUE(… RETURNING d)` converts to `d` with no dependency on it.
-/// A partial
+/// column holds, is read too. SQL/JSON's `RETURNING d` converts to `d` with no dependency on it, at
+/// any depth, so the engine leaves out a part that holds one. A partial
 /// index's predicate is the proof's to check. A name resolves as the server resolves it, through
 /// the search path when unqualified.
 pub const UNIQUE_KEYS_QUERY: &str = concat!(
