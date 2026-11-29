@@ -403,7 +403,7 @@ fn in_limit(sql: &str, start: usize, opaque: &[(usize, usize)]) -> bool {
     if i > 0 && b[i - 1] == b',' {
         // `LIMIT a, b`: past the comma, the first value and the keyword before it.
         i = back(i - 1);
-        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' {
+        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' && !opaque.iter().any(|&(s, e)| e == i && lex::is_comment(&sql[s..])) {
             i -= 1;
         }
         return word_before(back(i)) == "limit";
@@ -2405,6 +2405,7 @@ mod tests {
         assert_eq!(my("select 1 from t limit 5 offset :o::bigint"), "select 1 from t limit 5 offset :o");
         // A comment beside the placeholder is no part of where it stands.
         assert_eq!(my("select 1 from t limit /* page */ :n::int"), "select 1 from t limit /* page */ :n");
+        assert_eq!(my("select 1 limit /* page */5, :n::int"), "select 1 limit /* page */5, :n");
         assert_eq!(my("select 1 from t limit 5 -- size\n offset :o::int"), "select 1 from t limit 5 -- size\n offset :o");
         assert_eq!(my("select lag(x, /* back */ :n::int) over (order by x), ntile( /* n */ :k::int) over (order by x) from t"), "select lag(x, /* back */ :n) over (order by x), ntile( /* n */ :k) over (order by x) from t");
         assert_eq!(my("select sum(x) over (order by x rows :n::int /* x */ preceding) from t"), "select sum(x) over (order by x rows :n /* x */ preceding) from t");

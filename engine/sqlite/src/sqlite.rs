@@ -298,7 +298,8 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let registered = |name: &str| extras.total.iter().any(|f| f.name.eq_ignore_ascii_case(name)) || extras.host.iter().flatten().any(|f| f.name.eq_ignore_ascii_case(name) && f.arity >= 0);
     // Read from the tree, which holds a view's calls too: SQLite prepared the `?n` rewrite, which
     // each call's offset maps back through.
-    // A call in a view's result column runs only where the statement reads that column.
+    // A call in a view runs only where SQLite runs it: in a result column the statement reads,
+    // and never certainly in a view the view reads or in a view's ORDER BY.
     let constructors: Vec<&str> = ["json_object", "jsonb_object"].into_iter().filter(|n| !registered(n)).collect();
     let mut read: HashSet<(i64, i64)> = HashSet::new();
     t.each_node(&mut |n, _| {
@@ -309,7 +310,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let mut calls = Vec::new();
     t.each_node(&mut |n, view| {
         let Some(name) = n.name.as_deref().filter(|name| n.op == "function" && constructors.contains(name)) else { return };
-        if view.is_some_and(|v| v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
+        if view.is_some_and(|v| v.maybe || v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
             return;
         }
         // A quoted name's offset is its opening quote's.
@@ -5150,6 +5151,37 @@ mod tests {
         assert_eq!(declared("insert into t (a, b) values (:a, :b) returning a", "create table t (a integer, b integer, unique (a, b) on conflict ignore)"), "at_most_one");
         assert_eq!(declared("insert or abort into t (k) values (:k) returning id", "create table t (id integer primary key, k text unique on conflict ignore)"), "one");
         assert_eq!(declared("insert into t (k) values (:k) returning id", "create table t (id integer primary key, k text unique on conflict replace)"), "one");
+    }
+
+    #[test]
+    fn a_json_object_of_an_odd_count_is_an_error_where_sqlite_runs_it() {
+        let schema: Vec<String> = [
+            "create table t (id integer primary key, name text)",
+            "create view inner_v as select json_object('a') as j, id from t",
+            "create view outer_v as select j, id from inner_v",
+            "create view ordered as select id from t order by json_object('a')",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let odd = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
+        // A CREATE TABLE ... AS runs its SELECT as it makes the table.
+        assert_eq!(odd("create table copied as select json_object('a') as j"), 1);
+        // A view's call runs where the statement reads its column; a view a view reads, and a
+        // view's ORDER BY, SQLite may leave out.
+        assert_eq!(odd("select j from inner_v"), 1);
+        assert_eq!(odd("select id from inner_v"), 0);
+        assert_eq!(odd("select count(*) as n from outer_v"), 0);
+        assert_eq!(odd("select id from ordered"), 0);
+    }
+
+    #[test]
+    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
+        let schema = vec!["create table t (id integer primary key)".to_string()];
+        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
+            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
+            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+        }
     }
 
     #[test]

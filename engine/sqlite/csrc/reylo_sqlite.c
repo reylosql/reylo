@@ -50,6 +50,7 @@ static sqlite3_str *gStmt;      /* the top-level SELECT, or a DML's SELECT sourc
 static sqlite3_str *gDml;       /* the INSERT / UPDATE / DELETE */
 static sqlite3_str *gReturning; /* the RETURNING list */
 static sqlite3_str *gUpdateFrom; /* the SELECT SQLite builds for an UPDATE ... FROM, its target first */
+static sqlite3_str *gDdlSelect;  /* a CREATE TABLE ... AS's SELECT, which runs as the table is made */
 static int gCaptured;           /* the first top-level hook has fired */
 static Select *gInsertSelect;   /* the SELECT or VALUES that feeds the INSERT, about to be coded */
 static int gUpdateFromNext;     /* the statement is an UPDATE ... FROM whose SELECT is not coded yet */
@@ -75,6 +76,9 @@ static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 static void tableSeen(Table *pTab){
   int i;
   if( pTab && IsVirtual(pTab) ){
+    /* An eponymous one (json_each, pragma_table_info) is a table-valued function, which the
+    ** statement calls by its name. */
+    if( pTab->tabFlags & TF_Eponymous ) return;
     for(i=0; i<gnVirtual; i++) if( gVirtual[i]==pTab ) return;
     if( gnVirtual<128 ) gVirtual[gnVirtual++] = pTab;
     return;
@@ -613,6 +617,9 @@ static void selectHook(Parse *pParse, Select *p, SelectDest *pDest){
   }else if( !gCaptured && pDest->eDest==SRT_Output ){
     gCaptured = 1;
     selectJson(gStmt, p);
+  }else if( !gCaptured && pDest->eDest==SRT_Coroutine && pParse->pNewTable ){
+    gCaptured = 1;
+    selectJson(gDdlSelect, p);
   }
   refuseTooDeep(pParse);
 }
@@ -1533,7 +1540,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 ** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i]; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
 ** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
-** returning, tables, virtualTables, triggers, pragma, columns, params, readonly, error, schemaErrors }.
+** returning, ddlSelect, tables, virtualTables, triggers, pragma, columns, params, readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
   const char *const *azDdl, int nDdl, const char *zSql, const char *zSent, const char *const *azFn, const int *aFnArg, int nFn,
@@ -1555,7 +1562,7 @@ char *reylo_sqlite_analyze(
     sqlite3_free(sqlite3_str_finish(schemaErrors));
     return sqlite3_str_finish(out);
   }
-  gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0);
+  gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
   gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
@@ -1595,6 +1602,8 @@ char *reylo_sqlite_analyze(
     sqlite3_str_appendchar(out, 1, ',');
     key(out, "returning"); if( sqlite3_str_length(gReturning) ) sqlite3_str_appendall(out, sqlite3_str_value(gReturning)); else sqlite3_str_appendall(out, "null");
     sqlite3_str_appendchar(out, 1, ',');
+    key(out, "ddlSelect"); if( sqlite3_str_length(gDdlSelect) ) sqlite3_str_appendall(out, sqlite3_str_value(gDdlSelect)); else sqlite3_str_appendall(out, "null");
+    sqlite3_str_appendchar(out, 1, ',');
     n = sqlite3_column_count(pStmt);
     /* zSent is the statement as the application runs it, whose parameters are written differently,
     ** and SQLite names a column with no alias after its text: `select ?1 + 1` is `?1 + 1` where
@@ -1628,9 +1637,9 @@ char *reylo_sqlite_analyze(
   closeObj(out);
   sqlite3_finalize(pNames);
   sqlite3_finalize(pStmt);
-  sqlite3_free(sqlite3_str_finish(gStmt)); sqlite3_free(sqlite3_str_finish(gDml)); sqlite3_free(sqlite3_str_finish(gReturning)); sqlite3_free(sqlite3_str_finish(gUpdateFrom));
+  sqlite3_free(sqlite3_str_finish(gStmt)); sqlite3_free(sqlite3_str_finish(gDml)); sqlite3_free(sqlite3_str_finish(gReturning)); sqlite3_free(sqlite3_str_finish(gUpdateFrom)); sqlite3_free(sqlite3_str_finish(gDdlSelect));
   sqlite3_free(sqlite3_str_finish(schemaErrors));
-  gStmt = gDml = gReturning = gUpdateFrom = 0;
+  gStmt = gDml = gReturning = gUpdateFrom = gDdlSelect = 0;
   sqlite3_free(gDeniedView); gDeniedView = 0;
   sqlite3_free(gDeniedFn); gDeniedFn = 0;
   sqlite3_free(gPragma); gPragma = 0;
