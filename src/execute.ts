@@ -10,7 +10,7 @@
 // the databases its queries are written for.
 
 import type { QueryError } from "./query-error.ts";
-import { describe, given, isLevel, ParameterError, wholeArrayKind, type numbersInJson, type writeJson, rowMasks, vectorText, zoned, type Columns, type JsonNumbers, type Kind } from "./values.ts";
+import { describe, given, isLevel, ParameterError, stale, wholeArrayKind, type numbersInJson, type writeJson, rowMasks, vectorText, zoned, type Columns, type JsonNumbers, type Kind } from "./values.ts";
 import { schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
@@ -261,7 +261,7 @@ export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
 /** The drivers a query runs on: a module passes them, and a query defined by hand with `defineQuery` has every one. */
 export function driversOf<D extends Dialect>(query: QueryModule<D>): readonly DriverClient<D, any>[] {
   if (query.drivers) return query.drivers;
-  throw new TypeError(`${query.source ? `${query.source}: ` : ""}This query names no driver to run on, which a module a build step writes passes for the drivers its project installs: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand runs on every driver with defineQuery({ dialect: "${query.dialect}", … }).`);
+  throw stale(query.source, "the drivers it runs on");
 }
 
 /**
@@ -418,7 +418,7 @@ function inJson(query: QueryModule, rows: unknown[], plans: readonly (readonly [
 /** The reading of what a JSON column's plan reads inside its document (src/values.ts, `numbersInJson`): every build step passes it where a column has a plan. */
 export function jsonNumbersOf(query: QueryModule): typeof numbersInJson {
   if (query.jsonNumbers) return query.jsonNumbers;
-  throw new TypeError(`${query.source ? `${query.source}: ` : ""}This statement returns JSON whose numbers Reylo reads with jsonNumbers, which a module a build step writes passes: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand passes it with defineQuery.`);
+  throw stale(query.source, "jsonNumbers, which reads the numbers inside the JSON it returns");
 }
 
 /** The rows with the codecs of the module's columns applied where they stand (src/codecs.ts): one pass, where a column holds one. */
@@ -431,7 +431,7 @@ function withCodecs(query: QueryModule, rows: unknown[] | Promise<unknown[]>): u
 /** `js.codecs` at run time (src/codecs.ts): every build step passes it where the statement holds a value a codec gives another type. */
 export function codecsOf(query: QueryModule): CodecRuntime {
   if (query.codecRuntime) return query.codecRuntime;
-  throw new TypeError(`${query.source ? `${query.source}: ` : ""}This statement holds a value js.codecs gives another type, which the run time converts with Reylo's codecRuntime, which a module a build step writes passes: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand has it with defineQuery({ dialect: "${query.dialect}", … }).`);
+  throw stale(query.source, "codecRuntime, which converts the values js.codecs gives another type");
 }
 
 /**
@@ -669,7 +669,7 @@ export function takesFloat(kind: Kind): boolean {
 export function kindOf(query: QueryModule, name: string): Kind {
   const kind = query.inputs?.[name]?.kind;
   if (kind !== undefined) return kind;
-  throw new TypeError(`${query.source ? `${query.source}: ` : ""}Parameter "${name}" names no kind, which a module a build step writes gives each parameter: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand has each parameter's kind with defineQuery.`);
+  throw stale(query.source, `the kind of parameter "${name}"`);
 }
 
 /**
@@ -741,7 +741,7 @@ export function jsonElements(query: QueryModule, array: readonly unknown[], name
 /** The checks a parameter needs (src/checks.ts): every build step passes them where its statement has such a parameter. */
 function checksFor(query: QueryModule, name: string): Checks {
   if (query.checks) return query.checks;
-  throw new ParameterError(`Parameter "${name}" is a typed JSON, structured or cast parameter, which the run time checks with Reylo's checks; a query defined by hand passes them: defineQuery({ …, checks }) with checks from "reylo".`);
+  throw stale(query.source, `checks, which checks parameter "${name}"`);
 }
 
 /** Where an array, or an array inside it (a multidimensional one), holds null or undefined: `[2]`, `[1][0]`. */
@@ -814,7 +814,7 @@ export const jsonText = (query: QueryModule, v: unknown, name: string, at = "") 
 /** The writer of a JSON parameter's text (src/values.ts, `writeJson`), which every build step passes where a parameter is JSON. */
 function jsonWriterOf(query: QueryModule): typeof writeJson {
   if (query.jsonWriter) return query.jsonWriter;
-  throw new TypeError(`${query.source ? `${query.source}: ` : ""}This statement takes a JSON parameter, whose text Reylo writes with jsonWriter, which a module a build step writes passes: build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand passes it with defineQuery.`);
+  throw stale(query.source, "jsonWriter, which writes its JSON parameters");
 }
 
 // A date or time value's type says whether it has a zone (src/render.ts),

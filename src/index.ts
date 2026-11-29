@@ -8,7 +8,7 @@ import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
 import type { Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
@@ -219,7 +219,7 @@ function checkReaders(columns: Columns | undefined, readers: Readers | undefined
   if (readers) installReaders(readers);
   for (const [, kind] of columns ?? []) {
     for (const k of scalarKinds(kind)) {
-      if (READ_KINDS.test(k) && !readers?.[k]) throw new TypeError(`${source ? `${source}: ` : ""}This statement reads a Postgres ${k}, which Reylo reads with a reader a module a build step writes passes (readers): build a module an earlier reylo wrote again (reylo generate typescript writes the files it wrote). A query defined by hand passes every reader with defineQuery({ dialect: "postgres", … }).`);
+      if (READ_KINDS.test(k) && !readers?.[k]) throw stale(source, `the reader of a Postgres ${k}`);
     }
   }
 }

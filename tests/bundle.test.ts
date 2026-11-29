@@ -95,7 +95,7 @@ test("a query of Postgres's rarer types reads them with the postgresTypes its mo
     return fresh(`${outputFiles[0]!.text}\ntry { console.log(go()); } catch (e) { console.log(e.message); }`);
   };
   assert.equal(await run(`import { definePostgresQuery, postgresTypes } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]], postgresTypes });`), '{"p":{"x":1.5,"y":-2}}');
-  assert.match(await run(`import { definePostgresQuery } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]] });`), /^Reylo reads and writes a Postgres point with Reylo's postgresTypes, which a module a build step writes passes where its statement holds one/);
+  assert.match(await run(`import { definePostgresQuery } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]] });`), /^This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
 });
 
 /** What `script` prints, run in a process of its own, where nothing has installed Postgres's rarer types. */
@@ -139,7 +139,7 @@ test("PGlite reads a statement of plain columns in a process where nothing insta
   assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n, 'x' as t", params: [], cardinality: "one", columns: [["n", "int"], ["t", "text"]], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1,"t":"x"}');
   // A JSON mask that holds no work asks for no rarer type.
   assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n", params: [], cardinality: "one", columns: [["n", "int"]], nonFinite: [null], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1}');
-  assert.match(await run(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "insert into nowhere default values returning point(1, 2) as p", params: [], cardinality: "one", columns: [["p", "point"]], source: "p.sql", drivers: [pgliteDriver] });`), /^p\.sql: Reylo reads and writes a Postgres point with Reylo's postgresTypes/);
+  assert.match(await run(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "insert into nowhere default values returning point(1, 2) as p", params: [], cardinality: "one", columns: [["p", "point"]], source: "p.sql", drivers: [pgliteDriver] });`), /^p\.sql: This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
 });
 
 test("a reader a later module installs reads the values of a decoder built before it, as a driver's table keeps one by type", () => {
