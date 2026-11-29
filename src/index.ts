@@ -6,7 +6,7 @@ import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
 import { standardQuery, type StandardQueryV1 } from "./standard-query.ts";
 import type { Structured } from "./rows.ts";
-import type { RowBuilder } from "./row.ts";
+import { lastOfEach, type RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
 import { allValueChecks, type ValueChecks } from "./value-checks.ts";
 import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, holdsArray, holdsJsonArray, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
@@ -258,7 +258,7 @@ export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omi
   checkReaders(def.columns, def.readers, def.source);
   // An array column is held to its dimensions after the statement answers, so a module without the
   // hold is refused here, before a write it returns from could commit.
-  if (!def.dimensions && (def.columns ?? []).some(([, kind]) => (def.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)))) throw stale(def.source, "arrayDimensions, which holds each array column to its dimensions");
+  if (!def.dimensions && lastOfEach(def.columns ?? []).some(([, kind]) => (def.nestedArrays ? holdsJsonArray(kind) : holdsArray(kind)))) throw stale(def.source, "arrayDimensions, which holds each array column to its dimensions");
   return define(postgres, def);
 }
 

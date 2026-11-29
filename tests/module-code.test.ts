@@ -50,6 +50,10 @@ test("a module imports each piece its parameters and columns need, and no other:
   assert.deepEqual(of([array(pg("int4"))]), ["arrayDimensions"]);
   assert.deepEqual(of([array(pg("int4"))], [], "postgres", true), [], "under allow_nested_arrays an array of no JSON nests freely");
   assert.deepEqual(of([array(pg("jsonb"))], [], "postgres", true), ["arrayDimensions"]);
+  // A column a later one of its name replaces is never returned, so its array is held to nothing; the last one's is.
+  const shadow = (columns: [string, EngineType][]) => moduleImports({ ...template, dialect: "postgres", allowNestedArrays: false, codecs: {}, analysis: { ...template.analysis, columns: columns.map(([name, type]) => ({ name, type })), params: [] } as ModuleInput["analysis"] }).pieces.includes("arrayDimensions");
+  assert.equal(shadow([["v", array(pg("int4"))], ["v", pg("int4")]]), false, "an array a later column of its name hides");
+  assert.equal(shadow([["v", pg("int4")], ["v", array(pg("int4"))]]), true, "the last column of its name, an array");
   assert.deepEqual(of([], [pg("timestamptz")]), ["timeCheck"]);
   assert.deepEqual(of([], [array(pg("date"))]), ["timeCheck"]);
   assert.deepEqual(of([], [pg("bytea")]), ["binaryCheck"]);
@@ -64,4 +68,6 @@ test("a Postgres module with an array column and no hold of its dimensions is re
   assert.throws(() => definePostgresQuery(def as never), { name: "TypeError", message: /^t\.sql: This query needs arrayDimensions, which holds each array column to its dimensions, which its module doesn't pass/ });
   // Under allow_nested_arrays, an array of no JSON nests freely and needs none.
   definePostgresQuery({ ...def, nestedArrays: true } as never);
+  // Nor does an array a later column of its name hides.
+  definePostgresQuery({ ...def, columns: [["tags", "text[]"], ["tags", "text"]] } as never);
 });

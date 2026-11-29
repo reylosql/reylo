@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { defineQuery, mysqlErrors, postgresErrors, type MysqlClient, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresClient, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
 import { readMysqlError, readPostgresError, readSqliteError } from "../src/query-error.ts";
 import { queryErrorType } from "../src/module-types.ts";
+import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
 import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
 import { pgPool } from "./stand-ins.ts";
@@ -455,7 +456,9 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   } else {
     myNarrowed.key satisfies string | undefined;
   }
-  // @ts-expect-error: a number MySQL 8.4 sends no client, where the statement runs no trigger and no stored function
+  // A number only a newer MySQL than 8.4 sends compares: 9.7's ER_SERVER_OFFLINE_MODE_REASON.
+  if (myNarrowed.errno === 6400) {}
+  // @ts-expect-error: a number no MySQL Reylo supports sends a client, where the statement runs no trigger and no stored function
   if (myNarrowed.errno === 45001) {}
   const liteNarrowed = null as unknown as SqliteQueryError<{ SQLITE_CONSTRAINT_UNIQUE: { table: "posts"; columns: readonly ["email"] | readonly ["slug", "lang"] } }>;
   if (liteNarrowed.code === "SQLITE_CONSTRAINT_UNIQUE") {
@@ -498,8 +501,9 @@ test("every name the MySQL engine narrows an error by is on MySQL's list, so the
   const source = readFileSync(join(ROOT, "engine", "mysql", "src", "errors.rs"), "utf8");
   const names = new Set([...source.matchAll(/['"]((?:ER|WARN)_[A-Z0-9_]+)['"]/g)].map((m) => m[1]!));
   assert.ok(names.size >= 12, `read ${names.size} names`);
-  const listed = new Set(Object.values(mysqlErrors));
-  for (const name of names) assert.ok(listed.has(name as never), `${name} is not in src/error-codes-mysql.ts`);
+  // The type check reads them against the list the engine's own is (MYSQL_CODES).
+  const listed = new Set(MYSQL_CODES.flatMap(([, n]) => n as readonly string[]));
+  for (const name of names) assert.ok(listed.has(name), `${name} is not in src/error-codes-mysql.ts`);
   assert.equal(queryErrorType("mysql", { ER_DUP_ENTRY: { key: ["users.email"] } }), `import("reylo").MysqlQueryError<{\n  1062: { key: "users.email" };\n}>`);
   assert.throws(() => queryErrorType("mysql", { ER_NOT_A_NAME: { key: ["users.email"] } }), /narrows a MySQL error named ER_NOT_A_NAME, which src\/error-codes-mysql\.ts doesn't list/);
 });

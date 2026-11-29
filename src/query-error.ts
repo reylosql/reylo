@@ -24,7 +24,7 @@
 //   its name in `type`, both read from the server's message (`Code: 60. DB::Exception: … (UNKNOWN_TABLE)`).
 import type { Dialect } from "./execute.ts";
 import type { POSTGRES_CODES } from "./error-codes-postgres.ts";
-import type { MYSQL_CODES, MysqlErrno } from "./error-codes-mysql.ts";
+import type { MYSQL_ERRORS, MysqlErrno } from "./error-codes-mysql.ts";
 import type { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
 import { SQLITE_CODES } from "./error-codes-sqlite.ts";
 // `QueryError` reaches the dialects' types through an import of this file itself: TypeScript names a
@@ -36,8 +36,8 @@ import type { ClickhouseQueryError as ClickhouseError, MysqlQueryError as MysqlE
 export type PostgresCode = keyof typeof POSTGRES_CODES;
 /** The condition name of a SQLSTATE Postgres defines, as `"unique_violation"`. */
 export type PostgresCondition = (typeof POSTGRES_CODES)[PostgresCode];
-/** The name of an error MySQL sends a client, as `"ER_DUP_ENTRY"`. */
-export type MysqlCode = (typeof MYSQL_CODES)[number][1][number];
+/** The name of an error a MySQL Reylo supports sends a client, as `"ER_DUP_ENTRY"`. */
+export type MysqlCode = (typeof MYSQL_ERRORS)[number][1][number];
 /** The name of an error ClickHouse raises, as `"UNKNOWN_TABLE"`. */
 export type ClickhouseCode = (typeof CLICKHOUSE_CODES)[number][1][number];
 /** The name of a SQLite result code of an error, primary or extended, as `"SQLITE_CONSTRAINT_UNIQUE"`. */

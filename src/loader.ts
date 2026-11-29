@@ -10,7 +10,7 @@ import { Session } from "./analyze.ts";
 import { libraryProblem, sourceName } from "./project.ts";
 import { rowSource } from "./row.ts";
 import { columnKind, holdsArray, holdsJsonArray, holdsRareKind, READER_EXPORTS, scalarKinds } from "./values.ts";
-import { jsonNumbers } from "./render.ts";
+import { jsonNumbers, lastOfEachName } from "./render.ts";
 import { analysisWithBases, analysisWithNestedArrays, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { planLibraries, planOf, type Codecs, type Library, type Plan } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
@@ -173,11 +173,13 @@ function writesJson({ analysis }: ModuleInput): boolean {
 }
 
 /**
- * Whether a Postgres column holds an array the run time holds to its dimensions (src/decode.ts,
- * `postgresRows`): any array, or under allow_nested_arrays one of JSON alone, which nests no further.
+ * Whether a Postgres column the row holds holds an array the run time holds to its dimensions
+ * (src/decode.ts, `postgresRows`): any array, or under allow_nested_arrays one of JSON alone, which
+ * nests no further.
  */
 function holdsArrays({ analysis, dialect, allowNestedArrays }: ModuleInput): boolean {
-  return dialect === "postgres" && analysis.columns.some((c) => (allowNestedArrays ? holdsJsonArray : holdsArray)(columnKind(c.type, dialect)));
+  // The last column of each name, whose value the row holds, as the run time reads it.
+  return dialect === "postgres" && lastOfEachName(analysis.columns).some((c) => (allowNestedArrays ? holdsJsonArray : holdsArray)(columnKind(c.type, dialect)));
 }
 
 /**
