@@ -231,11 +231,13 @@ fn row_of<R: sqlx::Row>(row: &R, value: impl Fn(&R, usize) -> sqlx::Result<Optio
 /// through `Executor`'s methods, whose futures are boxed: sqlx 0.8's own `fetch_all` and `execute`
 /// on a query are `async fn`s over the executor's lifetime, which a `Send` future can't hold.
 impl<DB: sqlx::Database> Pooled<DB> {
-    /// A statement's outcome, the server's code for its error kept for [`Session::waited`]: the last
-    /// statement's, none where it succeeded.
+    /// A statement's outcome, the server's code for its error kept for [`Session::waited`] until the
+    /// next failure: a run asks what its failure was after the statements that clean up after it.
     fn noted<T>(&self, outcome: Result<T, sqlx::Error>) -> Result<T, reylo_migrate::Error> {
-        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().and_then(code_of);
-        outcome.map_err(failed)
+        outcome.map_err(|e| {
+            *self.2.lock().unwrap_or_else(|p| p.into_inner()) = code_of(&e);
+            failed(e)
+        })
     }
 }
 

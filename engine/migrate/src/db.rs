@@ -91,7 +91,7 @@ pub enum Db {
 /// turns off and on.
 pub enum Kept {
     Nothing,
-    Mysql { mode: String, zone: String, quote: String },
+    Mysql { mode: String, zone: String, quote: String, wait: u64 },
     Sqlite { foreign_keys: String },
 }
 
@@ -99,10 +99,12 @@ pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
     match db.dialect() {
         Dialect::Postgres => Ok(Kept::Nothing),
         Dialect::Mysql => {
-            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote").await?;
+            // The lock wait too, which the run limits for each migration and sets back to the server's.
+            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote, @@session.lock_wait_timeout as wait").await?;
             let row = rows.first().cloned().unwrap_or_default();
+            let wait = row.text("wait").parse::<u64>().map_err(|_| Error("cannot read the session's lock_wait_timeout".into()))?;
             db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
-            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string() })
+            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string(), wait })
         }
         Dialect::Sqlite => {
             let rows = db.rows("pragma foreign_keys").await?;
@@ -114,7 +116,8 @@ pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
 pub async fn restore_session(db: &mut Db, kept: Kept) -> Result<(), Error> {
     match kept {
         Kept::Nothing => Ok(()),
-        Kept::Mysql { mode, zone, quote } => db.exec_with("set session sql_mode = ?, time_zone = ?, sql_quote_show_create = ?", &[&mode, &zone, &quote]).await,
+        // A number, which the variable takes and a bound text isn't.
+        Kept::Mysql { mode, zone, quote, wait } => db.exec_with(&format!("set session sql_mode = ?, time_zone = ?, sql_quote_show_create = ?, lock_wait_timeout = {wait}"), &[&mode, &zone, &quote]).await,
         Kept::Sqlite { foreign_keys } => db.exec(if foreign_keys == "1" { "pragma foreign_keys = on" } else { "pragma foreign_keys = off" }).await,
     }
 }

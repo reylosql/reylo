@@ -5,9 +5,10 @@
 //! polls again. Nothing here is JavaScript's, so any host that can call a module's exports drives it.
 //!
 //! The calls, every text UTF-8 JSON in the module's memory, written where `reylo_alloc` gave room:
-//! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status", "dialect":
+//! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status" | "release", "dialect":
 //!   "postgres" | "mysql" | "sqlite", "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
-//!   `oldLock` true where the lock's name before 0.8.0 is beside the files.
+//!   `oldLock` true where the lock's name before 0.8.0 is beside the files. `release` takes no files:
+//!   it puts back a session a run that stopped partway left, out of any transaction, without its lock.
 //! - `reylo_poll(handle) -> 0 | 1`: 0 where it waits on the request `reylo_request` gives, 1 where it
 //!   has finished and `reylo_result` gives its outcome.
 //! - `reylo_request(handle) -> u64`: `{ "op": "rows" | "exec", "sql" }`, `{ "op": "execWith", "sql",
@@ -21,6 +22,9 @@
 //! - `reylo_end(handle)`, and `reylo_alloc(len)` and `reylo_free(ptr, len)` for the host's texts.
 //! - `reylo_panic() -> u64`: the message of the panic that stopped the module, which a host reads
 //!   once a call has trapped, and calls nothing else after.
+//! - `reylo_config(ptr, len) -> u64`: a project file's text read as the engine's `config` request
+//!   answers it, `{ "status": "config", "config" }` or `{ "status": "configError", "error" }`, for a
+//!   host with no engine that has to find the project's migrations.
 //!
 //! The one import is the clock, `reylo.reylo_now_ms() -> f64` (`reylo-migrate`'s `time`).
 
@@ -79,10 +83,9 @@ impl Future for Ask {
                     LAST_CODE.with(|c| *c.0.borrow_mut() = v["code"].as_str().map(String::from).or_else(|| v["code"].as_i64().map(|n| n.to_string())));
                     Err(Error(e.as_str().map(String::from).unwrap_or_else(|| e.to_string())))
                 }
-                None => {
-                    LAST_CODE.with(|c| *c.0.borrow_mut() = None);
-                    Ok(v)
-                }
+                // The last failure's code stays until the next failure: a run asks what its failure was
+                // after the statements that clean up after it.
+                None => Ok(v),
             },
             Err(e) => Err(Error(format!("the host's answer is not JSON: {e}"))),
         })
@@ -165,19 +168,29 @@ thread_local! {
     static NEXT: RefCell<u32> = const { RefCell::new(0) };
     /// The message of the panic that stopped the module, which a trap carries none of.
     static PANIC: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What `reylo_config` last gave, kept until its next call.
+    static CONFIG: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Deploy,
+    Status,
+    Release,
 }
 
 /// The run's options and files, read from the host's request.
-fn options(request: &Value) -> Result<(Options, Dialect, bool), String> {
+fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
     let dialect = match request["dialect"].as_str() {
         Some("postgres") => Dialect::Postgres,
         Some("mysql") => Dialect::Mysql,
         Some("sqlite") => Dialect::Sqlite,
         other => return Err(format!("no database named {other:?}")),
     };
-    let deploy = match request["command"].as_str() {
-        Some("deploy") => true,
-        Some("status") => false,
+    let command = match request["command"].as_str() {
+        Some("deploy") => Command::Deploy,
+        Some("status") => Command::Status,
+        Some("release") => Command::Release,
         other => return Err(format!("no command named {other:?}")),
     };
     let text = |key: &str| request[key].as_str().map(String::from);
@@ -194,13 +207,13 @@ fn options(request: &Value) -> Result<(Options, Dialect, bool), String> {
         root: PathBuf::new(),
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
-    Ok((options, dialect, deploy))
+    Ok((options, dialect, command))
 }
 
 fn start(request: &str) -> Run {
     let exchange = Rc::new(RefCell::new(Exchange::default()));
     let parsed = serde_json::from_str::<Value>(request).map_err(|e| e.to_string()).and_then(|r| options(&r));
-    let (options, dialect, deploy) = match parsed {
+    let (options, dialect, command) = match parsed {
         Ok(p) => p,
         Err(e) => return Run { future: None, exchange, outcome: Some(json!({ "error": e }).to_string()), given: String::new() },
     };
@@ -212,9 +225,16 @@ fn start(request: &str) -> Run {
     let session = Hosted { dialect, exchange: exchange.clone() };
     let future = async move {
         let mut db = Db::Host(Box::new(session));
+        if let Command::Release = command {
+            reylo_migrate::release_on_host(&mut db).await?;
+            return Ok(json!({ "code": 0, "lines": [], "problems": [] }));
+        }
         // What the run sets on the session is set back before the app's queries use it again.
         let kept = reylo_migrate::db::keep_session(&mut db).await?;
-        let run = if deploy { reylo_migrate::deploy_on_host(&mut db, &options).await } else { reylo_migrate::status_on_host(&mut db, &options).await };
+        let run = match command {
+            Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
+            _ => reylo_migrate::status_on_host(&mut db, &options).await,
+        };
         let back = reylo_migrate::db::restore_session(&mut db, kept).await;
         let run = run?;
         back?;
@@ -277,6 +297,22 @@ pub extern "C" fn reylo_alloc(len: usize) -> *mut u8 {
 pub unsafe extern "C" fn reylo_free(ptr: *mut u8, len: usize) {
     // SAFETY: the caller's.
     drop(unsafe { bytes_at(ptr, len) });
+}
+
+/// # Safety
+/// As [`text_at`]; the text is the module's from here on.
+#[no_mangle]
+pub unsafe extern "C" fn reylo_config(ptr: *mut u8, len: usize) -> u64 {
+    // SAFETY: the caller's.
+    let text = unsafe { text_at(ptr, len) };
+    let response = match reylo_engine_core::config::parse(&text) {
+        Ok(config) => reylo_engine_core::api::Response::Config { config },
+        Err(error) => reylo_engine_core::api::Response::ConfigError { error },
+    };
+    CONFIG.with(|c| {
+        *c.borrow_mut() = serde_json::to_string(&response).unwrap_or_default();
+        give(&c.borrow())
+    })
 }
 
 #[no_mangle]

@@ -180,6 +180,14 @@ async fn unlock(db: &mut Db) -> Result<(), Error> {
     }
 }
 
+/// Puts a session back from a host's run that stopped partway, which may have left it in a
+/// transaction and holding the run's lock: out of any transaction, without the lock.
+pub async fn release_on_host(db: &mut Db) -> Result<(), Error> {
+    // Outside a transaction, a rollback is only a warning.
+    let _ = db.exec("rollback").await;
+    unlock(db).await
+}
+
 pub type Log<'a> = &'a mut (dyn FnMut(&str) + Send);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
