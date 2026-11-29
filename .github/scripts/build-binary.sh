@@ -113,10 +113,14 @@ esac
 ls -l "$bin"
 
 # Reylo Migrate's deploy as WebAssembly (engine/migrate-wasm), which `migrate(client)` runs in the app
-# and scripts/build.ts puts in the reylo package. It is the same module whichever platform builds it,
-# so the package's build takes the one beside its own platform's binary. Optimized for size, since a
-# server's bundle carries it.
-rustup target add wasm32-unknown-unknown
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p reylo-migrate-wasm --target wasm32-unknown-unknown
-cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/reylo_migrate_wasm.wasm" "$out/engine-$platform/reylo_migrate_wasm.wasm"
-ls -l "$out/engine-$platform/reylo_migrate_wasm.wasm"
+# and scripts/build.ts puts in the reylo package. It is the same module whichever platform builds it:
+# the release's package takes linux-x64's, and windows.yml's tests win32-x64's. Optimized for size,
+# since a server's bundle carries it, and with no flag of the native build's (`+crt-static`).
+case "$platform" in
+  linux-x64 | win32-x64)
+    rustup target add wasm32-unknown-unknown
+    env -u RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p reylo-migrate-wasm --target wasm32-unknown-unknown
+    cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/reylo_migrate_wasm.wasm" "$out/engine-$platform/reylo_migrate_wasm.wasm"
+    ls -l "$out/engine-$platform/reylo_migrate_wasm.wasm"
+    ;;
+esac

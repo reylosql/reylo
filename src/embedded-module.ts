@@ -13,11 +13,12 @@
 // project with no migrations gets none, and a lock that can't be read gives `migrate` its error to
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { anyEngine } from "./engine.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
+import type { DeployFiles } from "./migrate-host.ts";
 import { canonical, normalized } from "./migration-text.ts";
 
 /** Each part after its length, the first 4 bytes of the SHA-256 in hex, as `digest` writes a lock's checksums (engine/migrate/src/lock.rs). */
@@ -211,19 +212,22 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string): Promise<{ files?: { files: [string, string][]; lock?: string; schema?: string }; watched: string[] }> {
+export async function projectFiles(root: string): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
   const project = resolveProject(await anyEngine(), root);
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");
+  const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), lockPath, migrationsDir, schemaPath];
-  if (!existsSync(migrationsDir)) return { watched };
-  const names = readdirSync(migrationsDir, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  const files: [string, string][] = names.map((e) => [e.name, e.isFile() ? readFileSync(join(migrationsDir, e.name), "utf8") : ""]);
+  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  // A project file that couldn't be read may name another directory.
+  if (!existsSync(migrationsDir)) return { watched, ...(project.error !== undefined && { error: project.error }) };
+  const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // A link is read as what it names, as the command line reads it.
+  const files: [string, string][] = names.map((name) => [name, statSync(join(migrationsDir, name), { throwIfNoEntry: false })?.isFile() ? readFileSync(join(migrationsDir, name), "utf8") : ""]);
   return {
-    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }) },
-    watched: [...watched, ...names.map((e) => join(migrationsDir, e.name))],
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }), ...(existsSync(oldPath) && { oldLock: true }) },
+    watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
   };
 }
 

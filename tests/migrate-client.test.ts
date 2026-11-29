@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeBinary } from "../src/native.ts";
@@ -41,15 +41,22 @@ function status(root: string, url: string) {
   return { code: r.status, out: r.stdout + r.stderr };
 }
 
+// The directory is the process's, so the tests that change it take turns, wherever a runner runs them at once.
+let turn: Promise<unknown> = Promise.resolve();
+
 /** Runs `work` in `root`, as an app that starts in its project's directory. */
-async function inProject<T>(root: string, work: () => Promise<T>): Promise<T> {
-  const was = process.cwd();
-  process.chdir(root);
-  try {
-    return await work();
-  } finally {
-    process.chdir(was);
-  }
+function inProject<T>(root: string, work: () => Promise<T>): Promise<T> {
+  const run = turn.catch(() => undefined).then(async () => {
+    const was = process.cwd();
+    process.chdir(root);
+    try {
+      return await work();
+    } finally {
+      process.chdir(was);
+    }
+  });
+  turn = run;
+  return run;
 }
 
 test("migrate(client) runs the locked migrations on pg's Pool and Client and on postgres.js, each once, as reylo migrate status reads them", { skip: pgLive }, async () => {
@@ -96,6 +103,49 @@ test("migrate(client): two instances that start at once run each migration once"
   }
 });
 
+test("migrate(client) runs one deploy at a time on one connection of the app's, and hands it back out of any transaction with no lock held", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev4");
+  const { root, migration } = project(dev.url);
+  const db = await postgresDatabase("mclient_one");
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: db.url });
+  await client.connect();
+  try {
+    // A Postgres session takes its advisory lock again while it holds it, so only the order keeps two runs apart.
+    const ran = await inProject(root, () => Promise.all([migrate(client), migrate(client)]));
+    assert.deepEqual(ran.flat(), [migration]);
+    const held = await client.query("select count(*)::int as n from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()");
+    assert.equal(held.rows[0].n, 0);
+    const open = await client.query("select now() = statement_timestamp() as fresh");
+    assert.equal(open.rows[0].fresh, true);
+  } finally {
+    await client.end();
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+test("migrate(client) refuses the lock under its name before 0.8.0, and a postgres.js client whose transform renames columns, running nothing", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev5");
+  const { root } = project(dev.url);
+  const db = await postgresDatabase("mclient_refused");
+  const pg = driver("pg");
+  const postgres = driver("postgres");
+  const pool = new pg.Pool({ connectionString: db.url });
+  const camel = postgres(db.url, { max: 1, transform: postgres.camel });
+  try {
+    await assert.rejects(inProject(root, () => migrate(camel)), /transform/);
+    renameSync(join(root, "reylo", "reylo.lock"), join(root, "reylo", "reylo-lock.yaml"));
+    await assert.rejects(inProject(root, () => migrate(pool)), /reylo-lock\.yaml/);
+    assert.deepEqual(await db.sql`select to_regclass('users') as t`.then((rows: { t: unknown }[]) => rows[0]!.t), null);
+  } finally {
+    await pool.end();
+    await camel.end();
+    await db.drop();
+    await dev.drop();
+  }
+});
+
 test("migrate(client) refuses a migration edited after the database ran it, running nothing, with the deploy's problem", { skip: pgLive }, async () => {
   const dev = await postgresDatabase("mclient_dev3");
   const { root, migration } = project(dev.url);
@@ -132,11 +182,14 @@ test("migrate(client) refuses a transaction pooler before it connects, saying wh
     }
   })();
   if (!pg) return;
-  const pool = new pg.Pool({ host: "ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", database: "neondb", user: "u", connectionTimeoutMillis: 1 });
-  try {
-    await assert.rejects(inProject(root, () => migrate(pool)), /Neon's pooled connection/);
-  } finally {
-    await pool.end();
+  // Named by its fields, and by a connection string, which pg's Pool keeps as given.
+  const host = "ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech";
+  for (const pool of [new pg.Pool({ host, database: "neondb", user: "u", connectionTimeoutMillis: 1 }), new pg.Pool({ connectionString: `postgres://u:secret@${host}/neondb`, connectionTimeoutMillis: 1 })]) {
+    try {
+      await assert.rejects(inProject(root, () => migrate(pool)), (e: Error) => /Neon's pooled connection/.test(e.message) && !e.message.includes("secret"));
+    } finally {
+      await pool.end();
+    }
   }
 });
 
@@ -165,4 +218,17 @@ test("migrate(client) runs the locked migrations on a mysql2 pool and connection
   } finally {
     await dev.drop();
   }
+});
+
+// A Worker can't compile WebAssembly from bytes, so its bundle takes no deploy module, by package.json's
+// `#deploy-module` conditions, and `migrate(client)` refuses there; every other bundle takes the module.
+test("a Worker's bundle of migrate takes no deploy module, and a server's takes it", async () => {
+  const { build } = await import("esbuild");
+  const held = async (conditions: string[]) => {
+    const { metafile } = await build({ stdin: { contents: `import { migrate } from "./src/index.ts";\nexport default (s) => migrate(s);\n`, resolveDir: ROOT, loader: "ts" }, bundle: true, platform: "neutral", format: "esm", conditions, write: false, metafile: true, logLevel: "silent", external: ["node:*"], absWorkingDir: ROOT });
+    return Object.keys(Object.values(metafile.outputs)[0]!.inputs).filter((path) => /^src\/migrate-module/.test(path));
+  };
+  assert.deepEqual(await held(["workerd", "worker"]), ["src/migrate-module-worker.ts"]);
+  assert.deepEqual(await held(["edge-light"]), ["src/migrate-module-worker.ts"]);
+  assert.deepEqual(await held([]), ["src/migrate-module.ts"]);
 });

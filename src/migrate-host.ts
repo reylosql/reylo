@@ -5,7 +5,7 @@
 // run, or a pause, and the connection here answers before it is polled again. What it runs, and
 // what it refuses, is what `reylo migrate deploy` runs and refuses, from the same code.
 import { buildTime } from "./build-time.ts";
-import { DEPLOY_MODULE } from "./migrate-module.ts";
+import { DEPLOY_MODULE } from "#deploy-module";
 
 /** One result set of a statement: its columns, and each row's values as text, NULL as null. */
 export type RowSet = { columns: string[]; values: (string | null)[][] };
@@ -32,8 +32,8 @@ export class HostFailure extends Error {
   }
 }
 
-/** The project's files a deploy reads: each entry of its migrations directory with its text, its lock and its schema.sql. */
-export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined };
+/** The project's files a deploy reads: each entry of its migrations directory with its text, its lock and its schema.sql, and whether the lock's name before 0.8.0 is beside them, which the deploy refuses. */
+export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined; oldLock?: boolean | undefined };
 
 /** What a run answered: the command's exit code, what it printed, each problem it found, and its result. */
 export type DeployRun = {
@@ -74,13 +74,17 @@ type Exports = {
   reylo_answer(handle: number, ptr: number, len: number): void;
   reylo_result(handle: number): bigint;
   reylo_end(handle: number): void;
+  reylo_panic(): bigint;
 };
 
 let compiled: Promise<object> | undefined;
 
 /** The deploy's module, compiled once a process: from the bytes the package holds, else the one a checkout built. */
-function deployModule(): Promise<object> {
-  compiled ??= (async () => wasm().compile(DEPLOY_MODULE !== undefined ? await inflate(DEPLOY_MODULE) : await buildTime().migrateModule()))();
+export function deployModule(): Promise<object> {
+  compiled ??= (async () => {
+    if (DEPLOY_MODULE === null) throw new TypeError("reylo: migrate(client) runs on Node, Bun and Deno, and a Worker can't compile its WebAssembly: run the migrations as the app deploys, with reylo migrate deploy");
+    return wasm().compile(DEPLOY_MODULE !== undefined ? await inflate(DEPLOY_MODULE) : await buildTime().migrateModule());
+  })();
   compiled.catch(() => (compiled = undefined));
   return compiled;
 }
@@ -110,11 +114,28 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
     return [at, bytes.length];
   };
   // A text the module gave: its pointer in the high 32 bits, its length in the low.
-  const read = (given: bigint): string => decoder.decode(new Uint8Array(x.memory.buffer, Number(given >> 32n), Number(given & 0xffffffffn)));
-  const handle = x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, ...files })));
+  const read = (given: bigint): string => {
+    const at = BigInt.asUintN(64, given);
+    return decoder.decode(new Uint8Array(x.memory.buffer, Number(at >> 32n), Number(at & 0xffffffffn)));
+  };
+  // A call that traps has stopped the module, whose message it kept: nothing else of it is called after.
+  let trapped = false;
+  const call = <T>(f: () => T): T => {
+    try {
+      return f();
+    } catch (e) {
+      trapped = true;
+      let message = "";
+      try {
+        message = read(x.reylo_panic());
+      } catch {}
+      throw new Error(`reylo: the deploy stopped${message ? `: ${message}` : ""}`);
+    }
+  };
+  const handle = call(() => x.reylo_start(...put(JSON.stringify({ command, dialect: connection.dialect, url: connection.url, ...files }))));
   try {
-    while (x.reylo_poll(handle) === 0) {
-      const request = JSON.parse(read(x.reylo_request(handle))) as { op: string; sql: string; params: string[]; ms: number };
+    while (call(() => x.reylo_poll(handle)) === 0) {
+      const request = JSON.parse(read(call(() => x.reylo_request(handle)))) as { op: string; sql: string; params: string[]; ms: number };
       let answer: object;
       try {
         if (request.op === "rows") answer = { sets: await connection.rows(request.sql) };
@@ -125,12 +146,12 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
       } catch (e) {
         answer = { error: e instanceof Error ? e.message : String(e), ...(e instanceof HostFailure && e.code !== undefined && { code: e.code }) };
       }
-      x.reylo_answer(handle, ...put(JSON.stringify(answer)));
+      call(() => x.reylo_answer(handle, ...put(JSON.stringify(answer))));
     }
-    const outcome = JSON.parse(read(x.reylo_result(handle))) as DeployRun | { error: string };
+    const outcome = JSON.parse(read(call(() => x.reylo_result(handle)))) as DeployRun | { error: string };
     if ("error" in outcome) throw new Error(`reylo: ${outcome.error}`);
     return outcome;
   } finally {
-    x.reylo_end(handle);
+    if (!trapped) x.reylo_end(handle);
   }
 }

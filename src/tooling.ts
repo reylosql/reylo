@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Tooling } from "./tooling-loader.ts";
+import type { DeployFiles } from "./migrate-host.ts";
 import { releaseConnections } from "./analyze.ts";
 import { sqlModule } from "./loader.ts";
 import { mapperHandlers } from "./mapper-server.ts";
@@ -20,9 +21,9 @@ async function migrations(): Promise<{ list?: { name: string; sql: string }[]; e
 }
 
 /** The project's files a deploy reads, from the working directory, as `migrations` reads them. */
-async function migrationFiles(): Promise<{ files?: { files: [string, string][]; lock?: string; schema?: string }; error?: string }> {
-  const { files } = await projectFiles(process.cwd());
-  return files === undefined ? { error: `no migrations directory in the project at ${process.cwd()}: start the app in the project's directory, with its migrations beside it` } : { files };
+async function migrationFiles(): Promise<{ files?: DeployFiles; error?: string }> {
+  const { files, error } = await projectFiles(process.cwd());
+  return files === undefined ? { error: error ?? `no migrations directory in the project at ${process.cwd()}: start the app in the project's directory, with its migrations beside it` } : { files };
 }
 
 /**

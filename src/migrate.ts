@@ -13,7 +13,7 @@
 import { buildTime, type MigrateOptions } from "./build-time.ts";
 import { embedded, files as embeddedFiles } from "./embedded-migrations.ts";
 import { isServerClient, take } from "./migrate-client.ts";
-import { runOnHost, type DeployFiles } from "./migrate-host.ts";
+import { deployModule, runOnHost, type DeployFiles } from "./migrate-host.ts";
 import { sameMigration, transactionControl, turnsForeignKeysOn } from "./migration-text.ts";
 
 /** A Durable Object's storage, `ctx.storage`, as far as `migrate` uses it. */
@@ -380,9 +380,21 @@ async function deployFiles(): Promise<DeployFiles> {
   return files;
 }
 
-/** `reylo migrate deploy`, run on one session of the app's client, and its outcome as `migrate` answers it. */
-async function deployOnClient(client: object): Promise<string[]> {
+// The run under way on each client. A Postgres session holds its lock twice over, so two runs on one
+// connection of the app's would both hold it: a client's runs go one after another.
+const running = new WeakMap<object, Promise<unknown>>();
+
+/** `reylo migrate deploy`, run on one session of the app's client, after any run already on it, and its outcome as `migrate` answers it. */
+function deployOnClient(client: object): Promise<string[]> {
+  const run = (running.get(client) ?? Promise.resolve()).catch(() => undefined).then(() => deployOn(client));
+  running.set(client, run);
+  return run;
+}
+
+async function deployOn(client: object): Promise<string[]> {
   const files = await deployFiles();
+  // Before a session is taken, so that a runtime that can't compile it takes none.
+  await deployModule();
   const taken = await take(client);
   if (!taken) throw new TypeError("reylo: migrate takes a Postgres or MySQL client it can run statements on: pg's Pool or Client, postgres.js's sql, or a mysql2 pool or connection");
   let run;
