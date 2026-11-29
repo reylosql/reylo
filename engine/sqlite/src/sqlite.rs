@@ -308,7 +308,12 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         }
     });
     let mut calls = Vec::new();
+    // An EXPLAIN runs nothing of the statement it explains.
+    let explained = matches!(&statement, lex::Statement::Command(kind) if kind == "explain");
     t.each_node(&mut |n, view| {
+        if explained {
+            return;
+        }
         let Some(name) = n.name.as_deref().filter(|name| n.op == "function" && constructors.contains(name)) else { return };
         if view.is_some_and(|v| v.maybe || v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
             return;
@@ -5165,8 +5170,10 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let odd = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
-        // A CREATE TABLE ... AS runs its SELECT as it makes the table.
+        // A CREATE TABLE ... AS runs its SELECT as it makes the table, and an EXPLAIN runs nothing.
         assert_eq!(odd("create table copied as select json_object('a') as j"), 1);
+        assert_eq!(odd("explain create table copied as select json_object('a') as j"), 0);
+        assert_eq!(odd("explain select json_object('a') as j"), 0);
         // A view's call runs where the statement reads its column; a view a view reads, and a
         // view's ORDER BY, SQLite may leave out.
         assert_eq!(odd("select j from inner_v"), 1);
