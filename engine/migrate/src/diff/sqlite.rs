@@ -1055,24 +1055,41 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         let names: BTreeMap<String, usize> = children.iter().enumerate().map(|(k, (x, _))| (fold(&Info::of(x).name), k)).collect();
         let targeted: Vec<bool> = (0..children.len()).map(|k| carried[k].3.is_some() || now[k] != Now::Old).collect();
         let at_target = |k: usize| targeted[k];
-        let keys_then = |name: &str| -> Option<(Vec<BTreeSet<String>>, Option<Vec<String>>)> {
+        // The key a table offers then (its keys and primary key) and, where it is still as it was,
+        // its target too: a reference the target names binds as it will only where that key is
+        // the same on both sides, on columns that keep their definitions, collation and type.
+        type Keys = (Vec<BTreeSet<String>>, Option<Vec<String>>);
+        let keys_then = |name: &str| -> Option<(Keys, Option<(Keys, &Object, &Object)>)> {
             let id = format!("table {name}");
             let done = l.written.altered.contains(&id) || l.written.created.contains(&id);
             let target = if name == fold(&a.name) { true } else if let Some(&k) = names.get(name) { at_target(k) } else { done || l.at_target.borrow().contains(&id) || !f.objects.contains_key(&id) };
-            let (schema, o) = if target { (t, t.objects.get(&id)?) } else { (f, f.objects.get(&id)?) };
             if target && !f.objects.contains_key(&id) && !l.written.created.contains(&id) {
                 return None;
             }
-            Some((keys_of(schema, o), o.create.first().and_then(|sql| primary_key(sql))))
+            let keys = |schema: &Schema, o: &Object| (keys_of(schema, o), o.create.first().and_then(|sql| primary_key(sql)));
+            if target {
+                let o = t.objects.get(&id)?;
+                return Some((keys(t, o), None));
+            }
+            let (was, is) = (f.objects.get(&id)?, t.objects.get(&id)?);
+            Some((keys(f, was), Some((keys(t, is), was, is))))
+        };
+        let same_columns = |was: &Object, is: &Object, cols: &[String]| -> bool {
+            let find = |o: &Object, c: &str| o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c))).map(|p| p.definition());
+            cols.iter().all(|c| find(was, c).is_some() && find(was, c) == find(is, c))
         };
         let stands = |text: &str| -> bool {
             let tokens = tokenize(text, Dialect::Sqlite);
             (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES").all(|k| {
                 let Some(name) = tokens.get(k + 1).and_then(qualifier) else { return true };
-                let Some((keys, primary)) = keys_then(&name) else { return false };
+                let Some(((keys, primary), later)) = keys_then(&name) else { return false };
                 match tokens.get(k + 2).filter(|t| t.text == "(") {
-                    Some(_) => listed(&tokens[k + 2..]).is_some_and(|(cols, _)| keys.contains(&cols.into_iter().map(|(c, _)| c).collect())),
-                    None => primary.is_some(),
+                    Some(_) => listed(&tokens[k + 2..]).is_some_and(|(cols, _)| {
+                        let cols: Vec<String> = cols.into_iter().map(|(c, _)| c).collect();
+                        let set: BTreeSet<String> = cols.iter().cloned().collect();
+                        keys.contains(&set) && later.is_none_or(|((target_keys, _), was, is)| target_keys.contains(&set) && same_columns(was, is, &cols))
+                    }),
+                    None => primary.as_ref().is_some_and(|pk| later.is_none_or(|((_, target_pk), was, is)| target_pk.as_ref() == Some(pk) && same_columns(was, is, pk))),
                 }
             })
         };
