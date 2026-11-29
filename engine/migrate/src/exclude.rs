@@ -56,23 +56,39 @@ pub(crate) fn pg_named(key: &str, name: &str) -> String {
     format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
 }
 
-/// The partitions the project's `tables` list names on a Postgres session whose partitioned table it
-/// doesn't, each with that table: a wipe empties a partitioned table, and a reset drops it, with every
-/// partition, so the list names the partitioned table or none of it.
-pub(crate) fn pg_partitions_named_alone() -> String {
+/// The partitioned tables and partitions, at any depth, of which the project's lists leave out one
+/// and not the other on a Postgres session, each as the relation left out and the one kept: by the
+/// name of a partition whose partitioned table the lists don't name, or by the schema of either. A
+/// wipe empties a partitioned table and a reset drops it, with every partition, so a list leaves out
+/// both or neither. A name on the list that is the partitioned table's takes its partitions along.
+pub(crate) fn pg_partitions_left_out_alone() -> String {
+    let named = |n: &str, c: &str| pg_named("tables", &format!("({n}.nspname || '.' || {c}.relname)"));
+    let schema = |n: &str| crate::catalog::pg_tool_schema(&format!("{n}.nspname"));
+    let name = |n: &str, c: &str| format!("format('%I.%I', {n}.nspname, {c}.relname)");
+    let (part, root) = (name("n", "c"), name("rn", "r"));
     format!(
-        "select format('%I.%I', n.nspname, c.relname) as part, format('%I.%I', rn.nspname, r.relname) as root
+        "select case when {sn} or {np} then {part} else {root} end as part, case when {sn} or {np} then {root} else {part} end as root
         from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = pg_partition_root(c.oid) join pg_namespace rn on rn.oid = r.relnamespace
-        where c.relispartition and c.relkind in ('r', 'p', 'f') and {} and not {} order by 1",
-        pg_named("tables", "(n.nspname || '.' || c.relname)"),
-        pg_named("tables", "(rn.nspname || '.' || r.relname)")
+        where c.relispartition and c.relkind in ('r', 'p', 'f') and not {nr}
+          and (({sn} or {np}) and not {sr} or {sr} and not {sn})
+        order by 1, 2",
+        np = named("n", "c"),
+        nr = named("rn", "r"),
+        sn = schema("n"),
+        sr = schema("rn"),
     )
 }
 
-/// The refusal of a partition named alone ([`pg_partitions_named_alone`]), from its rows.
+/// Whether the project's lists may leave out a partition, so that a session is asked for one left out
+/// alone ([`pg_partitions_left_out_alone`]).
+pub(crate) fn may_leave_out_partitions(exclude: &Exclude) -> bool {
+    !exclude.tables.is_empty() || !exclude.schemas.is_empty()
+}
+
+/// The refusal of one left out without the other ([`pg_partitions_left_out_alone`]), from its rows.
 pub(crate) fn partition_refusal(rows: &[(String, String)]) -> Option<String> {
-    let (part, root) = rows.first()?;
-    Some(format!("migrate.exclude.tables names {part}, a partition of {root}: a partition goes with its partitioned table, so name {root} or neither"))
+    let (out, kept) = rows.first()?;
+    Some(format!("migrate.exclude leaves out {out} and not {kept}, but a partition goes with its partitioned table: leave out both or neither"))
 }
 
 /// `pattern`, a name with `*` for any run of characters and `?` for any one, as a LIKE pattern

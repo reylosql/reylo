@@ -10513,18 +10513,45 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
 }
 
 /// A partition goes with its partitioned table, which a wipe empties and a reset drops, so a list
-/// that names a partition alone is refused before anything reads the database.
+/// that leaves out one and not the other, by name or by schema, at any depth, a foreign table's
+/// included, is refused before anything reads the database. One that names the partitioned table takes
+/// its partitions along, a schema may leave out both, and an index's name leaves out nothing.
 #[tokio::test(flavor = "current_thread")]
-async fn a_partition_excluded_alone_is_refused() {
+async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
     let Some(mut p) = P::new(Dialect::Postgres).await else { return };
     let url = p.url.clone();
-    p.exec("create table orders (id integer) partition by list (id); create table orders_external partition of orders for values in (1); insert into orders values (1);").await;
-    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["public.orders_ext*"]), ..Default::default() };
-    let opts = p.opts();
-    let mut log = |_: &str| {};
-    let refused = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await.unwrap_err();
-    assert_eq!(refused.message, "migrate.exclude.tables names public.orders_external, a partition of public.orders: a partition goes with its partitioned table, so name public.orders or neither");
-    assert!(!p.dir.join("schema.sql").exists());
+    p.exec(
+        "create schema part_state; create schema root_state;
+         create table orders (id integer) partition by range (id); create index orders_id_idx on orders (id); create table orders_a partition of orders for values from (0) to (10) partition by range (id); create table orders_a1 partition of orders_a for values from (0) to (5);
+         create table part_state.orders_b partition of orders for values from (10) to (20);
+         create table root_state.logs (id integer) partition by list (id); create table logs_a partition of root_state.logs for values in (1);
+         create extension if not exists file_fdw; create server files foreign data wrapper file_fdw; create foreign table orders_f partition of orders for values from (20) to (30) server files options (filename '/dev/null');",
+    )
+    .await;
+    let lists = |tables: &[&str], schemas: &[&str]| reylo_engine_core::config::Exclude { tables: names(tables), schemas: names(schemas), ..Default::default() };
+    for (exclude, out, kept) in [
+        (lists(&["public.orders_a1"], &[]), "public.orders_a1", "public.orders"),
+        (lists(&["public.orders_f"], &[]), "public.orders_f", "public.orders"),
+        (lists(&[], &["part_state"]), "part_state.orders_b", "public.orders"),
+        (lists(&[], &["root_state"]), "root_state.logs", "public.logs_a"),
+    ] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        let refused = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await.unwrap_err();
+        assert_eq!(refused.message, format!("migrate.exclude leaves out {out} and not {kept}, but a partition goes with its partitioned table: leave out both or neither"));
+        assert!(!p.dir.join("schema.sql").exists());
+    }
+    // An index named like a partition, and a partitioned table named, leave the rest as it was.
+    for exclude in [lists(&["public.orders_a1_id_idx"], &[]), lists(&["public.orders"], &["part_state"])] {
+        p.exclude = exclude;
+        let opts = p.opts();
+        let mut log = |_: &str| {};
+        // Each opens: whatever comes of it after, no partition is refused.
+        if let Err(e) = reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::init(&opts, &[], &mut log)).await {
+            assert!(!e.message.contains("goes with its partitioned table"), "{}", e.message);
+        }
+    }
     forget(&url).await;
 }
 

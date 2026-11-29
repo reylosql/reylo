@@ -446,8 +446,8 @@ pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, E
     if let Some(set) = crate::exclude::pg_settings(&exclude, false) {
         client.batch_execute(&set).await.map_err(pg_error)?;
     }
-    if !exclude.tables.is_empty() {
-        let rows = client.query(&crate::exclude::pg_partitions_named_alone(), &[]).await.map_err(pg_error)?;
+    if crate::exclude::may_leave_out_partitions(&exclude) {
+        let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
         let named: Vec<(String, String)> = rows.iter().map(|r| (r.get::<_, String>("part"), r.get::<_, String>("root"))).collect();
         if let Some(refusal) = crate::exclude::partition_refusal(&named) {
             return Err(Error::new(refusal));

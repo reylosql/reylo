@@ -181,13 +181,13 @@ async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, 
     result
 }
 
-/// The refusal of a partition the project's `tables` list names without its partitioned table
-/// ([`crate::exclude::pg_partitions_named_alone`]), on a Postgres host's session.
+/// The refusal of a partition the project's lists leave out without its partitioned table
+/// ([`crate::exclude::pg_partitions_left_out_alone`]), on a Postgres host's session.
 async fn partitions_named_alone(db: &mut Db, opts: &Options) -> Result<(), Error> {
-    if db.dialect() != Dialect::Postgres || opts.exclude.tables.is_empty() {
+    if db.dialect() != Dialect::Postgres || !crate::exclude::may_leave_out_partitions(&opts.exclude) {
         return Ok(());
     }
-    let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_named_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
+    let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_left_out_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
     match crate::exclude::partition_refusal(&named) {
         Some(refusal) => Err(Error::new(refusal)),
         None => Ok(()),
