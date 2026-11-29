@@ -59,16 +59,17 @@ pub fn of_statement(t: &Tree) -> Capabilities {
     // A virtual table of a module the application registers runs code the engine does not read;
     // a write to one SQLite builds in writes the tables that hold its index, which the statement
     // does not name.
-    if t.tables.values().any(|info| info.module.as_deref().is_some_and(|m| !BUILT_IN_MODULES.iter().any(|b| b.eq_ignore_ascii_case(m)))) {
+    if t.virtual_tables.values().any(|m| !BUILT_IN_MODULES.iter().any(|b| b.eq_ignore_ascii_case(m))) {
         unread(&mut capabilities);
     }
-    let target = t.dml.as_ref().and_then(|dml| t.tables.get(&dml.table).map(|info| (dml, info)));
-    if target.is_some_and(|(_, info)| info.module.is_some()) {
-        capabilities.unknown_tables();
-    }
-    // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
-    if target.is_some_and(|(dml, info)| dml.kind == "insert" && info.autoincrement) {
-        capabilities.touch("sqlite_sequence", Access::Write);
+    if let Some(dml) = &t.dml {
+        if t.virtual_tables.contains_key(&dml.table) {
+            capabilities.unknown_tables();
+        }
+        // Only an insert takes a new AUTOINCREMENT key, and only into the table it names.
+        if dml.kind == "insert" && t.tables.get(&dml.table).is_some_and(|info| info.autoincrement) {
+            capabilities.touch("sqlite_sequence", Access::Write);
+        }
     }
     for f in &functions {
         let name = f.to_ascii_lowercase();

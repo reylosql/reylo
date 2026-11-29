@@ -105,7 +105,7 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
     create virtual table docs
     using fts5(body);
   `)}`;
-  const [read, view, inserted, deleted, triggered, begin, pragma, ddl, event, search, quoted, commented] = await same(url, [
+  const [read, view, inserted, deleted, triggered, begin, pragma, ddl, event, search, quoted, commented, indexed] = await same(url, [
     "select id, name from users where id = :id",
     "select title, name from titles",
     "insert into users (name) values (:name) returning id",
@@ -118,6 +118,7 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
     "select body from docs",
     `pragma "user_version"`,
     "pragma user_version -- was = 3",
+    "insert into docs (body) values (:body)",
   ]);
   assert.deepEqual(read!.capabilities, { tables: { users: "read" } });
   // A view reads the tables it is made of.
@@ -135,6 +136,8 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
   // the keyword is no AUTOINCREMENT, and a built-in module is one wherever its USING is written.
   assert.deepEqual(event!.capabilities, { tables: { events: "write" } });
   assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
+  // A write to one also writes the tables that hold its index, which the statement does not name.
+  assert.deepEqual(indexed!.capabilities, { tables: "unknown" });
   // A PRAGMA is the one SQLite reads, quoted or not, and a comment gives it no value.
   assert.deepEqual(quoted!.capabilities, { tables: {} });
   assert.deepEqual(commented!.capabilities, { tables: {} });

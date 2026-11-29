@@ -49,7 +49,14 @@ pub struct PairedCall {
 /// it runs. The error is at the call's name, or over the whole statement for a call in a view.
 pub fn odd_pairs(sql: &str, calls: &[PairedCall]) -> Vec<Diagnostic> {
     let mut found = Vec::new();
+    // A database may hold one call in two places of its tree (a SET an UPDATE ... FROM copies, an
+    // alias a WHERE reads, a view read twice): it is one error.
+    let mut seen: Vec<&PairedCall> = Vec::new();
     for call in calls.iter().filter(|c| !c.variadic && c.count % 2 == 1) {
+        if seen.contains(&call) {
+            continue;
+        }
+        seen.push(call);
         let arguments = format!("{} argument{}", call.count, if call.count == 1 { "" } else { "s" });
         match (call.at.filter(|&(start, length)| sql.get(start..start + length).is_some()), &call.view) {
             (Some((start, length)), _) => found.push(diag(format!("{} takes keys and values in pairs, and this call has {arguments}, which the database refuses when it runs.", &sql[start..start + length]), start, length, 15)),
@@ -412,6 +419,7 @@ mod tests {
             call("json_build_object", 2, false, Some((64, 17)), None),
             call("jsonb_build_object", 1, true, Some((91, 18)), None),
             call("json_build_object", 1, false, None, Some("v")),
+            call("json_build_object", 3, false, Some((7, 17)), None),
         ];
         let found: Vec<_> = odd_pairs(sql, &calls).into_iter().map(|d| (sql[d.start..d.start + d.length].to_string(), d.message, d.code)).collect();
         assert_eq!(found.iter().map(|(w, _, code)| (w.as_str(), *code)).collect::<Vec<_>>(), [("json_build_object", 15), ("JSONB_BUILD_OBJECT", 15), (sql, 15)]);

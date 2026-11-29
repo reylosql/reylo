@@ -51,6 +51,10 @@ pub struct Tree {
     pub readonly: bool,
     #[serde(default)]
     pub tables: HashMap<String, TableInfo>,
+    /// Each virtual table the statement reads or writes, which `tables` leaves out, with its
+    /// module's name (`fts5`, `rtree`, one the application registers).
+    #[serde(default)]
+    pub virtual_tables: HashMap<String, String>,
     /// The schema's triggers, as SQLite parsed them.
     #[serde(default)]
     pub triggers: Vec<TriggerInfo>,
@@ -154,10 +158,6 @@ pub struct TableInfo {
     pub replaces: bool,
     /// The table's key is AUTOINCREMENT: an INSERT counts it in `sqlite_sequence`.
     pub autoincrement: bool,
-    /// A virtual table's module (`fts5`, `rtree`, one the application registers); absent for any
-    /// other table.
-    #[serde(deserialize_with = "present")]
-    pub module: Option<String>,
     /// The table's CHECKs.
     pub checks: Vec<Node>,
     pub columns: Vec<ColumnInfo>,
@@ -219,32 +219,58 @@ impl Sel {
         std::iter::successors(Some(self), |arm| arm.prior.as_deref())
     }
 
-    /// Every expression of every arm, depth first, each with the view it is in where it is in one
-    /// ([`Tree::each_node`]).
-    fn each_node<'a>(&'a self, view: Option<&'a str>, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+    /// Every expression of every arm, depth first, each with where it is in a view, if it is in
+    /// one ([`Tree::each_node`]).
+    fn each_node<'a>(&'a self, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
         for arm in self.arms() {
-            for c in &arm.columns {
-                c.expr.each_node(view, f);
-            }
-            for item in &arm.from {
-                if let Some(q) = &item.subquery {
-                    q.each_node(if item.view { item.table.as_deref() } else { view }, f);
+            arm.arm_nodes(&|_| view, view, f);
+        }
+    }
+
+    /// A view's query: each of its result columns marked by its place, and the rest of it not.
+    fn view_nodes<'a>(&'a self, view: InView<'a>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for arm in self.arms() {
+            arm.arm_nodes(&|i| Some(InView { column: Some(i), ..view }), Some(view), f);
+        }
+    }
+
+    /// One arm's expressions: its result columns where `column` places each, the rest where `view` does.
+    fn arm_nodes<'a>(&'a self, column: &dyn Fn(usize) -> Option<InView<'a>>, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
+        for (i, c) in self.columns.iter().enumerate() {
+            c.expr.each_node(column(i), f);
+        }
+        for item in &self.from {
+            if let Some(q) = &item.subquery {
+                match (view, item.view) {
+                    // A view the statement itself reads: its columns by their place.
+                    (None, true) => q.view_nodes(InView { name: item.table.as_deref().unwrap_or(""), cursor: item.cursor, column: None }, f),
+                    _ => q.each_node(view, f),
                 }
-                for n in item.args.iter().chain(&item.on) {
-                    n.each_node(view, f);
-                }
             }
-            for n in arm.rows.iter().flatten().chain(&arm.where_).chain(&arm.group_by).chain(&arm.having).chain(&arm.order_by).chain(&arm.limit).chain(&arm.offset) {
+            for n in item.args.iter().chain(&item.on) {
                 n.each_node(view, f);
             }
+        }
+        for n in self.rows.iter().flatten().chain(&self.where_).chain(&self.group_by).chain(&self.having).chain(&self.order_by).chain(&self.limit).chain(&self.offset) {
+            n.each_node(view, f);
         }
     }
 }
 
+/// Where an expression is in a view the statement reads: the view as the statement names it, the
+/// cursor the statement reads it by, and the place of the view's result column the expression is
+/// in, or `None` in the rest of the view's query, which runs for every row it reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InView<'a> {
+    pub name: &'a str,
+    pub cursor: i64,
+    pub column: Option<usize>,
+}
+
 impl Tree {
     /// Every expression of the statement as SQLite resolved it, its views expanded, depth first:
-    /// each with the view it is in, as the statement names the view, where it is in one.
-    pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+    /// each with where it is in a view the statement reads, where it is in one.
+    pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
         for s in self.statement.iter().chain(&self.update_from) {
             s.each_node(None, f);
         }
@@ -261,7 +287,7 @@ impl Tree {
 }
 
 impl Node {
-    fn each_node<'a>(&'a self, view: Option<&'a str>, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+    fn each_node<'a>(&'a self, view: Option<InView<'a>>, f: &mut dyn FnMut(&'a Node, Option<InView<'a>>)) {
         f(self, view);
         if let Some(q) = &self.select {
             q.each_node(view, f);
@@ -563,7 +589,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "tables", "triggers", "pragma"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "tables", "virtualTables", "triggers", "pragma"] }
     }
 }
 
@@ -785,7 +811,7 @@ mod tests {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "virtualTables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {

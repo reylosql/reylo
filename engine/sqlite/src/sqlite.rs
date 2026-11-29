@@ -298,12 +298,23 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let registered = |name: &str| extras.total.iter().any(|f| f.name.eq_ignore_ascii_case(name)) || extras.host.iter().flatten().any(|f| f.name.eq_ignore_ascii_case(name) && f.arity >= 0);
     // Read from the tree, which holds a view's calls too: SQLite prepared the `?n` rewrite, which
     // each call's offset maps back through.
+    // A call in a view's result column runs only where the statement reads that column.
     let constructors: Vec<&str> = ["json_object", "jsonb_object"].into_iter().filter(|n| !registered(n)).collect();
+    let mut read: HashSet<(i64, i64)> = HashSet::new();
+    t.each_node(&mut |n, _| {
+        if n.op == "column" {
+            read.insert((n.cursor, n.index));
+        }
+    });
     let mut calls = Vec::new();
     t.each_node(&mut |n, view| {
         let Some(name) = n.name.as_deref().filter(|name| n.op == "function" && constructors.contains(name)) else { return };
-        let at = n.at.map(|at| (numbered.to_original(at), name.len()));
-        calls.push(crate::analysis::PairedCall { name: name.to_string(), count: n.args.len(), variadic: false, at, view: view.map(String::from) });
+        if view.is_some_and(|v| v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
+            return;
+        }
+        // A quoted name's offset is its opening quote's.
+        let at = n.at.map(|at| numbered.to_original(at)).map(|start| (start, name.len() + if sql[start..].starts_with(['"', '`', '[']) { 2 } else { 0 }));
+        calls.push(crate::analysis::PairedCall { name: name.to_string(), count: n.args.len(), variadic: false, at, view: view.map(|v| v.name.to_string()) });
     });
     diagnostics.extend(crate::analysis::odd_pairs(sql, &calls));
     // A parameter as a whole sort or group key is an error; the rest is typed all the same.
@@ -5139,6 +5150,22 @@ mod tests {
         assert_eq!(declared("insert into t (a, b) values (:a, :b) returning a", "create table t (a integer, b integer, unique (a, b) on conflict ignore)"), "at_most_one");
         assert_eq!(declared("insert or abort into t (k) values (:k) returning id", "create table t (id integer primary key, k text unique on conflict ignore)"), "one");
         assert_eq!(declared("insert into t (k) values (:k) returning id", "create table t (id integer primary key, k text unique on conflict replace)"), "one");
+    }
+
+    #[test]
+    fn a_trigger_is_read_after_a_step_that_failed_once_it_changed_the_schema() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema,
+        // which SQLite then unloads: the triggers are still read, and a BEFORE trigger may skip the
+        // row an INSERT returns.
+        let schema: Vec<String> = [
+            "create table books (id integer primary key, title text)",
+            "create trigger skip before insert on books begin select raise(ignore) where new.title = 'x'; end",
+            "create virtual table notes using app_module(body)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(analyze_ddl("insert into books (title) values (:t) returning id", &schema, &Extras::default()).analysis.cardinality, "at_most_one");
     }
 
     #[test]

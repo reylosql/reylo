@@ -55,6 +55,8 @@ static Select *gInsertSelect;   /* the SELECT or VALUES that feeds the INSERT, a
 static int gUpdateFromNext;     /* the statement is an UPDATE ... FROM whose SELECT is not coded yet */
 static Table *gTables[128];
 static int gnTables;
+static Table *gVirtual[128];    /* the virtual tables it reads or writes, which gTables leaves out */
+static int gnVirtual;
 static int gDepth;              /* how many SELECTs the walker is inside */
 static int gFrames;             /* and how deep SQLite's code generator recurses to code the one it is in */
 static int gTooDeep;            /* it reached one nested past a bound selectJson holds them to */
@@ -72,7 +74,12 @@ static int gHeightDepth;        /* how many SELECTs selectHeight is inside */
 ** is: the statement owns it and frees it as the prepare ends, before tables() reads the list. */
 static void tableSeen(Table *pTab){
   int i;
-  if( pTab==0 || IsView(pTab) || IsVirtual(pTab) || (pTab->tabFlags & TF_Ephemeral) ) return;
+  if( pTab && IsVirtual(pTab) ){
+    for(i=0; i<gnVirtual; i++) if( gVirtual[i]==pTab ) return;
+    if( gnVirtual<128 ) gVirtual[gnVirtual++] = pTab;
+    return;
+  }
+  if( pTab==0 || IsView(pTab) || (pTab->tabFlags & TF_Ephemeral) ) return;
   for(i=0; i<gnTables; i++) if( gTables[i]==pTab ) return;
   if( gnTables<128 ) gTables[gnTables++] = pTab;
 }
@@ -805,8 +812,6 @@ static void tables(sqlite3_str *s){
     kv_bool(s, "replaces", replacesConflict(pTab));
     /* An INSERT into an AUTOINCREMENT table counts its keys in sqlite_sequence. */
     kv_bool(s, "autoincrement", (pTab->tabFlags & TF_Autoincrement)!=0);
-    /* A virtual table's module, whose code reads and writes it. */
-    kv_str(s, "module", IsVirtual(pTab) && pTab->u.vtab.nArg>0 ? pTab->u.vtab.azArg[0] : 0);
     /* The table's CHECKs, which refuse NULL in a column where they are false wherever it is NULL.
     ** Their names are resolved (TK_COLUMN) once the table is built, and still names (TK_ID) before. */
     key(s, "checks");
@@ -856,6 +861,18 @@ static void tables(sqlite3_str *s){
     }
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
+  }
+  closeObj(s);
+}
+
+/* Each virtual table the statement reads or writes, by its name, with its module's, whose code
+** reads and writes it. */
+static void virtualTables(sqlite3_str *s){
+  int t;
+  sqlite3_str_appendchar(s, 1, '{');
+  for(t=0; t<gnVirtual; t++){
+    Table *pTab = gVirtual[t];
+    kv_str(s, pTab->zName, pTab->u.vtab.nArg>0 ? pTab->u.vtab.azArg[0] : "");
   }
   closeObj(s);
 }
@@ -1249,10 +1266,16 @@ static int methodIndex(const char *zDdl){
 ** the view through (SQLite refuses a write to a view with no INSTEAD OF trigger for it, `UPDATE OF
 ** a` only for the columns it names); a WHEN only decides at run time whether the body runs. */
 static void settleTriggers(sqlite3_str *errors){
-  sqlite3_str *list = sqlite3_str_new(0);
-  sqlite3_str *redo = sqlite3_str_new(0);
+  sqlite3_str *list, *redo;
+  sqlite3_stmt *pLoad = 0;
   char *zRedo, *zErr = 0;
   int iDb, i;
+  /* A step that failed after it changed the schema (a virtual table of a module the replay lacks)
+  ** leaves every schema unloaded until a statement reads one: this one does. */
+  sqlite3_prepare_v2(gDb, "SELECT 1 FROM sqlite_schema", -1, &pLoad, 0);
+  sqlite3_finalize(pLoad);
+  list = sqlite3_str_new(0);
+  redo = sqlite3_str_new(0);
   sqlite3_str_appendchar(list, 1, '[');
   for(iDb=0; iDb<gDb->nDb; iDb++){
     Schema *pSchema = gDb->aDb[iDb].pSchema;
@@ -1510,7 +1533,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 ** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i]; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
 ** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
-** returning, tables, triggers, pragma, columns, params, readonly, error, schemaErrors }.
+** returning, tables, virtualTables, triggers, pragma, columns, params, readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
   const char *const *azDdl, int nDdl, const char *zSql, const char *zSent, const char *const *azFn, const int *aFnArg, int nFn,
@@ -1533,7 +1556,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gnTables = 0; gnVirtual = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);
@@ -1551,7 +1574,8 @@ char *reylo_sqlite_analyze(
     int nLen = 0;
     char *zSchema = missingSchema(zSql, zMsg, &iOfst, &nLen);
     key(out, "error"); sqlite3_str_appendchar(out, 1, '{');
-    /* A call functionAuth refuses fails the prepare where it stands, before anything else can. */
+    /* A call functionAuth refuses fails the prepare where it stands. (A compound's ORDER BY term
+    ** that matches no column may have tried a refused call first, and fails for that instead.) */
     if( gDeniedFn ){
       /* The call is in the view's text, not the statement's: its offset would point nowhere. */
       kv_str(out, "missingFunction", gDeniedFn);
@@ -1595,6 +1619,7 @@ char *reylo_sqlite_analyze(
     closeArr(out); sqlite3_str_appendchar(out, 1, ',');
     kv_bool(out, "readonly", sqlite3_stmt_readonly(pStmt));
     key(out, "tables"); tables(out); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "virtualTables"); virtualTables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "triggers"); sqlite3_str_appendall(out, gTriggers ? gTriggers : "[]"); sqlite3_str_appendchar(out, 1, ',');
     key(out, "pragma"); sqlite3_str_appendall(out, gPragma ? gPragma : "null"); sqlite3_str_appendchar(out, 1, ',');
   }

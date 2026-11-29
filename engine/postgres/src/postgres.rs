@@ -789,8 +789,6 @@ fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String
     Some((operators?, attributes?))
 }
 
-/// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
-/// on its own, so that a later statement naming it reads no more ([`Host::query_each`]).
 /// Each call of one of `names` the statement makes, as the parse tree holds it: named with no
 /// schema (a name qualified with one is somebody else's function), with its argument count,
 /// whether one is `VARIADIC`, and where the statement writes its name.
@@ -804,7 +802,10 @@ fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::P
                         if names.contains(name) {
                             let count = call.get("args").and_then(Value::as_array).map_or(0, Vec::len);
                             let variadic = call.get("func_variadic").and_then(Value::as_bool).unwrap_or(false);
-                            out.push(crate::analysis::PairedCall { name: name.to_string(), count, variadic, at: Some((rewritten.to_original(location as usize), name.len())), view: None });
+                            // A quoted name's location is its opening quote's.
+                            let start = rewritten.to_original(location as usize);
+                            let quoted = rewritten.sql.as_bytes().get(location as usize) == Some(&b'"');
+                            out.push(crate::analysis::PairedCall { name: name.to_string(), count, variadic, at: Some((start, name.len() + if quoted { 2 } else { 0 })), view: None });
                         }
                     }
                 }
@@ -821,6 +822,8 @@ fn paired_calls(rewritten: &Rewritten, names: &[&str]) -> Vec<crate::analysis::P
     out
 }
 
+/// A catalog query of `$1` a `text[]` of relation names and `$2` how many, asked of each relation
+/// on its own, so that a later statement naming it reads no more ([`Host::query_each`]).
 fn by_relation(host: &Host, sql: &str, relations: &[String]) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
     host.query_each(sql, relations.iter().map(|r| vec![json!([r]), json!(1)]), Scope::Statement)
 }
