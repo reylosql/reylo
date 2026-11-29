@@ -22,12 +22,12 @@ const SESSION: &[&str] = &["get_lock", "release_lock", "release_all_locks", "las
 /// The built-ins that reach past the connection: a file on the server, a wait on replication.
 const EXTERNAL: &[&str] = &["load_file", "master_pos_wait", "source_pos_wait"];
 
-/// MySQL 8.4's native functions (`sql/item_create.cc`) that the engine's other lists leave out,
-/// since none gives one value per call, or the engine reads no type of theirs: none runs code of a
-/// user's.
+/// MySQL 8.4's native functions (`sql/item_create.cc`, those of a release build) that the engine's
+/// other lists leave out, since none gives one value per call, or the engine reads no type of
+/// theirs: none runs code of a user's.
 const OTHER_NATIVE: &[&str] = &[
     "benchmark", "can_access_column", "can_access_database", "can_access_event", "can_access_table", "can_access_trigger", "can_access_user", "can_access_view", "connection_id",
-    "convert_cpu_id_mask", "extractvalue", "gtid_subset", "gtid_subtract", "is_free_lock", "is_used_lock", "isnull", "like_range_max", "like_range_min", "master_pos_wait",
+    "convert_cpu_id_mask", "extractvalue", "gtid_subset", "gtid_subtract", "is_free_lock", "is_used_lock", "isnull", "master_pos_wait",
     "ps_current_thread_id", "ps_thread_id", "sha", "sleep", "source_pos_wait", "st_aswkb", "st_aswkt", "st_geomcollfromtxt", "st_geometryfromtext", "st_geometryfromwkb",
     "st_linestringfromtext", "st_linestringfromwkb", "st_multipointfromtext", "st_multipointfromwkb", "st_multipolygonfromtext", "st_multipolygonfromwkb", "st_numinteriorring",
     "st_polygonfromtext", "st_polygonfromwkb", "statement_digest", "statement_digest_text", "updatexml",
