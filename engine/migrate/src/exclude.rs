@@ -63,7 +63,7 @@ pub(crate) fn pg_partitions_named_alone() -> String {
     format!(
         "select format('%I.%I', n.nspname, c.relname) as part, format('%I.%I', rn.nspname, r.relname) as root
         from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = pg_partition_root(c.oid) join pg_namespace rn on rn.oid = r.relnamespace
-        where c.relispartition and c.relkind in ('r', 'p') and {} and not {} order by 1",
+        where c.relispartition and c.relkind in ('r', 'p', 'f') and {} and not {} order by 1",
         pg_named("tables", "(n.nspname || '.' || c.relname)"),
         pg_named("tables", "(rn.nspname || '.' || r.relname)")
     )
