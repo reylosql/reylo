@@ -1100,6 +1100,11 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     // A password file that does not exist, which libpq skips without a word (a device such as
     // /dev/null it warns of, on stderr, ahead of pg_dump's own error).
     command.env("PGPASSFILE", std::env::temp_dir().join("reylo-no-password-file").join("none"));
+    // What the engine's connection takes for what the URL leaves out, which libpq would take
+    // elsewhere: a Unix socket for no host.
+    for (name, value) in reylo_engine::postgres::libpq_defaults(url).map_err(Error)? {
+        command.env(name, value);
+    }
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
     }
