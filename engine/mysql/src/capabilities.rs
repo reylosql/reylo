@@ -141,7 +141,12 @@ pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
             // A temporary table is the session's.
             capabilities.session = crate::does::temporary(sql, opts);
         }
-        "kill" | "flush" | "shutdown" | "restart" | "reset" | "purge" | "change" | "binlog" | "clone" => capabilities.external = true,
+        // FLUSH and RESET commit the open transaction too.
+        "flush" | "reset" => {
+            capabilities.external = true;
+            capabilities.transaction = true;
+        }
+        "kill" | "shutdown" | "restart" | "purge" | "change" | "binlog" | "clone" => capabilities.external = true,
         // A procedure, a prepared statement, LOAD DATA and EXPLAIN ANALYZE run what the engine does not read; a procedure may commit.
         _ => {
             unread(&mut capabilities);
