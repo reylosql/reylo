@@ -1,0 +1,184 @@
+//! What a project's `migrate.exclude` names (engine/core's [`Exclude`]): the objects every read of a
+//! database leaves out, as it leaves out a migration tool's history. A command runs inside [`scope`]
+//! with the project's lists, and every read takes them from there: on Postgres, each session Reylo
+//! opens is given them as settings ([`SETTINGS`]), which the catalog's queries read, so that a target
+//! and its shadows read alike; on MySQL and SQLite, the queries are written with them.
+
+use crate::Dialect;
+use reylo_engine_core::config::Exclude;
+use std::sync::Arc;
+
+tokio::task_local! {
+    static CURRENT: Arc<Exclude>;
+}
+
+/// Runs `f` with `exclude` as what every read leaves out.
+pub async fn scope<F: std::future::Future>(exclude: Exclude, f: F) -> F::Output {
+    CURRENT.scope(Arc::new(exclude), f).await
+}
+
+/// What the running command leaves out: none outside a [`scope`].
+pub(crate) fn current() -> Arc<Exclude> {
+    CURRENT.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// The Postgres session settings that carry each list, each a pattern per line ([`like`]).
+pub(crate) const SETTINGS: [(&str, &str); 7] = [
+    ("schemas", "reylo.exclude_schemas"),
+    ("tables", "reylo.exclude_tables"),
+    ("triggers", "reylo.exclude_triggers"),
+    ("functions", "reylo.exclude_functions"),
+    ("procedures", "reylo.exclude_procedures"),
+    ("publications", "reylo.exclude_publications"),
+    ("event_triggers", "reylo.exclude_event_triggers"),
+];
+
+/// The statement that gives a Postgres session `exclude`'s lists, or, where `clear`, takes them off
+/// again; none where every list is empty.
+pub(crate) fn pg_settings(exclude: &Exclude, clear: bool) -> Option<String> {
+    let lists = exclude.lists();
+    let set: Vec<String> = SETTINGS
+        .iter()
+        .filter_map(|(key, setting)| {
+            let list = lists.iter().find(|(k, _)| k == key)?.1;
+            let value = if clear { String::new() } else { list.iter().map(|p| like(p)).collect::<Vec<_>>().join("\n") };
+            (!list.is_empty()).then(|| format!("set_config({}, {}, false)", crate::db::literal(setting), crate::db::literal(&value)))
+        })
+        .collect();
+    (!set.is_empty()).then(|| format!("select {}", set.join(", ")))
+}
+
+/// A condition that holds where `name`, an expression, matches one of the patterns the Postgres
+/// session setting of `key` carries.
+pub(crate) fn pg_named(key: &str, name: &str) -> String {
+    let setting = SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or_default();
+    format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
+}
+
+/// `pattern`, a name with `*` for any run of characters and `?` for any one, as a LIKE pattern
+/// escaped with `\`.
+pub(crate) fn like(pattern: &str) -> String {
+    let mut out = String::new();
+    for ch in pattern.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Whether `name` matches `pattern` ([`like`]'s rules), case-insensitively where `fold`.
+pub(crate) fn matches(pattern: &str, name: &str, fold: bool) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = if fold { (pattern.to_lowercase().chars().collect(), name.to_lowercase().chars().collect()) } else { (pattern.chars().collect(), name.chars().collect()) };
+    // Classic glob matching, `*` backtracking to the last star.
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < n.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == n[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// A condition that holds where `name`, an expression, matches one of `patterns`, written into the
+/// query (MySQL's and SQLite's, whose LIKE matches in any case), with `!` as the escape, which no SQL
+/// mode reads otherwise.
+pub(crate) fn named(name: &str, patterns: &[String]) -> String {
+    if patterns.is_empty() {
+        return "false".into();
+    }
+    let escaped = |p: &str| {
+        let mut out = String::new();
+        for ch in p.chars() {
+            match ch {
+                '!' | '%' | '_' => {
+                    out.push('!');
+                    out.push(ch);
+                }
+                '*' => out.push('%'),
+                '?' => out.push('_'),
+                _ => out.push(ch),
+            }
+        }
+        out
+    };
+    let alternatives: Vec<String> = patterns.iter().map(|p| format!("{name} like {} escape '!'", crate::db::literal(&escaped(p)))).collect();
+    format!("({})", alternatives.join(" or "))
+}
+
+/// The keys each dialect has objects for, and a refusal of a list it has none of.
+pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
+    let has: &[&str] = match dialect {
+        Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
+        Dialect::Mysql => &["tables", "triggers", "functions", "procedures", "events"],
+        Dialect::Sqlite => &["tables", "triggers"],
+    };
+    for (key, list) in exclude.lists() {
+        if !list.is_empty() && !has.contains(&key) {
+            let name = match dialect {
+                Dialect::Postgres => "Postgres",
+                Dialect::Mysql => "MySQL",
+                Dialect::Sqlite => "SQLite",
+            };
+            return Err(format!("migrate.exclude.{key} names {}, which {name} has none of", key.replace('_', " ")));
+        }
+    }
+    Ok(())
+}
+
+/// A digest of the lists, which a fingerprint and a cache key carry: a list changed reads the
+/// database anew. Empty where nothing is left out, so that a project with none keeps its old ones.
+pub(crate) fn digest(exclude: &Exclude) -> String {
+    if exclude.is_empty() {
+        return String::new();
+    }
+    let mut h = crate::cache::Sha256::new();
+    for (key, list) in exclude.lists() {
+        h.part(key.as_bytes());
+        for name in list {
+            h.part(name.as_bytes());
+        }
+    }
+    crate::cache::hex(&h.finish()[..6])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_matches_as_a_glob() {
+        assert!(matches("public.flow_*", "public.flow_watermarks", false));
+        assert!(matches("_vt_???_*", "_vt_hld_abc", false));
+        assert!(!matches("public.flow_*", "reporting.flow_watermarks", false));
+        assert!(!matches("Orders", "orders", false));
+        assert!(matches("Orders", "orders", true));
+        assert!(matches("*", "", false));
+        assert_eq!(like("a_b%c*d?\\"), "a\\_b\\%c%d_\\\\");
+    }
+
+    #[test]
+    fn a_list_a_dialect_has_no_objects_for_is_refused() {
+        let exclude = Exclude { schemas: vec!["x".into()], ..Exclude::default() };
+        assert!(check(&exclude, Dialect::Postgres).is_ok());
+        assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
+        assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
+    }
+}

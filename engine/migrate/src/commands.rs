@@ -31,6 +31,9 @@ pub struct Options {
     pub root: PathBuf,
     /// The project's files as a build holds them, read in place of `dir`, `schema` and `lock`.
     pub embedded: Option<std::sync::Arc<Embedded>>,
+    /// What every read leaves out, the project file's `migrate.exclude`, which a command takes from
+    /// [`crate::exclude::scope`].
+    pub exclude: reylo_engine_core::config::Exclude,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -113,6 +116,10 @@ pub struct HostRun {
 /// `reylo migrate deploy` on a database the host connects, with the files `opts` holds. The run's
 /// lock is released before it answers, since the host's connection outlives the run.
 pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, true).await
+}
+
+async fn deploy_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -128,6 +135,10 @@ pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
 
 /// `reylo migrate status` on a database the host connects, with the files `opts` holds.
 pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, false).await
+}
+
+async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -136,6 +147,31 @@ pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
         })
         .await;
     Ok(HostRun { code: code?, lines, problems: held.problems.iter().map(Problem::json).collect(), result: held.result })
+}
+
+/// Runs `run` with what the project leaves out ([`Options::exclude`]): every read takes it from the
+/// scope, and a Postgres session from its settings, which are taken off again once the run ends,
+/// since the host's connection outlives it.
+async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, Error> {
+    crate::exclude::check(&opts.exclude, db.dialect()).map_err(Error)?;
+    let pg = db.dialect() == Dialect::Postgres;
+    if pg {
+        if let Some(set) = crate::exclude::pg_settings(&opts.exclude, false) {
+            db.exec(&set).await?;
+        }
+    }
+    // Boxed, so that a host's own stack holds none of the run.
+    let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
+    let result = crate::exclude::scope(opts.exclude.clone(), run).await;
+    if pg {
+        if let Some(clear) = crate::exclude::pg_settings(&opts.exclude, true) {
+            let cleared = db.exec(&clear).await;
+            if result.is_ok() {
+                cleared?;
+            }
+        }
+    }
+    result
 }
 
 /// The host's runs are `Send`, so an app can spawn one, or await it in a handler.
@@ -601,7 +637,11 @@ async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> 
     for line in fingerprinted(lines, db.dialect()) {
         digest.part(line.as_bytes());
     }
-    Ok(format!("{}:{version}:{}", crate::cache::reader_id(), crate::cache::hex(&digest.finish())))
+    // What the project leaves out is part of how the database was read: a fingerprint read with
+    // another list compares with none.
+    let left_out = crate::exclude::digest(&crate::exclude::current());
+    let reader = if left_out.is_empty() { crate::cache::reader_id() } else { format!("{}+{left_out}", crate::cache::reader_id()) };
+    Ok(format!("{reader}:{version}:{}", crate::cache::hex(&digest.finish())))
 }
 
 async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Error> {
@@ -10765,7 +10805,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             }
             // Routines before the views, which may call a function: MySQL resolves what a routine's body
             // names only when it runs, so a routine may come before the views and tables it reads.
-            for r in db.rows("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database()").await? {
+            for r in db.rows(&format!("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database() and {}", crate::catalog::mysql_project_routine())).await? {
                 let kind = r.text("t");
                 let row = db.rows(&format!("show create {} `{}`", kind.to_lowercase(), r.text("n"))).await?;
                 let column = if kind == "PROCEDURE" { "Create Procedure" } else { "Create Function" };
@@ -10792,7 +10832,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("SQL Original Statement")).unwrap_or_default(), "")));
             }
             // Recurring events, as the catalog reads them: a one-time event is gone once it fires.
-            for r in db.rows("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME'").await? {
+            for r in db.rows(&format!("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", crate::catalog::mysql_project_event())).await? {
                 let row = db.rows(&format!("show create event `{}`", r.text("n"))).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("Create Event")).unwrap_or_default(), "")));
             }

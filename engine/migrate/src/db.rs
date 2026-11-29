@@ -439,7 +439,12 @@ pub(crate) async fn pg_rows(client: &tokio_postgres::Client, sql: &str) -> Resul
 /// failure messages), without the server version it reports.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
-    reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error(failure.to_string()))
+    let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error(failure.to_string()))?;
+    // What the running command leaves out, for the catalog's queries on this session to read.
+    if let Some(set) = crate::exclude::pg_settings(&crate::exclude::current(), false) {
+        client.batch_execute(&set).await.map_err(pg_error)?;
+    }
+    Ok(client)
 }
 
 /// A connection to the MySQL database a URL names, as the engine opens one.
