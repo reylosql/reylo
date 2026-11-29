@@ -504,7 +504,7 @@ export function executeSync<D extends Dialect>(client: SyncClientFor<D>, query: 
   if (!query.runtime.runSync) throw refuseSync(`a ${query.dialect} statement has none`);
   if (!query.runtime.answersAtOnce?.(c, query)) {
     const atOnce = query.drivers?.filter((d) => d.atOnce).map((d) => d.label);
-    throw refuseSync(atOnce ? `this client answers through a promise, or is none of the synchronous drivers its app depends on (${atOnce.join("; ") || "none"})` : "this client answers through a promise");
+    throw refuseSync(`this client answers through a promise, or is none of the synchronous drivers its app depends on (${atOnce?.join("; ") || "none"})`);
   }
   const rows = syncRows(c, query, params);
   if (Array.isArray(rows)) return withCodecs(query, rows) as unknown[];
@@ -512,9 +512,9 @@ export function executeSync<D extends Dialect>(client: SyncClientFor<D>, query: 
   throw refuseSync("this client's statement answered with a promise");
 }
 
-/** `.runSync()` on a client that does not answer at once, or a statement of a database that has none. */
+/** `.runSync()` on a client that does not answer at once, naming the synchronous drivers the module runs on, or a statement of a database that has none. */
 export function refuseSync(why: string): TypeError {
-  return new TypeError(`runSync takes a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite, the Database of @tursodatabase/database/compat, an oo1 Database of @sqlite.org/sqlite-wasm, sql.js's Database or a Durable Object's ctx.storage.sql); ${why}. run takes every client.`);
+  return new TypeError(`.runSync() takes a synchronous SQLite client; ${why}. .run() takes every client.`);
 }
 
 /** The rows of a client that answers at once (`Runtime`, `answersAtOnce`). */
