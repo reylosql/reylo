@@ -139,7 +139,8 @@ pub fn needs_columns(sql: &str) -> bool {
 }
 
 fn needs_columns_here(sql: &str) -> bool {
-    sql.to_ascii_lowercase().contains("to_json") || crate::levels::needed(sql)
+    let whole_row = crate::analyze::analyze(sql).is_ok_and(|parsed| parsed.functions.iter().any(|f| matches!(f.as_str(), "to_json" | "to_jsonb" | "row_to_json")));
+    whole_row || crate::levels::needed(sql)
 }
 
 /// Every probe [`plan`] may ask for, whatever the trust check and the relations' columns turn out
@@ -2527,6 +2528,10 @@ mod tests {
         assert!(shapes("SELECT array_agg(id) AS ids FROM (SELECT id FROM posts) id").columns.is_empty());
         assert!(needs_columns("SELECT to_jsonb(u) AS author FROM users u") && needs_columns("SELECT row_to_json(u) FROM users u"));
         assert!(needs_columns("SELECT (SELECT json_agg(p.id) FROM posts p) AS ids") && !needs_columns("SELECT json_agg(p.id) AS ids FROM posts p"));
+        // A call is one by its name in the tree, however it is spelled, and a word in a string or
+        // a table's name is none.
+        assert!(needs_columns(r#"SELECT U&"\0074o_json"(u) FROM users u"#));
+        assert!(!needs_columns("SELECT 'to_json' AS label FROM to_json_cache"));
     }
 
     #[test]
