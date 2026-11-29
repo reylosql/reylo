@@ -1733,7 +1733,7 @@ fn nulls(insert: bool) -> &'static str {
     }
 }
 /// What it does with a text written to a Dynamic where its setting says to infer a type.
-const INFERS_TEXT: &str = "ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is for this statement, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off, or give the value a type that is no text.";
+const INFERS_TEXT: &str = "ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is in the type check's session or in the statement's SETTINGS, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off there, or give the value a type that is no text.";
 /// What it does with a text written to a Variant of more than text.
 const READS_TEXT: &str = "ClickHouse reads a text written to a Variant as whichever of its types the text reads as, so the column would not hold the text as it was given: 123 is stored as a number where the Variant has one.";
 /// A column the statement's text does not name, and one of a table function, for a refusal.
@@ -1843,7 +1843,7 @@ fn not_fixed(sql: &str, lexed: &Lexed, spot: Spot, name: &str, column: &Named, c
     let into = types::plain(column);
     let fix = if converted {
         // A conversion that names the type, where a setting has one keep its value's nullability.
-        "A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on for this statement: turn it off.".to_string()
+        "A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on in the type check's session or in the statement's SETTINGS: turn it off there.".to_string()
     } else {
         format!("Give the value one type in the statement, as CAST(… AS {into}) does.")
     };
@@ -3230,7 +3230,7 @@ mod tests {
         let inferring = |on: &'static str| move |sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(KEEPS_NULLABLE), json!("0")], vec![json!(INFERS), json!(on)]]) } else { server(&[("UInt8", false), ("String", true)])(sent) };
         let sql = "INSERT INTO u (id, d) SELECT 1, {s:String}";
         assert!(run(sql, &inferring("0")).diagnostics.is_empty());
-        assert_eq!(run(sql, &inferring("1")).diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["{s:String} is in a value of the type String that is written to the column d, of the type Dynamic. ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is for this statement, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off, or give the value a type that is no text."]);
+        assert_eq!(run(sql, &inferring("1")).diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["{s:String} is in a value of the type String that is written to the column d, of the type Dynamic. ClickHouse reads a text written to a Dynamic as whichever type the text reads as where the setting cast_string_to_dynamic_use_inference is on, as it is in the type check's session or in the statement's SETTINGS, so the column would not hold the text as it was given: 123 is stored as a number. Turn the setting off there, or give the value a type that is no text."]);
         assert_eq!(run("INSERT INTO u (id, d) SELECT 1, {s:String} SETTINGS cast_string_to_dynamic_use_inference = 1", &inferring("0")).diagnostics.len(), 1);
         assert_eq!(run("INSERT INTO u (id, d) SELECT 1, {s:String} SETTINGS `cast_string_to_dynamic_use_inference` = 1", &inferring("0")).diagnostics.len(), 1);
         assert!(run("INSERT INTO u (id, d) SELECT 1, {n:UInt64}", &|sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(INFERS), json!("1")]]) } else { server(&[("UInt8", false), ("UInt64", true)])(sent) }).diagnostics.is_empty());
@@ -3411,7 +3411,7 @@ mod tests {
         assert!(messages("INSERT INTO u (at) SELECT CAST(toTimeZone(now(), {n:UInt8}) AS DateTime)", &constant("_CAST", ["DateTime('UTC')", "DateTime('Asia/Tokyo')"], true)).is_empty());
         // And a CAST names its value's type only where the server has it keep no nullability of its value's.
         let keeping = |sent: &str| if sent == CONVERSION_SETTINGS { Ok(vec![vec![json!(KEEPS_NULLABLE), json!("1")]]) } else { constant("CAST", ["UInt8", "UInt8"], true)(sent) };
-        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8)", &keeping), ["{n:UInt8} is in a value that is written to the column id, of the type UInt8. ClickHouse reads a parameter of this statement as a constant, and the type of a value computed with one may change with the parameter's value. A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on for this statement: turn it off."]);
+        assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8)", &keeping), ["{n:UInt8} is in a value that is written to the column id, of the type UInt8. ClickHouse reads a parameter of this statement as a constant, and the type of a value computed with one may change with the parameter's value. A CAST gives a value one type only where the setting cast_keep_nullable is off, and it is on in the type check's session or in the statement's SETTINGS: turn it off there."]);
         assert_eq!(messages("INSERT INTO u (id) SELECT CAST(tupleElement((1, 2), {n:UInt8}) AS UInt8) SETTINGS cast_keep_nullable = 1", &constant("CAST", ["UInt8", "UInt8"], true)).len(), 1);
         // A clause that turns it off leaves the session's on, since the tree tells it from no text another
         // setting is given; it is off where the session has it so, and a setting the statement only names is none it sets.
