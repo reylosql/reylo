@@ -213,7 +213,9 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
 export async function projectFiles(root: string, engine?: Pick<Engine, "call"> | MissingEngine): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
-  const project = resolveProject(engine ?? (await anyEngine()), root);
+  // The deploy runs on a connection its caller gives, so the project's own is never read: a
+  // `direct_url` that runs a command doesn't run it.
+  const project = resolveProject(engine ?? (await anyEngine()), root, process.env, { urlGiven: true });
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");
@@ -224,17 +226,15 @@ export async function projectFiles(root: string, engine?: Pick<Engine, "call"> |
   if (project.unread !== undefined) return { watched, error: project.unread };
   if (!existsSync(migrationsDir)) return { watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  // A migration's text, read as the command line reads it (`read_migrations`), a link as what it
-  // names: one it can't read is refused. Any other entry's is empty, since the deploy names it as a stray.
+  // Every entry's text, a link's as what it names, since which are migrations is the deploy's to
+  // say (`read_migrations`), by its own reading of their names. One that can't be read is refused:
+  // the deploy refuses it either way, as a migration it can't read or as a stray.
   const files: [string, string][] = [];
   for (const name of names) {
-    if (!MIGRATION.test(name)) files.push([name, ""]);
-    else {
-      try {
-        files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
-      } catch (e) {
-        return { watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
-      }
+    try {
+      files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
+    } catch (e) {
+      return { watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
     }
   }
   return {

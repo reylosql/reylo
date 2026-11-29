@@ -39,8 +39,8 @@ pub struct Options {
 /// the files.
 #[derive(Clone, Debug, Default)]
 pub struct Embedded {
-    /// Each entry of the migrations directory, by its name, and a migration's text: any other
-    /// entry's is empty, since deploy and status name it as a stray.
+    /// Each entry of the migrations directory, by its name, and its text: a migration's, read as
+    /// one, and any other entry's, which deploy and status name as a stray whatever it holds.
     pub files: Vec<(String, String)>,
     pub lock: Option<String>,
     pub schema: Option<String>,

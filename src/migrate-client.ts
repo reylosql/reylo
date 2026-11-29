@@ -2,7 +2,8 @@
 // (src/migrate-host.ts): one session of theirs for the whole run, every value read as text, as Rust's
 // `reylo::migrate!()` reads them through sqlx (rust/reylo/src/migrate.rs). A pooled session the run
 // changed is closed rather than handed back, as there: a migration's `SET` would outlive the run.
-// postgres.js closes no reserved session, so its settings are reset before it goes back to the pool.
+// postgres.js closes no reserved session, so its settings are reset and its session locks released
+// before it goes back to the pool.
 // A connection the app holds itself is left as the run leaves it: its own locks and settings stay,
 // the deploy sets back what it sets itself, a migration's own `SET` stays too, and a run that stops
 // partway is released (src/migrate.ts).
@@ -139,7 +140,9 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       done: async () => {
         const reserved: Any | undefined = await session.made()?.catch(() => undefined);
         if (!reserved) return;
-        await (reserved.unsafe("reset all") as Any).simple().catch(() => undefined);
+        // Back to the pool as another of the app's queries would find it: no setting, and no session
+        // lock a migration took, which would stop the sessions that wait for it.
+        await (reserved.unsafe("reset all; select pg_advisory_unlock_all()") as Any).simple().catch(() => undefined);
         reserved.release();
       },
     };

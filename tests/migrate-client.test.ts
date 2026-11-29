@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,7 +253,8 @@ test("migrate(client) with no engine installed deploys the migrations of the dir
   const dev = await postgresDatabase("mclient_dev6");
   const { root, migration } = project(dev.url);
   renameSync(join(root, "reylo"), join(root, "db"));
-  appendFileSync(join(root, ".reylo.yaml"), "dir: db\n");
+  // A connection the deploy never reads, since it runs on the app's: its command never runs.
+  writeFileSync(join(root, ".reylo.yaml"), `direct_url: $(touch ${join(root, "ran")} && echo ${dev.url})\ndir: db\n`);
   // A different migration where the default directory would be.
   mkdirSync(join(root, "reylo", "migrations"), { recursive: true });
   writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table wrong (id int);\n");
@@ -266,7 +267,34 @@ test("migrate(client) with no engine installed deploys the migrations of the dir
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.deepEqual(JSON.parse(r.stdout), [migration]);
     assert.deepEqual(await db.sql`select to_regclass('users') is not null as users, to_regclass('wrong') is not null as wrong`.then((rows: { users: boolean; wrong: boolean }[]) => rows[0]), { users: true, wrong: false });
+    assert.equal(existsSync(join(root, "ran")), false);
   } finally {
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+// Which entries are migrations is the deploy's to say, by its own reading of their names, and a
+// session postgres.js gets back holds no lock a migration took.
+test("migrate(client) hands the deploy every entry to read, and gives postgres.js its session back without a migration's own lock", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev7");
+  const { root, migration } = project(dev.url);
+  // No lock: the migrations run in name order.
+  rmSync(join(root, "reylo", "reylo.lock"));
+  writeFileSync(join(root, "reylo", "migrations", "20990101000000_hold.sql"), "select pg_advisory_lock(44226);\n");
+  // A timestamp in Arabic-Indic digits, which the deploy reads as one.
+  const later = "\u0662\u0660\u0669\u0669\u0660\u0661\u0660\u0662\u0660\u0660\u0660\u0660\u0660\u0660_later.sql";
+  writeFileSync(join(root, "reylo", "migrations", later), "create table later (id int);\n");
+  const db = await postgresDatabase("mclient_entries");
+  const postgres = driver("postgres");
+  const sql = postgres(db.url, { max: 1, onnotice: () => {} });
+  try {
+    assert.deepEqual(await inProject(root, () => migrate(sql)), [migration, "20990101000000_hold.sql", later]);
+    // The pool's one connection, the one the deploy ran on.
+    assert.deepEqual(await sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and objid = 44226`.then((rows: { n: number }[]) => rows[0]!.n), 0);
+    assert.equal(await sql`select to_regclass('later') is not null as t`.then((rows: { t: boolean }[]) => rows[0]!.t), true);
+  } finally {
+    await sql.end();
     await db.drop();
     await dev.drop();
   }
