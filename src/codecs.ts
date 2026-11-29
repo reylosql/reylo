@@ -527,7 +527,8 @@ function decimalText(text: string, name: string, dialect: Dialect): string {
 
 /**
  * A value of `codec` as the driver binds it, the text or bytes its type reads: a Temporal value's
- * ISO 8601 text (a duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
+ * ISO 8601 text (on SQLite, a date and time with a space, as SQLite's own functions write it, for
+ * a query defined by hand that names the codec; a duration for MySQL's TIME as its hours), base64's bytes, a number's digits, a decimal library's
  * value's every digit. Anything but the codec's type is refused, since TypeScript holds the
  * parameter to it.
  */
@@ -581,7 +582,8 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
         throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past the microsecond, which ${dialect === "mysql" ? "MySQL" : "Postgres"} would round. Round it first: .round({ smallestUnit: "microsecond" }).`);
       }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
-      return String(v);
+      const text = String(v);
+      return dialect === "sqlite" && codec === "datetime" ? text.replace("T", " ") : text;
     }
   }
 }

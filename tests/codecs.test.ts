@@ -197,6 +197,9 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   for (const v of [NaN, Infinity, -Infinity]) assert.throws(() => encodeCodec("decimal:number", v, "price", "mysql"), new RegExp(`^TypeError: Parameter "price" is ${v}, which MySQL holds no value for\\.$`));
   assert.equal(encodeCodec("instant", Temporal.Instant.from("2026-10-20T08:00:00.123456Z"), "at", "postgres"), "2026-10-20T08:00:00.123456Z");
   assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "postgres"), "2026-10-20T10:00:00");
+  // A query defined by hand may name the codec on SQLite, whose date and time functions write a
+  // space before the time, and whose text compares as text.
+  assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00"), "at", "sqlite"), "2026-10-20 10:00:00");
   assert.deepEqual(encodeCodec("date", [Temporal.PlainDate.from("2026-10-20")], "days", "postgres"), ["2026-10-20"]);
   assert.deepEqual(encodeCodec("bytes:string", "AQL/", "data", "postgres"), Uint8Array.of(1, 2, 255));
   // A duration as ISO 8601, which Postgres reads, and as MySQL's TIME, in hours.
