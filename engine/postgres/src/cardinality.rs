@@ -2578,6 +2578,7 @@ fn output_keys_anew<'a>(s: &'a SelectStmt, reading: Reading, dialect: Dialect, t
 fn set_keys(s: &SelectStmt, left: &SelectStmt, right: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Vec<Key> {
     let mut keys = Vec::new();
     if !s.all {
+        let names = output_names(left);
         let whole = || -> Option<Key> {
             names
                 .as_ref()?
