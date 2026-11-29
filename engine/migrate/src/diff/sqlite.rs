@@ -615,11 +615,15 @@ struct Live<'a> {
 }
 
 /// The affinity a SQLite column's declared type gives it, by SQLite's rules (datatype3.html, 3.1),
-/// which a comparison of its values follows: INTEGER, TEXT, BLOB (no type), REAL or NUMERIC.
-fn comparison_affinity(def: &str) -> &'static str {
+/// which a comparison of its values follows: INTEGER, TEXT, BLOB (no type), REAL or NUMERIC; a
+/// STRICT table's ANY column, which keeps each value as it was given, has none of them.
+fn comparison_affinity(def: &str, strict: bool) -> &'static str {
     const ENDS: [&str; 11] = ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"];
     let declared: Vec<&str> = def.split_whitespace().take_while(|w| !ENDS.contains(&w.to_ascii_uppercase().as_str())).collect();
     let t = declared.join(" ").to_ascii_uppercase();
+    if strict && t == "ANY" {
+        return "ANY";
+    }
     if t.contains("INT") {
         "INTEGER"
     } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
@@ -1103,9 +1107,11 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
                 depth == 0 && t.upper() == "COLLATE"
             }).map(|(k, _)| k).last();
             let collation = at.and_then(|k| part.tokens.get(k + 1)).map_or_else(|| "BINARY".to_string(), |t| unquote(t).to_uppercase());
-            // A generated column's values are its expression's, which a change can alter.
-            let generated = part.words().iter().any(|w| w == "AS").then(|| part.definition());
-            Some((comparison_affinity(&part.definition()), collation, generated))
+            // A generated column's values are its expression's, which a change can alter, and whether
+            // they are stored can't.
+            let generated = part.words().iter().any(|w| w == "AS").then(|| part.definition().split_whitespace().filter(|w| !["GENERATED", "ALWAYS", "VIRTUAL", "STORED"].contains(&w.to_ascii_uppercase().as_str())).collect::<Vec<_>>().join(" "));
+            let strict = o.def.lines().next().unwrap_or_default().split_whitespace().any(|w| w.eq_ignore_ascii_case("strict"));
+            Some((comparison_affinity(&part.definition(), strict), collation, generated))
         };
         let same_columns = |was: &Object, is: &Object, cols: &[String]| -> bool { cols.iter().all(|c| compared(was, c).is_some() && compared(was, c) == compared(is, c)) };
         let stands = |text: &str| -> bool {
