@@ -150,6 +150,9 @@ const MIGRATION = /^(init\.sql|\p{Nd}{14}_[a-z0-9_]+\.sql)$/u;
 /** Whether a file of the migrations directory is a migration, by its name. */
 export const isMigration = (name: string) => MIGRATION.test(name);
 
+/** The order of two file names by their bytes, as the engine sorts them, where a plain `<` compares UTF-16 and differs past the basic plane. */
+const compareNames = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
 /** What reads the project file: the engine, else, where none is installed, the deploy's own module, which reads it with the same code. */
 async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
   const engine = await anyEngine();
@@ -159,7 +162,9 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
-  const project = resolveProject(await projectEngine(), root);
+  // The deploy runs on a connection its caller gives, so the project's own is never read (as in
+  // `projectFiles`): a `direct_url` that runs a command doesn't run it.
+  const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
   // The directory of Reylo's files, which `dir` names: the cache is `.cache/` inside it.
   const dir = dirname(project.cache);
   const shown = relative(project.root, dir) || ".";
@@ -183,7 +188,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   if (strays.length) {
     return { error: `${strays.length === 1 ? "Not a migration" : "Not migrations"}: ${strays.join(", ")}, in ${shown}/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _`, watched };
   }
-  const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : compareNames(a, b)));
   let names: string[];
   if (existsSync(lockPath)) {
     const lock = readFileSync(lockPath, "utf8");
@@ -238,7 +243,7 @@ export async function projectFiles(root: string): Promise<{ files?: DeployFiles;
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
   if (project.unread !== undefined) return { watched, error: project.unread };
   if (!existsSync(migrationsDir)) return { watched };
-  const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort(compareNames);
   // A migration's text, a link's as what it names; one that can't be read is refused, as the command
   // line refuses it. Any other entry's is left unread, its name alone for the deploy to name as a
   // stray: what it holds (a secrets file, say) is no business of a bundle that carries these.

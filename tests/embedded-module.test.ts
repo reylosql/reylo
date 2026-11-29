@@ -252,3 +252,15 @@ test("a bundle names a file that isn't a migration and carries none of its text"
   assert.ok(code.includes(`["secrets.txt",""]`), code);
   assert.ok(!code.includes("a-secret-value"), code);
 });
+
+// Finding the migrations needs no connection, so a `direct_url` that runs a command doesn't run it.
+test("reading a project's migrations runs none of its direct_url's commands", async () => {
+  const root = project();
+  mkdirSync(join(root, "reylo", "migrations"));
+  writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
+  const ran = join(root, "ran");
+  writeFileSync(join(root, ".reylo.yaml"), `direct_url: $(touch ${ran} && echo file:./dev.sqlite)\n`);
+  await projectMigrations(root);
+  await embeddedModule(root);
+  assert.equal(readdirSync(root).includes("ran"), false);
+});
