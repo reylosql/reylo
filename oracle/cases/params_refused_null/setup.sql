@@ -11,3 +11,8 @@ create domain required_email as text not null;
 create domain present_text as text check (value is not null);
 create table accounts (id int primary key, email required_email, nickname text check (nickname is not null), note text, tag present_text);
 insert into accounts values (1, 'ada@example.com', 'ada', null, 'x');
+-- A view's column may refuse NULL, by its table or a rule or trigger behind it, but need not: a
+-- parameter cast to `nullable(…)` may be null there, with no error at the parameter. Postgres takes
+-- the NULL through `nullable_view`.
+create table nullable_base (id int primary key, n int);
+create view nullable_view as select * from nullable_base;

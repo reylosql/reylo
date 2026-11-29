@@ -147,7 +147,8 @@ pub const CHECKS_QUERY: &str = concat!(
 /// ([`Engine::nullable_params`]): `(relation, attnum, column, whether its NOT NULL or a domain of
 /// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that read the column,
-/// the CHECKs of every domain of its type)`, each CHECK as the server prints it. A CHECK refuses
+/// the CHECKs of every domain of its type, and whether the relation is a view)`, each CHECK as the
+/// server prints it. A CHECK refuses
 /// null where it tests the column `IS NOT NULL` among its conjuncts ([`refuses_null`]); a NOT VALID
 /// one still checks every row written. A CHECK `NOT ENFORCED` (PostgreSQL 18), which checks
 /// nothing, is the one the server prints with those words last. `$1` is `text[]` of relation
@@ -174,7 +175,8 @@ pub const REFUSES_NULL_QUERY: &str = concat!(
           AND NOT (pg_catalog.pg_get_constraintdef(k.oid) OPERATOR(pg_catalog.~~) '% NOT ENFORCED'::pg_catalog.text)), \
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
-        WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum) \
+        WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
+      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
 );
@@ -1431,8 +1433,14 @@ impl<'a> Engine<'a> {
         let (refusing, ()) = (refusing?, prefetched?);
         // Per relation, by attribute: whether the column refuses null.
         let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
+        // A view's column may refuse null, by its table or a rule or trigger behind it, but need
+        // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
+        let mut views: HashSet<String> = HashSet::new();
         for row in refusing.unwrap_or_default() {
             let (Some(relation), Some(attnum), Some(column), Some(not_null)) = (row.first().and_then(as_str), row.get(1).and_then(as_u32), row.get(2).and_then(as_str), row.get(3).and_then(as_bool)) else { continue };
+            if row.get(6).and_then(as_bool) == Some(true) {
+                views.insert(relation.to_string());
+            }
             let checked = row.get(4).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, column));
             let domain = row.get(5).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, "value"));
             refuses.insert((relation.to_string(), attnum as i32), not_null || checked || domain);
@@ -1456,6 +1464,9 @@ impl<'a> Engine<'a> {
         }
         out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(n, _)| n));
         for (n, relation, column) in checked {
+            if views.contains(relation) {
+                continue;
+            }
             if let Some((name, true)) = column_of(relation, column) {
                 out.refused.push((*n, relation.clone(), name));
             }

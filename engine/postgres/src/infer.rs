@@ -4326,7 +4326,7 @@ pub(crate) fn frame_holds_current_row(over: &protobuf::WindowDef, windows: &[Nod
         Some(over)
     } else {
         windows.iter().find_map(|w| match w.node.as_ref() {
-            Some(NodeEnum::WindowDef(w)) if w.name == over.name => Some(w),
+            Some(NodeEnum::WindowDef(w)) if w.name == over.name => Some(&**w),
             _ => None,
         })
     };

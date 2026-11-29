@@ -20,9 +20,9 @@ use std::collections::{HashMap, HashSet};
 /// Each column of the named tables of the current schema, whether it may hold NULL, its `extra`,
 /// and a generated column's expression, as `information_schema` prints it ([`refused_by`]), in the
 /// order an INSERT without a column list fills them, which passes over an INVISIBLE column. A
-/// view's column is taken to refuse NULL: what a write through it takes is its table's to say. `?`
-/// is one table's name ([`by_table`]).
-const COLUMNS_QUERY: &str = "select c.table_name, c.column_name, if(t.table_type = 'VIEW', 'NO', c.is_nullable), c.extra, c.generation_expression from information_schema.columns c \
+/// view's column is taken to refuse NULL: what a write through it takes is its table's to say. Last,
+/// whether the table is a view. `?` is one table's name ([`by_table`]).
+const COLUMNS_QUERY: &str = "select c.table_name, c.column_name, if(t.table_type = 'VIEW', 'NO', c.is_nullable), c.extra, c.generation_expression, t.table_type = 'VIEW' from information_schema.columns c \
     join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
@@ -484,8 +484,14 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     // Per table as the server names it: each column in lower case, whether it may hold NULL, and
     // whether it is INVISIBLE.
     let mut columns: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
+    // A view's column may refuse null, by its table or a trigger behind it, but need not: a
+    // parameter cast to `nullable(…)` is the caller's word that it may be null there.
+    let mut views: HashSet<String> = HashSet::new();
     for row in rows {
         let (Some(table), Some(column), Some(nullable)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
+        if row.get(5).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1")) {
+            views.insert(table.to_string());
+        }
         let invisible = row.get(3).and_then(as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("INVISIBLE"));
         let column = column.to_ascii_lowercase();
         let refused = checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) || generated.get(table).is_some_and(|refused| refused.contains(&column));
@@ -512,6 +518,9 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     }
     out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(param, _)| param));
     for (param, table, target) in marked_writes {
+        if views.contains(table) || answers.name(table).is_some_and(|name| views.contains(name)) {
+            continue;
+        }
         if let Some((column, false)) = column_of(table, target) {
             out.refused.push((param.clone(), table.clone(), column));
         }
