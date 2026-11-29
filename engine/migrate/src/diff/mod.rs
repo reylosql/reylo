@@ -307,6 +307,13 @@ pub trait Alterer: Send {
         let _ = (from, to);
         false
     }
+    /// The statements of a change of `from` to `to` written where the plan's order puts it, `done`
+    /// holding every object whose op runs before it: None keeps those `alter` wrote before the
+    /// order was chosen (a SQLite rebuild that makes other tables again writes each as it is then).
+    fn alter_after(&self, from: &Object, to: &Object, done: &BTreeSet<String>) -> Option<Vec<String>> {
+        let _ = (from, to, done);
+        None
+    }
     /// The plan's statements once ordered, for the settings that let them run in that order: a
     /// Postgres function's body calls others the server keeps no record of, so no order is safe.
     fn finish(&self, statements: &mut Vec<String>) {
@@ -2180,6 +2187,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
         }
     }
+    // What the order has written before each op, which a change written where it runs reads.
+    let mut done: BTreeSet<String> = BTreeSet::new();
     for k in order {
         match &ops[k] {
             Op::Drop(id) => {
@@ -2221,7 +2230,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                     let (a, b) = (&from.objects[old_id].def, &to.objects[id].def);
                     plan.renames.push((old_id.clone(), new_name, (a != b).then(|| (a.clone(), b.clone()))));
                 }
-                plan.statements.extend(alters[id].iter().cloned());
+                let written = from.objects.get(id).zip(to.objects.get(id)).and_then(|(a, b)| alterer.alter_after(a, b, &done));
+                plan.statements.extend(written.unwrap_or_else(|| alters[id].clone()));
             }
             Op::Create(id) => {
                 let o = &to.objects[id];
@@ -2232,6 +2242,9 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
             Op::Unhook(id) => plan.statements.extend(hooks[id].0.iter().cloned()),
             Op::Rehook(id) => plan.statements.extend(hooks[id].1.iter().cloned()),
+        }
+        if let Op::Drop(id) | Op::Alter(id) | Op::Create(id) = &ops[k] {
+            done.insert(id.clone());
         }
     }
     alterer.finish(&mut plan.statements);
