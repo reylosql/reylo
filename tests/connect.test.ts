@@ -40,7 +40,8 @@ test("reason reads a refused connection, an AggregateError with no message of it
 });
 
 test("the engine reports a connection the server refuses as Unreachable, on Postgres and on MySQL", async () => {
-  for (const [dialect, url] of [["postgres", "postgres://127.0.0.1:1/x"], ["mysql", "mysql://root@127.0.0.1:1/x"]] as const) {
+  // A URL that names its user, which a machine's PGUSER (a Windows runner's) would otherwise make a refusal.
+  for (const [dialect, url] of [["postgres", "postgres://postgres@127.0.0.1:1/x"], ["mysql", "mysql://root@127.0.0.1:1/x"]] as const) {
     const [r] = await Promise.allSettled([(await engine(dialect)).open(url)]);
     assert.equal(r!.status, "rejected", dialect);
     const e = (r as PromiseRejectedResult).reason;
