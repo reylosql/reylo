@@ -456,8 +456,8 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   } else {
     myNarrowed.key satisfies string | undefined;
   }
-  // A number only a newer MySQL than 8.4 sends compares: 9.7's ER_SERVER_OFFLINE_MODE_REASON.
-  if (myNarrowed.errno === 6400) {}
+  // A number only a newer MySQL than 8.4 sends compares: 9.7's ER_SERVER_OFFLINE_MODE_REASON, and 9.0's 6401, which 9.7 retired.
+  if (myNarrowed.errno === 6400 || myNarrowed.errno === 6401) {}
   // @ts-expect-error: a number no MySQL Reylo supports sends a client, where the statement runs no trigger and no stored function
   if (myNarrowed.errno === 45001) {}
   const liteNarrowed = null as unknown as SqliteQueryError<{ SQLITE_CONSTRAINT_UNIQUE: { table: "posts"; columns: readonly ["email"] | readonly ["slug", "lang"] } }>;
@@ -504,6 +504,8 @@ test("every name the MySQL engine narrows an error by is on MySQL's list, so the
   // The type check reads them against the list the engine's own is (MYSQL_CODES).
   const listed = new Set(MYSQL_CODES.flatMap(([, n]) => n as readonly string[]));
   for (const name of names) assert.ok(listed.has(name), `${name} is not in src/error-codes-mysql.ts`);
+  // Every release's numbers are named, one a later release retired too.
+  for (const errno of [1062, 6400, 6401]) assert.ok(mysqlErrors[errno], `mysqlErrors[${errno}]`);
   assert.equal(queryErrorType("mysql", { ER_DUP_ENTRY: { key: ["users.email"] } }), `import("reylo").MysqlQueryError<{\n  1062: { key: "users.email" };\n}>`);
   assert.throws(() => queryErrorType("mysql", { ER_NOT_A_NAME: { key: ["users.email"] } }), /narrows a MySQL error named ER_NOT_A_NAME, which src\/error-codes-mysql\.ts doesn't list/);
 });

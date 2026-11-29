@@ -4,10 +4,10 @@
 //   from `src/backend/utils/errcodes.txt` at the tag below;
 // - src/error-codes-mysql.ts: every error number MySQL sends a client and its name, from
 //   `share/messages_to_clients.txt`, which the server's `mysqld_error.h` is built from: at the tag
-//   the engine's list of known numbers mirrors (engine/native/src/server_errors.rs), and at each
-//   tag of the newest of each series a supported MySQL runs, from 8.0, the oldest the docs claim,
-//   to the newest release, a number any of them sends under the newest name it has, which `.try()`'s
-//   error types and `mysqlErrors` read;
+//   the engine's list of known numbers mirrors (engine/native/src/server_errors.rs), and at every
+//   release from the oldest the docs claim to the newest, so that a number one release added and a
+//   later one retired is kept, each number under the newest name it has, which `.try()`'s error
+//   types and `mysqlErrors` read;
 // - src/error-codes-sqlite.ts: every primary and extended result code of an error and its name, from
 //   the `sqlite3.h` of the amalgamation `engine/build.sh --prepare` fetches.
 // Run it as `nub scripts/error-codes.ts` after moving a tag, and commit what it writes.
@@ -16,7 +16,22 @@ import { join } from "node:path";
 
 const POSTGRES_TAG = "REL_19_0";
 const MYSQL_TAG = "mysql-8.4.11";
-const MYSQL_TAGS = ["mysql-8.0.45", "mysql-8.4.13", "mysql-9.7.4", "mysql-26.10.0"];
+const MYSQL_OLDEST = [8, 0, 38];
+
+/** Every MySQL release from `MYSQL_OLDEST` on, oldest first, by its tag in mysql/mysql-server. */
+async function mysqlReleases(): Promise<string[]> {
+  const tags: string[] = [];
+  for (let url: string | undefined = "https://api.github.com/repos/mysql/mysql-server/tags?per_page=100"; url; ) {
+    const response = await fetch(url, { headers: { accept: "application/vnd.github+json" } });
+    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+    tags.push(...((await response.json()) as { name: string }[]).map((t) => t.name));
+    url = /<([^>]+)>; rel="next"/.exec(response.headers.get("link") ?? "")?.[1];
+  }
+  const version = (tag: string) => tag.slice(6).split(".").map(Number);
+  const before = (a: number[], b: number[]) => a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]!;
+  return tags.filter((t) => /^mysql-\d+\.\d+\.\d+$/.test(t) && before(version(t), MYSQL_OLDEST) >= 0).sort((a, b) => before(version(a), version(b)));
+}
+const MYSQL_TAGS = await mysqlReleases();
 
 const root = join(import.meta.dirname, "..");
 
@@ -103,10 +118,10 @@ writeFileSync(
 );
 writeFileSync(
   join(root, "src/error-codes-mysql.ts"),
-  banner(`MySQL's share/messages_to_clients.txt at ${MYSQL_TAG}, and at ${MYSQL_TAGS.join(", ")}`) +
+  banner(`MySQL's share/messages_to_clients.txt at ${MYSQL_TAG}, and at every release from ${MYSQL_TAGS[0]} to ${MYSQL_TAGS.at(-1)}`) +
     `\n/** Every error number MySQL ${MYSQL_TAG.slice(6)} sends a client and its name, as runs of consecutive numbers: \`[first, names]\`, which the engine's list of known numbers mirrors (engine/native/src/server_errors.rs). */\n` +
     `export const MYSQL_CODES = ${written(runs)}` +
-    `\n/** Every error number a MySQL Reylo supports sends a client (${MYSQL_TAGS.map((t) => t.slice(6)).join(", ")}) and its newest name, as runs of consecutive numbers. */\n` +
+    `\n/** Every error number a MySQL Reylo supports sends a client, from ${MYSQL_TAGS[0]!.slice(6)} to ${MYSQL_TAGS.at(-1)!.slice(6)}, and its newest name, as runs of consecutive numbers. */\n` +
     `export const MYSQL_ERRORS = ${written(runsEvery)}` +
     `\n/** Every error number a MySQL Reylo supports sends a client. */\nexport type MysqlErrno = ${mysqlEvery.map(([errno]) => errno).join(" | ")};\n`,
 );
