@@ -863,10 +863,11 @@ fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     }
 }
 
-/// What a table column of type `ty` holds: an INTEGER column that is not exact, outside a STRICT
-/// table or generated in one ([`Analyzer::exacts`]), may hold a REAL ([`LAX`]).
+/// What a table column of type `ty` holds: its declared type, which a table that is not STRICT
+/// doesn't enforce and Reylo doesn't model the other kinds of; a generated INTEGER column, whose
+/// expression a STRICT table holds to no type, may hold a REAL ([`LAX`]).
 fn held(ty: Ty, n: &Node) -> Ty {
-    if n.strict && !n.generated { ty } else { lax(ty) }
+    if n.generated { lax(ty) } else { ty }
 }
 
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
@@ -1736,9 +1737,10 @@ impl Analyzer<'_> {
                 break;
             }
         }
-        // A generated column of a STRICT table is left out: SQLite checks what it computes only
-        // from 3.51, and an app's driver may carry an older SQLite, which stores anything there.
-        (n.strict && !n.generated) || n.rowid
+        // A table that is not STRICT is typed by its declared types, as its columns are ([`held`]).
+        // A generated column is left out: SQLite checks what it computes only from 3.51, and an
+        // app's driver may carry an older SQLite, which stores anything there.
+        !n.generated || n.rowid
     }
 
     /// Whether column `i` of a select is a truth value in every arm of a compound.
