@@ -1161,8 +1161,9 @@ fn value_schema(t: &Ty, nullable: bool) -> serde_json::Value {
             _ => json!({}),
         },
         Ty::Object { fields } => {
+            // Of a key given twice, the last, as JSON reads such an object.
             let properties: serde_json::Map<String, serde_json::Value> = fields.iter().map(|f| (f.name.clone(), value_schema(&f.ty, f.nullable))).collect();
-            json!({"type": "object", "properties": properties, "required": fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), "additionalProperties": false})
+            json!({"type": "object", "properties": properties, "required": properties.keys().cloned().collect::<Vec<_>>(), "additionalProperties": false})
         }
         Ty::List { of, nullable_items } => json!({"type": "array", "items": value_schema(of, *nullable_items)}),
         Ty::Json { schema: Some(schema) } => schema.clone(),

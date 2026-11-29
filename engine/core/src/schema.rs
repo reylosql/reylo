@@ -396,13 +396,16 @@ impl Type {
     }
 }
 
-/// An object of `fields`, every key required, each spelled by `field`.
+/// An object of `fields`, every key required, each spelled by `field`; of a name given twice, the
+/// last, as JSON reads such an object.
 fn object(fields: &[Field], field: impl Fn(&Field) -> Value) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::with_capacity(fields.len());
     for f in fields {
         properties.insert(f.name.clone(), field(f));
-        required.push(json!(f.name));
+        if !required.contains(&json!(f.name)) {
+            required.push(json!(f.name));
+        }
     }
     json!({"type": "object", "properties": properties, "required": required})
 }

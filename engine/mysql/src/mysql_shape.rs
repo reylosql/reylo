@@ -64,7 +64,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), windows: select.named_window.clone() };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), overflowed: false, booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), reads: Reads::Itself, grouped, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), windows: select.named_window.clone() };
     if b.may_be_rowless(select) {
         b.rowless.insert(0);
     }
@@ -424,6 +424,9 @@ struct Builder<'a> {
     groups: HashMap<usize, Vec<Expr>>,
     /// How many aggregates of the query the walk stands in it is inside the arguments of.
     in_aggregate: usize,
+    /// How many of those are window calls, whose arguments read the query's grouped rows, as the
+    /// select list does ([`Builder::reads_grouped_rows`]).
+    in_window: usize,
     /// How many of the queries in scope group WITH ROLLUP, whose super-aggregate rows hold NULL
     /// in every column they group by, which a subquery reading the row reads too: a value read
     /// outside an aggregate's arguments may be NULL there, whatever its probe says.
@@ -584,16 +587,35 @@ impl Builder<'_> {
         own || (whole && reads.is_empty())
     }
 
-    /// Whether a value the walk stands at may be NULL in a super-aggregate row: a query in scope
-    /// groups WITH ROLLUP, and the value is outside every aggregate's arguments.
+    /// Whether a value where the walk stands may be NULL in a super-aggregate row: a query in scope
+    /// groups WITH ROLLUP, and the walk reads that query's grouped rows, or stands in a query inside
+    /// it.
     fn rolled_up(&self) -> bool {
-        self.rolled > 0 && self.in_aggregate == 0
+        let ctx = self.stack[self.stack.len() - 1].ctx;
+        self.stack.iter().any(|l| self.rollups.contains(&l.ctx) && (l.ctx != ctx || self.reads_grouped_rows()))
+    }
+
+    /// Whether the walk reads its query's grouped rows, a ROLLUP's super-aggregate rows among them:
+    /// outside the arguments of every aggregate but a window call's, which read the rows before they
+    /// are grouped.
+    fn reads_grouped_rows(&self) -> bool {
+        self.in_aggregate == self.in_window
     }
 
     fn walk(&mut self, e: &Expr) -> Shape {
         if self.overflowed {
             return Shape::Unknown;
         }
+        let shape = self.build(e);
+        // A query that groups WITH ROLLUP nulls each of its keys in its super-aggregate rows, and
+        // any value the statement builds may be one: an object, a subquery, a fallback that is never
+        // NULL itself (`ifnull(…, json_array())`). The server flags every such column nullable for
+        // that reason. One that calls an aggregate or a window function of its own query can be no
+        // key.
+        if self.rolled_up() && !crate::mysql::has_aggregate(e) && !calls_window(e) { force_nullable(shape) } else { shape }
+    }
+
+    fn build(&mut self, e: &Expr) -> Shape {
         match e {
             Expr::Nested(inner) => self.walk(inner),
             Expr::Function(f) => {
@@ -611,10 +633,7 @@ impl Builder<'_> {
                             // refuse ([`crate::analysis::repeated_field`]).
                             fields.push((key, self.walk_as(pair[1], reads)));
                         }
-                        // A query that groups WITH ROLLUP nulls each of its keys in its
-                        // super-aggregate rows, an object among them, outside an aggregate's
-                        // arguments, as the server's own flag on every object says.
-                        Shape::Object { fields, non_null: !self.rolled_up() }
+                        Shape::Object { fields, non_null: true }
                     }
                     // An aggregate over no rows is NULL, so the array is non-null only under a
                     // guard, under a plain GROUP BY, where every group has a row, or over a window
@@ -630,9 +649,13 @@ impl Builder<'_> {
                             None => self.plain_group(),
                             Some(_) => self.stack.len() == 1 && crate::mysql_nulls::windowed(e, &self.windows) == Some(crate::mysql_nulls::Windowed::Always),
                         };
+                        // A window's argument reads the grouped rows, super-aggregate rows and all.
+                        let window = usize::from(f.over.is_some());
                         self.in_aggregate += 1;
+                        self.in_window += window;
                         let items = self.walk_as(args[0], Reads::Copy);
                         self.in_aggregate -= 1;
+                        self.in_window -= window;
                         Shape::Array { items: Box::new(items), non_null: has_a_row, distinct: false }
                     }
                     // The value is the first argument that is not NULL. A constructor that is
@@ -679,8 +702,10 @@ impl Builder<'_> {
                 self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
+                let in_window = std::mem::take(&mut self.in_window);
                 let shape = self.walk_as(inner, Reads::Result);
                 self.in_aggregate = in_aggregate;
+                self.in_window = in_window;
                 self.rolled -= rolls_up;
                 self.stack.pop();
                 // A scalar subquery is one row only when it is an ungrouped aggregate of its own
@@ -857,7 +882,7 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let own = usize::from(self.rollups.contains(&ctx));
-        let rolled = self.rolled > own || (own > 0 && self.in_aggregate == 0);
+        let rolled = self.rolled > own || (own > 0 && self.reads_grouped_rows());
         let nulled = rolled || (self.in_aggregate == 0 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns));
         if nulled {
             Shape::Nullable(Box::new(Shape::Column { probe, index }))
@@ -1156,6 +1181,16 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether an expression calls a window function of its own query: not inside a subquery.
+fn calls_window(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),
+        Expr::BinaryOp { left, right, .. } => calls_window(left) || calls_window(right),
+        _ => false,
     }
 }
 

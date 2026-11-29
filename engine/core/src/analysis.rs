@@ -189,7 +189,7 @@ pub fn names(sql: &str, dialect: Dialect, analysis: &mut Analysis, targets: Opti
 /// The first name a row value or a JSON object inside `ty` gives two of its fields, at any depth.
 pub fn repeated_field(ty: &Type) -> Option<String> {
     if let Kind::Struct(s) = &ty.kind {
-        if let Some((_, field)) = s.fields.iter().enumerate().find(|(k, f)| !f.name.is_empty() && s.fields[..*k].iter().any(|g| g.name == f.name)) {
+        if let Some((_, field)) = s.fields.iter().enumerate().find(|(k, f)| s.fields[..*k].iter().any(|g| g.name == f.name)) {
             return Some(field.name.clone());
         }
     }
