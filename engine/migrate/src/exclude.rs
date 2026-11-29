@@ -160,7 +160,8 @@ pub(crate) fn digest(exclude: &Exclude) -> String {
     }
     let mut h = crate::cache::Sha256::new();
     for (key, list) in exclude.lists() {
-        h.part(key.as_bytes());
+        // Each list's length, so that a name moved from one list to the next changes it.
+        h.part(key.as_bytes()).part(list.len().to_string().as_bytes());
         for name in list {
             h.part(name.as_bytes());
         }
@@ -190,5 +191,13 @@ mod tests {
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
         assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn a_name_in_another_list_digests_otherwise() {
+        let tables = Exclude { tables: vec!["triggers".into()], ..Exclude::default() };
+        let triggers = Exclude { triggers: vec!["triggers".into()], ..Exclude::default() };
+        assert_ne!(digest(&tables), digest(&triggers));
+        assert_eq!(digest(&Exclude::default()), "");
     }
 }

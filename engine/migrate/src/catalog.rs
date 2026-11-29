@@ -192,33 +192,39 @@ pub const PG_TOOL_TABLES: &[&str] = &[
 ];
 
 /// Whether the `pg_class` row `c` is another tool's table: one of [`PG_TOOL_TABLES`], one defined as
-/// its tool makes it ([`pg_tool_table`]), or one the project's `migrate.exclude.tables` names. Each is told by its name or definition alone, never by
-/// what refers to it, so that whether a table is the project's never changes with a publication or a
-/// view that names it.
-fn pg_tool_relation(c: &str) -> String {
+/// its tool makes it ([`pg_tool_table`]), or, where `listed`, one the project's
+/// `migrate.exclude.tables` names. Each is told by its name or definition alone, never by what refers
+/// to it, so that whether a table is the project's never changes with a publication or a view that
+/// names it.
+fn pg_tool_relation(c: &str, listed: bool) -> String {
     let tools = PG_TOOL_TABLES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
-    // The project's list names a relation, or the partitioned table it is a partition of, at any
-    // depth; a composite type shares the relations' names, and is none.
-    let named = |oid: &str| crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = {oid})"));
-    format!(
-        "(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and ({} or {}))",
-        pg_tool_table(c),
-        named(&format!("{c}.oid")),
-        named(&format!("coalesce(pg_partition_root({c}.oid), {c}.oid)"))
-    )
+    if !listed {
+        return format!("(lower({c}.relname) in ({tools}) or {})", pg_tool_table(c));
+    }
+    // A partition, at any depth, goes with its partitioned table, which a wipe empties and a reset
+    // drops with all its partitions, so the project's list names the partitioned table; a composite
+    // type shares the relations' names, and is none.
+    let named = crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = coalesce(pg_partition_root({c}.oid), {c}.oid))"));
+    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and {named})", pg_tool_table(c))
 }
 
 /// Whether the `pg_class` row `c` is no history table, no table of another tool's
 /// ([`pg_tool_relation`]), and comes with none: such a table's indexes, its sequences (`serial` or
 /// identity) and its TOAST table go with it.
 pub(crate) fn pg_not_history(c: &str) -> String {
+    pg_not_history_of(c, true)
+}
+
+/// [`pg_not_history`], with the tables the project's `migrate.exclude` names counted as the
+/// project's where not `listed`.
+fn pg_not_history_of(c: &str, listed: bool) -> String {
     format!(
         "({} and not exists (select 1 from pg_depend hd join pg_class ht on ht.oid = hd.refobjid where hd.classid = 'pg_class'::regclass and hd.objid = {c}.oid and hd.refclassid = 'pg_class'::regclass and hd.deptype in ('a', 'i') and (lower(ht.relname) in ({}) or {}))
           and not {})",
         not_history(&format!("{c}.relname")),
         history_names(),
-        pg_tool_relation("ht"),
-        pg_tool_relation(c)
+        pg_tool_relation("ht", listed),
+        pg_tool_relation(c, listed)
     )
 }
 
@@ -281,11 +287,17 @@ pub(crate) fn pg_tool_trigger(tg: &str) -> String {
     format!(
         "(exists (select 1 from pg_proc tp join pg_namespace tf on tf.oid = tp.pronamespace where tp.oid = {tg}.tgfoid and ({}
            or {tg}.tgname like '\\_londiste\\_%' and exists (select 1 from pg_depend te join pg_extension tx on tx.oid = te.refobjid where te.classid = 'pg_proc'::regclass and te.objid = tp.oid and te.deptype = 'e' and tx.extname = 'pgq')))
-         or {} or {})",
+         or {})",
         pg_tool_schema("tf.nspname"),
-        // A partition's copy of a trigger takes its name, and is named by the partitioned table's.
-        crate::exclude::pg_named("triggers", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = coalesce(pg_partition_root({tg}.tgrelid), {tg}.tgrelid)) || '.' || {tg}.tgname")),
-        crate::exclude::pg_named("triggers", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = {tg}.tgrelid) || '.' || {tg}.tgname"))
+        // A partition's copy of a trigger takes its name, and goes with the trigger it was copied
+        // from, on whichever table that was made.
+        crate::exclude::pg_named(
+            "triggers",
+            &format!(
+                "(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace
+                  where trc.oid = (with recursive up (parent, rel) as (select {tg}.tgparentid, {tg}.tgrelid union all select tu.tgparentid, tu.tgrelid from pg_trigger tu join up on tu.oid = up.parent) select rel from up where parent = 0)) || '.' || {tg}.tgname"
+            )
+        )
     )
 }
 
@@ -354,7 +366,9 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
             and not (hd.classid = 'pg_proc'::regclass and hd.objid in (select tp.oid from pg_proc tp where {})))
           and not exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind in ('r', 'p', 'v', 'm', 'f', 'S', 'c') and {kept}))",
         pg_tool_function("tp"),
-        kept = pg_not_history("hc")
+        // The tables the project's list names leave their schema the project's: it names a schema
+        // to leave out under `schemas`.
+        kept = pg_not_history_of("hc", false)
     )
 }
 
@@ -408,14 +422,29 @@ fn wrangler_history() -> String {
 /// replicates the file.
 const SQLITE_TOOL_TABLES: &[&str] = &["_litestream_seq", "_litestream_lock"];
 
+/// Whether `tbl` names a table the project's list names, or a table SQLite keeps for one of those
+/// that is a virtual table (FTS5's `<table>_data`, `_idx` and the rest), which goes with it.
+fn sqlite_listed(tbl: &str, tables: &[String]) -> String {
+    if tables.is_empty() {
+        return "false".into();
+    }
+    format!(
+        "({} or {tbl} in (select st.name from pragma_table_list st where st.type = 'shadow' and exists (select 1 from sqlite_schema vt where vt.type = 'table' and vt.sql like 'create virtual table%' and {}
+           and substr(st.name, 1, length(vt.name) + 1) = vt.name || '_')))",
+        crate::exclude::named(tbl, tables),
+        crate::exclude::named("vt.name", tables)
+    )
+}
+
 /// A condition on a `sqlite_schema` or `pragma_table_list` row, whose own name is in `name` and its
 /// table's in `tbl`, that holds for every object of the project's and for none that SQLite, a
 /// platform or another tool keeps for itself: SQLite's own (`sqlite_` and anything after it, in any
 /// case, which SQLite refuses to make), Cloudflare's in a file of its runtime (`_cf_`, in any case),
 /// Turso's engine's, a libSQL vector index's, Litestream's, a history table and what comes with it,
-/// Wrangler's among them, and the tables the project's `migrate.exclude` names, with all on them. Every catalog, diff, dump and wipe of a SQLite database reads its
-/// objects through this one condition. In a pattern `_` stands for any character, so each prefix is
-/// matched with it escaped: a table of the project's named `sqlites` is its own.
+/// Wrangler's among them, and the tables the project's `migrate.exclude` names, with all on them
+/// ([`sqlite_listed`]). Every catalog, diff, dump and wipe of a SQLite database reads its objects
+/// through this one condition. In a pattern `_` stands for any character, so each prefix is matched
+/// with it escaped: a table of the project's named `sqlites` is its own.
 pub(crate) fn sqlite_project(tbl: &str) -> String {
     let exclude = crate::exclude::current();
     let tools = SQLITE_TOOL_TABLES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
@@ -424,7 +453,7 @@ pub(crate) fn sqlite_project(tbl: &str) -> String {
         cloudflare_file(),
         not_history(tbl),
         wrangler_history(),
-        crate::exclude::named(tbl, &exclude.tables)
+        sqlite_listed(tbl, &exclude.tables)
     )
 }
 

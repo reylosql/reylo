@@ -3774,7 +3774,9 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             // it inherits), a domain or a routine of the project's.
             let users = |from: &str, class: &str, left_out: &str, apart: &str| {
                 format!(
-                    "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
+                    "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0)
+                        when co.contypid <> 0 then 'constraint ' || quote_ident(co.conname) || ' on type ' || format_type(co.contypid, null)
+                        else pg_describe_object(dd.classid, dd.objid, 0) end as what,
                       pg_describe_object('{class}'::regclass, hc.oid, 0) as uses
                     from {from}
                       join pg_depend dd on dd.refclassid = '{class}'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'

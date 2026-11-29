@@ -10378,7 +10378,7 @@ async fn init_leaves_out_what_the_project_excludes_on_postgres() {
     let url = p.url.clone();
     p.exclude = reylo_engine_core::config::Exclude {
         schemas: names(&["tool_state"]),
-        tables: names(&["public.flow_*"]),
+        tables: names(&["public.flow_*", "audit.tool_queue"]),
         triggers: names(&["public.orders.track_*"]),
         functions: names(&["public.track_*", "public.tool_ddl"]),
         procedures: names(&["public.sync?"]),
@@ -10396,12 +10396,17 @@ async fn init_leaves_out_what_the_project_excludes_on_postgres() {
         create event trigger tool_ddl on ddl_command_end execute function tool_ddl();
         create publication tool_pub for table flow_state;
         create view flow_report as select count(*) as n from orders; create statistics flow_stats on slot, at from flow_state;
+        create table flow_events (at integer) partition by range (at);
+        create table flow_events_a partition of flow_events for values from (0) to (10) partition by range (at);
+        create table events_a1 partition of flow_events_a for values from (0) to (5);
+        create schema audit; create table audit.tool_queue (id integer);
     ";
     let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create schema tool_states;
         create function tracker() returns integer language sql as $$select 1$$; create procedure sync10() language sql as $$select 1$$;";
-    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|flow_report|flow_stats|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|flow_report|flow_stats|flow_events|events_a1|tool_queue|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
     let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
-    for kept in ["tool_states", "tracker", "sync10"] {
+    // A schema whose only table is left out is still the project's.
+    for kept in ["tool_states", "tracker", "sync10", "create schema audit"] {
         assert!(has(&schema, kept), "{kept}: {schema}");
     }
     forget(&url).await;
@@ -10434,14 +10439,15 @@ async fn init_leaves_out_what_the_project_excludes_on_mysql() {
     assert!(has(&schema, "tracker"), "{schema}");
 }
 
-/// On SQLite: tables, by name, with what is on them.
+/// On SQLite: tables, by name, with what is on them, and a virtual table with the tables it keeps.
 #[tokio::test(flavor = "current_thread")]
 async fn init_leaves_out_what_the_project_excludes_on_sqlite() {
     let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
-    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*"]), ..Default::default() };
-    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;";
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*", "tool_fts"]), ..Default::default() };
+    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;
+        create virtual table tool_fts using fts5(body);";
     let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;";
-    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state", &["orders", "flowers"], "select * from flow_state").await;
+    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state|tool_fts", &["orders", "flowers"], "select * from flow_state").await;
     let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
     assert!(has(&schema, "tracker"), "{schema}");
 }
