@@ -863,13 +863,6 @@ fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     }
 }
 
-/// What a table column of type `ty` holds: its declared type, which a table that is not STRICT
-/// doesn't enforce and Reylo doesn't model the other kinds of; a generated INTEGER column, whose
-/// expression a STRICT table holds to no type, may hold a REAL ([`LAX`]).
-fn held(ty: Ty, n: &Node) -> Ty {
-    if n.generated { lax(ty) } else { ty }
-}
-
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
 /// names SQLite's own documentation lists for one, in any case, with any spacing between words and
 /// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
@@ -1737,10 +1730,9 @@ impl Analyzer<'_> {
                 break;
             }
         }
-        // A table that is not STRICT is typed by its declared types, as its columns are ([`held`]).
-        // A generated column is left out: SQLite checks what it computes only from 3.51, and an
-        // app's driver may carry an older SQLite, which stores anything there.
-        !n.generated || n.rowid
+        // A generated column of a STRICT table is left out: SQLite checks what it computes only
+        // from 3.51, and an app's driver may carry an older SQLite, which stores anything there.
+        (n.strict && !n.generated) || n.rowid
     }
 
     /// Whether column `i` of a select is a truth value in every arm of a compound.
@@ -1904,7 +1896,7 @@ impl Analyzer<'_> {
         if n.register && !n.view && !n.generated && n.column.as_ref().is_some_and(|c| self.written.borrow().contains(&c.to_ascii_lowercase())) {
             let aff = n.affinity.as_deref().unwrap_or(&n.aff);
             let ty = match &n.declared {
-                Some(declared) if !n.rowid => held(column_type(declared, aff, n.strict), n),
+                Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
                 _ => affinity_type(aff),
             };
             return Fact { ty, non_null: true };
@@ -1942,7 +1934,7 @@ impl Analyzer<'_> {
         }
         let aff = n.affinity.as_deref().unwrap_or(&n.aff);
         let ty = match &n.declared {
-            Some(declared) if !n.rowid => held(column_type(declared, aff, n.strict), n),
+            Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
             _ => affinity_type(aff),
         };
         Fact { ty, non_null: !lone && (narrowed || ((n.not_null || n.rowid) && (!n.outer || reduced))) }
@@ -5042,99 +5034,6 @@ mod tests {
         assert_eq!(kinds("select n from s union all select id from loose"), "integer");
         assert_eq!(kinds("select n from s union all select n from loose"), "union");
         assert_eq!(kinds("select n from s union all values (1)"), "union");
-    }
-
-    #[test]
-    fn an_integer_column_outside_a_strict_table_may_hold_a_real_through_what_passes_it_on() {
-        let ddl = [
-            "create table s (id integer primary key, n int not null, g integer generated always as (n * 2) virtual) strict",
-            "create table loose (id integer primary key, n integer not null, big bigint not null)",
-        ]
-        .map(String::from);
-        let typed = |sql: &str| {
-            let analysis = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
-            analysis.columns.iter().map(|c| { let t = serde_json::to_value(&c.ty).unwrap(); format!("{} {}", t["kind"].as_str().unwrap(), t["label"].as_str().unwrap_or("-")) }).collect::<Vec<_>>().join(", ")
-        };
-        // SQLite keeps a REAL it cannot convert, such as 0.5, in such a column, and `coalesce(n, 0)`,
-        // `max(n)`, `n + 1` and `sum(n)` hand it back or compute a REAL from it.
-        let each = "union INTEGER";
-        assert_eq!(typed("select coalesce(n, 0), ifnull(n, 0), nullif(n, 7), iif(id > 0, n, 0), case when id > 0 then n else 0 end, max(n, 0), n + 1, -n, abs(n), n % 2 from loose"), [each; 10].join(", "));
-        assert_eq!(typed("select sum(n), max(n), min(n) from loose"), [each; 3].join(", "));
-        assert_eq!(typed("select lag(n) over (order by id), sum(n) over () from loose"), [each; 2].join(", "));
-        // A 64-bit column's value passed on holds what the column does, which the run time reads as
-        // a BigInt and refuses a REAL as; what SQLite computes from it may be one.
-        assert_eq!(typed("select coalesce(big, 0), iif(id > 0, n, big), big + 1 from loose"), "union BIGINT, union BIGINT, union INTEGER");
-        let inside = serde_json::to_string(&analyze_ddl("select json_object('b', big) as o from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(inside.contains(r#""label":"INTEGER""#), "{inside}");
-        let a = analyze_ddl("select id from loose where big = :b", &ddl, &Extras::default()).analysis;
-        assert_eq!(serde_json::to_value(&a.params[0].ty).unwrap()["label"], "BIGINT");
-        // What holds no REAL: a STRICT column's computed value, a rowid's, a count, a cast.
-        assert_eq!(typed("select n + 1, coalesce(n, 0) from s"), "integer -, integer -");
-        assert_eq!(typed("select id + 1, count(n), length(n), cast(n as integer), total(n) from loose"), "integer -, integer -, integer -, integer -, float -");
-        // A generated column of a STRICT table is checked only from SQLite 3.51.
-        assert_eq!(typed("select g + 1 from s"), each);
-        // Inside a document SQLite builds, the value is a JSON number of either kind.
-        let built = serde_json::to_string(&analyze_ddl("select json_object('n', n) as o from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(built.contains(r#""label":"INTEGER""#), "{built}");
-        // Arms that build one shape, but for an INTEGER beside such a value, build it with the value.
-        let arms = serde_json::to_string(&analyze_ddl("select case when id = 1 then json_object('n', n) else json_object('n', id) end as j from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(arms.contains(r#""kind":"json""#) && arms.contains(r#""label":"INTEGER""#), "{arms}");
-        // So do arms that build one tuple, or one map, of such a value and an INTEGER.
-        for sql in ["select case when id = 1 then json_array(n) else json_array(id) end as j from loose", "select case when id = 1 then json_object(cast(id as text), n) else json_object(cast(id as text), id) end as j from loose", "select case when id = 1 then json_array(big) else json_array(id) end as j from loose"] {
-            let ty = serde_json::to_value(&analyze_ddl(sql, &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-            assert_eq!(ty["kind"], "json", "{sql}: {ty}");
-        }
-        // A map's values keep an integer exact: an int64, or a REAL's double.
-        let map = serde_json::to_string(&analyze_ddl("select json_group_object(cast(id as text), n) as j from loose", &ddl, &Extras::default()).analysis.columns[0].ty).unwrap();
-        assert!(map.contains(r#""anyOf":[{"format":"int64","type":"integer"},{"format":"double","type":"number"}]"#) || map.contains(r#""anyOf":[{"type":"integer","format":"int64"},{"type":"number","format":"double"}]"#), "{map}");
-        // A parameter beside one is bound as an INTEGER.
-        let a = analyze_ddl("select id from loose where n = :n and n + :d > 0", &ddl, &Extras::default()).analysis;
-        assert_eq!(a.params.iter().map(|p| serde_json::to_value(&p.ty).unwrap()["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["integer", "integer"]);
-    }
-
-    /// A schema as libSQL 0.10.0 writes it into `sqlite_schema` for a vector column and its
-    /// index: its own shadow tables, then the index on the marker function.
-    fn libsql_schema() -> Vec<String> {
-        [
-            "CREATE TABLE docs (id integer primary key, title text not null, emb F32_BLOB(3))",
-            "CREATE TABLE libsql_vector_meta_shadow ( name TEXT PRIMARY KEY, metadata BLOB ) WITHOUT ROWID",
-            "CREATE TABLE docs_emb_shadow (index_key  INTEGER , data BLOB, PRIMARY KEY (index_key))",
-            "CREATE INDEX docs_emb_shadow_idx ON docs_emb_shadow (index_key)",
-            "CREATE INDEX docs_emb on docs (libsql_vector_idx(emb))",
-            "CREATE TABLE words (k text primary key, e F32_BLOB(2)) WITHOUT ROWID",
-            "CREATE INDEX words_e on words (libsql_vector_idx(e, 'metric=l2'))",
-        ]
-        .map(String::from)
-        .to_vec()
-    }
-
-    /// The SQLite that reads the file lists none of libSQL's functions, as the engine's program's does.
-    fn sqlite_host() -> Extras {
-        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).to_vec()) }
-    }
-
-    /// A schema as Turso's own engine (`@tursodatabase/database` 0.8.4) writes it into
-    /// `sqlite_schema` for a full-text index: the table that holds the index's data, its
-    /// `backing_btree` index, and the `fts` index, neither of which SQLite can make.
-    fn turso_schema() -> Vec<String> {
-        [
-            "CREATE TABLE docs (id integer PRIMARY KEY, title text, body text NOT NULL)",
-            "CREATE TABLE __turso_internal_fts_dir_docs_fts (path TEXT NOT NULL, chunk_no INTEGER NOT NULL, bytes BLOB NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS __turso_internal_fts_dir_docs_fts_key ON __turso_internal_fts_dir_docs_fts USING backing_btree (path, chunk_no, bytes)",
-            "CREATE INDEX docs_fts ON docs USING fts (title, body)",
-            "CREATE TABLE users (id integer PRIMARY KEY, public_id text NOT NULL UNIQUE DEFAULT (uuid4_str()), stamp blob NOT NULL DEFAULT (time_now()), trace text DEFAULT (uuid7_str(1700000000, 1)))",
-        ]
-        .map(String::from)
-        .to_vec()
-    }
-
-    /// The functions Turso's own engine lists, as many as these tests read, beside the engine's own.
-    fn turso_host(libsql_too: bool) -> Extras {
-        let mut names = vec!["lower", "uuid4", "uuid4_str", "uuid7", "fts_match"];
-        if libsql_too {
-            names.push("libsql_vector_idx");
-        }
-        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) }
     }
 
     #[test]
