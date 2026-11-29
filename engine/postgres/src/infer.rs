@@ -4136,9 +4136,20 @@ fn finite_time(node: &Node, trust: &Trust) -> bool {
         Some(Operand::Is(t)) => return TIME_CAST_SOURCES.contains(&t),
         None => {}
     }
+    finite_clock(node, trust)
+}
+
+/// Whether an expression is the clock, or the clock moved to a zone or truncated, none of which is
+/// infinite: `now()`, `now() AT TIME ZONE z`, `date_trunc('hour', now())`. A literal inside one is
+/// no clock, since it may spell an infinity.
+fn finite_clock(node: &Node, trust: &Trust) -> bool {
     match node.node.as_ref() {
         Some(NodeEnum::SqlvalueFunction(_)) => true,
-        Some(NodeEnum::FuncCall(f)) => f.args.is_empty() && builtin_name(&f.funcname).is_some_and(|n| ["now", "clock_timestamp", "statement_timestamp", "transaction_timestamp"].contains(&n.as_str()) && trust.builtin(&n)),
+        Some(NodeEnum::FuncCall(f)) => builtin_name(&f.funcname).is_some_and(|n| match n.as_str() {
+            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => f.args.is_empty() && trust.builtin(&n),
+            "timezone" | "date_trunc" => trust.builtin(&n) && f.args.get(1).is_some_and(|a| finite_clock(a, trust)),
+            _ => false,
+        }),
         _ => false,
     }
 }
@@ -5928,6 +5939,9 @@ mod tests {
         assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time, b::timetz FROM t", &[ts.clone(), tz.clone(), interval, tz]), [false, false, true, true, false]);
         // The clock is never infinite.
         assert_eq!(non_null("SELECT now()::time, current_timestamp::timetz, localtimestamp::time", &[]), [true, true, true]);
+        assert_eq!(non_null("SELECT (now() AT TIME ZONE 'UTC')::time, date_trunc('hour', now())::time", &[]), [true, true]);
+        // A column or a literal moved to a zone may be an infinity.
+        assert_eq!(non_null("SELECT (a AT TIME ZONE 'UTC')::time, (timestamptz 'infinity' AT TIME ZONE 'UTC')::time FROM t", &[ts.clone()]), [false, false]);
         // A parameter the describe types as a timestamp may be an infinite one.
         let typed = |types: Vec<u32>| Trust { param_types: types, non_null_params: true, ..Trust::default() };
         let params = |trust: &Trust| -> Vec<bool> { plan("SELECT $1::time", Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(&[])).non_null).collect() };

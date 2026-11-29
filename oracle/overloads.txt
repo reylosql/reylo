@@ -1,13 +1,16 @@
 # Every built-in overload, on PostgreSQL 14, 18 and 19 (the servers CI's oracle runs on), of the
 # operators and functions the Postgres rules read, and every built-in cast to a built-in type,
-# which the rules trust any cast to. Each was checked against what the rules claim of its name: an
-# operator or a function that answers for every non-null argument, one that is NULL only for a
-# NULL argument, one that is never NULL, a strict one, a cast that keeps its operand's
-# nullability, and the type each returns. Each was read against its routine's strictness and the
-# routines the PostgreSQL 18 sources let return NULL for non-null input. A note after `#` says how
-# the rules handle an overload the claim of its name does not hold for. The oracle fails a run on a
-# server with an overload this file does not list or notes `unchecked` (oracle/src/overloads.rs):
-# `--bless` adds a missing one as `unchecked`, and its note is replaced once it is read.
+# which the rules trust any cast to. The oracle fails a run on a server with an overload this file
+# does not list or notes `unchecked` (oracle/src/overloads.rs): `--bless` adds a missing one as
+# `unchecked`, and its note is replaced once it is read against what the rules claim of its name.
+#
+# What a line rests on: the overload was called on each of those servers that has it with edge
+# values of its argument types (infinities, NaN, empty ranges and arrays, open and closed paths, a
+# JSON null), a polymorphic argument over one type, an aggregate over groups of one and two rows,
+# and each call that returned NULL has a note saying how the rules handle it. That is evidence over
+# those values alone, and says nothing of the type an overload returns. A line noted `listed, never
+# run` was called with none that returned: window functions, ordered-set aggregates, locks, and
+# arguments no value was given for.
 cast "char" as character by bpchar
 cast "char" as character varying by text
 cast "char" as integer by int4
@@ -62,7 +65,7 @@ cast character varying as "char" by char
 cast character varying as character unchanged
 cast character varying as character varying by varchar
 cast character varying as name by name
-cast character varying as regclass by regclass
+cast character varying as regclass by regclass  # listed, never run
 cast character varying as text unchanged
 cast character varying as xml by xml
 cast cidr as character by text
@@ -152,15 +155,15 @@ cast oid as regprocedure unchanged
 cast oid as regrole unchanged
 cast oid as regtype unchanged
 cast oid8 as bigint unchanged
-cast path as point by point
+cast path as point by point  # listed, never run
 cast path as polygon by polygon
-cast pg_dependencies as bytea unchanged
-cast pg_dependencies as text by input and output
-cast pg_mcv_list as bytea unchanged
-cast pg_mcv_list as text by input and output
-cast pg_ndistinct as bytea unchanged
-cast pg_ndistinct as text by input and output
-cast pg_node_tree as text unchanged
+cast pg_dependencies as bytea unchanged  # listed, never run
+cast pg_dependencies as text by input and output  # listed, never run
+cast pg_mcv_list as bytea unchanged  # listed, never run
+cast pg_mcv_list as text by input and output  # listed, never run
+cast pg_ndistinct as bytea unchanged  # listed, never run
+cast pg_ndistinct as text by input and output  # listed, never run
+cast pg_node_tree as text unchanged  # listed, never run
 cast point as box by box
 cast polygon as box by box
 cast polygon as circle by circle
@@ -189,10 +192,10 @@ cast regdictionary as oid unchanged
 cast regnamespace as bigint by int8
 cast regnamespace as integer unchanged
 cast regnamespace as oid unchanged
-cast regoper as bigint by int8
-cast regoper as integer unchanged
-cast regoper as oid unchanged
-cast regoper as regoperator unchanged
+cast regoper as bigint by int8  # listed, never run
+cast regoper as integer unchanged  # listed, never run
+cast regoper as oid unchanged  # listed, never run
+cast regoper as regoperator unchanged  # listed, never run
 cast regoperator as bigint by int8
 cast regoperator as integer unchanged
 cast regoperator as oid unchanged
@@ -235,7 +238,7 @@ cast text as "char" by char
 cast text as character unchanged
 cast text as character varying unchanged
 cast text as name by name
-cast text as regclass by regclass
+cast text as regclass by regclass  # listed, never run
 cast text as xml by xml
 cast time with time zone as time with time zone by timetz
 cast time with time zone as time without time zone by time
@@ -321,10 +324,10 @@ function concat("any") returns text, not strict
 function concat_ws(text, "any") returns text, not strict
 function count("any") returns bigint, aggregate, not strict
 function count() returns bigint, aggregate, not strict
-function cume_dist("any") returns double precision, aggregate, not strict
-function cume_dist() returns double precision, window, not strict
+function cume_dist("any") returns double precision, aggregate, not strict  # listed, never run
+function cume_dist() returns double precision, window, not strict  # listed, never run
 function current_database() returns name
-function current_setting(text) returns text
+function current_setting(text) returns text  # listed, never run
 function current_setting(text, boolean) returns text  # NULL for a setting that does not exist: read only in its form of one argument
 function date_bin(interval, timestamp with time zone, timestamp with time zone) returns timestamp with time zone
 function date_bin(interval, timestamp without time zone, timestamp without time zone) returns timestamp without time zone
@@ -339,11 +342,11 @@ function date_trunc(text, timestamp with time zone) returns timestamp with time 
 function date_trunc(text, timestamp with time zone, text) returns timestamp with time zone
 function date_trunc(text, timestamp without time zone) returns timestamp without time zone
 function decode(text, text) returns bytea
-function dense_rank("any") returns bigint, aggregate, not strict
-function dense_rank() returns bigint, window, not strict
+function dense_rank("any") returns bigint, aggregate, not strict  # listed, never run
+function dense_rank() returns bigint, window, not strict  # listed, never run
 function encode(bytea, text) returns text
-function enum_range(anyenum) returns anyarray, not strict
-function enum_range(anyenum, anyenum) returns anyarray, not strict
+function enum_range(anyenum) returns anyarray, not strict  # listed, never run
+function enum_range(anyenum, anyenum) returns anyarray, not strict  # listed, never run
 function every(boolean) returns boolean, aggregate, not strict
 function exp(double precision) returns double precision
 function exp(numeric) returns numeric
@@ -353,7 +356,7 @@ function extract(text, time with time zone) returns numeric
 function extract(text, time without time zone) returns numeric
 function extract(text, timestamp with time zone) returns numeric  # NULL for an infinite source but for a field that grows with time: read by the field and the source type
 function extract(text, timestamp without time zone) returns numeric  # NULL for an infinite source but for a field that grows with time: read by the field and the source type
-function first_value(anyelement) returns anyelement, window
+function first_value(anyelement) returns anyelement, window  # listed, never run
 function floor(double precision) returns double precision
 function floor(numeric) returns numeric
 function format(text) returns text, not strict
@@ -378,7 +381,7 @@ function json_array_elements(json) returns setof json
 function json_array_elements_text(json) returns setof text
 function json_build_array("any") returns json, not strict
 function json_build_array() returns json, not strict
-function json_build_object("any") returns json, not strict
+function json_build_object("any") returns json, not strict  # listed, never run
 function json_build_object() returns json, not strict
 function json_each(json) returns setof record
 function json_each_text(json) returns setof record
@@ -392,7 +395,7 @@ function jsonb_array_elements(jsonb) returns setof jsonb
 function jsonb_array_elements_text(jsonb) returns setof text
 function jsonb_build_array("any") returns jsonb, not strict
 function jsonb_build_array() returns jsonb, not strict
-function jsonb_build_object("any") returns jsonb, not strict
+function jsonb_build_object("any") returns jsonb, not strict  # listed, never run
 function jsonb_build_object() returns jsonb, not strict
 function jsonb_each(jsonb) returns setof record
 function jsonb_each_text(jsonb) returns setof record
@@ -402,17 +405,17 @@ function jsonb_pretty(jsonb) returns text
 function jsonb_strip_nulls(jsonb) returns jsonb
 function jsonb_strip_nulls(jsonb, boolean) returns jsonb
 function jsonb_typeof(jsonb) returns text
-function lag(anycompatible, integer, anycompatible) returns anycompatible, window
-function lag(anyelement) returns anyelement, window
-function lag(anyelement, integer) returns anyelement, window
-function last_value(anyelement) returns anyelement, window
-function lead(anycompatible, integer, anycompatible) returns anycompatible, window
-function lead(anyelement) returns anyelement, window
-function lead(anyelement, integer) returns anyelement, window
+function lag(anycompatible, integer, anycompatible) returns anycompatible, window  # listed, never run
+function lag(anyelement) returns anyelement, window  # listed, never run
+function lag(anyelement, integer) returns anyelement, window  # listed, never run
+function last_value(anyelement) returns anyelement, window  # listed, never run
+function lead(anycompatible, integer, anycompatible) returns anycompatible, window  # listed, never run
+function lead(anyelement) returns anyelement, window  # listed, never run
+function lead(anyelement, integer) returns anyelement, window  # listed, never run
 function left(text, integer) returns text
 function length(bit) returns integer
 function length(bytea) returns integer
-function length(bytea, name) returns integer
+function length(bytea, name) returns integer  # listed, never run
 function length(character) returns integer
 function length(lseg) returns double precision
 function length(path) returns double precision
@@ -440,11 +443,11 @@ function ltrim(text, text) returns text
 function make_date(integer, integer, integer) returns date
 function make_interval(integer, integer, integer, integer, integer, integer, double precision) returns interval
 function make_time(integer, integer, double precision) returns time without time zone
-function make_timestamp(integer, integer, integer, integer, integer, double precision) returns timestamp without time zone
-function make_timestamptz(integer, integer, integer, integer, integer, double precision) returns timestamp with time zone
-function make_timestamptz(integer, integer, integer, integer, integer, double precision, text) returns timestamp with time zone
+function make_timestamp(integer, integer, integer, integer, integer, double precision) returns timestamp without time zone  # listed, never run
+function make_timestamptz(integer, integer, integer, integer, integer, double precision) returns timestamp with time zone  # listed, never run
+function make_timestamptz(integer, integer, integer, integer, integer, double precision, text) returns timestamp with time zone  # listed, never run
 function max(anyarray) returns anyarray, aggregate, not strict
-function max(anyenum) returns anyenum, aggregate, not strict
+function max(anyenum) returns anyenum, aggregate, not strict  # listed, never run
 function max(bigint) returns bigint, aggregate, not strict
 function max(bytea) returns bytea, aggregate, not strict
 function max(character) returns character, aggregate, not strict
@@ -459,7 +462,7 @@ function max(oid) returns oid, aggregate, not strict
 function max(oid8) returns oid8, aggregate, not strict
 function max(pg_lsn) returns pg_lsn, aggregate, not strict
 function max(real) returns real, aggregate, not strict
-function max(record) returns record, aggregate, not strict
+function max(record) returns record, aggregate, not strict  # listed, never run
 function max(smallint) returns smallint, aggregate, not strict
 function max(text) returns text, aggregate, not strict
 function max(tid) returns tid, aggregate, not strict
@@ -471,7 +474,7 @@ function max(xid8) returns xid8, aggregate, not strict
 function md5(bytea) returns text
 function md5(text) returns text
 function min(anyarray) returns anyarray, aggregate, not strict
-function min(anyenum) returns anyenum, aggregate, not strict
+function min(anyenum) returns anyenum, aggregate, not strict  # listed, never run
 function min(bigint) returns bigint, aggregate, not strict
 function min(bytea) returns bytea, aggregate, not strict
 function min(character) returns character, aggregate, not strict
@@ -486,7 +489,7 @@ function min(oid) returns oid, aggregate, not strict
 function min(oid8) returns oid8, aggregate, not strict
 function min(pg_lsn) returns pg_lsn, aggregate, not strict
 function min(real) returns real, aggregate, not strict
-function min(record) returns record, aggregate, not strict
+function min(record) returns record, aggregate, not strict  # listed, never run
 function min(smallint) returns smallint, aggregate, not strict
 function min(text) returns text, aggregate, not strict
 function min(tid) returns tid, aggregate, not strict
@@ -499,37 +502,37 @@ function mod(bigint, bigint) returns bigint
 function mod(integer, integer) returns integer
 function mod(numeric, numeric) returns numeric
 function mod(smallint, smallint) returns smallint
-function mode(anyelement) returns anyelement, aggregate, not strict
-function nextval(regclass) returns bigint
+function mode(anyelement) returns anyelement, aggregate, not strict  # listed, never run
+function nextval(regclass) returns bigint  # listed, never run
 function now() returns timestamp with time zone
-function ntile(integer) returns integer, window
+function ntile(integer) returns integer, window  # listed, never run
 function num_nonnulls("any") returns integer, not strict
 function num_nulls("any") returns integer, not strict
 function octet_length(bit) returns integer
 function octet_length(bytea) returns integer
 function octet_length(character) returns integer
 function octet_length(text) returns integer
-function percent_rank("any") returns double precision, aggregate, not strict
-function percent_rank() returns double precision, window, not strict
-function percentile_cont(double precision, double precision) returns double precision, aggregate, not strict
-function percentile_cont(double precision, interval) returns interval, aggregate, not strict
-function percentile_cont(double precision[], double precision) returns double precision[], aggregate, not strict
-function percentile_cont(double precision[], interval) returns interval[], aggregate, not strict
-function percentile_disc(double precision, anyelement) returns anyelement, aggregate, not strict
-function percentile_disc(double precision[], anyelement) returns anyarray, aggregate, not strict
-function pg_advisory_lock(bigint) returns void
-function pg_advisory_lock(integer, integer) returns void
-function pg_advisory_lock_shared(bigint) returns void
-function pg_advisory_lock_shared(integer, integer) returns void
+function percent_rank("any") returns double precision, aggregate, not strict  # listed, never run
+function percent_rank() returns double precision, window, not strict  # listed, never run
+function percentile_cont(double precision, double precision) returns double precision, aggregate, not strict  # listed, never run
+function percentile_cont(double precision, interval) returns interval, aggregate, not strict  # listed, never run
+function percentile_cont(double precision[], double precision) returns double precision[], aggregate, not strict  # listed, never run
+function percentile_cont(double precision[], interval) returns interval[], aggregate, not strict  # listed, never run
+function percentile_disc(double precision, anyelement) returns anyelement, aggregate, not strict  # listed, never run
+function percentile_disc(double precision[], anyelement) returns anyarray, aggregate, not strict  # listed, never run
+function pg_advisory_lock(bigint) returns void  # listed, never run
+function pg_advisory_lock(integer, integer) returns void  # listed, never run
+function pg_advisory_lock_shared(bigint) returns void  # listed, never run
+function pg_advisory_lock_shared(integer, integer) returns void  # listed, never run
 function pg_advisory_unlock(bigint) returns boolean
 function pg_advisory_unlock(integer, integer) returns boolean
 function pg_advisory_unlock_all() returns void
 function pg_advisory_unlock_shared(bigint) returns boolean
 function pg_advisory_unlock_shared(integer, integer) returns boolean
-function pg_advisory_xact_lock(bigint) returns void
-function pg_advisory_xact_lock(integer, integer) returns void
-function pg_advisory_xact_lock_shared(bigint) returns void
-function pg_advisory_xact_lock_shared(integer, integer) returns void
+function pg_advisory_xact_lock(bigint) returns void  # listed, never run
+function pg_advisory_xact_lock(integer, integer) returns void  # listed, never run
+function pg_advisory_xact_lock_shared(bigint) returns void  # listed, never run
+function pg_advisory_xact_lock_shared(integer, integer) returns void  # listed, never run
 function pg_backend_pid() returns integer
 function pg_current_xact_id() returns xid8
 function pg_try_advisory_lock(bigint) returns boolean
@@ -557,8 +560,8 @@ function random(integer, integer) returns integer
 function random(numeric, numeric) returns numeric
 function random(timestamp with time zone, timestamp with time zone) returns timestamp with time zone
 function random(timestamp without time zone, timestamp without time zone) returns timestamp without time zone
-function rank("any") returns bigint, aggregate, not strict
-function rank() returns bigint, window, not strict
+function rank("any") returns bigint, aggregate, not strict  # listed, never run
+function rank() returns bigint, window, not strict  # listed, never run
 function regexp_replace(text, text, text) returns text
 function regexp_replace(text, text, text, integer) returns text
 function regexp_replace(text, text, text, integer, integer) returns text
@@ -574,9 +577,9 @@ function right(text, integer) returns text
 function round(double precision) returns double precision
 function round(numeric) returns numeric
 function round(numeric, integer) returns numeric
-function row_number() returns bigint, window, not strict
-function row_to_json(record) returns json
-function row_to_json(record, boolean) returns json
+function row_number() returns bigint, window, not strict  # listed, never run
+function row_to_json(record) returns json  # listed, never run
+function row_to_json(record, boolean) returns json  # listed, never run
 function rpad(text, integer) returns text
 function rpad(text, integer, text) returns text
 function rtrim(bytea, bytea) returns bytea
@@ -626,11 +629,11 @@ function timezone(timestamp without time zone) returns timestamp with time zone
 function to_char(bigint, text) returns text
 function to_char(double precision, text) returns text
 function to_char(integer, text) returns text
-function to_char(interval, text) returns text  # NULL for an infinite value: read only over a number
+function to_char(interval, text) returns text  # NULL for an infinite value or an empty format: read only over a number
 function to_char(numeric, text) returns text
 function to_char(real, text) returns text
-function to_char(timestamp with time zone, text) returns text  # NULL for an infinite value: read only over a number
-function to_char(timestamp without time zone, text) returns text  # NULL for an infinite value: read only over a number
+function to_char(timestamp with time zone, text) returns text  # NULL for an infinite value or an empty format: read only over a number
+function to_char(timestamp without time zone, text) returns text  # NULL for an infinite value or an empty format: read only over a number
 function to_date(text, text) returns date
 function to_hex(bigint) returns text
 function to_hex(integer) returns text
@@ -646,9 +649,9 @@ function trunc(macaddr8) returns macaddr8
 function trunc(numeric) returns numeric
 function trunc(numeric, integer) returns numeric
 function txid_current() returns bigint
-function unnest(anyarray) returns setof anyelement
+function unnest(anyarray) returns setof anyelement  # a NULL element is a NULL row: read only over an array the statement writes
 function unnest(anymultirange) returns setof anyrange
-function unnest(tsvector) returns setof record
+function unnest(tsvector) returns setof record  # a row with NULL fields: read only over an array the statement writes
 function upper(anymultirange) returns anyelement  # NULL for an empty or unbounded range: read only over text
 function upper(anyrange) returns anyelement  # NULL for an empty or unbounded range: read only over text
 function upper(text) returns text
@@ -676,18 +679,18 @@ operator !~~* (name, text) returns boolean
 operator !~~* (text, text) returns boolean
 operator # (bigint, bigint) returns bigint
 operator # (bit, bit) returns bit
-operator # (box, box) returns box
+operator # (box, box) returns box  # NULL for some non-null operands: read as strict alone
 operator # (integer, integer) returns integer
-operator # (line, line) returns point
-operator # (lseg, lseg) returns point
+operator # (line, line) returns point  # NULL for some non-null operands: read as strict alone
+operator # (lseg, lseg) returns point  # NULL for some non-null operands: read as strict alone
 operator # (path) returns integer
 operator # (polygon) returns integer
 operator # (smallint, smallint) returns smallint
 operator #- (jsonb, text[]) returns jsonb
-operator #> (json, text[]) returns json
-operator #> (jsonb, text[]) returns jsonb
-operator #>> (json, text[]) returns text
-operator #>> (jsonb, text[]) returns text
+operator #> (json, text[]) returns json  # NULL for some non-null operands: read as strict alone
+operator #> (jsonb, text[]) returns jsonb  # NULL for some non-null operands: read as strict alone
+operator #>> (json, text[]) returns text  # NULL for some non-null operands: read as strict alone
+operator #>> (jsonb, text[]) returns text  # NULL for some non-null operands: read as strict alone
 operator % (bigint, bigint) returns bigint
 operator % (integer, integer) returns integer
 operator % (numeric, numeric) returns numeric
@@ -741,7 +744,7 @@ operator * (smallint, bigint) returns bigint
 operator * (smallint, integer) returns integer
 operator * (smallint, money) returns money
 operator * (smallint, smallint) returns smallint
-operator + (aclitem[], aclitem) returns aclitem[]
+operator + (aclitem[], aclitem) returns aclitem[]  # listed, never run
 operator + (anymultirange, anymultirange) returns anymultirange
 operator + (anyrange, anyrange) returns anyrange
 operator + (bigint) returns bigint
@@ -791,7 +794,7 @@ operator + (time without time zone, date) returns timestamp without time zone
 operator + (time without time zone, interval) returns time without time zone
 operator + (timestamp with time zone, interval) returns timestamp with time zone
 operator + (timestamp without time zone, interval) returns timestamp without time zone
-operator - (aclitem[], aclitem) returns aclitem[]
+operator - (aclitem[], aclitem) returns aclitem[]  # listed, never run
 operator - (anymultirange, anymultirange) returns anymultirange
 operator - (anyrange, anyrange) returns anyrange  # never NULL: range_minus raises where the difference is not one range
 operator - (bigint) returns bigint
@@ -838,14 +841,14 @@ operator - (timestamp with time zone, interval) returns timestamp with time zone
 operator - (timestamp with time zone, timestamp with time zone) returns interval
 operator - (timestamp without time zone, interval) returns timestamp without time zone
 operator - (timestamp without time zone, timestamp without time zone) returns interval
-operator -> (json, integer) returns json
-operator -> (json, text) returns json
-operator -> (jsonb, integer) returns jsonb
-operator -> (jsonb, text) returns jsonb
-operator ->> (json, integer) returns text
-operator ->> (json, text) returns text
-operator ->> (jsonb, integer) returns text
-operator ->> (jsonb, text) returns text
+operator -> (json, integer) returns json  # NULL for some non-null operands: read as strict alone
+operator -> (json, text) returns json  # NULL for some non-null operands: read as strict alone
+operator -> (jsonb, integer) returns jsonb  # NULL for some non-null operands: read as strict alone
+operator -> (jsonb, text) returns jsonb  # NULL for some non-null operands: read as strict alone
+operator ->> (json, integer) returns text  # NULL for some non-null operands: read as strict alone
+operator ->> (json, text) returns text  # NULL for some non-null operands: read as strict alone
+operator ->> (jsonb, integer) returns text  # NULL for some non-null operands: read as strict alone
+operator ->> (jsonb, text) returns text  # NULL for some non-null operands: read as strict alone
 operator / (bigint, bigint) returns bigint
 operator / (bigint, integer) returns bigint
 operator / (bigint, smallint) returns bigint
@@ -873,7 +876,7 @@ operator / (smallint, integer) returns integer
 operator / (smallint, smallint) returns smallint
 operator < ("char", "char") returns boolean
 operator < (anyarray, anyarray) returns boolean
-operator < (anyenum, anyenum) returns boolean
+operator < (anyenum, anyenum) returns boolean  # listed, never run
 operator < (anymultirange, anymultirange) returns boolean
 operator < (anyrange, anyrange) returns boolean
 operator < (bigint, bigint) returns boolean
@@ -911,7 +914,7 @@ operator < (path, path) returns boolean
 operator < (pg_lsn, pg_lsn) returns boolean
 operator < (real, double precision) returns boolean
 operator < (real, real) returns boolean
-operator < (record, record) returns boolean
+operator < (record, record) returns boolean  # listed, never run
 operator < (smallint, bigint) returns boolean
 operator < (smallint, integer) returns boolean
 operator < (smallint, smallint) returns boolean
@@ -945,7 +948,7 @@ operator << (polygon, polygon) returns boolean
 operator << (smallint, integer) returns smallint
 operator <= ("char", "char") returns boolean
 operator <= (anyarray, anyarray) returns boolean
-operator <= (anyenum, anyenum) returns boolean
+operator <= (anyenum, anyenum) returns boolean  # listed, never run
 operator <= (anymultirange, anymultirange) returns boolean
 operator <= (anyrange, anyrange) returns boolean
 operator <= (bigint, bigint) returns boolean
@@ -983,7 +986,7 @@ operator <= (path, path) returns boolean
 operator <= (pg_lsn, pg_lsn) returns boolean
 operator <= (real, double precision) returns boolean
 operator <= (real, real) returns boolean
-operator <= (record, record) returns boolean
+operator <= (record, record) returns boolean  # listed, never run
 operator <= (smallint, bigint) returns boolean
 operator <= (smallint, integer) returns boolean
 operator <= (smallint, smallint) returns boolean
@@ -1004,7 +1007,7 @@ operator <= (uuid, uuid) returns boolean
 operator <= (xid8, xid8) returns boolean
 operator <> ("char", "char") returns boolean
 operator <> (anyarray, anyarray) returns boolean
-operator <> (anyenum, anyenum) returns boolean
+operator <> (anyenum, anyenum) returns boolean  # listed, never run
 operator <> (anymultirange, anymultirange) returns boolean
 operator <> (anyrange, anyrange) returns boolean
 operator <> (bigint, bigint) returns boolean
@@ -1041,7 +1044,7 @@ operator <> (pg_lsn, pg_lsn) returns boolean
 operator <> (point, point) returns boolean
 operator <> (real, double precision) returns boolean
 operator <> (real, real) returns boolean
-operator <> (record, record) returns boolean
+operator <> (record, record) returns boolean  # listed, never run
 operator <> (smallint, bigint) returns boolean
 operator <> (smallint, integer) returns boolean
 operator <> (smallint, smallint) returns boolean
@@ -1083,9 +1086,9 @@ operator <@ (point, polygon) returns boolean
 operator <@ (polygon, polygon) returns boolean
 operator <@ (tsquery, tsquery) returns boolean
 operator = ("char", "char") returns boolean
-operator = (aclitem, aclitem) returns boolean
+operator = (aclitem, aclitem) returns boolean  # listed, never run
 operator = (anyarray, anyarray) returns boolean
-operator = (anyenum, anyenum) returns boolean
+operator = (anyenum, anyenum) returns boolean  # listed, never run
 operator = (anymultirange, anymultirange) returns boolean
 operator = (anyrange, anyrange) returns boolean
 operator = (bigint, bigint) returns boolean
@@ -1125,7 +1128,7 @@ operator = (path, path) returns boolean
 operator = (pg_lsn, pg_lsn) returns boolean
 operator = (real, double precision) returns boolean
 operator = (real, real) returns boolean
-operator = (record, record) returns boolean
+operator = (record, record) returns boolean  # listed, never run
 operator = (smallint, bigint) returns boolean
 operator = (smallint, integer) returns boolean
 operator = (smallint, smallint) returns boolean
@@ -1148,7 +1151,7 @@ operator = (xid, xid) returns boolean
 operator = (xid8, xid8) returns boolean
 operator > ("char", "char") returns boolean
 operator > (anyarray, anyarray) returns boolean
-operator > (anyenum, anyenum) returns boolean
+operator > (anyenum, anyenum) returns boolean  # listed, never run
 operator > (anymultirange, anymultirange) returns boolean
 operator > (anyrange, anyrange) returns boolean
 operator > (bigint, bigint) returns boolean
@@ -1186,7 +1189,7 @@ operator > (path, path) returns boolean
 operator > (pg_lsn, pg_lsn) returns boolean
 operator > (real, double precision) returns boolean
 operator > (real, real) returns boolean
-operator > (record, record) returns boolean
+operator > (record, record) returns boolean  # listed, never run
 operator > (smallint, bigint) returns boolean
 operator > (smallint, integer) returns boolean
 operator > (smallint, smallint) returns boolean
@@ -1207,7 +1210,7 @@ operator > (uuid, uuid) returns boolean
 operator > (xid8, xid8) returns boolean
 operator >= ("char", "char") returns boolean
 operator >= (anyarray, anyarray) returns boolean
-operator >= (anyenum, anyenum) returns boolean
+operator >= (anyenum, anyenum) returns boolean  # listed, never run
 operator >= (anymultirange, anymultirange) returns boolean
 operator >= (anyrange, anyrange) returns boolean
 operator >= (bigint, bigint) returns boolean
@@ -1245,7 +1248,7 @@ operator >= (path, path) returns boolean
 operator >= (pg_lsn, pg_lsn) returns boolean
 operator >= (real, double precision) returns boolean
 operator >= (real, real) returns boolean
-operator >= (record, record) returns boolean
+operator >= (record, record) returns boolean  # listed, never run
 operator >= (smallint, bigint) returns boolean
 operator >= (smallint, integer) returns boolean
 operator >= (smallint, smallint) returns boolean
@@ -1289,7 +1292,7 @@ operator @ (integer) returns integer
 operator @ (numeric) returns numeric
 operator @ (real) returns real
 operator @ (smallint) returns smallint
-operator @> (aclitem[], aclitem) returns boolean
+operator @> (aclitem[], aclitem) returns boolean  # listed, never run
 operator @> (anyarray, anyarray) returns boolean
 operator @> (anymultirange, anyelement) returns boolean
 operator @> (anymultirange, anymultirange) returns boolean

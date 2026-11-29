@@ -5,8 +5,8 @@
 //! overload of it: `+` answers for every pair of non-null operands, `lower` is NULL only for a NULL
 //! argument. One overload that breaks the claim makes the rule unsound for it (`path + path` is
 //! NULL where a path is closed), and a new Postgres release can add one. The file lists every
-//! overload whose claim has been checked, with its result type and its strictness, so that a release
-//! that changes one shows too. A run on a server with an overload the file does not list fails, so a
+//! overload, with what it was checked by at its top, and each one's result type and strictness, so
+//! that a release that changes one shows too. A run on a server with an overload the file does not list fails, so a
 //! new one is read against the rules before they trust it. A line's note after `#` says how the rules
 //! handle an overload the claim of its name does not hold for. `--bless` adds the server's missing
 //! overloads to the file noted `unchecked`, which fails every run until the note is replaced.
@@ -56,7 +56,7 @@ pub async fn check(client: &Client, bless: bool) -> Result<bool, String> {
         println!("overloads: {} added to oracle/overloads.txt as unchecked", verdict.added);
     }
     if verdict.missing.is_empty() && verdict.unchecked.is_empty() {
-        println!("overloads: {} on this server, every one checked in oracle/overloads.txt", server.len());
+        println!("overloads: {} on this server, every one listed in oracle/overloads.txt", server.len());
         return Ok(true);
     }
     if !verdict.missing.is_empty() {
