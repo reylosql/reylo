@@ -400,7 +400,8 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
 
 /// `$1` is `text[]` of relation names as the statement writes them (`users`, `archive.users`), `$2` how many:
 /// one row per unique index that bounds what a scan of that relation reads, `(the name, key
-/// parts, the type oid of each part that is an expression, the predicate of a partial index)`. A
+/// parts, the type oid of each part that is an expression, the predicate of a partial index,
+/// whether each part is an expression of a type with a collation)`. A
 /// part is a column's name, or an expression as the server prints it, in parentheses:
 /// `(lower(email))`. The planner's own conditions (`relation_has_unique_index_ext`): the index is
 /// valid and immediate (a DEFERRABLE constraint lets duplicates stand inside a transaction that
@@ -439,7 +440,10 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
       ARRAY(SELECT CASE WHEN i.indkey[k] OPERATOR(pg_catalog.=) 0 THEN a.atttypid::pg_catalog.int8 END ",
     key_parts!(),
     " ORDER BY k), \
-      pg_catalog.pg_get_expr(i.indpred, i.indrelid, true) \
+      pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), \
+      ARRAY(SELECT i.indkey[k] OPERATOR(pg_catalog.=) 0 AND i.indcollation[k] OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid ",
+    key_parts!(),
+    " ORDER BY k) \
     FROM (SELECT DISTINCT n.name FROM ",
     names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),
     ") AS x \

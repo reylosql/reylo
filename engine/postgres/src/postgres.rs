@@ -5045,8 +5045,10 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
         if let (Some(rel), Some(parts)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
             // SQL/JSON's RETURNING (`JSON_VALUE(doc, '$.e' RETURNING ci_text)`) converts to its type
             // with no dependency of the index on it, at any depth, so the catalog cannot say which
-            // collation the part compares under: a part that holds one is no key.
-            if parts.iter().any(|part| part.starts_with('(') && returns_sql_json(part)) {
+            // collation the part compares under: an expression part with a collation that holds
+            // one is no key. A host that does not say which parts have one takes each to.
+            let collated: Vec<bool> = row.get(4).and_then(Value::as_array).map(|a| a.iter().map(|b| as_bool(b).unwrap_or(true)).collect()).unwrap_or_default();
+            if parts.iter().enumerate().any(|(k, part)| collated.get(k).copied().unwrap_or(true) && part.starts_with('(') && returns_sql_json(part)) {
                 continue;
             }
             // An expression part's type goes under the part's own name (`(lower(email))`), beside
