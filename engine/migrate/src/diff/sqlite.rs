@@ -608,8 +608,8 @@ pub struct SqliteAlterer {
 
 /// What the plan has written by the time a change runs, in the order it chose.
 struct Live<'a> {
-    /// Every object whose op runs before it.
-    done: &'a BTreeSet<String>,
+    /// The ops that run before it.
+    written: &'a super::Written,
     /// The tables an earlier rebuild made at their target, to which this one adds its own.
     at_target: &'a std::cell::RefCell<BTreeSet<String>>,
 }
@@ -818,11 +818,11 @@ impl Alterer for SqliteAlterer {
     /// A table's change written where the plan's order puts it: a rebuild makes each table it makes
     /// again from the text that table has then, so that no order the planner picks undoes a change
     /// or copies a row into a key that isn't there.
-    fn alter_after(&self, from: &Object, to: &Object, done: &BTreeSet<String>) -> Option<Vec<String>> {
+    fn alter_after(&self, from: &Object, to: &Object, written: &super::Written) -> Option<Vec<String>> {
         if to.kind != Some(Kind::Table) {
             return None;
         }
-        let live = Live { done, at_target: &self.at_target };
+        let live = Live { written, at_target: &self.at_target };
         alter_table(from, to, &|name| self.decided.of(name), self.schemas.borrow().as_ref(), Some(&live))
     }
 
@@ -1008,10 +1008,10 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let now: Vec<Now> = children
         .iter()
         .map(|(x, y)| {
-            let Some(l) = live.filter(|l| l.done.contains(&x.id) || l.at_target.borrow().contains(&x.id)) else { return Now::Old };
+            let Some(l) = live.filter(|l| l.written.altered.contains(&x.id) || l.at_target.borrow().contains(&x.id)) else { return Now::Old };
             let name = x.id.strip_prefix("table ").unwrap_or_default();
             let renamed = shape(x, y, decided(name)).map(|s| s.renamed).unwrap_or_default();
-            if renamed.keys().all(|new| l.done.contains(&format!("column {name}.{new}"))) { Now::Renamed } else { Now::Target }
+            if renamed.keys().all(|new| l.written.altered.contains(&format!("column {name}.{new}"))) { Now::Renamed } else { Now::Target }
         })
         .collect();
     // Each of them as it is made again: its text, the columns its rows copy and every column it
@@ -1046,6 +1046,8 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             },
         });
     }
+    // The tables it makes at their target, recorded once its statements are all written.
+    let mut pending: Vec<String> = Vec::new();
     // Where the order is known, a table whose change is a rebuild still to come is made at its
     // target here wherever each key its target names stands by then: on a table this rebuild
     // makes, as it writes it; on another, as the plan has left it.
@@ -1055,9 +1057,10 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         let at_target = |k: usize| targeted[k];
         let keys_then = |name: &str| -> Option<(Vec<BTreeSet<String>>, Option<Vec<String>>)> {
             let id = format!("table {name}");
-            let target = if name == fold(&a.name) { true } else if let Some(&k) = names.get(name) { at_target(k) } else { l.done.contains(&id) || l.at_target.borrow().contains(&id) || !f.objects.contains_key(&id) };
+            let done = l.written.altered.contains(&id) || l.written.created.contains(&id);
+            let target = if name == fold(&a.name) { true } else if let Some(&k) = names.get(name) { at_target(k) } else { done || l.at_target.borrow().contains(&id) || !f.objects.contains_key(&id) };
             let (schema, o) = if target { (t, t.objects.get(&id)?) } else { (f, f.objects.get(&id)?) };
-            if target && !f.objects.contains_key(&id) && !l.done.contains(&id) {
+            if target && !f.objects.contains_key(&id) && !l.written.created.contains(&id) {
                 return None;
             }
             Some((keys_of(schema, o), o.create.first().and_then(|sql| primary_key(sql))))
@@ -1077,12 +1080,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         for (k, own) in upgrades {
             carried[k] = (own.target.clone(), own.copied(), own.named(), Some(own));
         }
-        let mut made = l.at_target.borrow_mut();
-        for (k, (x, _)) in children.iter().enumerate() {
-            if carried[k].3.is_some() {
-                made.insert(x.id.clone());
-            }
-        }
+        pending.extend(children.iter().enumerate().filter(|(k, _)| carried[*k].3.is_some()).map(|(_, (x, _))| x.id.clone()));
     }
     // Filled in the order their texts reference each other, and dropped in the reverse of the
     // order the texts they have now do. The rebuilt table comes first: where it references one of
@@ -1130,7 +1128,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let before: Vec<(Info, Info)> = std::iter::once((Info::of(from), Info::of(to))).chain(children.iter().map(|(x, y)| (Info::of(x), Info::of(y)))).collect();
     let family: Vec<(Info, Info)> = std::iter::once((Info::of(from), Info::of(to))).chain(children.iter().zip(&now).map(|((x, y), now)| if *now == Now::Old { (Info::of(x), Info::of(y)) } else { (Info::of(y), Info::of(y)) })).collect();
     let current: Vec<bool> = std::iter::once(false).chain(now.iter().map(|n| *n != Now::Old)).collect();
-    let made_already = |id: &str| live.is_some_and(|l| l.done.contains(id));
+    let made_already = |id: &str| live.is_some_and(|l| l.written.created.contains(id));
     let changed = || carried.iter().filter_map(|(.., own)| own.as_ref());
 
     // What goes with them and the planner leaves be: the same on both sides, and on no column that
@@ -1301,6 +1299,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         out.extend(standing.iter().map(|name| format!("drop index {}", quote(name))));
         out.extend(coming.into_iter().map(|(_, create)| create));
         out.extend(std::iter::once(&s).chain(changed()).flat_map(|s| s.reindexed(schemas)));
+        if let Some(l) = live {
+            l.at_target.borrow_mut().extend(pending);
+        }
         return Some(out);
     }
     if cycle {
@@ -1367,6 +1368,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     again.sort();
     out.extend(again.into_iter().map(|(_, create)| create));
     out.extend(std::iter::once(&s).chain(changed()).flat_map(|s| s.reindexed(schemas)));
+    if let Some(l) = live {
+        l.at_target.borrow_mut().extend(pending);
+    }
     Some(out)
 }
 
