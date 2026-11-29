@@ -2060,6 +2060,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reylo-migrate-wasm"
+version = "0.9.0"
+dependencies = [
+ "reylo-migrate",
+ "serde_json",
+]
+
+[[package]]
 name = "reylo-oracle"
 version = "0.0.0"
 dependencies = [

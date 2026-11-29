@@ -124,12 +124,12 @@ impl Migrator {
         let mysql = DB::DIALECT == Dialect::Mysql;
         let restored = Arc::new(AtomicBool::new(!mysql));
         let mut db = Db::Host(DB::session(conn, restored.clone()));
-        let kept = keep(&mut db).await.map_err(Error::of)?;
+        let kept = reylo_migrate::db::keep_session(&mut db).await.map_err(Error::of)?;
         let run = match command {
             Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
             Command::Status => reylo_migrate::status_on_host(&mut db, &options).await,
         };
-        let back = restore(&mut db, kept).await;
+        let back = reylo_migrate::db::restore_session(&mut db, kept).await;
         restored.store(back.is_ok() || !mysql, Ordering::Relaxed);
         let run = run.map_err(Error::of)?;
         back.map_err(Error::of)?;
@@ -141,40 +141,6 @@ impl Migrator {
 enum Command {
     Deploy,
     Status,
-}
-
-/// What the run changes on its connection that the app's queries on it after the run must not see:
-/// MySQL's `sql_mode` and time zone, set to the server's own for the run, and `sql_quote_show_create`,
-/// which the catalog turns on while it reads views; SQLite's `foreign_keys`, which a migration's run
-/// turns off and on.
-enum Kept {
-    Nothing,
-    Mysql { mode: String, zone: String, quote: String },
-    Sqlite { foreign_keys: String },
-}
-
-async fn keep(db: &mut Db) -> Result<Kept, reylo_migrate::Error> {
-    match db.dialect() {
-        Dialect::Postgres => Ok(Kept::Nothing),
-        Dialect::Mysql => {
-            let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote").await?;
-            let row = rows.first().cloned().unwrap_or_default();
-            db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
-            Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string() })
-        }
-        Dialect::Sqlite => {
-            let rows = db.rows("pragma foreign_keys").await?;
-            Ok(Kept::Sqlite { foreign_keys: rows.first().and_then(Row::first).unwrap_or("0").to_string() })
-        }
-    }
-}
-
-async fn restore(db: &mut Db, kept: Kept) -> Result<(), reylo_migrate::Error> {
-    match kept {
-        Kept::Nothing => Ok(()),
-        Kept::Mysql { mode, zone, quote } => db.exec_with("set session sql_mode = ?, time_zone = ?, sql_quote_show_create = ?", &[&mode, &zone, &quote]).await,
-        Kept::Sqlite { foreign_keys } => db.exec(if foreign_keys == "1" { "pragma foreign_keys = on" } else { "pragma foreign_keys = off" }).await,
-    }
 }
 
 /// A database `reylo::migrate!()` runs on: Postgres, MySQL or SQLite, as `reylo`'s features of the
@@ -203,7 +169,7 @@ mod private {
 /// One connection of the pool's, as the migrations' code runs statements on it: each as written,
 /// every value as text, as `reylo migrate` reads them through its own clients. It goes back to the
 /// pool only where its flag says the run restored its session's settings.
-struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>, Arc<AtomicBool>);
+struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>, Arc<AtomicBool>, std::sync::Mutex<Option<String>>);
 
 impl<DB: sqlx::Database> Drop for Pooled<DB> {
     fn drop(&mut self) {
@@ -222,6 +188,14 @@ fn text(sql: &str) -> sqlx::AssertSqlSafe<String> {
 #[cfg(not(feature = "sqlx_0_9"))]
 fn text(sql: &str) -> &str {
     sql
+}
+
+/// The server's code for `e`: a SQLSTATE, or MySQL's error number.
+fn code_of(e: &sqlx::Error) -> Option<String> {
+    match e {
+        sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()),
+        _ => None,
+    }
 }
 
 /// The database's message, with Postgres's detail after it, as the command line writes them.
@@ -264,7 +238,15 @@ macro_rules! session {
                 })
             }
             fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-                Box::pin(async move { sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed) })
+                Box::pin(async move {
+                    sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(|e| {
+                        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = code_of(&e);
+                        failed(e)
+                    })
+                })
+            }
+            fn waited(&self, _error: &reylo_migrate::Error) -> bool {
+                matches!(self.2.lock().unwrap_or_else(|p| p.into_inner()).as_deref(), Some("55P03" | "1205"))
             }
             fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
                 Box::pin(async move {
@@ -294,7 +276,7 @@ impl private::Hosted for sqlx::Postgres {
         reylo_migrate::db::transaction_pooler_at(o.get_host(), Some(o.get_port()), &shown, "")
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored))
+        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
     }
 }
 
@@ -311,7 +293,7 @@ impl private::Hosted for sqlx::MySql {
         format!("mysql://{}@{}:{}/{}", o.get_username(), o.get_host(), o.get_port(), o.get_database().unwrap_or_default())
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::MySql>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored))
+        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
     }
 }
 
@@ -339,7 +321,7 @@ impl private::Hosted for sqlx::Sqlite {
         format!("sqlite:{}", o.get_filename().to_string_lossy().replace('%', "%25"))
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored))
+        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
     }
 }
 

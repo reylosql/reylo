@@ -632,7 +632,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             let ms = |name: &str| settings.iter().find(|r| r.text("name") == name).and_then(|r| r.text("setting").parse::<u64>().ok()).filter(|&v| v > 0);
             let limit = ["lock_timeout", "statement_timeout"].into_iter().filter_map(|name| ms(name).map(|v| (v, name))).min();
             let longest = std::time::Duration::from_millis(ms("idle_session_timeout").map_or(1000, |v| (v / 2).clamp(1, 1000)));
-            let started = std::time::Instant::now();
+            let started = crate::time::Instant::now();
             let mut pause = std::time::Duration::from_millis(50).min(longest);
             loop {
                 if db.rows("select pg_try_advisory_lock(hashtextextended('reylo_migrate', 0)) as ok").await?.first().is_some_and(|r| r.flag("ok")) {
@@ -647,7 +647,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     }
                     wait = wait.min(left);
                 }
-                tokio::time::sleep(wait).await;
+                db.sleep(wait).await?;
                 pause = (pause * 2).min(longest);
             }
         }
@@ -662,6 +662,15 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             }
             Ok(None)
         }
+        // A WebAssembly build has no file to lock, nor a thread to wait on one: the app's own connection
+        // runs it, and two runs at once are held apart by SQLite's write lock and the history, as two
+        // on different machines are (above).
+        #[cfg(target_family = "wasm")]
+        Dialect::Sqlite => {
+            let _ = opts;
+            Ok(None)
+        }
+        #[cfg(not(target_family = "wasm"))]
         Dialect::Sqlite => {
             let canonical = if crate::libsql::is_url(&opts.url) {
                 crate::libsql::identity(&opts.url).to_ascii_lowercase()
@@ -889,7 +898,9 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) ->
             // A statement that gave up waiting for a lock changed nothing: the file runs again, after
             // a pause that grows, until the last try.
             Err(Ran::Waited(_)) if tries < LOCK_TRIES => {
-                tokio::time::sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await;
+                if let Err(error) = db.sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await {
+                    return Err(Failure { error, undone, breach: None });
+                }
                 tries += 1;
             }
             Err(Ran::Waited(e)) => return Err(Failure { error: Error(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
@@ -4093,7 +4104,7 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let mut code = 0;
     let mut applied: Vec<serde_json::Value> = Vec::new();
     for m in &plan.pending {
-        let at = std::time::Instant::now();
+        let at = crate::time::Instant::now();
         match runs.run(db, m).await {
             Ok(()) => {
                 let ms = at.elapsed().as_millis();
