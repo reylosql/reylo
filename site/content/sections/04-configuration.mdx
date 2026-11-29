@@ -54,6 +54,13 @@ Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD
 direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
 ```
 
+A variable goes into the URL as written, so percent-encode a value that holds `&`, `#` or `%`:
+
+```sh title=".env"
+# the password p&ss
+PGPASSWORD=p%26ss
+```
+
 A variable can fall back, as in a shell, when it is unset or empty:
 
 ```yaml title=".reylo.yaml"
