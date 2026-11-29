@@ -295,6 +295,15 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
+/// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
+/// non-null operands, and the ones it reads as strict.
+pub fn postgres_operator_names() -> Vec<&'static str> {
+    let mut names = POSTGRES_OPERATORS.to_vec();
+    names.extend(POSTGRES_STRICT_OPERATORS.iter().filter(|o| !POSTGRES_OPERATORS.contains(o)));
+    names
+}
+
 /// Every function name a Postgres rule reads, which is what a host asks the catalog about: a
 /// name a user or an extension has also defined is shadowed, and its rule proves nothing
 /// ([`Trust::shadowed`]).
@@ -362,6 +371,10 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("line", 628),
     ("circle", 718),
 ];
+/// The types a cast to `time` keeps the nullability of: every source of one but `timestamp` and
+/// `timestamptz`, whose infinities have no time of day and cast to NULL
+/// (`'infinity'::timestamp::time`).
+const TIME_CAST_SOURCES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::TIME, TIMETZ, oid::INTERVAL];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
 const SQLITE_TOTAL_CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text", "varchar"];
@@ -2398,6 +2411,9 @@ impl Reader<'_> {
                 }
                 let Some(name) = builtin_name(&target.names) else { return Expr::Unknown };
                 let operand = self.read(arg);
+                // A literal or a parameter is read as a `time` itself; any other operand may be an
+                // infinite timestamp.
+                let infinite = self.dialect == Dialect::Postgres && name == "time" && fixed_operand(arg, self.trust).is_none();
                 // A cast to an array of a built-in type casts each element: an array stays an
                 // array (`ARRAY[]::int[]`, `'{}'::text[]`), and NULL only where it was NULL. A
                 // user's cast to the array type is listed under that type's own name, `_int4`.
@@ -2410,7 +2426,10 @@ impl Reader<'_> {
                             let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
                             // Of the built-in array type, which an array of it nests in turn.
                             let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
-                            Expr::Every(vec![operand], ty)
+                            // An element that is an infinite timestamp casts to NULL: an array of a
+                            // NULL element beside the operand says its elements may be.
+                            let operands = if infinite { vec![operand, Expr::Array { non_null: true, items: vec![Expr::Unknown], converted: None }] } else { vec![operand] };
+                            Expr::Every(operands, ty)
                         }
                         _ => Expr::Unknown,
                     };
@@ -2418,6 +2437,7 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         // A cast to a built-in type the rules do not name is no path, where a
                         // catalog says the name is a built-in's.
                         let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
@@ -2427,6 +2447,7 @@ impl Reader<'_> {
                     // operand's type is none of that function's sources.
                     Dialect::Postgres => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                     }
                     Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
@@ -5876,6 +5897,20 @@ mod tests {
         // A trust that says nothing of the overloads proves nothing, as before.
         let bare = Trust { shadowed: trust.shadowed.clone(), ..Trust::default() };
         assert_eq!(plan("SELECT a + 1 FROM t", Dialect::Postgres, &bare).head[0], Some(Expr::Unknown));
+    }
+
+    #[test]
+    fn a_cast_of_a_timestamp_to_time_is_nullable() {
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
+            pg(sql).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        // An infinite timestamp has no time of day, and casts to NULL.
+        let (ts, tz, interval) = (col(false, oid::TIMESTAMP), col(false, oid::TIMESTAMPTZ), col(false, oid::INTERVAL));
+        assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time FROM t", &[ts.clone(), tz, interval]), [false, false, true, true]);
+        // An array of them may hold a NULL element, though it is never NULL itself.
+        let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
+        assert!(resolve(&items, Some(&[col(false, oid::TIMESTAMP)])).non_null);
+        assert_eq!(items_nullable(&items, Some(&[DescribedColumn { nullable_items: Some(false), ..ts }]), &|_| true), Some(true));
     }
 
     #[test]
