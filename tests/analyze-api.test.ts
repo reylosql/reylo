@@ -226,9 +226,10 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create view titles as select p.title, u.email from posts p join users u on u.id = p.author_id;
     create trigger jobs_audit after update on jobs for each row insert into audit (what) values ('job');
     create view claimed as select id, get_lock(concat('job ', id), 0) as got from jobs;
+    create function 2fa_verify(n int) returns int deterministic return n;
   `);
   try {
-    const [read, view, deleted, locked, triggered, set, ddl, claim] = await same(db.url, [
+    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
@@ -237,6 +238,10 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
       "set @user = 1",
       "create table more (id int primary key)",
       "select id, got from claimed",
+      "set @tz = @@global.time_zone",
+      "set @password = :p",
+      "select substring(email from 1 for 3) as s from users",
+      "select 2fa_verify(1) as ok",
     ]);
     const name = db.url.split("/").pop()!.split("?")[0]!;
     const t = (table: string) => `${name}.${table}`;
@@ -253,6 +258,13 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     assert.deepEqual(ddl!.capabilities, { tables: "unknown", ddl: true, transaction: true });
     // A view's call to GET_LOCK leaves a named lock on the session.
     assert.deepEqual(claim!.capabilities, { tables: { [t("claimed")]: "read", [t("jobs")]: "read" }, session: true });
+    // A user variable is the session's, whatever it is named or set to, and a global setting read is the server's.
+    assert.deepEqual(zone!.capabilities, { tables: {}, session: true, external: true });
+    assert.deepEqual(secret!.capabilities, { tables: {}, session: true });
+    // SUBSTRING's FOR is no locking clause.
+    assert.deepEqual(cut!.capabilities, { tables: { [t("users")]: "read" } });
+    // A stored function's body is not read: any table.
+    assert.deepEqual(verified!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
   } finally {
     await db.drop();
   }
