@@ -2043,13 +2043,10 @@ pub(crate) fn is_star(node: &Node) -> bool {
     }
 }
 
-/// A key and its value added to an object's fields. A key given twice holds the last value given
-/// for it: `jsonb` keeps that pair alone, and `json` writes both, of which a parser keeps the last.
+/// A key and its value added to an object's fields. A key given twice stays twice, which the
+/// result's naming rules refuse ([`crate::analysis::repeated_field`]).
 fn set_field(fields: &mut Vec<(String, Shape)>, key: String, value: Shape) {
-    match fields.iter_mut().find(|(k, _)| *k == key) {
-        Some(field) => field.1 = value,
-        None => fields.push((key, value)),
-    }
+    fields.push((key, value));
 }
 
 /// A literal string, which is the only thing a key may be.

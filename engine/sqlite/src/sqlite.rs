@@ -2475,14 +2475,9 @@ impl Analyzer<'_> {
                 for pair in n.args.chunks(2) {
                     let (ty, nullable) = value(&pair[1]);
                     match literal_text(&pair[0]) {
-                        // A key written twice is in the text twice, and JSON.parse keeps the last.
-                        Some(key) => match fields.iter_mut().find(|f| f.name == key) {
-                            Some(f) => {
-                                f.ty = ty;
-                                f.nullable = nullable;
-                            }
-                            None => fields.push(TyField { name: key.to_string(), ty, nullable }),
-                        },
+                        // A key written twice is in the text twice, which the result's naming
+                        // rules refuse ([`crate::analysis::repeated_field`]).
+                        Some(key) => fields.push(TyField { name: key.to_string(), ty, nullable }),
                         None => {
                             dynamic = true;
                             fields.push(TyField { name: String::new(), ty, nullable });
@@ -6491,8 +6486,9 @@ mod tests {
         // is one of any keys.
         assert_eq!(json_typed("select json_array(id, name, email, json_array(), json_object()) as a from users"), "a: [number, string, string | null, [], Record<never, never>]");
         assert_eq!(json_typed("select json_object(name, id) as o, json_object('id', id, name, score) as m from users"), "o: { [key: string]: number }; m: { [key: string]: number | number | null }");
-        // A key written twice is in the text twice, and JSON.parse keeps the last.
-        assert_eq!(json_typed("select json_object('k', id, 'k', name) as o from users"), "o: { k: string }");
+        // A key written twice is in the text twice, which the naming rules refuse.
+        let twice = analyze_ddl("select json_object('k', id, 'k', name) as o from users", &json_ddl(), &Extras::default()).analysis;
+        assert_eq!(twice.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), vec![14], "{:?}", twice.diagnostics);
         // The aggregates are `[]` and `{}` over no rows, never NULL, with a FILTER or as a window.
         assert_eq!(json_typed("select json_group_array(email) as e, json_group_object(name, id) as g from users where id < 0"), "e: (string | null)[]; g: { [key: string]: number }");
         // Beside an aggregate, a window call runs over the aggregate's one row, where a bare
