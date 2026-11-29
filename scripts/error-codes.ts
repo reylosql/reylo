@@ -88,7 +88,8 @@ writeFileSync(
   join(root, "src/error-codes-mysql.ts"),
   banner(`MySQL's share/messages_to_clients.txt at ${MYSQL_TAG}`) +
     `\n/** Every error number MySQL sends a client and its name, as runs of consecutive numbers: \`[first, names]\`. */\n` +
-    `export const MYSQL_CODES = [\n${runs.map(([first, names]) => `  [${first}, [${names.map((n) => `"${n}"`).join(", ")}]],`).join("\n")}\n] as const;\n`,
+    `export const MYSQL_CODES = [\n${runs.map(([first, names]) => `  [${first}, [${names.map((n) => `"${n}"`).join(", ")}]],`).join("\n")}\n] as const;\n` +
+    `\n/** Every error number MySQL sends a client. */\nexport type MysqlErrno = ${mysql.map(([errno]) => errno).join(" | ")};\n`,
 );
 writeFileSync(
   join(root, "src/error-codes-sqlite.ts"),

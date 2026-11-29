@@ -32,6 +32,8 @@ export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
 export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError } from "./query-error.ts";
+export type { MysqlErrno } from "./error-codes-mysql.ts";
+export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";
 
 /**
  * One statement's types as plain data that serializes to JSON, in Reylo Type Defs: its parameters and
