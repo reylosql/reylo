@@ -240,3 +240,15 @@ test("a schema.sql checked out with CRLF line endings keeps its stamp", () => {
   const lf = "create function f() returns int as $$\n  select 1\n$$ language sql;\n# made by hand\n";
   assert.equal(schemaChecksum("a", lf.replaceAll("\n", "\r\n")), schemaChecksum("a", lf));
 });
+
+// A file that isn't a migration is named for the deploy to refuse, and its text stays out of the app's
+// bundle: a secrets file beside the migrations, or a link to one, must never end up in it.
+test("a bundle names a file that isn't a migration and carries none of its text", async () => {
+  const root = project();
+  mkdirSync(join(root, "reylo", "migrations"));
+  writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
+  writeFileSync(join(root, "reylo", "migrations", "secrets.txt"), "a-secret-value\n");
+  const { code } = await embeddedModule(root);
+  assert.ok(code.includes(`["secrets.txt",""]`), code);
+  assert.ok(!code.includes("a-secret-value"), code);
+});

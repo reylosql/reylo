@@ -171,7 +171,7 @@ mod private {
 /// One connection of the pool's, as the migrations' code runs statements on it: each as written,
 /// every value as text, as `reylo migrate` reads them through its own clients. It goes back to the
 /// pool only where its flag says the run restored its session's settings.
-struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>, Arc<AtomicBool>, std::sync::Mutex<Option<String>>);
+struct Pooled<DB: sqlx::Database>(sqlx::pool::PoolConnection<DB>, Arc<AtomicBool>);
 
 impl<DB: sqlx::Database> Drop for Pooled<DB> {
     fn drop(&mut self) {
@@ -203,9 +203,11 @@ fn code_of(e: &sqlx::Error) -> Option<String> {
     d.code().map(|c| c.into_owned())
 }
 
-/// The database's message, with Postgres's detail after it, as the command line writes them.
+/// The database's message, with Postgres's detail after it, as the command line writes them, and
+/// its code, by which the run tells a lock waited for from another failure.
 fn failed(e: sqlx::Error) -> reylo_migrate::Error {
-    match e {
+    let code = code_of(&e);
+    let message = match e {
         sqlx::Error::Database(d) => {
             #[allow(unused_mut)]
             let mut message = d.message().to_string();
@@ -213,10 +215,11 @@ fn failed(e: sqlx::Error) -> reylo_migrate::Error {
             if let Some(detail) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()) {
                 message = format!("{message} ({detail})");
             }
-            reylo_migrate::Error::new(message)
+            message
         }
-        other => reylo_migrate::Error::new(other.to_string()),
-    }
+        other => other.to_string(),
+    };
+    reylo_migrate::Error { message, code }
 }
 
 /// A row with each of its values as `value` reads the one at an index.
@@ -230,17 +233,6 @@ fn row_of<R: sqlx::Row>(row: &R, value: impl Fn(&R, usize) -> sqlx::Result<Optio
 /// The session's three calls, the same on each database but for how a row's values read. Each goes
 /// through `Executor`'s methods, whose futures are boxed: sqlx 0.8's own `fetch_all` and `execute`
 /// on a query are `async fn`s over the executor's lifetime, which a `Send` future can't hold.
-impl<DB: sqlx::Database> Pooled<DB> {
-    /// A statement's outcome, the server's code for its error kept for [`Session::waited`] until the
-    /// next failure: a run asks what its failure was after the statements that clean up after it.
-    fn noted<T>(&self, outcome: Result<T, sqlx::Error>) -> Result<T, reylo_migrate::Error> {
-        outcome.map_err(|e| {
-            *self.2.lock().unwrap_or_else(|p| p.into_inner()) = code_of(&e);
-            failed(e)
-        })
-    }
-}
-
 macro_rules! session {
     ($db:ty, $dialect:expr, $value:expr) => {
         impl Session for Pooled<$db> {
@@ -249,19 +241,14 @@ macro_rules! session {
             }
             fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
                 Box::pin(async move {
-                    let outcome = sqlx::Executor::fetch_all(&mut *self.0, sqlx::raw_sql(text(sql))).await;
-                    let rows = self.noted(outcome)?;
+                    let rows = sqlx::Executor::fetch_all(&mut *self.0, sqlx::raw_sql(text(sql))).await.map_err(failed)?;
                     rows.iter().map(|row| row_of(row, $value)).collect()
                 })
             }
             fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
                 Box::pin(async move {
-                    let outcome = sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await;
-                    self.noted(outcome).map(drop)
+                    sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(failed)
                 })
-            }
-            fn waited(&self, _error: &reylo_migrate::Error) -> bool {
-                matches!(self.2.lock().unwrap_or_else(|p| p.into_inner()).as_deref(), Some("55P03" | "1205"))
             }
             fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
                 Box::pin(async move {
@@ -269,8 +256,7 @@ macro_rules! session {
                     for param in params {
                         query = query.bind(param.to_string());
                     }
-                    let outcome = sqlx::Executor::execute(&mut *self.0, query).await;
-                    self.noted(outcome).map(drop)
+                    sqlx::Executor::execute(&mut *self.0, query).await.map(drop).map_err(failed)
                 })
             }
         }
@@ -292,7 +278,7 @@ impl private::Hosted for sqlx::Postgres {
         reylo_migrate::db::transaction_pooler_at(o.get_host(), Some(o.get_port()), &shown, "")
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
+        Box::new(Pooled(conn, restored))
     }
 }
 
@@ -309,7 +295,7 @@ impl private::Hosted for sqlx::MySql {
         format!("mysql://{}@{}:{}/{}", o.get_username(), o.get_host(), o.get_port(), o.get_database().unwrap_or_default())
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::MySql>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
+        Box::new(Pooled(conn, restored))
     }
 }
 
@@ -337,7 +323,7 @@ impl private::Hosted for sqlx::Sqlite {
         format!("sqlite:{}", o.get_filename().to_string_lossy().replace('%', "%25"))
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
-        Box::new(Pooled(conn, restored, std::sync::Mutex::new(None)))
+        Box::new(Pooled(conn, restored))
     }
 }
 

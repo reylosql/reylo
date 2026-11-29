@@ -79,15 +79,13 @@ impl Future for Ask {
         let Some(answer) = self.exchange.borrow_mut().answer.take() else { return Poll::Pending };
         Poll::Ready(match serde_json::from_str::<Value>(&answer) {
             Ok(v) => match v.get("error") {
-                Some(e) => {
-                    LAST_CODE.with(|c| *c.0.borrow_mut() = v["code"].as_str().map(String::from).or_else(|| v["code"].as_i64().map(|n| n.to_string())));
-                    Err(Error(e.as_str().map(String::from).unwrap_or_else(|| e.to_string())))
-                }
-                // The last failure's code stays until the next failure: a run asks what its failure was
-                // after the statements that clean up after it.
+                Some(e) => Err(Error {
+                    message: e.as_str().map(String::from).unwrap_or_else(|| e.to_string()),
+                    code: v["code"].as_str().map(String::from).or_else(|| v["code"].as_i64().map(|n| n.to_string())),
+                }),
                 None => Ok(v),
             },
-            Err(e) => Err(Error(format!("the host's answer is not JSON: {e}"))),
+            Err(e) => Err(Error::new(format!("the host's answer is not JSON: {e}"))),
         })
     }
 }
@@ -96,14 +94,6 @@ impl Future for Ask {
 struct Hosted {
     dialect: Dialect,
     exchange: Rc<RefCell<Exchange>>,
-}
-
-/// The server's code for an error, which the host gave beside its message.
-#[derive(Default)]
-struct LastCode(RefCell<Option<String>>);
-
-thread_local! {
-    static LAST_CODE: LastCode = LastCode::default();
 }
 
 // SAFETY: a WebAssembly module has one thread, and a native build of this crate (its tests) polls each
@@ -118,7 +108,7 @@ impl Hosted {
 
 /// The rows of a `rows` answer, each value as text, each statement's after the one before's.
 fn rows_of(answer: &Value) -> Result<Vec<Row>, Error> {
-    let sets = answer["sets"].as_array().ok_or_else(|| Error("the host's answer has no sets of rows".into()))?;
+    let sets = answer["sets"].as_array().ok_or_else(|| Error::new("the host's answer has no sets of rows".into()))?;
     let mut rows = Vec::new();
     for set in sets {
         let columns: Vec<String> = set["columns"].as_array().map(|c| c.iter().map(|n| n.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default();
@@ -144,9 +134,6 @@ impl Session for Hosted {
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
         let ask = self.ask(json!({ "op": "execWith", "sql": sql, "params": params }));
         Box::pin(OneThread(async move { ask.await.map(drop) }))
-    }
-    fn waited(&self, _error: &Error) -> bool {
-        LAST_CODE.with(|c| matches!(c.0.borrow().as_deref(), Some("55P03" | "1205")))
     }
     fn sleep<'a>(&'a mut self, ms: u64) -> Answer<'a, ()> {
         let ask = self.ask(json!({ "op": "sleep", "ms": ms }));

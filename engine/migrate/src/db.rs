@@ -102,7 +102,7 @@ pub async fn keep_session(db: &mut Db) -> Result<Kept, Error> {
             // The lock wait too, which the run limits for each migration and sets back to the server's.
             let rows = db.rows("select @@session.sql_mode as mode, @@session.time_zone as zone, if(@@session.sql_quote_show_create, 'ON', 'OFF') as quote, @@session.lock_wait_timeout as wait").await?;
             let row = rows.first().cloned().unwrap_or_default();
-            let wait = row.text("wait").parse::<u64>().map_err(|_| Error("cannot read the session's lock_wait_timeout".into()))?;
+            let wait = row.text("wait").parse::<u64>().map_err(|_| Error::new("cannot read the session's lock_wait_timeout".into()))?;
             db.exec("set session sql_mode = @@global.sql_mode, time_zone = @@global.time_zone").await?;
             Ok(Kept::Mysql { mode: row.text("mode").to_string(), zone: row.text("zone").to_string(), quote: row.text("quote").to_string(), wait })
         }
@@ -136,12 +136,6 @@ pub trait Session: Send {
     fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()>;
     /// Runs one statement with text parameters, `$1` on Postgres and `?` elsewhere.
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()>;
-    /// Whether `error`, the last this session failed with, was a statement that gave up waiting for a
-    /// lock: Postgres's `lock_not_available` (55P03), MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205). Such a
-    /// migration changed nothing, and runs again after a pause, as the command line runs it.
-    fn waited(&self, _error: &Error) -> bool {
-        false
-    }
     /// Waits `ms` milliseconds, between a run's tries for a lock. A host with no timer of the run's
     /// own (a WebAssembly build) waits on its own.
     fn sleep<'a>(&'a mut self, ms: u64) -> Answer<'a, ()> {
@@ -862,7 +856,9 @@ impl Db {
                 Ok(())
             }
             Db::Host(_) => match self.script(sql).await {
-                Err(e) if matches!(self, Db::Host(session) if session.waited(&e)) => Err(Ran::Waited(e)),
+                // A statement that gave up waiting for a lock changed nothing, and runs again after a
+                // pause, as the command line runs it: by its code, which the host gives with its error.
+                Err(e) if e.waited_for_a_lock() => Err(Ran::Waited(e)),
                 ran => ran.map_err(Ran::Failed),
             },
             #[cfg(feature = "cli")]

@@ -143,8 +143,11 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
   return { ...(schema !== undefined && { schema }), entries };
 }
 
-/** A migration's file name, as `read_migrations` reads it (engine/migrate/src/commands.rs). */
-const MIGRATION = /^(init\.sql|\d{14}_[a-z0-9_]+\.sql)$/;
+/** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
+const MIGRATION = /^(init\.sql|[0-9]{14}_[a-z0-9_]+\.sql)$/;
+
+/** Whether a file of the migrations directory is a migration, by its name. */
+export const isMigration = (name: string) => MIGRATION.test(name);
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
@@ -226,11 +229,15 @@ export async function projectFiles(root: string, engine?: Pick<Engine, "call"> |
   if (project.unread !== undefined) return { watched, error: project.unread };
   if (!existsSync(migrationsDir)) return { watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  // Every entry's text, a link's as what it names, since which are migrations is the deploy's to
-  // say (`read_migrations`), by its own reading of their names. One that can't be read is refused:
-  // the deploy refuses it either way, as a migration it can't read or as a stray.
+  // A migration's text, a link's as what it names; one that can't be read is refused, as the command
+  // line refuses it. Any other entry's is left unread, its name alone for the deploy to name as a
+  // stray: what it holds (a secrets file, say) is no business of a bundle that carries these.
   const files: [string, string][] = [];
   for (const name of names) {
+    if (!isMigration(name)) {
+      files.push([name, ""]);
+      continue;
+    }
     try {
       files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
     } catch (e) {

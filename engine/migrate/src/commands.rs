@@ -39,8 +39,8 @@ pub struct Options {
 /// the files.
 #[derive(Clone, Debug, Default)]
 pub struct Embedded {
-    /// Each entry of the migrations directory, by its name, and its text: a migration's, read as
-    /// one, and any other entry's, which deploy and status name as a stray whatever it holds.
+    /// Each entry of the migrations directory, by its name, and a migration's text: any other
+    /// entry's is empty, since deploy and status name it as a stray.
     pub files: Vec<(String, String)>,
     pub lock: Option<String>,
     pub schema: Option<String>,
@@ -209,7 +209,9 @@ struct HistoryRow {
 }
 
 const INIT: &str = "init.sql";
-static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
+/// A migration's file name but `init.sql`, whose timestamp is ASCII digits: src/embedded-module.ts
+/// reads names by the same rule, and tests/migration-text-cases.json holds both to it.
+static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
 
 static COLOR: AtomicBool = AtomicBool::new(false);
 
@@ -327,10 +329,15 @@ pub fn read_migrations(dir: &Path) -> Result<(Vec<Migration>, Vec<String>), Erro
     let mut named = Vec::new();
     for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let migration = name == INIT || NAME.is_match(&name);
+        let migration = is_migration(&name);
         named.push((name.clone(), if migration { Some(std::fs::read_to_string(dir.join(&name))?) } else { None }));
     }
     Ok(migrations_of(dir, named.into_iter()))
+}
+
+/// Whether a file of the migrations directory is a migration, by its name.
+pub(crate) fn is_migration(name: &str) -> bool {
+    name == INIT || NAME.is_match(name)
 }
 
 /// The migrations of `dir` from its files' names and texts (a text read for each file that is a
@@ -12574,6 +12581,14 @@ mod tests {
         assert!(copies("reindex database concurrently").contains("and true and"));
         // A copy's name ends in the suffix, whatever the name holds before it.
         assert!(copies("reindex table concurrently events").starts_with(r"c.relname ~ '_cc(new|old)[0-9]*$'"));
+    }
+
+    #[test]
+    fn a_name_is_a_migrations_as_the_shared_cases_say() {
+        for c in crate::lock::tests::shared_cases()["names"].as_array().unwrap() {
+            let name = c["name"].as_str().unwrap();
+            assert_eq!(super::is_migration(name), c["migration"].as_bool().unwrap(), "{name}");
+        }
     }
 
     #[test]
