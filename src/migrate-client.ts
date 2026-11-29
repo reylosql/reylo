@@ -1,10 +1,11 @@
 // The app's own Postgres and MySQL clients as the connection `migrate(client)` runs its deploy on
 // (src/migrate-host.ts): one session of theirs for the whole run, every value read as text, as Rust's
 // `reylo::migrate!()` reads them through sqlx (rust/reylo/src/migrate.rs). A pooled session the run
-// changed is closed rather than handed back, as there: a migration's `SET` would outlive the run. A
-// session that can't be closed, the app's own connection or postgres.js's reserved one, is put back
-// as it connected: out of any transaction, with no lock of the run's, and on Postgres every setting
-// reset.
+// changed is closed rather than handed back, as there: a migration's `SET` would outlive the run.
+// postgres.js closes no reserved session, so its settings are reset before it goes back to the pool.
+// A connection the app holds itself is left as the run leaves it: its own locks and settings stay,
+// the deploy sets back what it sets itself, a migration's own `SET` stays too, and a run that stops
+// partway is released (src/migrate.ts).
 import { HostFailure, type HostConnection, type RowSet } from "./migrate-host.ts";
 
 /** A connection taken from the app's client, and what gives it back once the run is done. */
@@ -68,8 +69,6 @@ function pgFailure(e: unknown): HostFailure {
   return new HostFailure(message, typeof err.code === "string" ? err.code : undefined);
 }
 
-/** What puts a Postgres session the run can't close back as it connected: a failed run can leave it in a transaction, holding the lock. */
-const PG_RESET = "rollback; select pg_advisory_unlock_all(); reset all";
 
 const text = (v: unknown): string | null => (v === null || v === undefined ? null : typeof v === "string" ? v : v instanceof Uint8Array ? decoder.decode(v) : String(v));
 
@@ -99,8 +98,9 @@ export async function take(c: unknown): Promise<Taken | undefined> {
     // Every value as the server sent it: the simple protocol sends text, a boolean as `t` or `f`.
     const types = { getTypeParser: () => (v: string) => v };
     const sets = (result: Any | Any[]): RowSet[] => (Array.isArray(result) ? result : [result]).filter((r) => Array.isArray(r.fields) && r.fields.length).map((r) => ({ columns: r.fields.map((f: Any) => f.name), values: r.rows.map((row: unknown[]) => row.map(text)) }));
-    // pg's Pool keeps its options as given, where a connection string wins over the fields, as pg reads them.
-    const options: Any = pooled ? { ...((c as Any).options ?? {}), ...parsed((c as Any).options?.connectionString) } : (c as Any).connectionParameters ?? {};
+    // pg's Pool keeps its options as given: a client of its own, which connects to nothing until asked,
+    // reads them as pg does, the environment's PGHOST and a connection string included.
+    const options: Any = pooled ? (typeof (c as Any).Client === "function" ? new (c as Any).Client((c as Any).options).connectionParameters : undefined) ?? { ...((c as Any).options ?? {}), ...parsed((c as Any).options?.connectionString) } : (c as Any).connectionParameters ?? {};
     return {
       connection: {
         dialect: "postgres",
@@ -112,9 +112,7 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       done: async () => {
         const client: Any | undefined = await session.made()?.catch(() => undefined);
         if (!client) return;
-        if (pooled) {
-          client.release(true);
-        } else await client.query(PG_RESET).catch(() => undefined);
+        if (pooled) client.release(true);
       },
     };
   }
@@ -141,8 +139,7 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       done: async () => {
         const reserved: Any | undefined = await session.made()?.catch(() => undefined);
         if (!reserved) return;
-        // postgres.js closes no reserved session, so it goes back to the pool as it connected.
-        await (reserved.unsafe(PG_RESET) as Any).simple().catch(() => undefined);
+        await (reserved.unsafe("reset all") as Any).simple().catch(() => undefined);
         reserved.release();
       },
     };
@@ -163,7 +160,8 @@ export async function take(c: unknown): Promise<Taken | undefined> {
         dialect: "mysql",
         url: shown("mysql", config),
         rows: async (sql) => {
-          const [rows, fields] = (await (await session.get()).query({ sql, rowsAsArray: true, typeCast }).catch(fail)) as [unknown[][], Any[] | undefined];
+          // Positionally, whatever the app's own `nestTables`.
+          const [rows, fields] = (await (await session.get()).query({ sql, rowsAsArray: true, nestTables: false, typeCast }).catch(fail)) as [unknown[][], Any[] | undefined];
           return Array.isArray(fields) && fields.length ? [{ columns: fields.map((f) => f.name), values: rows.map((row) => row.map(text)) }] : [];
         },
         exec: async (sql) => void (await (await session.get()).query(sql).catch(fail)),
@@ -178,7 +176,6 @@ export async function take(c: unknown): Promise<Taken | undefined> {
         const conn: Any | undefined = await session.made()?.catch(() => undefined);
         if (!conn) return;
         if (pooled) conn.destroy();
-        else await conn.query("rollback").then(() => conn.query("do release_all_locks()")).catch(() => undefined);
       },
     };
   }

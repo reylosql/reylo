@@ -374,7 +374,10 @@ export type ServerClient =
 
 /** The project's files a deploy reads: those Reylo's bundler plugin put in the bundle, else those in the project's directory. */
 async function deployFiles(): Promise<DeployFiles> {
-  if (embeddedFiles !== undefined) return embeddedFiles as DeployFiles;
+  if (embeddedFiles !== undefined) {
+    if ("error" in embeddedFiles) throw new Error(`reylo: ${embeddedFiles.error}`);
+    return embeddedFiles as DeployFiles;
+  }
   const { files, error } = await buildTime().migrationFiles();
   if (error !== undefined || files === undefined) throw new Error(`reylo: ${error ?? "no migrations"}`);
   return files;
@@ -400,6 +403,10 @@ async function deployOn(client: object): Promise<string[]> {
   let run;
   try {
     run = await runOnHost(taken.connection, files);
+  } catch (e) {
+    // A run that stopped partway may have left the session in a transaction, holding the lock.
+    await runOnHost(taken.connection, { files: [] }, "release").catch(() => undefined);
+    throw e;
   } finally {
     await taken.done();
   }

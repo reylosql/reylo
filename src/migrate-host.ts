@@ -75,6 +75,7 @@ type Exports = {
   reylo_result(handle: number): bigint;
   reylo_end(handle: number): void;
   reylo_panic(): bigint;
+  reylo_config(ptr: number, len: number): bigint;
 };
 
 let compiled: Promise<object> | undefined;
@@ -99,11 +100,11 @@ async function inflate(base64: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-/** Runs `reylo migrate deploy`, or `status`, on `connection` with the project's `files`, and answers as the command does. */
-export async function runOnHost(connection: HostConnection, files: DeployFiles, command: "deploy" | "status" = "deploy"): Promise<DeployRun> {
-  const instance = await wasm().instantiate(await deployModule(), { reylo: { reylo_now_ms: () => Date.now() } });
-  const x = instance.exports as unknown as Exports;
-  const { TextEncoder, TextDecoder, setTimeout } = runtime();
+/** An instance of the deploy's module, its exports, and texts into and out of its memory. */
+async function instance() {
+  const made = await wasm().instantiate(await deployModule(), { reylo: { reylo_now_ms: () => Date.now() } });
+  const x = made.exports as unknown as Exports;
+  const { TextEncoder, TextDecoder } = runtime();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   // A text into the module's memory, which it owns from then on.
@@ -118,6 +119,29 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
     const at = BigInt.asUintN(64, given);
     return decoder.decode(new Uint8Array(x.memory.buffer, Number(at >> 32n), Number(at & 0xffffffffn)));
   };
+  return { x, put, read };
+}
+
+/**
+ * The project file's reader where no engine is installed: the deploy's module answers the engine's
+ * `config` request with the same code (`reylo_engine_core::config`), so that the migrations are read
+ * from the directory the file names.
+ */
+export async function projectFileReader(): Promise<{ call(request: object): unknown }> {
+  const { x, put, read } = await instance();
+  return {
+    call: (request: object) => {
+      const { op, text } = request as { op?: string; text?: string };
+      if (op !== "config" || typeof text !== "string") return { status: "error", message: `the deploy's module answers no ${op} request` };
+      return JSON.parse(read(x.reylo_config(...put(text)))) as unknown;
+    },
+  };
+}
+
+/** Runs `reylo migrate deploy`, or `status`, on `connection` with the project's `files`, and answers as the command does; `release` puts back a session a run that stopped partway left, out of any transaction, without the run's lock. */
+export async function runOnHost(connection: HostConnection, files: DeployFiles, command: "deploy" | "status" | "release" = "deploy"): Promise<DeployRun> {
+  const { x, put, read } = await instance();
+  const { setTimeout } = runtime();
   // A call that traps has stopped the module, whose message it kept: nothing else of it is called after.
   let trapped = false;
   const call = <T>(f: () => T): T => {

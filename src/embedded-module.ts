@@ -13,9 +13,9 @@
 // project with no migrations gets none, and a lock that can't be read gives `migrate` its error to
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
-import { anyEngine } from "./engine.ts";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { anyEngine, type Engine, type MissingEngine } from "./engine.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
 import type { DeployFiles } from "./migrate-host.ts";
@@ -212,19 +212,31 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
-  const project = resolveProject(await anyEngine(), root);
+export async function projectFiles(root: string, engine?: Pick<Engine, "call"> | MissingEngine): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
+  const project = resolveProject(engine ?? (await anyEngine()), root);
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
-  // A project file that couldn't be read may name another directory.
-  if (!existsSync(migrationsDir)) return { watched, ...(project.error !== undefined && { error: project.error }) };
+  // A project file that couldn't be read may name another directory, whose migrations these aren't.
+  if (project.unread !== undefined) return { watched, error: project.unread };
+  if (!existsSync(migrationsDir)) return { watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  // A link is read as what it names, as the command line reads it.
-  const files: [string, string][] = names.map((name) => [name, statSync(join(migrationsDir, name), { throwIfNoEntry: false })?.isFile() ? readFileSync(join(migrationsDir, name), "utf8") : ""]);
+  // A migration's text, read as the command line reads it (`read_migrations`), a link as what it
+  // names: one it can't read is refused. Any other entry's is empty, since the deploy names it as a stray.
+  const files: [string, string][] = [];
+  for (const name of names) {
+    if (!MIGRATION.test(name)) files.push([name, ""]);
+    else {
+      try {
+        files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
+      } catch (e) {
+        return { watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
+      }
+    }
+  }
   return {
     files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }), ...(existsSync(oldPath) && { oldLock: true }) },
     watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
@@ -237,7 +249,7 @@ export async function embeddedModule(root: string): Promise<{ code: string; watc
   const raw = await projectFiles(root);
   const value = error !== undefined ? { error } : list;
   return {
-    code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
+    code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
     watched: [...new Set([...watched, ...raw.watched])],
   };
 }
