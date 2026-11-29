@@ -47,7 +47,7 @@ test("an error is the statement's by its database's code, and one no list knows 
     [["postgres", "42P05"], false],
     [["postgres", "55000"], true],
     [["postgres", "55006"], false],
-    [["postgres", "26000"], true],
+    [["postgres", "26000"], false],
     [["postgres", undefined], false],
     [["mysql", "1064"], true],
     [["mysql", "1295"], true],

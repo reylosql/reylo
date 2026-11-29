@@ -20,7 +20,7 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
   if (code === undefined) return false;
   switch (dialect) {
     case "postgres":
-      return code === "55000" || code === "26000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
+      return code === "55000" || (/^(0A|22|3F|42|54)[0-9A-Z]{3}$/.test(code) && code !== "42P05");
     case "mysql": {
       const name = /^\d+$/.test(code) ? mysqlNames().get(Number(code)) : undefined;
       if (name === "ER_UNKNOWN_ERROR") return ["03", "05", "09", "12"].includes(vitessClass(message) ?? "");

@@ -13,7 +13,6 @@ use reylo_engine_core::database::Database;
 use reylo_engine_postgres::schema_fingerprint::UNUSABLE_SCHEMAS_QUERY;
 use reylo_engine_postgres::Postgres;
 use serde_json::{json, Value};
-use syntax::postgres::protobuf::node::Node as NodeEnum;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -190,7 +189,7 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
             Some(d) if *d.code() == SqlState::QUERY_CANCELED => Err(HostError::new(Kind::Transient, format!("The server cancelled the analysis of this statement: {}", pg_message(&e))).code(d.code().code())),
             // A statement the client named itself, left by another client on the session or gone from
             // it, as on a transaction pooler that shares server sessions between clients.
-            Some(d) if pooled(d, Some(sql)) => Err(shared(&e)),
+            Some(d) if pooled(d) => Err(shared(&e)),
             // Any other error that is not the statement's, as the deadlock a describe waiting on one
             // table while another session waits on the table it holds is chosen to end: the next
             // analysis asks again.
@@ -217,8 +216,7 @@ async fn query(client: &Client, prepared: Option<&Prepared>, sql: &str, params: 
         let code = e.as_db_error().map(|d| d.code().code().to_string());
         let error = match e.as_db_error() {
             _ if ended(&e) => HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(&e))),
-            // A catalog query is Reylo's own, which never runs `EXECUTE`.
-            Some(d) if pooled(d, None) => return shared(&e),
+            Some(d) if pooled(d) => return shared(&e),
             Some(d) if *d.code() == SqlState::LOCK_NOT_AVAILABLE => HostError::new(Kind::Locked, LOCKED),
             _ => HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(&e))),
         };
@@ -362,20 +360,11 @@ const LOCKED: &str = "A table this statement names is locked by another session,
 
 /// Whether `d` says the session is shared between clients, as a transaction pooler shares it, so
 /// that the statements the client prepares do not stay on it: one the client named already there
-/// (42P05), which no statement raises of its own, or one gone (26000), which a statement raises of
-/// its own only where it is an `EXECUTE` of a name the session never prepared. `described` is the
-/// statement a describe was asked of, and `None` for a catalog query, which is Reylo's own.
-pub(crate) fn pooled(d: &::tokio_postgres::error::DbError, described: Option<&str>) -> bool {
-    match d.code() {
-        c if *c == SqlState::DUPLICATE_PSTATEMENT => true,
-        c if *c == SqlState::INVALID_SQL_STATEMENT_NAME => !described.is_some_and(executes),
-        _ => false,
-    }
-}
-
-/// Whether `sql` is an `EXECUTE`, as the server parses it.
-fn executes(sql: &str) -> bool {
-    reylo_engine_postgres::stack::parse(sql).is_ok_and(|tree| matches!(tree.protobuf.stmts.as_slice(), [stmt] if matches!(stmt.stmt.as_ref().and_then(|n| n.node.as_ref()), Some(NodeEnum::ExecuteStmt(_)))))
+/// (42P05), or one gone (26000). Neither is ever a statement's own answer to a describe or a catalog
+/// query: the server looks up the name an `EXECUTE` gives only when it runs, and a describe of one
+/// that names no prepared statement answers with no columns.
+pub(crate) fn pooled(d: &::tokio_postgres::error::DbError) -> bool {
+    *d.code() == SqlState::DUPLICATE_PSTATEMENT || *d.code() == SqlState::INVALID_SQL_STATEMENT_NAME
 }
 
 /// The error of a session shared between clients ([`pooled`]).

@@ -925,8 +925,10 @@ pub struct Hazard {
 /// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
 /// through (a column's type changed, which copies the table, a table partitioned anew, partitions
 /// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
-/// wherever it copies or reads the table, so the change blocks writes while it does; where MySQL
-/// refuses that too, the change needs the exclusive lock of a rename, which reads no row. A file that holds its changes under `lock tables`
+/// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
+/// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
+/// which reads no row of an InnoDB table, and may rebuild the indexes of another engine's (MyISAM's
+/// `enable keys`) from every row while it blocks reads and writes. A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
@@ -995,6 +997,11 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
     }
     match db.script(&with_lock("shared")).await {
         Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }]),
+        Err(e) if online_refused(&e) => {
+            let engine = db.rows("select table_name as t, engine as e from information_schema.tables where table_schema = database()").await?.iter().find(|r| r.text("t").eq_ignore_ascii_case(&table)).map(|r| r.text("e").to_string());
+            run(db, m).await?;
+            Ok(if engine.is_some_and(|e| e.eq_ignore_ascii_case("InnoDB")) { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] })
+        }
         Err(_) => run(db, m).await.map(|()| vec![]),
     }
 }

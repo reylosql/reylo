@@ -12,7 +12,7 @@ description = "Reylo's analysis engine for a Rust host: each database's engine b
 # None by default: a host names the databases it reads.
 default = []
 # Each database: its engine, the answers to its needs over its client, and its program.
-postgres = ["dep:reylo-engine-postgres", "dep:syntax", "tls", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
+postgres = ["dep:reylo-engine-postgres", "tls", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
 mysql = ["dep:reylo-engine-mysql", "tls", "dep:mysql_async"]
 sqlite = ["dep:reylo-engine-sqlite", "dep:rusqlite"]
 # ClickHouse is reached over its HTTP interface, with the client the `reylo` binary already fetches
@@ -50,8 +50,6 @@ reylo-engine-postgres = { workspace = true, optional = true }
 reylo-engine-sqlite = { workspace = true, optional = true }
 reylo-engine-mysql = { workspace = true, optional = true }
 reylo-engine-clickhouse = { workspace = true, optional = true }
-# Postgres's parser, which tells a statement that is an `EXECUTE` from one that is not.
-syntax = { workspace = true, optional = true }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 tokio = { version = "1", features = ["rt", "io-std", "io-util", "net", "sync", "time"] }
 # `with-serde_json-1`: a `json` or `jsonb` column reads as its value, as the answers of the server-side

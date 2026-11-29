@@ -52,10 +52,11 @@ pub fn kept(dialect: Dialect, code: &str, message: Option<&str>) -> bool {
 /// relation dropped while the describe read it raises. In class 42, 42P05 is the session's too: a
 /// statement name already prepared, as a transaction pooler that shares server sessions leaves one.
 /// In class 55, 55000 is the statement's: the rewriter raises it as it reads a write to a view that
-/// cannot be updated. So is 26000, which the describe of an `EXECUTE` raises for a name the session
-/// never prepared (a host tells one of its own statements' names apart, as a pooler's).
+/// cannot be updated. A describe never raises 26000 of its own (the name an `EXECUTE` gives is looked
+/// up only when it runs), so that is the session's: a statement the client prepared, gone from a
+/// session a transaction pooler shares.
 pub fn postgres(sqlstate: &str) -> bool {
-    matches!(sqlstate, "55000" | "26000") || (sqlstate.len() == 5 && matches!(sqlstate.get(..2), Some("0A" | "22" | "3F" | "42" | "54")) && sqlstate != "42P05")
+    sqlstate == "55000" || (sqlstate.len() == 5 && matches!(sqlstate.get(..2), Some("0A" | "22" | "3F" | "42" | "54")) && sqlstate != "42P05")
 }
 
 /// MySQL: by the error's number, since its SQLSTATE says too little (HY000 holds `ER_UNSUPPORTED_PS`,
@@ -459,12 +460,12 @@ mod tests {
 
     #[test]
     fn a_postgres_error_is_the_statements_by_its_class() {
-        for code in ["42703", "42P01", "42601", "42501", "22P02", "0A000", "3F000", "54001", "55000", "26000"] {
+        for code in ["42703", "42P01", "42601", "42501", "22P02", "0A000", "3F000", "54001", "55000"] {
             assert!(postgres(code), "{code}");
         }
         // A deadlock, memory, a lock, a cancel, the system, an internal error, the connection, a
         // failed transaction, a statement name a pooler's shared session already holds.
-        for code in ["40P01", "40001", "53200", "55P03", "55006", "57014", "57P01", "58P01", "XX000", "08006", "25P02", "42P05", "", "42", "4\u{e9}12"] {
+        for code in ["40P01", "40001", "53200", "55P03", "55006", "57014", "57P01", "58P01", "XX000", "08006", "25P02", "42P05", "26000", "", "42", "4\u{e9}12"] {
             assert!(!postgres(code), "{code}");
         }
     }
