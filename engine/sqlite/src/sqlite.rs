@@ -5036,6 +5036,51 @@ mod tests {
         assert_eq!(kinds("select n from s union all values (1)"), "union");
     }
 
+    /// A schema as libSQL 0.10.0 writes it into `sqlite_schema` for a vector column and its
+    /// index: its own shadow tables, then the index on the marker function.
+    fn libsql_schema() -> Vec<String> {
+        [
+            "CREATE TABLE docs (id integer primary key, title text not null, emb F32_BLOB(3))",
+            "CREATE TABLE libsql_vector_meta_shadow ( name TEXT PRIMARY KEY, metadata BLOB ) WITHOUT ROWID",
+            "CREATE TABLE docs_emb_shadow (index_key  INTEGER , data BLOB, PRIMARY KEY (index_key))",
+            "CREATE INDEX docs_emb_shadow_idx ON docs_emb_shadow (index_key)",
+            "CREATE INDEX docs_emb on docs (libsql_vector_idx(emb))",
+            "CREATE TABLE words (k text primary key, e F32_BLOB(2)) WITHOUT ROWID",
+            "CREATE INDEX words_e on words (libsql_vector_idx(e, 'metric=l2'))",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// The SQLite that reads the file lists none of libSQL's functions, as the engine's program's does.
+    fn sqlite_host() -> Extras {
+        Extras { total: vec![], host: Some(["lower", "upper", "length", "count"].map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).to_vec()) }
+    }
+
+    /// A schema as Turso's own engine (`@tursodatabase/database` 0.8.4) writes it into
+    /// `sqlite_schema` for a full-text index: the table that holds the index's data, its
+    /// `backing_btree` index, and the `fts` index, neither of which SQLite can make.
+    fn turso_schema() -> Vec<String> {
+        [
+            "CREATE TABLE docs (id integer PRIMARY KEY, title text, body text NOT NULL)",
+            "CREATE TABLE __turso_internal_fts_dir_docs_fts (path TEXT NOT NULL, chunk_no INTEGER NOT NULL, bytes BLOB NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS __turso_internal_fts_dir_docs_fts_key ON __turso_internal_fts_dir_docs_fts USING backing_btree (path, chunk_no, bytes)",
+            "CREATE INDEX docs_fts ON docs USING fts (title, body)",
+            "CREATE TABLE users (id integer PRIMARY KEY, public_id text NOT NULL UNIQUE DEFAULT (uuid4_str()), stamp blob NOT NULL DEFAULT (time_now()), trace text DEFAULT (uuid7_str(1700000000, 1)))",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// The functions Turso's own engine lists, as many as these tests read, beside the engine's own.
+    fn turso_host(libsql_too: bool) -> Extras {
+        let mut names = vec!["lower", "uuid4", "uuid4_str", "uuid7", "fts_match"];
+        if libsql_too {
+            names.push("libsql_vector_idx");
+        }
+        Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's' }).collect()) }
+    }
+
     #[test]
     fn turso_s_own_engine_s_schema_and_functions_are_typed() {
         // Measured on `@tursodatabase/database` 0.8.4.
