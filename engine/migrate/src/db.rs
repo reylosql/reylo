@@ -874,9 +874,8 @@ pub fn transaction_pooler(url: &str, key: &str) -> Option<String> {
             None => chunk.split_once(':').map_or((chunk.to_string(), None), |(host, port)| (host.to_string(), Some(port.to_string()))),
         })
         .unzip();
-    // The query's hosts and ports replace the URL's own, as libpq reads them (a project's env files
-    // write their PGHOST and PGPORT there), and the driver tries each host in turn: every one is
-    // checked, with its own port or the one port.
+    // The query's hosts and ports replace the URL's own, as libpq reads them, and the driver tries
+    // each host in turn: every one is checked, with its own port or the one port.
     let query = url.split_once('?').map_or("", |(_, q)| q);
     let param = |name: &str| query.split('&').filter_map(|pair| pair.split_once('=')).filter(|(n, _)| crate::percent_decode(n) == name).map(|(_, v)| crate::percent_decode(v).to_ascii_lowercase()).last();
     if let Some(given) = param("host") {
@@ -1083,6 +1082,12 @@ pub(crate) fn find_pg_dump(major: i64) -> Result<std::path::PathBuf, NoPgDump> {
     Err(NoPgDump { major, older })
 }
 
+/// libpq's variables, which pg_dump would read for what its URL leaves out.
+const LIBPQ_VARIABLES: [&str; 20] = [
+    "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS", "PGAPPNAME", "PGSSLMODE", "PGSSLROOTCERT",
+    "PGSSLCERT", "PGSSLKEY", "PGSSLCRL", "PGCHANNELBINDING", "PGTARGETSESSIONATTRS", "PGCONNECT_TIMEOUT", "PGSSLNEGOTIATION",
+];
+
 /// pg_dump against `url`, with `args`, its password in its environment rather than on its command
 /// line, with the pg_dump [`find_pg_dump`] finds for the server's `major` version.
 pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, Error> {
@@ -1090,6 +1095,11 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
     let (bare, password) = without_password(url);
     let mut command = std::process::Command::new(binary);
     command.args(args).arg(bare);
+    // pg_dump is libpq's, which would read its variables for what the URL leaves out: the URL alone
+    // names the connection, as every other Reylo connection's does.
+    for name in LIBPQ_VARIABLES {
+        command.env_remove(name);
+    }
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
     }
@@ -2495,7 +2505,7 @@ mod url_tests {
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
-        // The query's port and host replace the URL's own, as a project's env files write PGPORT and PGHOST.
+        // The query's port and host replace the URL's own.
         assert!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com/postgres?port=6543", "").is_some());
         assert!(transaction_pooler("postgres://u@/neondb?host=ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech", "").is_some());
         assert_eq!(transaction_pooler("postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:6543/postgres?port=5432", ""), None);
@@ -2546,7 +2556,7 @@ mod tests {
     fn pg_dump_takes_a_password_from_the_query_or_the_login_in_its_environment() {
         use super::without_password;
         assert_eq!(without_password("postgres://u:p%40ss@h/db"), ("postgres://u@h/db".to_string(), Some("p@ss".to_string())));
-        // A project's env files write PGPASSWORD into the query, which wins over the login's, as libpq reads it.
+        // A password the query names wins over the login's, as libpq reads it.
         assert_eq!(without_password("postgres://u:old@h/db?sslmode=require&password=s3cret"), ("postgres://u@h/db?sslmode=require".to_string(), Some("s3cret".to_string())));
         assert_eq!(without_password("postgres://u@h/db"), ("postgres://u@h/db".to_string(), None));
     }
