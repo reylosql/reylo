@@ -9,9 +9,9 @@ use crate::cardinality::{names, relation_named};
 use crate::errors;
 use crate::host::Host;
 use syntax::postgres::protobuf::node::Node as NodeEnum;
+use syntax::postgres::protobuf::CmdType;
+use syntax::postgres::NodeRef;
 use reylo_engine_core::api::{Analysis, Scope};
-use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::errors::has_word;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::types::{Access, Capabilities};
 use serde_json::{json, Value};
@@ -77,8 +77,10 @@ macro_rules! harmless_function {
 /// column) and whether it is a foreign table.
 ///
 /// A write reaches the written relations, their partitions and inheritance children, a view's base
-/// relations, the tables a foreign key's action writes in turn where `$3`, and, where `$6`, the
-/// sequences a written relation's or one of its ancestors' defaults call or its identity columns own;
+/// relations, the tables a foreign key's action writes in turn where `$3`, and the sequences the
+/// defaults the statement may run call or their identity columns own: where `$6`, a written
+/// relation's or one of its ancestors', and where `$3`, those of a table whose foreign key's action
+/// sets its columns to their defaults (`ON DELETE SET DEFAULT`, `ON UPDATE SET DEFAULT`);
 /// it locks the rows a foreign key checks, in the table the key refers to and, where `$3`, in the
 /// tables that refer to it. A read reaches the read relations, their partitions and inheritance
 /// children, and through views and policies the relations they read, as
@@ -109,14 +111,17 @@ pub const TABLES_QUERY: &str = concat!(
     w(oid) AS (SELECT n.oid FROM named n WHERE n.written UNION SELECT e.child FROM edge e JOIN w ON e.parent OPERATOR(pg_catalog.=) w.oid WHERE e.written), \
     r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM edge e JOIN r ON e.parent OPERATOR(pg_catalog.=) r.oid WHERE e.read), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
+    defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
+      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+        AND (k.confdeltype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")), \
     reached(oid, access) AS ( \
       SELECT w.oid, 2 FROM w \
-      UNION ALL SELECT d.refobjid, 2 FROM pg_catalog.pg_attrdef ad JOIN up ON ad.adrelid OPERATOR(pg_catalog.=) up.oid \
+      UNION ALL SELECT d.refobjid, 2 FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
         JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " AND d.objid OPERATOR(pg_catalog.=) ad.oid \
           AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
-        WHERE $6::pg_catalog.bool AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
-      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN up ON d.refobjid OPERATOR(pg_catalog.=) up.oid \
-        WHERE $6::pg_catalog.bool AND d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
+        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.refobjid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
+      UNION ALL SELECT d.objid, 2 FROM pg_catalog.pg_depend d JOIN defaulted x ON d.refobjid OPERATOR(pg_catalog.=) x.oid \
+        WHERE d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " \
           AND d.deptype OPERATOR(pg_catalog.=) ANY ('{a,i}'::pg_catalog.\"char\"[]) \
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_class s WHERE s.oid OPERATOR(pg_catalog.=) d.objid AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\") \
       UNION ALL SELECT pg_catalog.to_regclass(x.name)::pg_catalog.oid, 2 FROM ",
@@ -318,9 +323,20 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
     read.sort_unstable();
     read.dedup();
     let keys = !parsed.write_set.is_empty() && parsed.changes_keys;
-    // An insert, a MERGE's, or a column set to its DEFAULT, in the statement or one of its WITH queries.
-    let inserts = !parsed.write_set.is_empty() && has_word(sql, Dialect::Postgres, &["insert", "merge", "default"]);
+    let inserts = !parsed.write_set.is_empty() && runs_defaults(sql);
     (vec![json!(written), json!(read), json!(keys), json!(written.len()), json!(read.len()), json!(inserts), json!(sequences), json!(sequences.len())], named_sequences)
+}
+
+/// Whether the statement may run a written relation's defaults itself: an INSERT, a MERGE's INSERT,
+/// or a column set to its DEFAULT, in the statement or one of its WITH queries, as its tree says;
+/// also where it does not parse.
+fn runs_defaults(sql: &str) -> bool {
+    let Ok(tree) = crate::stack::parse(sql) else { return true };
+    tree.protobuf.nodes().iter().any(|(node, ..)| match node {
+        NodeRef::InsertStmt(_) | NodeRef::SetToDefault(_) => true,
+        NodeRef::MergeWhenClause(c) => c.command_type == CmdType::CmdInsert as i32,
+        _ => false,
+    })
 }
 
 /// Asks [`TABLES_QUERY`] and [`EXTENSION_TABLES_QUERY`] in the statement's first round, beside its

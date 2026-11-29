@@ -140,9 +140,12 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create table a.b (id int primary key);
     create table "a.b" (id int primary key, note text);
     create trigger dotted_audit after insert on "a.b" for each row execute function log_job();
+    create sequence fallback;
+    create table owners (id int8 primary key);
+    create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -157,6 +160,7 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       `select id from "a.b"`,
       `insert into "a.b" (id) values (:id)`,
       "insert into a.b (id) values (:id)",
+      "update owners set id = :id where id = :old",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -178,6 +182,8 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(dottedRead!.capabilities, { tables: { 'public."a.b"': "read" } });
     assert.deepEqual(dottedWrite!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
     assert.deepEqual(schemaWrite!.capabilities, { tables: { "a.b": "write" } });
+    // ON UPDATE SET DEFAULT runs the referring column's default, which writes its sequence.
+    assert.deepEqual(rehomed!.capabilities, { tables: { "public.fallback": "write", "public.owners": "write", "public.pets": "write" } });
   } finally {
     await db.drop();
   }
