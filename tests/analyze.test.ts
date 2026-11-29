@@ -510,23 +510,33 @@ test("an entry is named by its server and the URL's parameters that choose the d
   }
 });
 
-test("a connection that fails names the PG variables set for what its URL leaves out, which Reylo never reads", async () => {
+test("a URL that leaves out what a PG variable would choose is refused, and a failed connection names the PG variables it didn't read", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-unread-variables-"));
   writeFileSync(join(root, "package.json"), "{}");
-  // Only these two of libpq's variables, whatever the machine sets.
+  // Only the variables each case sets, whatever the machine sets.
   const variables = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"];
   const saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
-  for (const name of variables) delete process.env[name];
-  process.env.PGDATABASE = "shop";
-  process.env.PGPASSWORD = "s3cret";
   // A port nothing listens on: the URL names no database and no password, which the variables would.
-  const session = await Session.open(root, { DATABASE_URL: "postgres://app@127.0.0.1:1/" });
+  const message = async (set: Record<string, string>) => {
+    for (const name of variables) delete process.env[name];
+    Object.assign(process.env, set);
+    const session = await Session.open(root, { DATABASE_URL: "postgres://app@127.0.0.1:1/" });
+    try {
+      const failed = await session.analyze("select 1");
+      assert.ok(!failed.ok);
+      return failed.message;
+    } finally {
+      await session.close();
+    }
+  };
   try {
-    const failed = await session.analyze("select 1");
-    assert.ok(!failed.ok);
-    assert.ok(failed.message.includes("; PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: add them to its query, as password=${PGPASSWORD}&dbname=${PGDATABASE} (direct_url in .reylo.yaml can name the variables)"), failed.message);
+    // The database PGDATABASE names is not the one the URL reaches, so nothing connects.
+    const refused = await message({ PGDATABASE: "shop", PGPASSWORD: "s3cret" });
+    assert.ok(!refused.includes("; PG") && refused.includes("PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: add them to its query, as password=${PGPASSWORD}&dbname=${PGDATABASE} (direct_url in .reylo.yaml can name the variables)"), refused);
+    // A password chooses nothing: the connection is tried, and its failure names the variable.
+    const failed = await message({ PGPASSWORD: "s3cret" });
+    assert.ok(failed.includes("; PGPASSWORD is set, and Reylo reads the connection from its URL alone: add it to its query, as password=${PGPASSWORD} (direct_url in .reylo.yaml can name the variables)"), failed);
   } finally {
-    await session.close();
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;

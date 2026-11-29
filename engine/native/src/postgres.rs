@@ -487,7 +487,10 @@ fn lost(message: &str) -> Value {
 /// knows it from any other local process's, and carries no TLS, which libpq does not use over a
 /// Unix socket either.
 async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
-    let Parsed { mut config, check, root, identity: client_cert, unread } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
+    let Parsed { mut config, check, root, identity: client_cert, unread, .. } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
+    if let Some(message) = refusal(&unread) {
+        return Err(json!({ "status": "error", "message": message }));
+    }
     // A connection that fails, however it fails, says which of libpq's variables it did not read.
     let note = |mut answer: Value| {
         if let Some(note) = unread_note(&unread) {
@@ -681,6 +684,8 @@ struct Parsed {
     identity: Option<(String, String, bool)>,
     /// libpq's variables set for parts the URL leaves out, which the connection does not read.
     unread: Vec<&'static str>,
+    /// Whether the URL names no host, so that the connection is to `localhost`.
+    local: bool,
 }
 
 /// A URL's base without its hosts and ports, its hosts as the URL writes them, and its ports as a
@@ -811,7 +816,8 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     unread_where("PGPASSWORD", config.get_password().is_none());
     unread_where("PGDATABASE", config.get_dbname().is_none());
     unread_where("PGOPTIONS", config.get_options().is_none());
-    if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
+    let local = config.get_hosts().is_empty() && config.get_hostaddrs().is_empty();
+    if local {
         config.host("localhost");
     }
     // An empty user is none, as libpq reads `postgres://:secret@h/d`: the system's, as libpq takes one.
@@ -840,7 +846,7 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     // The variables in libpq's order, as a reader looks for them.
     const ORDER: [&str; 10] = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"];
     unread.sort_by_key(|name| ORDER.iter().position(|o| o == name));
-    Ok(Parsed { config, check, root: file, identity, unread })
+    Ok(Parsed { config, check, root: file, identity, unread, local })
 }
 
 /// What a connection that failed says of libpq's variables set for parts its URL leaves out, which
@@ -865,6 +871,27 @@ fn unread_note(unread: &[&str]) -> Option<String> {
     }
     let pairs: Vec<String> = unread.iter().map(|name| format!("{}=${{{name}}}", parameter(name).to_ascii_lowercase())).collect();
     Some(format!("{names} {verb} set, and Reylo reads the connection from its URL alone: add {them} to its query, as {} (direct_url in .reylo.yaml can name the variables)", pairs.join("&")))
+}
+
+/// libpq's variables that choose which server, role, database or schema a connection reaches.
+const TARGET: [&str; 5] = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGOPTIONS"];
+
+/// Why a URL is refused before it connects: it leaves out a part one of libpq's variables names,
+/// one that chooses where the connection goes, so it would reach somewhere other than where libpq
+/// and the drivers that read the variable would, and a migration would run there. A password or a
+/// TLS setting it leaves out chooses nothing: a connection that needs one fails, and says so.
+fn refusal(unread: &[&str]) -> Option<String> {
+    unread.iter().any(|name| TARGET.contains(name)).then(|| unread_note(unread)).flatten()
+}
+
+/// What pg_dump's environment holds for a URL once every one of libpq's variables is removed from
+/// it, so that it reaches what the engine's connection does: `localhost` for a URL with no host,
+/// where libpq would take the default Unix socket, and the system's user for one with no user.
+pub fn libpq_defaults(url: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let Parsed { config, local, .. } = parse(url, &|key| std::env::var(key).ok())?;
+    let mut defaults: Vec<_> = local.then(|| ("PGHOST", "localhost".to_string())).into_iter().collect();
+    defaults.extend(config.get_user().map(|user| ("PGUSER", user.to_string())));
+    Ok(defaults)
 }
 
 /// What a failed call means to the host: a refused login (class 28), a database that cannot be
@@ -1021,10 +1048,29 @@ mod tests {
         assert!(unread.is_empty());
         assert_eq!(unread_note(&["PGSSLROOTCERT"]).unwrap(), "PGSSLROOTCERT is set, and Reylo reads the connection from its URL alone: add it to its query, as sslrootcert=${PGSSLROOTCERT} (direct_url in .reylo.yaml can name the variables)");
         assert_eq!(unread_note(&[]), None);
+        // A URL is refused where a variable would choose a different server, role, database or
+        // schema than it does, and only a failed connection names a password or a TLS file.
+        assert_eq!(refusal(&["PGPASSWORD", "PGDATABASE"]), unread_note(&["PGPASSWORD", "PGDATABASE"]));
+        for name in TARGET {
+            assert!(refusal(&[name]).is_some(), "{name}");
+        }
+        assert_eq!(refusal(&["PGPASSWORD", "PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"]), None);
         // An empty user is none, and the system's.
         assert_eq!(parse("postgres://:p@h/d", &with_user).unwrap().config.get_user(), Some("me"));
-        let Parsed { config, .. } = parse("postgres:///d", &|key| (key == "USER").then(|| "me".to_string())).unwrap();
-        assert_eq!((config.get_hosts(), config.get_user()), (&[tokio_postgres::config::Host::Tcp("localhost".to_string())][..], Some("me")));
+        let Parsed { config, local, .. } = parse("postgres:///d", &|key| (key == "USER").then(|| "me".to_string())).unwrap();
+        assert_eq!((config.get_hosts(), config.get_user(), local), (&[tokio_postgres::config::Host::Tcp("localhost".to_string())][..], Some("me"), true));
+        // A host the URL names, in its authority, its query or as an address, is no default.
+        for url in ["postgres://h/d", "postgres:///d?host=%2Ftmp", "postgres:///d?hostaddr=127.0.0.1"] {
+            assert!(!parse(url, &no_env).unwrap().local, "{url}");
+        }
+    }
+
+    #[test]
+    fn pg_dump_takes_the_engines_defaults() {
+        // pg_dump would take the default Unix socket where the engine connects to localhost.
+        assert!(libpq_defaults("postgres:///d").unwrap().contains(&("PGHOST", "localhost".to_string())));
+        assert_eq!(libpq_defaults("postgres://u@h/d").unwrap(), [("PGUSER", "u".to_string())]);
+        assert_eq!(libpq_defaults("postgres://u@/d?host=%2Ftmp").unwrap(), [("PGUSER", "u".to_string())]);
     }
 
     #[test]
