@@ -2404,9 +2404,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_given_twice_holds_its_last_value() {
+    fn a_key_given_twice_stays_twice() {
         let column = |index| Shape::Column { probe: 0, index };
-        let fields = vec![("id".to_string(), column(2)), ("name".to_string(), column(1))];
+        let fields = vec![("id".to_string(), column(0)), ("name".to_string(), column(1)), ("id".to_string(), column(2))];
         for sql in ["SELECT jsonb_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT json_build_object('id', u.id, 'name', u.name, 'id', u.email) AS o FROM users u", "SELECT JSON_OBJECT('id': u.id, 'name': u.name, 'id': u.email) AS o FROM users u"] {
             assert_eq!(shapes(sql).columns[0].1, Shape::Object { fields: fields.clone(), non_null: true }, "{sql}");
         }
