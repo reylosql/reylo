@@ -418,13 +418,15 @@ pub fn keeps_the_row(body: &str, events: i32) -> bool {
 /// collation, or both deterministic), since a comparison under the column's collation is what the
 /// WHERE makes. An expression part takes the collation of what it reads, which SQL cannot read
 /// back, so it counts only where that is certainly deterministic: an expression of a type with no
-/// collation, or one whose index depends on nothing that can bring a nondeterministic collation
-/// in. The server records a dependency on every collation an index or its expressions name (a
-/// COLLATE, a constant's, the index's own), on every column they read, every type they convert to
-/// (a domain's collation is its type's) and every function and operator they call, whose result
-/// type's collation is the call's where its arguments have none; each of those must be
-/// deterministic (a deterministic equality is identity, which every collation's equality holds
-/// to). A partial
+/// collation, or one of a type of deterministic collation whose index depends on nothing that can
+/// bring a nondeterministic collation in. The server records a dependency on every collation an
+/// index or its expressions name (a COLLATE, a constant's, the index's own), on every column they
+/// read, every type they convert to through a cast (a domain's collation is its type's) and every
+/// function and operator they call, whose result type's collation is the call's where its
+/// arguments have none; each of those must be deterministic (a deterministic equality is
+/// identity, which every collation's equality holds to). The part's own type, which the index's
+/// column holds, is read too: `JSON_VALUE(… RETURNING d)` converts to `d` with no dependency on it.
+/// A partial
 /// index's predicate is the proof's to check. A name resolves as the server resolves it, through
 /// the search path when unqualified.
 pub const UNIQUE_KEYS_QUERY: &str = concat!(
@@ -471,6 +473,9 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
               WHEN d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid THEN (SELECT p.oprresult FROM pg_catalog.pg_operator p WHERE p.oid OPERATOR(pg_catalog.=) d.refobjid) END) END \
           WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND d.objid OPERATOR(pg_catalog.=) i.indexrelid \
             AND NOT o.collisdeterministic) \
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.atttypid \
+          JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) t.typcollation \
+          WHERE r.attrelid OPERATOR(pg_catalog.=) i.indexrelid AND r.attnum OPERATOR(pg_catalog.=) (k OPERATOR(pg_catalog.+) 1) AND NOT o.collisdeterministic) \
       ELSE i.indcollation[k] OPERATOR(pg_catalog.=) a.attcollation OR ( \
         coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) i.indcollation[k]), true) \
         AND coalesce((SELECT o.collisdeterministic FROM pg_catalog.pg_collation o WHERE o.oid OPERATOR(pg_catalog.=) a.attcollation), true)) END) \

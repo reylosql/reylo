@@ -1,0 +1,1 @@
+returning_domain.sql: many () -> { id: int4 } key (id)

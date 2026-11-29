@@ -132,14 +132,14 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
 }
 
 /// Whether [`plan`] reads the columns of the statement's relations: for a scalar subquery, whose
-/// aggregate may be the outer query's ([`crate::levels`]), and for `to_json`, `to_jsonb` and
+/// aggregate may be the outer query's ([`crate::levels`]), and for `to_json`, `to_jsonb`, `array_to_json` and
 /// `row_to_json`, whose bare argument is a whole row only where it is no column.
 pub fn needs_columns(sql: &str) -> bool {
     crate::stack::run(|| needs_columns_here(sql))
 }
 
 fn needs_columns_here(sql: &str) -> bool {
-    let whole_row = crate::analyze::analyze(sql).is_ok_and(|parsed| parsed.functions.iter().any(|f| matches!(f.as_str(), "to_json" | "to_jsonb" | "row_to_json")));
+    let whole_row = crate::analyze::analyze(sql).is_ok_and(|parsed| parsed.functions.iter().any(|f| matches!(f.as_str(), "to_json" | "to_jsonb" | "row_to_json" | "array_to_json")));
     whole_row || crate::levels::needed(sql)
 }
 
