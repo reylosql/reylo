@@ -62,14 +62,14 @@ pub fn postgres(sqlstate: &str) -> bool {
 /// a statement the server does not prepare, beside `ER_LOCK_WAIT_TIMEOUT`, and 42000 holds
 /// `ER_MAX_PREPARED_STMT_COUNT_REACHED`, a limit every session's prepared statements count toward). A
 /// number MySQL 8.4 sends a client is the statement's unless [`MYSQL_SERVER`] lists it, or it is
-/// `ER_UNKNOWN_ERROR` under one of Vitess's codes of a class of the moment ([`UNKNOWN_ERROR`]). A
-/// number MySQL 8.4 does not send, as a newer server's, is the statement's
+/// `ER_UNKNOWN_ERROR` with no code of Vitess's of a statement's class ([`UNKNOWN_ERROR`]). A number
+/// MySQL 8.4 does not send, as a newer server's, is the statement's
 /// only where the server's `sqlstate` is of a class a statement's error has: 42 (syntax and access),
 /// 22 (data), 21 (a row's degree), 0A (not supported) or 3D (no database). Without the SQLSTATE such
 /// a number is not the statement's.
 pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool {
     if known(MYSQL_NUMBERS, number) {
-        return if number == UNKNOWN_ERROR { message.and_then(vitess_class).is_none_or(|class| matches!(class, "03" | "05" | "09" | "12")) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
+        return if number == UNKNOWN_ERROR { message.and_then(vitess_class).is_some_and(|class| matches!(class, "03" | "05" | "09" | "12")) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
     }
     sqlstate.is_some_and(|s| s.len() == 5 && matches!(s.get(..2), Some("42" | "22" | "21" | "0A" | "3D")))
 }
@@ -79,10 +79,10 @@ pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool
 /// the code's class, the gRPC code it is raised under, says which: 03 an argument that is not valid
 /// (syntax, a name), 05 not found, 09 a precondition the statement does not meet and 12 not
 /// implemented are the statement's, and every other (14 unavailable among them) is of the moment.
-/// An error with no such code (MySQL's own, a tablet's, one Vitess raises without one) may be either,
-/// so it is the statement's answer, as the server gave it, and is kept in `reylo/.cache/` with
-/// nothing ([`kept`]). Nor is one of class 05 or 09, which the keyspace's vschema decides as much
-/// as the schema, and no fingerprint follows the vschema.
+/// So is an error with no such code: a tablet's, as a shard with no healthy tablet or a reparent
+/// under way, and MySQL's own. Of the statement's, no analysis that carries one of class 05 or 09 is
+/// kept in `reylo/.cache/` ([`kept`]), since the keyspace's vschema decides those as much as the
+/// schema does, and no fingerprint follows the vschema.
 const UNKNOWN_ERROR: u16 = 1105;
 
 /// The class of the Vitess code a message opens with, as `12` of `VT12001`.
@@ -126,12 +126,11 @@ const MYSQL_NUMBERS: &[(u16, u16)] = &[(1002, 1008), (1010, 1010), (1012, 1013),
 
 /// The numbers MySQL 8.4 refuses an `alter table` with where it cannot make the change with the
 /// `algorithm` or the `lock` the statement names (`algorithm=instant`, `lock=none`): not supported
-/// at all, not supported for a reason it names, not online for a virtual column, and not instant
-/// past InnoDB's limits on a row's versions, size and fields. By number, each with its name.
+/// at all, not supported for a reason it names, and not instant past InnoDB's limits on a row's
+/// versions, size and fields. By number, each with its name.
 pub const MYSQL_ONLINE_REFUSED: &[(u16, &str)] = &[
     (1845, "ER_ALTER_OPERATION_NOT_SUPPORTED"),
     (1846, "ER_ALTER_OPERATION_NOT_SUPPORTED_REASON"),
-    (3178, "ER_UNSUPPORTED_ALTER_ONLINE_ON_VIRTUAL_COLUMN"),
     (4092, "ER_INNODB_MAX_ROW_VERSION"),
     (4157, "ER_INNODB_INSTANT_ADD_DROP_NOT_SUPPORTED_MAX_SIZE"),
     (4158, "ER_INNODB_INSTANT_ADD_NOT_SUPPORTED_MAX_FIELDS"),
@@ -482,18 +481,18 @@ mod tests {
         for number in [1213, 1205, 1317, 1461, 1615, 1412, 1037, 3024, 3169, 1812, 4082, 1815] {
             assert!(!mysql(number, Some("HY000"), None), "{number}");
         }
-        // Vitess's own failures under the unknown error, by their code's class.
-        for message in ["VT14001: connection error", "VT13001: [BUG] unexpected", "VT10001: foreign key cascade", "VT15001: transaction timed out"] {
-            assert!(!mysql(1105, Some("HY000"), Some(message)), "{message}");
+        // Vitess's own failures under the unknown error, by their code's class, and those with no
+        // code of Vitess's: a tablet's, and MySQL's own unknown error.
+        for message in ["VT14001: connection error", "VT13001: [BUG] unexpected", "VT10001: foreign key cascade", "VT15001: transaction timed out", "target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", "operation not allowed in state NOT_SERVING", "VT1200: unsupported", "Unknown error"] {
+            assert!(!mysql(1105, Some("HY000"), Some(message)) && !kept(Dialect::Mysql, "1105", Some(message)), "{message}");
         }
-        // Vitess's refusals of a statement, each of a class of the statement's, and an unknown error
-        // with no code of Vitess's, a tablet's or MySQL's own, as the server gave it: kept only for
-        // a class the statement alone decides.
-        for (message, kept_too) in [("VT03019: column x not found", true), ("VT12001: unsupported: subquery in GROUP BY", true), ("VT05007: no table info", false), ("VT09015: schema tracking required", false), ("target: shop.-.primary: no healthy tablet available for 'keyspace:\"shop\" shard:\"-\" tablet_type:PRIMARY'", false), ("VT1200: unsupported", false), ("Unknown error", false)] {
+        assert!(!mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
+        // Vitess's refusals of a statement, each of a class of the statement's: kept only for a class
+        // the statement and the schema alone decide.
+        for (message, kept_too) in [("VT03019: column x not found", true), ("VT12001: unsupported: subquery in GROUP BY", true), ("VT05007: no table info", false), ("VT09015: schema tracking required", false)] {
             assert!(mysql(1105, Some("HY000"), Some(message)), "{message}");
             assert_eq!(kept(Dialect::Mysql, "1105", Some(message)), kept_too, "{message}");
         }
-        assert!(mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
         // A newer server's number, by its SQLSTATE's class.
         assert!(mysql(6999, Some("42000"), None));
         assert!(!mysql(6999, Some("HY000"), None));

@@ -924,7 +924,9 @@ pub struct Hazard {
 /// before it ran, blocks writes to it while it reads every row. That is MySQL's own answer: the
 /// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
 /// through (a column's type changed, which copies the table, a table partitioned anew, partitions
-/// reorganized), and otherwise makes as it is. A file that holds its changes under `lock tables`
+/// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
+/// wherever it copies or reads the table, so the change blocks writes while it does; where MySQL
+/// refuses that too, the change needs the exclusive lock of a rename, which reads no row. A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
@@ -964,29 +966,35 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
         [one] if crate::sql::alters_table(one) => with_option(&one.text, None, "lock=none"),
         _ => None,
     };
-    let Some((table, tried)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
+    let Some((table, _)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
         run(db, m).await?;
         return Ok(vec![]);
     };
     let written = &statements[0].text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
-    // the author's, said as it is; `lock=default` is tried as `lock=none` in its place.
-    let tried = match named_lock(written) {
+    // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
+    // tried with each lock in its place.
+    let named = named_lock(written);
+    match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
             run(db, m).await?;
             return Ok(vec![Hazard { what: mysql_hazard(written, &table, lock == "EXCLUSIVE"), table }]);
         }
-        Some((lock, start, end)) if lock == "DEFAULT" => format!("{}none{}", &written[..start], &written[end..]),
-        Some(_) => written.clone(),
-        None => tried,
+        Some((lock, ..)) if lock != "DEFAULT" => return run(db, m).await.map(|()| vec![]),
+        _ => {}
+    }
+    let with_lock = |lock: &str| match &named {
+        Some((_, start, end)) => format!("{}{lock}{}", &written[..*start], &written[*end..]),
+        None => with_option(written, None, &format!("lock={lock}")).map_or_else(|| written.clone(), |(_, tried)| tried),
     };
-    match db.script(&tried).await {
-        Ok(()) => Ok(vec![]),
-        Err(e) if online_refused(&e) => {
-            run(db, m).await?;
-            Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }])
-        }
+    match db.script(&with_lock("none")).await {
+        Ok(()) => return Ok(vec![]),
+        Err(e) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
+        Err(_) => return run(db, m).await.map(|()| vec![]),
+    }
+    match db.script(&with_lock("shared")).await {
+        Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }]),
         Err(_) => run(db, m).await.map(|()| vec![]),
     }
 }
