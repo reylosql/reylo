@@ -23,8 +23,9 @@
 // (target/release/reylo), which an installed platform package would otherwise shadow. It is
 // private, so that it cannot be published by mistake.
 import { execFileSync } from "node:child_process";
+import { gzipSync } from "node:zlib";
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { transformSync } from "esbuild";
 import { PLATFORM_PACKAGES } from "../src/native.ts";
@@ -46,7 +47,7 @@ const PLATFORMS: Platform[] = JSON.parse(readFileSync(join(root, "npm", "platfor
 const table = Object.entries(PLATFORM_PACKAGES).map(([key, name]) => `${key} ${name}`).sort();
 const listed = PLATFORMS.map((p) => `${p.platform} @reylosql/engine-${p.platform}`).sort();
 if (table.join() !== listed.join()) throw new Error(`src/native.ts's PLATFORM_PACKAGES (${table.join(", ")}) and npm/platforms.json (${listed.join(", ")}) name different platforms`);
-const { values: args } = parseArgs({ options: { binary: { type: "string" }, binaries: { type: "string" } } });
+const { values: args } = parseArgs({ options: { binary: { type: "string" }, binaries: { type: "string" }, "migrate-wasm": { type: "string" } } });
 if (args.binary && args.binaries) throw new Error("--binary names this machine's engine and --binaries every platform's: pass one");
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -67,6 +68,29 @@ for (const file of readdirSync(reylo, { recursive: true, encoding: "utf8" }).fil
   const path = join(reylo, file);
   writeFileSync(path, transformSync(readFileSync(path, "utf8"), { loader: "js", legalComments: "inline" }).code);
 }
+// Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (src/migrate-host.ts), written
+// into src/migrate-module.js gzipped and in base64, so that every runtime and bundler takes it as
+// the module it imports: `--migrate-wasm`, else the one beside the binaries (.github/scripts/
+// build-binary.sh builds it beside each), else cargo's build of it here.
+const wasmPath = (() => {
+  if (args["migrate-wasm"]) return args["migrate-wasm"];
+  const beside = args.binaries ? join(args.binaries, "engine-linux-x64", "reylo_migrate_wasm.wasm") : args.binary ? join(dirname(args.binary), "reylo_migrate_wasm.wasm") : undefined;
+  if (beside && existsSync(beside)) return beside;
+  if (args.binaries) throw new Error(`${beside} is missing: --binaries needs the deploy's WebAssembly module beside linux-x64's engine, as .github/scripts/build-binary.sh writes it, or --migrate-wasm`);
+  execFileSync("rustup", ["target", "add", "wasm32-unknown-unknown"], { cwd: root, stdio: "inherit" });
+  execFileSync("cargo", ["build", "--release", "--locked", "-p", "reylo-migrate-wasm", "--target", "wasm32-unknown-unknown"], { cwd: root, env: { ...process.env, CARGO_PROFILE_RELEASE_OPT_LEVEL: "s", CARGO_PROFILE_RELEASE_STRIP: "symbols" }, stdio: "inherit" });
+  return join(root, "target", "wasm32-unknown-unknown", "release", "reylo_migrate_wasm.wasm");
+})();
+const wasmBytes = readFileSync(wasmPath);
+if (wasmBytes.subarray(0, 4).toString("hex") !== "0061736d") throw new Error(`${wasmPath} is not a WebAssembly module`);
+const moduleFile = join(reylo, "src", "migrate-module.js");
+// The stub's value as esbuild wrote it, either way it may spell undefined.
+const placeholder = /DEPLOY_MODULE = (?:undefined|void 0)/;
+const moduleText = readFileSync(moduleFile, "utf8");
+if (!placeholder.test(moduleText)) throw new Error(`${moduleFile} has no DEPLOY_MODULE = undefined to fill: src/migrate-module.ts and this build disagree`);
+writeFileSync(moduleFile, moduleText.replace(placeholder, () => `DEPLOY_MODULE = ${JSON.stringify(gzipSync(wasmBytes, { level: 9 }).toString("base64"))}`));
+console.log(`dist/reylo/src/migrate-module.js: the deploy's module, ${wasmBytes.length} bytes, ${Math.round(statSync(moduleFile).size / 1024)} KB as gzipped base64`);
+
 copyFileSync(join(root, "README.md"), join(reylo, "README.md"));
 copyFileSync(join(root, "LICENSE"), join(reylo, "LICENSE"));
 
