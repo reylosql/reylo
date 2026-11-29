@@ -148,18 +148,35 @@ fn weights(after_columns: &[crate::sql::Token]) -> Option<String> {
     }
     let mut value = None;
     let mut k = 2;
-    while let (Some(name), Some(eq), Some(literal)) = (t.get(k), t.get(k + 1), t.get(k + 2)) {
+    while let (Some(name), Some(eq)) = (t.get(k), t.get(k + 1)) {
         if eq.text != "=" {
             break;
         }
-        if matches!(name.kind, TokenKind::Word | TokenKind::Quoted) && unquoted(&name.text).eq_ignore_ascii_case("weights") {
-            value = Some(if literal.kind == TokenKind::Str { unquoted_text(&literal.text).trim_matches(['\'', '"']).to_string() } else { String::new() });
+        // The value, whole: every token to the `,` or the `)` that ends it (a blob, `X'00'`, and a
+        // number with an exponent are several).
+        let start = k + 2;
+        let mut depth = 0;
+        let mut end = start;
+        while let Some(x) = t.get(end) {
+            match x.text.as_str() {
+                "(" => depth += 1,
+                ")" if depth == 0 => break,
+                ")" => depth -= 1,
+                "," if depth == 0 => break,
+                _ => {}
+            }
+            end += 1;
         }
-        k += 3;
-        if t.get(k).is_none_or(|x| x.text != ",") {
+        if matches!(name.kind, TokenKind::Word | TokenKind::Quoted) && unquoted(&name.text).eq_ignore_ascii_case("weights") {
+            value = Some(match &t[start..end] {
+                [literal] if literal.kind == TokenKind::Str => unquoted_text(&literal.text).trim_matches(['\'', '"']).to_string(),
+                _ => String::new(),
+            });
+        }
+        if t.get(end).is_none_or(|x| x.text != ",") {
             break;
         }
-        k += 1;
+        k = end + 1;
     }
     value
 }
@@ -500,12 +517,14 @@ mod tests {
         let longer = ["CREATE INDEX docs_fts ON docs USING fts (\"café\", \"café-extra\") WITH (weights = 'café-extra=2.0')".to_string()];
         assert!(check("alter table docs rename column \"café\" to content", &longer).is_none());
         // As Turso's engine reads its options: a quoted name, the last of a name, and a value in double quotes inside the string.
-        for options in ["(\"weights\" = 'body=2.0')", "(weights = 'title=2.0', weights = 'body=2.0')", "(weights = '\"body=2.0\"')", "(WEIGHTS = 'title=1.0, body = 2.0')"] {
+        for options in ["(\"weights\" = 'body=2.0')", "(weights = 'title=2.0', weights = 'body=2.0')", "(weights = '\"body=2.0\"')", "(WEIGHTS = 'title=1.0, body = 2.0')", "(tokenizer = X'00', weights = 'body=2.0')", "(weights = 1e+0, weights = 'body=2.0')", "(weights = X'00', weights = 'body=2.0')"] {
             let index = [format!("CREATE INDEX docs_fts ON docs USING fts (body, title) WITH {options}")];
             assert!(check("alter table docs rename column body to content", &index).is_some(), "{options}");
         }
-        let replaced = ["CREATE INDEX docs_fts ON docs USING fts (body, title) WITH (weights = 'body=2.0', weights = 'title=2.0')".to_string()];
-        assert!(check("alter table docs rename column body to content", &replaced).is_none());
+        for options in ["(weights = 'body=2.0', weights = 'title=2.0')", "(weights = 'body=2.0', weights = X'00')"] {
+            let index = [format!("CREATE INDEX docs_fts ON docs USING fts (body, title) WITH {options}")];
+            assert!(check("alter table docs rename column body to content", &index).is_none(), "{options}");
+        }
     }
 
     #[tokio::test]
