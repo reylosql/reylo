@@ -318,6 +318,11 @@ impl Cache {
                 }
                 let shadow = server.pg_shadow(Some(&name)).await;
                 if let Server::Postgres { admin, .. } = server {
+                    // Its use marked now, while no run may drop it, so that the server's limit keeps
+                    // it for the rest of this run ([`BUSY_MS`]), not only once the run finishes.
+                    if shadow.is_ok() {
+                        mark_used(admin, &name, &self.target).await;
+                    }
                     let _ = admin.batch_execute(&format!("select pg_advisory_unlock_shared(hashtextextended('{name}', 0))")).await;
                 }
                 let shadow = shadow.ok()?;
@@ -687,6 +692,15 @@ async fn unlock(admin: &tokio_postgres::Client, name: &str, which: u8) {
 async fn caches(admin: &tokio_postgres::Client) -> Result<Vec<(String, Option<BTreeMap<String, u128>>)>, Error> {
     let rows = pg_rows(admin, &format!(r"select datname, shobj_description(oid, 'pg_database') as meta from pg_database where datname like '{}%'", CACHE_PREFIX.replace('_', r"\_"))).await?;
     Ok(rows.iter().map(|r| (r.text("datname").to_string(), parse_meta(r.get("meta")))).collect())
+}
+
+/// Marks the cache `name` as used by `target` now.
+#[cfg(feature = "cli")]
+async fn mark_used(admin: &tokio_postgres::Client, name: &str, target: &str) {
+    let Ok(rows) = pg_rows(admin, &format!("select shobj_description(oid, 'pg_database') as meta from pg_database where datname = {}", literal(name))).await else { return };
+    let Some(mut targets) = rows.first().and_then(|r| parse_meta(r.get("meta"))) else { return };
+    targets.insert(target.to_string(), now_ms());
+    write_meta(admin, name, &targets).await;
 }
 
 #[cfg(feature = "cli")]
