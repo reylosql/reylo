@@ -172,9 +172,9 @@
     { "name": "init.sql", "migration": true },
     { "name": "20261129215000_users.sql", "migration": true },
     {
-      "why": "A timestamp is ASCII digits: Arabic-Indic ones aren't.",
+      "why": "The timestamp's digits are Unicode's: Arabic-Indic ones are digits.",
       "name": "٢٠٩٩٠١٠٢٠٠٠٠٠٠_later.sql",
-      "migration": false
+      "migration": true
     },
     { "name": "20261129_users.sql", "migration": false },
     { "name": "20261129215000_Users.sql", "migration": false },

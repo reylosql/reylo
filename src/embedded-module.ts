@@ -15,10 +15,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { anyEngine, type Engine, type MissingEngine } from "./engine.ts";
+import { anyEngine, MissingEngine, type Engine } from "./engine.ts";
+import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
-import type { DeployFiles } from "./migrate-host.ts";
 import { canonical, normalized } from "./migration-text.ts";
 
 /** Each part after its length, the first 4 bytes of the SHA-256 in hex, as `digest` writes a lock's checksums (engine/migrate/src/lock.rs). */
@@ -144,14 +144,22 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
 }
 
 /** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
-const MIGRATION = /^(init\.sql|[0-9]{14}_[a-z0-9_]+\.sql)$/;
+// The engine's `\d` is Unicode's decimal digits, so a name with those is a migration there too.
+const MIGRATION = /^(init\.sql|\p{Nd}{14}_[a-z0-9_]+\.sql)$/u;
 
 /** Whether a file of the migrations directory is a migration, by its name. */
 export const isMigration = (name: string) => MIGRATION.test(name);
 
+/** What reads the project file: the engine, else, where none is installed, the deploy's own module, which reads it with the same code. */
+async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
+  const engine = await anyEngine();
+  if (!(engine instanceof MissingEngine)) return engine;
+  return projectFileReader().then((reader) => reader as Pick<Engine, "call">, () => engine);
+}
+
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
-  const project = resolveProject(await anyEngine(), root);
+  const project = resolveProject(await projectEngine(), root);
   // The directory of Reylo's files, which `dir` names: the cache is `.cache/` inside it.
   const dir = dirname(project.cache);
   const shown = relative(project.root, dir) || ".";
@@ -162,6 +170,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  // A project file that couldn't be read may name another directory, whose migrations these aren't.
+  if (project.unread !== undefined) return { error: project.unread, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
     const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock`;
@@ -215,10 +225,10 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string, engine?: Pick<Engine, "call"> | MissingEngine): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
+export async function projectFiles(root: string): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read: a
   // `direct_url` that runs a command doesn't run it.
-  const project = resolveProject(engine ?? (await anyEngine()), root, process.env, { urlGiven: true });
+  const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");

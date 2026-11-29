@@ -209,9 +209,9 @@ struct HistoryRow {
 }
 
 const INIT: &str = "init.sql";
-/// A migration's file name but `init.sql`, whose timestamp is ASCII digits: src/embedded-module.ts
-/// reads names by the same rule, and tests/migration-text-cases.json holds both to it.
-static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
+/// A migration's file name but `init.sql`. The timestamp's digits are Unicode's, as `\d` is: the
+/// run time's reader (src/embedded-module.ts) is held to it by tests/migration-text-cases.json.
+static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
 
 static COLOR: AtomicBool = AtomicBool::new(false);
 
