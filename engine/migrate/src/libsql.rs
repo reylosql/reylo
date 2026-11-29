@@ -438,7 +438,7 @@ mod tests {
         let (url, _) = stand_in(vec![answer(Some("b1"), true, vec![one_row()]), answer(Some("b2"), false, vec![ran()]), (404, json!({ "error": "stream not found: d41fd8ff:7aaaaa" }))]);
         let mut remote = Remote::open(&url).unwrap();
         remote.exec("begin").unwrap();
-        let error = remote.rows("select 1 as x").unwrap_err().0;
+        let error = remote.rows("select 1 as x").unwrap_err().message;
         assert!(error.contains("inside a transaction, which it rolled back"), "{error}");
     }
 
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn a_token_turso_cloud_cannot_read_is_said_to_be_refused() {
         let (url, _) = stand_in(vec![(400, json!({ "error": "JWT error: InvalidToken" }))]);
-        let error = Remote::open(&url).err().unwrap().0;
+        let error = Remote::open(&url).err().unwrap().message;
         assert!(error.contains("refused the auth token: JWT error: InvalidToken."), "{error}");
         assert!(!error.contains("secret-token") && !error.contains('{'), "{error}");
     }

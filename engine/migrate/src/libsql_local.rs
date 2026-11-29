@@ -248,7 +248,7 @@ mod tests {
         let mut copy = Local::memory().unwrap();
         db.backup_to(&mut copy).unwrap();
         assert_eq!(copy.rows("select count(*) as n from docs").unwrap()[0].text("n"), "1");
-        assert_eq!(db.exec("select * from nope").unwrap_err().0, "no such table: nope");
+        assert_eq!(db.exec("select * from nope").unwrap_err().message, "no such table: nope");
         // The extensions Turso Cloud loads, as it answers them.
         let r = &db.rows("select floor(1.5) as f, percentile(1, 50) as p, median(1) as m, length(uuid4()) as u, hex(sha256('a')) as h, fuzzy_leven('a', 'b') as l, text_length('a') as t, regexp_like('a', 'a') as r").unwrap()[0];
         assert_eq!([r.text("f"), r.text("p"), r.text("m"), r.text("u"), r.text("l"), r.text("t"), r.text("r")], ["1", "1", "1", "36", "1", "1", "1"]);
