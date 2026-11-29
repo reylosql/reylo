@@ -61,7 +61,7 @@ fn needs_turso(path: &str) -> String {
 }
 
 /// Whether `root` is in a JavaScript project, one with a `package.json` there or in a directory above,
-/// where a package it installs resolves.
+/// which decides only what a refusal advises: the package resolves from `root` with no manifest too.
 fn javascript_project(root: &Path) -> bool {
     root.ancestors().any(|d| d.join("package.json").is_file())
 }
@@ -276,12 +276,11 @@ impl Host {
             let experimental = runtime.lock().await.experimental.clone();
             return Ok(Host { runtime, root: root.to_path_buf(), experimental });
         }
-        // Outside a JavaScript project there is no @tursodatabase/database to reach, and nothing to advise.
-        if !javascript_project(root) {
-            return Err(Error(format!("{}. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase/database, in a JavaScript project. `reylo migrate deploy` to Turso Cloud works from any project", needs_turso(path))));
-        }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
         let refused = |why: &str| Error(format!("{}. Reylo Migrate reaches that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
+        // Where the runtime or the package is missing outside a JavaScript project, the advice to
+        // install either fits nothing: the refusal states the limit instead.
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error(format!("{}. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase/database, in a JavaScript project. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)
@@ -292,14 +291,14 @@ impl Host {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| refused(&format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
+            .map_err(|e| missing(format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("a piped stdout"));
         let mut runtime = Runtime { experimental: vec![], input, output, child, next: 1 };
         match runtime.answer(0).await {
             Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
-            Err((e, true)) => return Err(refused(&format!("the project has none ({e}): install @tursodatabase/database in the project"))),
+            Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
             Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
         }
         let experimental = runtime.experimental.clone();

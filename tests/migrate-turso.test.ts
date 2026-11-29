@@ -155,7 +155,7 @@ test("reylo migrate says Turso's engine is reached from JavaScript projects alon
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, in a JavaScript project\. `reylo migrate deploy` to Turso Cloud works from any project/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase\/database, in a JavaScript project\. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine/);
   assert.doesNotMatch(dev.out, /install/);
 
   // A file Turso's engine made says what in it needs the engine.
@@ -167,4 +167,14 @@ test("reylo migrate says Turso's engine is reached from JavaScript projects alon
   const status = reylo(root, ["migrate", "status"]);
   assert.notEqual(status.status, 0);
   assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate reaches that engine only through the JavaScript package/);
+
+});
+
+test("reylo migrate reaches Turso's engine through an installed package where the project has no package.json", async () => {
+  const root = project("reylo-migrate-turso-bare-", true, false);
+  const made = await connect(join(root, "dev.db"), { experimental: ["index_method"] });
+  await made.exec("create table docs (id integer primary key, body text); create index docs_fts on docs using fts (body)");
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  ok(reylo(root, ["migrate", "status"]));
 });
