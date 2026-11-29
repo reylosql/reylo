@@ -20,7 +20,7 @@ use syntax::tree::{NodeId, Tree};
 const SESSION: &[&str] = &["get_lock", "release_lock", "release_all_locks", "last_insert_id"];
 
 /// The built-ins that reach past the connection: a file on the server, a wait on replication.
-const EXTERNAL: &[&str] = &["load_file", "master_pos_wait", "source_pos_wait"];
+const EXTERNAL: &[&str] = &["load_file", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set"];
 
 /// MySQL 8.4's native functions (`sql/item_create.cc`, those of a release build) that the engine's
 /// other lists leave out, since none gives one value per call, or the engine reads no type of
@@ -30,7 +30,8 @@ const OTHER_NATIVE: &[&str] = &[
     "convert_cpu_id_mask", "extractvalue", "gtid_subset", "gtid_subtract", "is_free_lock", "is_used_lock", "isnull", "master_pos_wait",
     "ps_current_thread_id", "ps_thread_id", "sha", "sleep", "source_pos_wait", "st_aswkb", "st_aswkt", "st_geomcollfromtxt", "st_geometryfromtext", "st_geometryfromwkb",
     "st_linestringfromtext", "st_linestringfromwkb", "st_multipointfromtext", "st_multipointfromwkb", "st_multipolygonfromtext", "st_multipolygonfromwkb", "st_numinteriorring",
-    "st_polygonfromtext", "st_polygonfromwkb", "statement_digest", "statement_digest_text", "updatexml",
+    "st_polygonfromtext", "st_polygonfromwkb", "statement_digest", "statement_digest_text", "updatexml", "st_geometrycollectionfromtext", "st_geometrycollectionfromwkb",
+    "st_multilinestringfromtext", "st_multilinestringfromwkb", "validate_password_strength", "wait_for_executed_gtid_set",
 ];
 
 /// MySQL 8.4's built-ins the grammar reads under names of their own that the engine's lists leave
@@ -239,12 +240,15 @@ fn set(tree: &Tree, statement: NodeId, ignore_space: bool, capabilities: &mut Ca
     let kinds: Vec<&str> = children.iter().map(|&c| kind_name(tree.node(c).kind)).collect();
     match (kind_name(tree.node(statement).kind), kinds.as_slice()) {
         ("SetStmt", ["\"SET\"", "VariableAssignmentList"]) => {
+            // In the order written: a GLOBAL, PERSIST or SESSION before a target holds for the
+            // targets after it that name none.
+            let mut server = false;
             let mut stack = vec![children[1]];
             while let Some(id) = stack.pop() {
                 match kind_name(tree.node(id).kind) {
-                    "VariableAssignmentList" => stack.extend(tree.children(id)),
+                    "VariableAssignmentList" => stack.extend(tree.children(id).iter().rev()),
                     "VariableAssignment" => {
-                        if !assignment(tree, id, capabilities) {
+                        if !assignment(tree, id, &mut server, capabilities) {
                             return false;
                         }
                     }
@@ -271,8 +275,11 @@ fn set(tree: &Tree, statement: NodeId, ignore_space: bool, capabilities: &mut Ca
     }
 }
 
-/// What one target of a SET sets ([`set`]): false where the engine does not read its form.
-fn assignment(tree: &Tree, id: NodeId, capabilities: &mut Capabilities) -> bool {
+/// What one target of a SET sets ([`set`]), where the targets before it leave a bare system
+/// variable the server's (`server`, which a GLOBAL, PERSIST or SESSION before this one moves): false
+/// where the engine does not read its form. A variable `@@global.x` names is the server's, and
+/// one `@@x` or `@@session.x` names the session's, whatever came before.
+fn assignment(tree: &Tree, id: NodeId, server: &mut bool, capabilities: &mut Capabilities) -> bool {
     let children = tree.children(id);
     let Some(&first) = children.first() else { return false };
     // The variable's own name, for autocommit, without its `@@`, its scope or its quotes.
@@ -280,37 +287,27 @@ fn assignment(tree: &Tree, id: NodeId, capabilities: &mut Capabilities) -> bool 
         let written = tree.slice(id).trim_start_matches("@@");
         written.rsplit('.').next().unwrap_or(written).trim_matches(['`', '"']).to_ascii_lowercase()
     };
-    let named = match kind_name(tree.node(first).kind) {
+    let variable = || children.iter().find(|&&c| kind_name(tree.node(c).kind) == "VariableName").map(|&c| name(c));
+    let (servers, named) = match kind_name(tree.node(first).kind) {
         "\"GLOBAL\"" | "\"PERSIST\"" | "\"PERSIST_ONLY\"" => {
-            capabilities.external = true;
-            children.iter().find(|&&c| kind_name(tree.node(c).kind) == "VariableName").map(|&c| name(c))
+            *server = true;
+            (true, variable())
         }
         "\"SESSION\"" | "\"LOCAL\"" => {
-            capabilities.session = true;
-            children.iter().find(|&&c| kind_name(tree.node(c).kind) == "VariableName").map(|&c| name(c))
+            *server = false;
+            (false, variable())
         }
-        "VariableName" => {
-            capabilities.session = true;
-            Some(name(first))
-        }
-        "\"identifier with double leading at\"" => {
-            if global(tree.slice(first)) {
-                capabilities.external = true;
-            } else {
-                capabilities.session = true;
-            }
-            Some(name(first))
-        }
-        "\"identifier with single leading at\"" | "\"NAMES\"" | "CharsetKw" => {
-            capabilities.session = true;
-            None
-        }
+        "VariableName" => (*server, Some(name(first))),
+        "\"identifier with double leading at\"" => (global(tree.slice(first)), Some(name(first))),
+        "\"identifier with single leading at\"" | "\"NAMES\"" | "CharsetKw" => (false, None),
         _ => return false,
     };
-    // Turning autocommit on commits the open transaction.
-    if named.as_deref() == Some("autocommit") {
+    if servers {
+        capabilities.external = true;
+    } else {
         capabilities.session = true;
-        capabilities.transaction = true;
+        // Turning the session's autocommit on commits its open transaction.
+        capabilities.transaction |= named.as_deref() == Some("autocommit");
     }
     true
 }
@@ -362,7 +359,7 @@ mod tests {
         assert_eq!(of("update t set a := 1").session, false);
         assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, ..Read::default() });
         assert_eq!(of("select get_lock('a', 1), load_file('/etc/hosts')"), Read { session: true, external: true, ..Read::default() });
-        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0) from t"), Read::default());
+        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0), st_geometrycollectionfromtext(w) from t"), Read::default());
         assert_eq!(of("select source_pos_wait('log', 4)"), Read { external: true, ..Read::default() });
         assert_eq!(of("select @@global.time_zone, @@session.sql_mode").external, true);
         assert_eq!(of("select @@sql_mode").external, false);
@@ -390,7 +387,11 @@ mod tests {
         }
         assert_eq!(flags(set_command("SET \"autocommit\" = 1", Options { ansi_quotes: true, ..Options::default() })), Some((true, false, true, false, false)));
         assert_eq!(flags(set_of("SET @autocommit_was = @@autocommit")), Some((true, false, false, false, false)));
-        assert_eq!(flags(set_of("SET GLOBAL max_connections = 10, sql_mode = ''")), Some((true, true, false, false, false)));
+        // A GLOBAL holds for the bare targets after it; a variable's own `@@global.` for itself.
+        assert_eq!(flags(set_of("SET GLOBAL max_connections = 10, sql_mode = ''")), Some((false, true, false, false, false)));
+        assert_eq!(flags(set_of("SET @@GLOBAL.max_connections = 10, sql_mode = ''")), Some((true, true, false, false, false)));
+        assert_eq!(flags(set_of("SET GLOBAL sql_mode = '', SESSION autocommit = 1")), Some((true, true, true, false, false)));
+        assert_eq!(flags(set_of("SET GLOBAL autocommit = 1")), Some((false, true, false, false, false)));
         assert_eq!(flags(set_of("SET PERSIST x = 1")), Some((false, true, false, false, false)));
         assert_eq!(flags(set_of("SET NAMES utf8mb4")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")), Some((true, false, false, false, false)));

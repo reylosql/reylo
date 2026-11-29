@@ -10,7 +10,6 @@ use crate::errors;
 use crate::host::Host;
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use syntax::postgres::protobuf::CmdType;
-use syntax::postgres::NodeRef;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::types::{Access, Capabilities};
@@ -328,15 +327,22 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
 }
 
 /// Whether the statement may run a written relation's defaults itself: an INSERT, a MERGE's INSERT,
-/// or a column set to its DEFAULT, in the statement or one of its WITH queries, as its tree says;
-/// also where it does not parse.
+/// or a column set to its DEFAULT (an UPDATE's or a MERGE's, alone or in a row), in the statement
+/// or one of its WITH queries, as its tree says, read whole; also where it does not parse.
 fn runs_defaults(sql: &str) -> bool {
     let Ok(tree) = crate::stack::parse(sql) else { return true };
-    tree.protobuf.nodes().iter().any(|(node, ..)| match node {
-        NodeRef::InsertStmt(_) | NodeRef::SetToDefault(_) => true,
-        NodeRef::MergeWhenClause(c) => c.command_type == CmdType::CmdInsert as i32,
-        _ => false,
-    })
+    let Ok(tree) = serde_json::to_value(&tree.protobuf) else { return true };
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                let inserts = map.get("MergeWhenClause").and_then(|c| c.get("command_type")).and_then(Value::as_i64) == Some(CmdType::CmdInsert as i64);
+                inserts || map.contains_key("InsertStmt") || map.contains_key("SetToDefault") || map.values().any(walk)
+            }
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(&tree)
 }
 
 /// Asks [`TABLES_QUERY`] and [`EXTENSION_TABLES_QUERY`] in the statement's first round, beside its
@@ -606,4 +612,26 @@ fn locked(l: &syntax::postgres::protobuf::LockStmt, host: &Host, capabilities: &
 /// A relation's name as a statement qualifies it.
 fn qualified(rv: &syntax::postgres::protobuf::RangeVar) -> String {
     analyze::relation_name(&rv.schemaname, &rv.relname)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_runs_defaults_where_its_tree_inserts_or_sets_a_default_anywhere() {
+        for runs in [
+            "insert into t (a) values (1)",
+            "update t set a = default",
+            "update t set (a, b) = (default, 'x')",
+            "merge into t using s on t.id = s.id when matched then update set a = default",
+            "merge into t using s on t.id = s.id when not matched then insert (id) values (s.id)",
+            "with x as (insert into t (a) values (1) returning a) select a from x",
+        ] {
+            assert!(runs_defaults(runs), "{runs}");
+        }
+        for quiet in ["update t set a = 1 where \"default\" = 'insert'", "delete from t", "merge into t using s on t.id = s.id when matched then delete"] {
+            assert!(!runs_defaults(quiet), "{quiet}");
+        }
+    }
 }

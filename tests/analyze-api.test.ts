@@ -143,9 +143,10 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     create sequence fallback;
     create table owners (id int8 primary key);
     create table pets (id int8 primary key, owner_id int8 default nextval('fallback') references owners on update set default);
+    create table queue (id int8 primary key, ticket int8 default nextval('tickets'), note text);
   `);
   try {
-    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed] = await same(db.url, [
+    const [read, view, inserted, deleted, locked, triggered, ticket, set, begin, notify, ddl, dottedRead, dottedWrite, schemaWrite, rehomed, retried, merged] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "insert into users (email) values (:email) returning id",
@@ -161,6 +162,8 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
       `insert into "a.b" (id) values (:id)`,
       "insert into a.b (id) values (:id)",
       "update owners set id = :id where id = :old",
+      "update queue set (ticket, note) = (default, 'retry') where id = :id",
+      "merge into queue q using (select :id::int8 as id) s on q.id = s.id when matched then update set ticket = default",
     ]);
     assert.deepEqual(read!.capabilities, { tables: { "public.users": "read" } });
     // A view reads the tables it is made of.
@@ -184,6 +187,9 @@ test("analyze says what a Postgres statement may do: the tables it reaches, and 
     assert.deepEqual(schemaWrite!.capabilities, { tables: { "a.b": "write" } });
     // ON UPDATE SET DEFAULT runs the referring column's default, which writes its sequence.
     assert.deepEqual(rehomed!.capabilities, { tables: { "public.fallback": "write", "public.owners": "write", "public.pets": "write" } });
+    // A DEFAULT in a row of an UPDATE's or in a MERGE's UPDATE runs the column's default too.
+    assert.deepEqual(retried!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
+    assert.deepEqual(merged!.capabilities, { tables: { "public.queue": "write", "public.tickets": "write" } });
   } finally {
     await db.drop();
   }
