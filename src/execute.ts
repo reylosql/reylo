@@ -10,11 +10,12 @@
 // the databases its queries are written for.
 
 import type { QueryError } from "./query-error.ts";
-import { describe, given, isLevel, ParameterError, stale, wholeArrayKind, type numbersInJson, type writeJson, rowMasks, vectorText, zoned, type Columns, type JsonNumbers, type Kind } from "./values.ts";
+import { given, isLevel, ParameterError, stale, type numbersInJson, type writeJson, rowMasks, vectorText, type Columns, type JsonNumbers, type Kind } from "./values.ts";
 import { schemaOf, type EngineType } from "./engine-type.ts";
 import { withSqlcommenter } from "./sqlcommenter.ts";
 import type { JsonSchema } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
+import type { ValueChecks } from "./value-checks.ts";
 import type { Checks } from "./checks.ts";
 import type { Members, Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
@@ -234,6 +235,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly sqlcommenter?: boolean | undefined;
   /** The checks of a typed JSON, structured or cast parameter (src/checks.ts), which a build step passes where the statement has one. */
   readonly checks?: Checks | undefined;
+  /** The checks of a parameter's value by its kind (src/value-checks.ts), each of which a build step passes where a parameter needs it. */
+  readonly valueChecks?: ValueChecks | undefined;
   /** The dialect's half of the run time, which its define function passes (src/index.ts). */
   readonly runtime: Runtime<D>;
   /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
@@ -631,12 +634,8 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
     const cast = query.inputs?.[name]?.cast;
     if (cast !== undefined && type !== undefined) checksFor(query, name).checkCast(name, cast, type, bound.values[i], query.dialect);
     const kind = type === undefined ? undefined : kindOf(query, name);
-    if (kind !== undefined) {
-      checkTime(kind, name, bound.values[i]);
-      checkBinary(kind, name, bound.values[i]);
-    }
-    checkNonFinite(type, name, bound.values[i], query.dialect);
     const v = bound.values[i];
+    if (v != null) checkValue(query, kind, type, name, v);
     bound.values[i] = jsonNull ? JSON_NULL : type === undefined || kind === undefined || v == null ? v : query.runtime.encode(type, kind, v, name);
   });
   // Every MySQL and SQLite driver binds JSON text as text, which the database reads as JSON (a
@@ -817,79 +816,29 @@ function jsonWriterOf(query: QueryModule): typeof writeJson {
   throw stale(query.source, "jsonWriter, which writes its JSON parameters");
 }
 
-// A date or time value's type says whether it has a zone (src/render.ts),
-// and a value that would be read in a zone nobody chose is refused before the
-// statement runs. A `timestamp` or a `date` (MySQL's DATETIME and TIMESTAMP are the engine's
-// `timestamp`) takes no Date: pg and mysql2 wrote its wall-clock time in the app's zone,
-// postgres.js in the server's, PGlite and Bun.sql in UTC, and Bun.sql's `date` failed in every
-// zone. A `timestamptz` takes a string that names its zone, which is what `run` returns for one:
-// without a zone the server reads the text in the session's TimeZone, which the driver or the
-// server sets, and a Date is refused too, as every other type's value is but a string,
-// with the call that writes it as one.
-
-export const isTime = (kind: Kind) => kind.split("|").every((part) => part === "timestamp" || part === "timestamptz" || part === "date");
-
-function checkTime(kind: Kind, name: string, v: unknown): void {
-  if (v == null) return;
-  if (kind.endsWith("[]")) {
-    if (Array.isArray(v)) for (const e of v) checkTime(element(kind, e), name, e);
-    return;
-  }
-  if (kind === "timestamptz") {
-    if (v instanceof Date) {
-      throw new ParameterError(`Parameter "${name}" is a timestamptz, which takes the instant as a string that names its zone, as \`.run()\` returns one, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").`);
-    }
-    if (typeof v === "string" && !zoned.test(v.trim())) {
-      throw new ParameterError(`Parameter "${name}" is a timestamptz, an instant, so a string for it names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09", "2026-10-12 19:06:48 America/Los_Angeles"); got ${JSON.stringify(v)}, which the server would read in the session's time zone.`);
-    }
-  } else if (v instanceof Date && kind.split("|").every((part) => part === "timestamp" || part === "date")) {
-    throw new ParameterError(`Parameter "${name}" is a ${kind === "date" ? "date" : "timestamp"} without a time zone, so it takes the wall-clock text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones (the app's, the server's or UTC).`);
-  }
-}
-
 /**
- * The kind an element `e` of an array of `kind` has: an array inside one that holds no whole arrays
- * is another level of it, of its kind; anything else is an element, and a whole array (a domain
- * over an array type, `{int[]}`) is an array of its own kind.
+ * A parameter's value held to its kind by the checks its module passes (src/value-checks.ts): a
+ * date or a time, binary data, and a NaN or an infinity, where its database holds none. A module
+ * that lacks the check its parameter needs is refused as stale.
  */
-function element(kind: Kind, e: unknown): Kind {
-  const inner = kind.slice(0, -2);
-  const whole = wholeArrayKind(inner);
-  if (Array.isArray(e) && whole === undefined) return kind;
-  return whole ?? inner;
+function checkValue(query: QueryModule, kind: Kind | undefined, type: EngineType | undefined, name: string, v: unknown): void {
+  const checks = query.valueChecks;
+  if (kind !== undefined && TIME.test(kind)) (checks?.time ?? needs(query, "timeCheck"))(kind, name, v);
+  if (kind !== undefined && BYTES.test(kind)) (checks?.binary ?? needs(query, "binaryCheck"))(kind, name, v);
+  if (typeof v === "number" && !Number.isFinite(v) && query.dialect !== "clickhouse") {
+    if (checks?.nonFinite) checks.nonFinite(type, name, v, query.dialect);
+    else if (query.dialect !== "postgres" || type?.kind === "float" || type?.kind === "decimal") needs(query, "nonFiniteCheck");
+  }
 }
 
-// A binary parameter takes a Uint8Array (a Buffer is one), as `.run()` returns binary data and
-// as a structured parameter's binary member does (src/rows.ts). Anything else would reach the
-// driver as it is, and a string means something different on each database: Postgres reads it
-// as bytea's hex or escape text, MySQL stores the bytes of its UTF-8, and SQLite stores it as
-// TEXT, which comes back a string. So base64 text was stored as its own letters.
-function checkBinary(kind: Kind, name: string, v: unknown): void {
-  if (v == null) return;
-  if (kind.endsWith("[]")) {
-    if (Array.isArray(v)) for (const e of v) checkBinary(element(kind, e), name, e);
-    return;
-  }
-  if (kind !== "bytes" || v instanceof Uint8Array) return;
-  throw new ParameterError(`Parameter "${name}" is binary data, so it takes a Uint8Array (a Buffer is one), as \`.run()\` returns one; got ${describe(v)}. ${v instanceof ArrayBuffer ? "Wrap an ArrayBuffer in one: new Uint8Array(buffer)." : "Decode base64 or hex text into one first."}`);
-}
+const TIME = /\b(?:timestamptz|timestamp|date)\b/;
+const BYTES = /\bbytes\b/;
+const needs = (query: QueryModule, piece: string): never => {
+  throw stale(query.source, `${piece}, which checks its parameters`);
+};
 
-// NaN and an infinity, which JSON.stringify writes as null, go only where the database holds them.
-// MySQL holds neither, and its drivers fail in their own ways (mysql2's "DOUBLE value is out of
-// range", mariadb's "Unknown column 'NaN'"); SQLite holds no NaN, which every driver but libSQL
-// binds as NULL; and a Postgres float holds both, a numeric with a precision NaN alone, as the
-// type says. Elsewhere on Postgres the server refuses the text, and ClickHouse's values are
-// checked where they are written (src/decode-clickhouse.ts).
-function checkNonFinite(type: EngineType | undefined, name: string, v: unknown, dialect: Dialect): void {
-  if (typeof v !== "number" || Number.isFinite(v) || dialect === "clickhouse") return;
-  if (dialect === "mysql") throw new ParameterError(`Parameter "${name}" is ${v}, which MySQL holds no value for.`);
-  if (dialect === "sqlite") {
-    if (Number.isNaN(v)) throw new ParameterError(`Parameter "${name}" is NaN, which SQLite holds no value for: it would be bound as NULL.`);
-    return;
-  }
-  if (type?.kind !== "float" && type?.kind !== "decimal") return;
-  if (!(Number.isNaN(v) ? type.nan : type.infinity)) throw new ParameterError(`Parameter "${name}" is ${v}, which its type${type.kind === "decimal" ? ", a numeric with a precision," : ""} holds no value for.`);
-}
+/** Whether a value of `kind` is a date or a time: a `timestamp`, a `timestamptz` or a `date`, alone or as each of the kinds its value decides between. */
+export const isTime = (kind: Kind) => kind.split("|").every((part) => part === "timestamp" || part === "timestamptz" || part === "date");
 
 /** A vector's floats as the text a VECTOR's `to_vector` and pgvector's input read (src/values.ts), which hold no NaN or infinity, so those are refused. */
 export function vectorParameter(v: readonly unknown[], name: string, what: string): string {
