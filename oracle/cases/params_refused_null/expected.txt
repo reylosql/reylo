@@ -4,3 +4,4 @@ insert_values.sql: one (id: int4, email: public.required_email(¬NUL), nickname:
 row_value.sql: at_most_one (email: public.required_email(¬NUL), nickname: text(¬NUL), id: int4) -> { id: int4 }
 update_set.sql: at_most_one (email: public.required_email(¬NUL), nickname: text(¬NUL), tag: public.present_text(¬NUL), note: text(¬NUL), id: int4) -> { email: text(¬NUL), nickname: text(¬NUL) }
 upsert.sql: one (id: int4, email: text(¬NUL), nickname: text(¬NUL), tag: text(¬NUL), note: text(¬NUL)?) -> { id: int4 }
+view_nullable_cast.sql: none (id: int4, n: int4?) -> {  }
