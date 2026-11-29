@@ -183,8 +183,9 @@ const SCRIPT: &str = r#"
         await (await db.prepare(r.sql)).run(...r.params);
         send({ id: r.id });
       } else if (r.op === "probe") {
-        // Whether Turso's engine takes these statements on an empty database of its own, with the file's features.
-        const probe = await connect(":memory:", { experimental });
+        // Whether Turso's engine takes these statements on an empty database of its own, which every
+        // feature is on for, so that only what it can't read refuses them.
+        const probe = await connect(":memory:", { experimental: [...new Set([...experimental, "views", "strict", "generated_columns", "without_rowid", "custom_types"])] });
         try {
           for (const sql of r.sql) await probe.exec(sql);
           send({ id: r.id });
@@ -371,9 +372,8 @@ impl Session for Host {
                 let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%'" })).await?;
                 for pair in pairs["rows"].as_array().into_iter().flatten() {
                     let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
-                    // Every one but Turso's own storage's, known by the method its own `using` clause
-                    // names: one whose method doesn't read is made again too.
-                    if split_statements(index, Dialect::Sqlite).first().and_then(method_index).is_some_and(|m| m == "backing_btree") {
+                    // An index of an access method, known by its own `using` clause, but Turso's own storage's.
+                    if !split_statements(index, Dialect::Sqlite).first().and_then(method_index).is_some_and(|m| m != "backing_btree") {
                         continue;
                     }
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
