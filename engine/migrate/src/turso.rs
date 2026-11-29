@@ -367,9 +367,14 @@ impl Session for Host {
                 if !statement.tokens.first().is_some_and(|x| x.upper() == "ALTER") {
                     continue;
                 }
-                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%' and i.sql not like '%using backing!_btree%' escape '!'" })).await?;
+                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%'" })).await?;
                 for pair in pairs["rows"].as_array().into_iter().flatten() {
                     let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
+                    // An index of an access method, read from its own `using` clause, but Turso's own storage's.
+                    let method = split_statements(index, Dialect::Sqlite).first().and_then(method_index);
+                    if method.is_none_or(|m| m == "backing_btree") {
+                        continue;
+                    }
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
                         return Err(Error(format!("{} would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: {}: drop the index before the change, and create it again after", statement.text, e.0)));
                     }
