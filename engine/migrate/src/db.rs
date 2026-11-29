@@ -584,8 +584,6 @@ impl Db {
         }
     }
 
-    /// The rows of the statements in `sql`, run as written (Postgres's simple protocol, MySQL's text
-    /// protocol), every value as text.
     /// Waits between a run's tries: on the host's timer where the host keeps one.
     pub async fn sleep(&mut self, wait: std::time::Duration) -> Result<(), Error> {
         match self {
@@ -598,6 +596,8 @@ impl Db {
         }
     }
 
+    /// The rows of the statements in `sql`, run as written (Postgres's simple protocol, MySQL's text
+    /// protocol), every value as text.
     pub async fn rows(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
         match self {
             Db::Host(session) => session.rows(sql).await,

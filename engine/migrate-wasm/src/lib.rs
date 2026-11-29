@@ -6,7 +6,8 @@
 //!
 //! The calls, every text UTF-8 JSON in the module's memory, written where `reylo_alloc` gave room:
 //! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status", "dialect":
-//!   "postgres" | "mysql" | "sqlite", "url", "files": [[name, text]], "lock", "schema" }`.
+//!   "postgres" | "mysql" | "sqlite", "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
+//!   `oldLock` true where the lock's name before 0.8.0 is beside the files.
 //! - `reylo_poll(handle) -> 0 | 1`: 0 where it waits on the request `reylo_request` gives, 1 where it
 //!   has finished and `reylo_result` gives its outcome.
 //! - `reylo_request(handle) -> u64`: `{ "op": "rows" | "exec", "sql" }`, `{ "op": "execWith", "sql",
@@ -18,6 +19,8 @@
 //! - `reylo_result(handle) -> u64`: `{ "code", "lines", "problems", "result" }`, or `{ "error" }`
 //!   where the run couldn't go on.
 //! - `reylo_end(handle)`, and `reylo_alloc(len)` and `reylo_free(ptr, len)` for the host's texts.
+//! - `reylo_panic() -> u64`: the message of the panic that stopped the module, which a host reads
+//!   once a call has trapped, and calls nothing else after.
 //!
 //! The one import is the clock, `reylo.reylo_now_ms() -> f64` (`reylo-migrate`'s `time`).
 
@@ -76,7 +79,10 @@ impl Future for Ask {
                     LAST_CODE.with(|c| *c.0.borrow_mut() = v["code"].as_str().map(String::from).or_else(|| v["code"].as_i64().map(|n| n.to_string())));
                     Err(Error(e.as_str().map(String::from).unwrap_or_else(|| e.to_string())))
                 }
-                None => Ok(v),
+                None => {
+                    LAST_CODE.with(|c| *c.0.borrow_mut() = None);
+                    Ok(v)
+                }
             },
             Err(e) => Err(Error(format!("the host's answer is not JSON: {e}"))),
         })
@@ -157,6 +163,8 @@ struct Run {
 thread_local! {
     static RUNS: RefCell<HashMap<u32, Run>> = RefCell::new(HashMap::new());
     static NEXT: RefCell<u32> = const { RefCell::new(0) };
+    /// The message of the panic that stopped the module, which a trap carries none of.
+    static PANIC: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// The run's options and files, read from the host's request.
@@ -184,7 +192,7 @@ fn options(request: &Value) -> Result<(Options, Dialect, bool), String> {
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: PathBuf::new(),
-        embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema") })),
+        embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
     Ok((options, dialect, deploy))
 }
@@ -245,27 +253,35 @@ fn give(text: &str) -> u64 {
 }
 
 /// # Safety
-/// `ptr` and `len` must be what `reylo_alloc` gave, written with UTF-8 by the host.
+/// `ptr` and `len` must be what `reylo_alloc` gave, not yet freed nor handed to another call.
+unsafe fn bytes_at(ptr: *mut u8, len: usize) -> Box<[u8]> {
+    // SAFETY: the caller's; `reylo_alloc` gave a boxed slice of exactly `len` bytes.
+    unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }
+}
+
+/// # Safety
+/// As [`bytes_at`], written with UTF-8 by the host.
 unsafe fn text_at(ptr: *mut u8, len: usize) -> String {
     // SAFETY: the caller's.
-    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len) };
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(&unsafe { bytes_at(ptr, len) }).into_owned()
 }
 
 #[no_mangle]
 pub extern "C" fn reylo_alloc(len: usize) -> *mut u8 {
-    let mut bytes = Vec::<u8>::with_capacity(len);
-    let ptr = bytes.as_mut_ptr();
-    std::mem::forget(bytes);
-    ptr
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
 }
 
 /// # Safety
-/// `ptr` and `len` must be what `reylo_alloc` gave, not yet freed nor handed to another call.
+/// As [`bytes_at`].
 #[no_mangle]
 pub unsafe extern "C" fn reylo_free(ptr: *mut u8, len: usize) {
     // SAFETY: the caller's.
-    drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
+    drop(unsafe { bytes_at(ptr, len) });
+}
+
+#[no_mangle]
+pub extern "C" fn reylo_panic() -> u64 {
+    PANIC.with(|p| give(&p.borrow()))
 }
 
 /// # Safety
@@ -274,6 +290,8 @@ pub unsafe extern "C" fn reylo_free(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn reylo_start(ptr: *mut u8, len: usize) -> u32 {
     // SAFETY: the caller's.
     let request = unsafe { text_at(ptr, len) };
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| std::panic::set_hook(Box::new(|info| PANIC.with(|p| *p.borrow_mut() = info.to_string()))));
     let handle = NEXT.with(|n| {
         let mut n = n.borrow_mut();
         *n += 1;
@@ -285,7 +303,11 @@ pub unsafe extern "C" fn reylo_start(ptr: *mut u8, len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn reylo_poll(handle: u32) -> u32 {
-    RUNS.with(|runs| runs.borrow_mut().get_mut(&handle).map_or(1, poll))
+    // Out of the table while it runs, so that a panic in it leaves the table to the calls after.
+    let Some(mut run) = RUNS.with(|runs| runs.borrow_mut().remove(&handle)) else { return 1 };
+    let polled = poll(&mut run);
+    RUNS.with(|runs| runs.borrow_mut().insert(handle, run));
+    polled
 }
 
 #[no_mangle]

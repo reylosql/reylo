@@ -106,6 +106,8 @@ impl Migrator {
                 files: self.files.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect(),
                 lock: self.lock.map(String::from),
                 schema: self.schema.map(String::from),
+                // The macro refuses the lock's name before 0.8.0 as it compiles.
+                old_lock: false,
             })),
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on
@@ -190,12 +192,15 @@ fn text(sql: &str) -> &str {
     sql
 }
 
-/// The server's code for `e`: a SQLSTATE, or MySQL's error number.
+/// The server's code for `e`: a SQLSTATE, or MySQL's error number, which sqlx's `code` gives the
+/// SQLSTATE of instead, `HY000` for most.
 fn code_of(e: &sqlx::Error) -> Option<String> {
-    match e {
-        sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()),
-        _ => None,
+    let sqlx::Error::Database(d) = e else { return None };
+    #[cfg(feature = "mysql")]
+    if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        return Some(mysql.number().to_string());
     }
+    d.code().map(|c| c.into_owned())
 }
 
 /// The database's message, with Postgres's detail after it, as the command line writes them.
@@ -225,6 +230,15 @@ fn row_of<R: sqlx::Row>(row: &R, value: impl Fn(&R, usize) -> sqlx::Result<Optio
 /// The session's three calls, the same on each database but for how a row's values read. Each goes
 /// through `Executor`'s methods, whose futures are boxed: sqlx 0.8's own `fetch_all` and `execute`
 /// on a query are `async fn`s over the executor's lifetime, which a `Send` future can't hold.
+impl<DB: sqlx::Database> Pooled<DB> {
+    /// A statement's outcome, the server's code for its error kept for [`Session::waited`]: the last
+    /// statement's, none where it succeeded.
+    fn noted<T>(&self, outcome: Result<T, sqlx::Error>) -> Result<T, reylo_migrate::Error> {
+        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().and_then(code_of);
+        outcome.map_err(failed)
+    }
+}
+
 macro_rules! session {
     ($db:ty, $dialect:expr, $value:expr) => {
         impl Session for Pooled<$db> {
@@ -233,16 +247,15 @@ macro_rules! session {
             }
             fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
                 Box::pin(async move {
-                    let rows = sqlx::Executor::fetch_all(&mut *self.0, sqlx::raw_sql(text(sql))).await.map_err(failed)?;
+                    let outcome = sqlx::Executor::fetch_all(&mut *self.0, sqlx::raw_sql(text(sql))).await;
+                    let rows = self.noted(outcome)?;
                     rows.iter().map(|row| row_of(row, $value)).collect()
                 })
             }
             fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
                 Box::pin(async move {
-                    sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await.map(drop).map_err(|e| {
-                        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = code_of(&e);
-                        failed(e)
-                    })
+                    let outcome = sqlx::Executor::execute(&mut *self.0, sqlx::raw_sql(text(sql))).await;
+                    self.noted(outcome).map(drop)
                 })
             }
             fn waited(&self, _error: &reylo_migrate::Error) -> bool {
@@ -254,7 +267,8 @@ macro_rules! session {
                     for param in params {
                         query = query.bind(param.to_string());
                     }
-                    sqlx::Executor::execute(&mut *self.0, query).await.map(drop).map_err(failed)
+                    let outcome = sqlx::Executor::execute(&mut *self.0, query).await;
+                    self.noted(outcome).map(drop)
                 })
             }
         }

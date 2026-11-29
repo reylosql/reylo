@@ -44,6 +44,8 @@ pub struct Embedded {
     pub files: Vec<(String, String)>,
     pub lock: Option<String>,
     pub schema: Option<String>,
+    /// Whether the lock's name before 0.8.0 is beside them, which every command refuses.
+    pub old_lock: bool,
 }
 
 impl Options {
@@ -116,7 +118,12 @@ pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
-            let code = deploy_on(db, opts, &mut |line: &str| lines.push(line.to_string())).await;
+            let mut log = |line: &str| lines.push(line.to_string());
+            // As the command refuses them before it connects.
+            let code = match refuse_lock_file(opts, &mut log) {
+                Some(code) => Ok(code),
+                None => deploy_on(db, opts, &mut log).await,
+            };
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
@@ -131,7 +138,12 @@ pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
-            let code = status_on(db, opts, &mut |line: &str| lines.push(line.to_string())).await;
+            let mut log = |line: &str| lines.push(line.to_string());
+            // As the command refuses them before it connects.
+            let code = match refuse_lock_file(opts, &mut log) {
+                Some(code) => Ok(code),
+                None => status_on(db, opts, &mut log).await,
+            };
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
@@ -940,22 +952,19 @@ async fn holders(db: &mut Db) -> String {
 /// Sets how long the session's statements wait for a lock: a transaction's own on Postgres
 /// (`set local`, which its commit or rollback ends), the session's on MySQL until `reset_lock_wait`.
 async fn limit_lock_wait(db: &mut Db) -> Result<(), Error> {
-    match db {
-        #[cfg(feature = "cli")]
-        Db::Postgres(_) => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
+    match db.dialect() {
+        Dialect::Postgres => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
         // MySQL counts whole seconds, at least one.
-        #[cfg(feature = "cli")]
-        Db::Mysql(_) => db.exec("set session lock_wait_timeout = 1").await,
-        _ => Ok(()),
+        Dialect::Mysql => db.exec("set session lock_wait_timeout = 1").await,
+        Dialect::Sqlite => Ok(()),
     }
 }
 
 async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
-    match db {
-        #[cfg(feature = "cli")]
+    match db.dialect() {
         // The server's own value, which `= default` would set: Vitess (PlanetScale's MySQL) refuses
         // that ("unsupported: DEFAULT for @@lock_wait_timeout"), and takes a number.
-        Db::Mysql(_) => {
+        Dialect::Mysql => {
             let rows = db.rows("select @@global.lock_wait_timeout").await?;
             let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error("cannot read the server's lock_wait_timeout".into()))?;
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
@@ -2529,15 +2538,18 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
 }
 
 /// The lock under its name before 0.8.0, beside the lock or in its place: never read, and refused by
-/// every command that reads or writes the lock. A build holds no such file: `reylo::migrate!()`
-/// refuses it when it compiles.
+/// every command that reads or writes the lock, the files a build holds included.
 fn old_lock(opts: &Options) -> Option<Problem> {
     let old = opts.lock.with_file_name(lock::OLD_LOCK);
-    if opts.embedded.is_some() || !old.exists() {
+    let (there, locked) = match &opts.embedded {
+        Some(e) => (e.old_lock, e.lock.is_some()),
+        None => (old.exists(), opts.lock.exists()),
+    };
+    if !there {
         return None;
     }
     let (was, is) = (shown(&old), shown(&opts.lock));
-    Some(if opts.lock.exists() {
+    Some(if locked {
         Problem::new("lock-old-name", format!("Both {was} and {is} are here"))
             .note(format!("{is} is the lock, and {was} its name before 0.8.0, which nothing reads."))
             .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {was}")])
