@@ -728,10 +728,10 @@ pub(crate) fn pg_user_ns(nspname: &str) -> String {
 
 /// Whether the statistics object `x` (a `pg_statistic_ext` row) is on a table every read keeps: on no
 /// temporary table (one is made in the schema its name gives, the first of the search path unless it
-/// names one, and goes with its table when the session ends), and on no history table or another
-/// tool's ([`pg_not_history`]), which go with all they carry.
+/// names one, and goes with its table when the session ends), and on no relation every comparison
+/// leaves out ([`pg_left_out_relation`]), which goes with all it carries, wherever that is.
 pub(crate) fn on_a_kept_table(x: &str) -> String {
-    format!("not exists (select 1 from pg_class xt where xt.oid = {x}.stxrelid and (xt.relpersistence = 't' or not {}))", pg_not_history("xt"))
+    format!("not exists (select 1 from pg_class xt join pg_namespace xn on xn.oid = xt.relnamespace where xt.oid = {x}.stxrelid and (xt.relpersistence = 't' or {}))", pg_left_out_relation("xt", "xn"))
 }
 
 /// The roles a hosting platform creates its own objects as: what they own is the platform's, never
@@ -2449,6 +2449,7 @@ pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>,
     let (my_user, my_host) = me.rsplit_once('@').unwrap_or((me.as_str(), ""));
     // A left-out table's privileges, and a left-out routine's, go with it.
     let tools = mysql_tool_tables(db).await?;
+    let fold = tools.is_empty() || db.rows("select @@lower_case_table_names as l").await.ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
     let exclude = crate::exclude::current();
     let mut out = Vec::new();
     for r in &rows {
@@ -2462,7 +2463,7 @@ pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>,
             _ => "function",
         };
         let left_out = match kind {
-            "table" => tools.iter().any(|t| t.eq_ignore_ascii_case(name)),
+            "table" => tools.iter().any(|t| if fold { t.eq_ignore_ascii_case(name) } else { t == name }),
             "procedure" => exclude.procedures.iter().any(|p| crate::exclude::matches(p, name, true)),
             _ => exclude.functions.iter().any(|p| crate::exclude::matches(p, name, true)),
         };

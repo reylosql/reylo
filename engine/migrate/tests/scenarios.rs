@@ -10480,8 +10480,8 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
 }
 
 /// What of the project's uses a table in a schema the project file excludes, a type there (an
-/// extension's, which goes with the schema), or a function it excludes: a view, a column, a trigger,
-/// a default.
+/// extension's, which goes with the schema, or an array of a left-out table's rows), or a function it
+/// excludes: a view, a column, a domain, a trigger, a default.
 #[tokio::test(flavor = "current_thread")]
 async fn init_refuses_what_uses_an_excluded_object_on_postgres() {
     let Some(mut p) = P::new(Dialect::Postgres).await else { return };
@@ -10493,8 +10493,9 @@ async fn init_refuses_what_uses_an_excluded_object_on_postgres() {
          create function audit_row() returns trigger language plpgsql as $$begin return new; end$$;
          create table orders (id integer primary key); create trigger orders_audit after insert on orders for each row execute function audit_row();
          create function stamp() returns integer language sql as $$select 1$$; create table items (n integer default stamp());
-         create schema kv; create extension hstore schema kv; create table settings (v kv.hstore);",
-        r"default value for column n of table (public\.)?items uses function (public\.)?stamp\(\)[\s\S]*table (public\.)?settings uses type kv\.hstore[\s\S]*trigger orders_audit on table (public\.)?orders uses function (public\.)?audit_row\(\)[\s\S]*view (public\.)?run_count uses table etl\.runs",
+         create schema kv; create extension hstore schema kv; create table settings (v kv.hstore);
+         create domain positive as integer check (stamp() > 0); create table snapshots (runs etl.runs[]);",
+        r"constraint positive_check on type (public\.)?positive uses function (public\.)?stamp\(\)[\s\S]*default value for column n of table (public\.)?items uses function (public\.)?stamp\(\)[\s\S]*table (public\.)?settings uses type kv\.hstore[\s\S]*table (public\.)?snapshots uses type etl\.runs\[\][\s\S]*trigger orders_audit on table (public\.)?orders uses function (public\.)?audit_row\(\)[\s\S]*view (public\.)?run_count uses table etl\.runs",
         "^$",
     )
     .await;

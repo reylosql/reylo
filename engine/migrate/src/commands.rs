@@ -3771,7 +3771,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             };
             // What of the project's depends on a left-out object, `hc` in `from`: a view's rule, a
             // constraint, a default, a trigger, a policy, an index, a table (a column's type, a parent
-            // it inherits) or a routine of the project's.
+            // it inherits), a domain or a routine of the project's.
             let users = |from: &str, class: &str, left_out: &str, apart: &str| {
                 format!(
                     "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
@@ -3786,8 +3786,9 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                       left join pg_index ix on dd.classid = 'pg_class'::regclass and ix.indexrelid = dd.objid
                       left join pg_class dr on dd.classid = 'pg_class'::regclass and dr.oid = dd.objid and ix.indexrelid is null
                       left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
-                      left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid, tg.tgrelid, po.polrelid, ix.indrelid, dr.oid)
-                      join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
+                      left join pg_class dc on dc.oid = coalesce(rw.ev_class, nullif(co.conrelid, 0), ad.adrelid, tg.tgrelid, po.polrelid, ix.indrelid, dr.oid)
+                      left join pg_type dt on dc.oid is null and dt.oid = coalesce(case when dd.classid = 'pg_type'::regclass then dd.objid end, nullif(co.contypid, 0))
+                      join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace, dt.typnamespace)
                     where {left_out} and {apart} and {}
                       and (dc.oid is null or (not {} and {} and {})) and (tg.oid is null or (not tg.tgisinternal and not {}))
                       and (pr.oid is null or (not {} and {} and {}))",
@@ -3811,12 +3812,12 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
                 "pr.oid is distinct from hc.oid",
             );
             // A type every comparison leaves out: in a schema another tool keeps, or a left-out
-            // relation's row type.
+            // relation's row type, or an array of one.
             let types = users(
                 "pg_type hc join pg_namespace hn on hn.oid = hc.typnamespace",
                 "pg_type",
                 &format!(
-                    "({} or exists (select 1 from pg_class tr join pg_namespace trn on trn.oid = tr.relnamespace where tr.oid = hc.typrelid and {}))",
+                    "({} or exists (select 1 from pg_type te join pg_class tr on tr.oid = te.typrelid join pg_namespace trn on trn.oid = tr.relnamespace where te.oid in (hc.oid, hc.typelem) and {}))",
                     crate::catalog::pg_tool_schema("hn.nspname"),
                     crate::catalog::pg_left_out_relation("tr", "trn")
                 ),
