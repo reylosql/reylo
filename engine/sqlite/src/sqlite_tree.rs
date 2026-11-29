@@ -22,7 +22,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 6;
+pub const TREE_VERSION: u32 = 7;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -51,6 +51,12 @@ pub struct Tree {
     pub readonly: bool,
     #[serde(default)]
     pub tables: HashMap<String, TableInfo>,
+    /// The schema's triggers, as SQLite parsed them.
+    #[serde(default)]
+    pub triggers: Vec<TriggerInfo>,
+    /// The statement's PRAGMA, as SQLite read it; absent for any other statement.
+    #[serde(default)]
+    pub pragma: Option<PragmaInfo>,
     /// Absent when the statement prepared.
     #[serde(default)]
     pub error: Option<TreeError>,
@@ -81,14 +87,37 @@ pub struct TreeError {
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct SchemaError {
-    /// The DDL step that failed; absent where `function` is set.
+    /// The DDL step that failed; absent where `function` is set, and where `own` is.
     #[serde(default)]
     pub index: usize,
+    /// Set when the failed step is the replay's own, which stands an empty trigger in for each of
+    /// the schema's on a view; absent otherwise.
+    #[serde(default)]
+    pub own: bool,
     /// Set when the failed step registered a host function rather than replaying DDL; absent
     /// otherwise.
     #[serde(default)]
     pub function: Option<String>,
     pub message: String,
+}
+
+/// A trigger of the schema: its table, as its DDL spells it, its timing (`before`, `after`, or
+/// `instead` for one on a view) and its event (`insert`, `update` or `delete`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriggerInfo {
+    pub table: String,
+    pub timing: String,
+    pub event: String,
+}
+
+/// A PRAGMA: its name, lowercased and its schema left off, and whether it is given a value
+/// (`PRAGMA x = v`, `PRAGMA x(v)`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PragmaInfo {
+    pub name: String,
+    pub value: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +152,12 @@ pub struct TableInfo {
     /// The PRIMARY KEY or a UNIQUE of the table is declared ON CONFLICT REPLACE: a write that
     /// breaks it, with no OR clause of its own, deletes the row it conflicts with.
     pub replaces: bool,
+    /// The table's key is AUTOINCREMENT: an INSERT counts it in `sqlite_sequence`.
+    pub autoincrement: bool,
+    /// A virtual table's module (`fts5`, `rtree`, one the application registers); absent for any
+    /// other table.
+    #[serde(deserialize_with = "present")]
+    pub module: Option<String>,
     /// The table's CHECKs.
     pub checks: Vec<Node>,
     pub columns: Vec<ColumnInfo>,
@@ -182,6 +217,61 @@ impl Sel {
     /// SQLite's own walk does, where a walk into each `prior` would take a frame of stack for each.
     pub fn arms(&self) -> impl Iterator<Item = &Sel> {
         std::iter::successors(Some(self), |arm| arm.prior.as_deref())
+    }
+
+    /// Every expression of every arm, depth first, each with the view it is in where it is in one
+    /// ([`Tree::each_node`]).
+    fn each_node<'a>(&'a self, view: Option<&'a str>, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+        for arm in self.arms() {
+            for c in &arm.columns {
+                c.expr.each_node(view, f);
+            }
+            for item in &arm.from {
+                if let Some(q) = &item.subquery {
+                    q.each_node(if item.view { item.table.as_deref() } else { view }, f);
+                }
+                for n in item.args.iter().chain(&item.on) {
+                    n.each_node(view, f);
+                }
+            }
+            for n in arm.rows.iter().flatten().chain(&arm.where_).chain(&arm.group_by).chain(&arm.having).chain(&arm.order_by).chain(&arm.limit).chain(&arm.offset) {
+                n.each_node(view, f);
+            }
+        }
+    }
+}
+
+impl Tree {
+    /// Every expression of the statement as SQLite resolved it, its views expanded, depth first:
+    /// each with the view it is in, as the statement names the view, where it is in one.
+    pub fn each_node<'a>(&'a self, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+        for s in self.statement.iter().chain(&self.update_from) {
+            s.each_node(None, f);
+        }
+        for c in self.returning.iter().flatten() {
+            c.expr.each_node(None, f);
+        }
+        if let Some(dml) = &self.dml {
+            let upserts = dml.upserts.iter().flat_map(|u| u.set.iter().map(|s| &s.expr).chain(&u.where_));
+            for n in dml.values.iter().flatten().chain(dml.set.iter().map(|s| &s.expr)).chain(&dml.where_).chain(upserts) {
+                n.each_node(None, f);
+            }
+        }
+    }
+}
+
+impl Node {
+    fn each_node<'a>(&'a self, view: Option<&'a str>, f: &mut dyn FnMut(&'a Node, Option<&'a str>)) {
+        f(self, view);
+        if let Some(q) = &self.select {
+            q.each_node(view, f);
+        }
+        for child in self.left.iter().chain(&self.right).chain(&self.filter_where) {
+            child.each_node(view, f);
+        }
+        for child in self.list.iter().chain(&self.args).chain(&self.order_by).chain(&self.partition_by) {
+            child.each_node(view, f);
+        }
     }
 }
 
@@ -395,6 +485,11 @@ pub struct Node {
     // A variable's and a function's.
     #[serde(default)]
     pub name: Option<String>,
+    /// A function's: the byte its name starts at in the statement SQLite prepared; absent where
+    /// the call is a view's, whose text is the view's own, or SQLite keeps no offset for it (a
+    /// join's ON term).
+    #[serde(default)]
+    pub at: Option<usize>,
     // A literal's.
     #[serde(default)]
     pub value: Option<String>,
@@ -468,7 +563,7 @@ impl Members for Tree {
         "the tree of a statement that prepared".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "tables"] }
+        if self.error.is_some() { Vec::new() } else { vec!["statement", "dml", "updateFrom", "returning", "columns", "params", "readonly", "tables", "triggers", "pragma"] }
     }
 }
 
@@ -480,7 +575,7 @@ impl Members for SchemaError {
         "a failed DDL step".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.function.is_some() { Vec::new() } else { vec!["index"] }
+        if self.function.is_some() || self.own { Vec::new() } else { vec!["index"] }
     }
 }
 
@@ -690,7 +785,7 @@ mod tests {
         let column = json!({ "op": "column", "aff": "none", "outerOn": false, "innerOn": false, "cursor": 0, "index": 0, "register": false, "table": "t", "column": "a", "declared": "", "affinity": "blob", "coll": "BINARY", "notNull": false, "rowid": false, "generated": false, "subtype": false, "outer": false, "strict": false, "view": false });
         let from = json!({ "cursor": 0, "table": "t", "alias": null, "outer": false, "right": false, "leftOfRight": false, "tabFunc": false, "args": [], "vectorTable": null, "cte": false, "recursive": false, "view": false, "virtual": false, "subquery": null, "on": null });
         let statement = json!({ "columns": [{ "name": "a", "named": false, "expr": column }], "from": [from], "where": null, "groupBy": [], "having": null, "orderBy": [], "limit": null, "offset": null, "distinct": false, "aggregate": false, "values": false, "window": false });
-        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "schemaErrors": [] })
+        json!({ "version": TREE_VERSION, "statement": statement, "dml": null, "updateFrom": null, "returning": null, "columns": [{ "name": "a", "declared": null }], "params": [], "readonly": true, "tables": {}, "triggers": [], "pragma": null, "schemaErrors": [] })
     }
 
     fn read(tree: &Value) -> Result<Tree, String> {
