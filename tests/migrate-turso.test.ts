@@ -86,7 +86,7 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text);\ncreate index notes_fts on notes using fts (body);\nalter table notes rename column body to \"note body\";\n");
   assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso's engine can't open again/);
   // So is a column the index's weights name, which Turso's engine itself refuses to read back.
-  writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text, title text);\ncreate index \"notes using backing_btree\" on notes using \"fts\" (body, title) with (weights = 'body=2.0');\nalter table notes rename column body to content;\n");
+  writeFileSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"), "create table notes (id integer primary key, body text, title text);\ncreate index \"notes using backing_btree\" on notes using 'fts' (body, title) with (weights = 'body=2.0');\nalter table notes rename column body to content;\n");
   assert.match(reylo(root, ["migrate", "dev"]).out, /would leave a file Turso's engine can't open again, since it can't read the full-text index it writes back: .*weights/);
   rmSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"));
   ok(reylo(root, ["migrate", "status"]));

@@ -57,8 +57,9 @@ fn method_index(s: &Statement) -> Option<String> {
     }
     let on = t.iter().position(|x| x.kind == TokenKind::Word && x.upper() == "ON")?;
     let using = (on..t.len()).find(|&k| word(k, "USING"))?;
-    let method = t.get(using + 1).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted))?;
-    t.get(using + 2).is_some_and(|x| x.text == "(").then(|| method.text.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase())
+    // A name, quoted any way SQLite quotes one, or a string, which Turso's engine takes as a name here.
+    let method = t.get(using + 1).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted | TokenKind::Str))?;
+    t.get(using + 2).is_some_and(|x| x.text == "(").then(|| method.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_lowercase())
 }
 
 /// A name as SQLite writes it quoted.
@@ -370,9 +371,9 @@ impl Session for Host {
                 let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%'" })).await?;
                 for pair in pairs["rows"].as_array().into_iter().flatten() {
                     let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
-                    // An index of an access method, read from its own `using` clause, but Turso's own storage's.
-                    let method = split_statements(index, Dialect::Sqlite).first().and_then(method_index);
-                    if method.is_none_or(|m| m == "backing_btree") {
+                    // Every one but Turso's own storage's, known by the method its own `using` clause
+                    // names: one whose method doesn't read is made again too.
+                    if split_statements(index, Dialect::Sqlite).first().and_then(method_index).is_some_and(|m| m == "backing_btree") {
                         continue;
                     }
                     if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
@@ -411,6 +412,7 @@ mod tests {
         assert!(!uses_own_sql("create virtual table t using fts5 (a); select 'using fts (a)';"));
         assert!(!uses_own_sql("create index t_a on t (a)"));
         assert!(!uses_own_sql("create index t_x on t using ftx (a)"));
+        assert!(uses_own_sql("create index t_fts on t using 'fts' (a)"));
     }
 
     #[tokio::test]
