@@ -51,7 +51,7 @@ Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD
 
 ```yaml title=".reylo.yaml"
 # the default is ${DATABASE_URL}
-direct_url: postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:5432/${PGDATABASE}
+direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
 ```
 
 A variable can fall back, as in a shell, when it is unset or empty:

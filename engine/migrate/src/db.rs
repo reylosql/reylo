@@ -1097,7 +1097,9 @@ pub(crate) fn pg_dump(url: &str, major: i64, args: &[String]) -> Result<String, 
             command.env_remove(name);
         }
     }
-    command.env("PGPASSFILE", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    // A password file that does not exist, which libpq skips without a word (a device such as
+    // /dev/null it warns of, on stderr, ahead of pg_dump's own error).
+    command.env("PGPASSFILE", std::env::temp_dir().join("reylo-no-password-file").join("none"));
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
     }

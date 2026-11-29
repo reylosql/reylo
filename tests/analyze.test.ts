@@ -524,7 +524,7 @@ test("a connection that fails names the PG variables set for what its URL leaves
   try {
     const failed = await session.analyze("select 1");
     assert.ok(!failed.ok);
-    assert.ok(failed.message.includes("; PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: name them in it, as direct_url: ${DATABASE_URL}?password=${PGPASSWORD}&dbname=${PGDATABASE} in .reylo.yaml does"), failed.message);
+    assert.ok(failed.message.includes("; PGPASSWORD and PGDATABASE are set, and Reylo reads the connection from its URL alone: add them to its query, as password=${PGPASSWORD}&dbname=${PGDATABASE} (direct_url in .reylo.yaml can name the variables)"), failed.message);
   } finally {
     await session.close();
     for (const [name, value] of Object.entries(saved)) {

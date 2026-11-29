@@ -490,7 +490,7 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
     let Parsed { mut config, check, root, identity: client_cert, unread } = parse(url, &|key| std::env::var(key).ok()).map_err(|message| json!({ "status": "error", "message": message }))?;
     // A connection that fails, however it fails, says which of libpq's variables it did not read.
     let note = |mut answer: Value| {
-        if let Some(note) = unread_note(url, &unread) {
+        if let Some(note) = unread_note(&unread) {
             answer["message"] = json!(format!("{}; {note}", answer["message"].as_str().unwrap_or_default()));
         }
         answer
@@ -844,12 +844,14 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
 }
 
 /// What a connection that failed says of libpq's variables set for parts its URL leaves out, which
-/// Reylo never reads: how to name each in the URL instead, as the parameter that names its part,
-/// which holds a socket's directory or a TLS file as well as a host or a database.
-fn unread_note(url: &str, unread: &[&str]) -> Option<String> {
+/// Reylo never reads: how to name each in the URL's query instead, as the parameter that names its
+/// part, which holds a socket's directory or a TLS file as well as a host or a database. The engine
+/// knows neither where its URL came from nor, behind the bridge to a Unix socket, its whole query,
+/// so it names the parameters alone.
+fn unread_note(unread: &[&str]) -> Option<String> {
     let (last, rest) = unread.split_last()?;
     let names = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
-    let verb = if rest.is_empty() { "is" } else { "are" };
+    let (verb, them) = if rest.is_empty() { ("is", "it") } else { ("are", "them") };
     fn parameter(name: &str) -> &str {
         match name {
             "PGHOST" => "host",
@@ -862,8 +864,7 @@ fn unread_note(url: &str, unread: &[&str]) -> Option<String> {
         }
     }
     let pairs: Vec<String> = unread.iter().map(|name| format!("{}=${{{name}}}", parameter(name).to_ascii_lowercase())).collect();
-    let joint = if url.contains('?') { "&" } else { "?" };
-    Some(format!("{names} {verb} set, and Reylo reads the connection from its URL alone: name them in it, as direct_url: ${{DATABASE_URL}}{joint}{} in .reylo.yaml does", pairs.join("&")))
+    Some(format!("{names} {verb} set, and Reylo reads the connection from its URL alone: add {them} to its query, as {} (direct_url in .reylo.yaml can name the variables)", pairs.join("&")))
 }
 
 /// What a failed call means to the host: a refused login (class 28), a database that cannot be
@@ -1013,13 +1014,13 @@ mod tests {
         assert_eq!(config.get_ssl_mode(), SslMode::Prefer);
         // What the URL leaves out and a variable sets, which a failed connection names, in libpq's order.
         assert_eq!(unread, ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS", "PGSSLMODE"]);
-        assert_eq!(unread_note("postgres:///", &unread).unwrap(), "PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGOPTIONS and PGSSLMODE are set, and Reylo reads the connection from its URL alone: name them in it, as direct_url: ${DATABASE_URL}?host=${PGHOST}&port=${PGPORT}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}&options=${PGOPTIONS}&sslmode=${PGSSLMODE} in .reylo.yaml does");
+        assert_eq!(unread_note(&unread).unwrap(), "PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGOPTIONS and PGSSLMODE are set, and Reylo reads the connection from its URL alone: add them to its query, as host=${PGHOST}&port=${PGPORT}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}&options=${PGOPTIONS}&sslmode=${PGSSLMODE} (direct_url in .reylo.yaml can name the variables)");
         // A part the URL names is no variable's to name.
         let Parsed { config, unread, .. } = parse("postgres://u:p@h:1/d?sslmode=disable&options=-c%20x%3D1", &env).unwrap();
         assert_eq!((config.get_user(), config.get_ports(), config.get_ssl_mode()), (Some("u"), &[1u16][..], SslMode::Disable));
         assert!(unread.is_empty());
-        assert_eq!(unread_note("postgres://u@h/d?sslmode=require", &["PGPASSWORD", "PGSSLROOTCERT"]).unwrap(), "PGPASSWORD and PGSSLROOTCERT are set, and Reylo reads the connection from its URL alone: name them in it, as direct_url: ${DATABASE_URL}&password=${PGPASSWORD}&sslrootcert=${PGSSLROOTCERT} in .reylo.yaml does");
-        assert_eq!(unread_note("postgres:///", &[]), None);
+        assert_eq!(unread_note(&["PGSSLROOTCERT"]).unwrap(), "PGSSLROOTCERT is set, and Reylo reads the connection from its URL alone: add it to its query, as sslrootcert=${PGSSLROOTCERT} (direct_url in .reylo.yaml can name the variables)");
+        assert_eq!(unread_note(&[]), None);
         // An empty user is none, and the system's.
         assert_eq!(parse("postgres://:p@h/d", &with_user).unwrap().config.get_user(), Some("me"));
         let Parsed { config, .. } = parse("postgres:///d", &|key| (key == "USER").then(|| "me".to_string())).unwrap();
