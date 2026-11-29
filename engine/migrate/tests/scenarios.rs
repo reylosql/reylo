@@ -5522,25 +5522,25 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     }
     // A change MySQL makes only under the exclusive lock of a rename or of keys enabled: an InnoDB
     // table's reads no row, and MyISAM's `enable keys` rebuilds the indexes from every row.
-    for (name, made, change, what) in [("by_hand_rename", "", "alter table users rename to people;", None), ("by_hand_keys", "create table counts (id int not null, v int, primary key (id), key (v)) engine=myisam;", "alter table counts enable keys;", Some("blocks reads and writes to counts while it reads every row"))] {
-        let files = [(format!("20991230000000_{name}_made.sql"), made), (format!("20991231000000_{name}.sql"), change)];
-        for (file, sql) in files.iter().filter(|(_, sql)| !sql.is_empty()) {
-            p.file(file, sql);
-        }
-        p.relock();
-        p.output();
-        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        let said = p.output();
-        match what {
-            Some(what) => assert_has!(said, &format!(r"_{name}\.sql\n      ! It {what}")),
-            None => assert!(!said.contains(&format!("_{name}.sql\n      !")), "{said}"),
-        }
-        for (file, sql) in &files {
-            if !sql.is_empty() {
-                std::fs::remove_file(p.dir.join("migrations").join(file)).unwrap();
-            }
-        }
-    }
+    let users = table("'ok','happy'", "bigint", " partition by hash (id) partitions 2");
+    p.schema(&users.replace("table users", "table people"));
+    p.file("20991231000000_by_hand_rename.sql", "alter table users rename to people;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    assert!(said.contains("_by_hand_rename.sql") && !said.contains("_by_hand_rename.sql\n      !"), "{said}");
+    std::fs::remove_file(p.dir.join("migrations").join("20991231000000_by_hand_rename.sql")).unwrap();
+    let counts = "create table counts (id int not null, v int, primary key (id), key (v)) engine=myisam;";
+    p.schema(&format!("{users}{counts}\n"));
+    p.file("20991230000000_counts.sql", counts);
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.file("20991231000000_by_hand_keys.sql", "alter table counts enable keys;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"_by_hand_keys\.sql\n      ! It blocks reads and writes to counts while it reads every row");
 }
 
 mod adversarial {
