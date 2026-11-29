@@ -227,9 +227,10 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     create trigger jobs_audit after update on jobs for each row insert into audit (what) values ('job');
     create view claimed as select id, get_lock(concat('job ', id), 0) as got from jobs;
     create function 2fa_verify(n int) returns int deterministic return n;
+    create view open_jobs as select id, done from jobs where get_lock('jobs', 0) with check option;
   `);
   try {
-    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified] = await same(db.url, [
+    const [read, view, deleted, locked, triggered, set, ddl, claim, zone, secret, cut, verified, opened, shown] = await same(db.url, [
       "select id, email from users where id = :id",
       "select title, email from titles",
       "delete from users where id = :id",
@@ -242,6 +243,8 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
       "set @password = :p",
       "select substring(email from 1 for 3) as s from users",
       "select 2fa_verify(1) as ok",
+      "insert into open_jobs (id, done) values (:id, false)",
+      "show tables where get_lock('tables', 0)",
     ]);
     const name = db.url.split("/").pop()!.split("?")[0]!;
     const t = (table: string) => `${name}.${table}`;
@@ -265,6 +268,9 @@ test("analyze says what a MySQL statement may do: the tables it reaches, and wha
     assert.deepEqual(cut!.capabilities, { tables: { [t("users")]: "read" } });
     // A stored function's body is not read: any table.
     assert.deepEqual(verified!.capabilities, { tables: "unknown", ddl: true, session: true, external: true });
+    // A write through a view runs the view's WHERE, and a SHOW's WHERE runs what it calls.
+    assert.equal(opened!.capabilities?.session, true);
+    assert.deepEqual(shown!.capabilities, { tables: {}, session: true });
   } finally {
     await db.drop();
   }

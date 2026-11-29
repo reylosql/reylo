@@ -118,28 +118,32 @@ pub fn errors(analysis: &Analysis, host: &Host) -> Lazy<Option<Errors>> {
     Some(narrowed(&rows))
 }
 
-/// One row per view a read of `{read}` reaches, the tables of a view of another schema among what it
-/// reaches: its definition as the server normalizes it, NULL where this session may not read it or
-/// it is of another schema, which [`ERRORS_QUERY`] does not look into.
+/// One row per view a read of, or a write through, `{named}` reaches, the tables of a view of another
+/// schema among what it reaches: its definition as the server normalizes it, NULL where this
+/// session may not read it or it is of another schema, which [`ERRORS_QUERY`] does not look into.
 pub(crate) const VIEWS_QUERY: &str = "with recursive r(s, t) as ( \
-      select table_schema, table_name from information_schema.tables where table_schema = database() and table_name in ({read}) \
+      select table_schema, table_name from information_schema.tables where table_schema = database() and table_name in ({named}) \
       union select u.table_schema, u.table_name from information_schema.view_table_usage u join r on u.view_schema = r.s and u.view_name = r.t) \
     select case when v.table_schema = database() then cast(v.view_definition as char) end from r \
     join information_schema.views v on v.table_schema = r.s and v.table_name = r.t";
 
-/// What each view the statement reads does, through the views it reads in turn ([`VIEWS_QUERY`]),
-/// read off its definition as the server normalizes it, which a session with the default
-/// `sql_mode` reads as the server does: `Some(None)` where one is of another schema, or this
-/// session may not read its definition, or the grammar refuses it, or the statement reads a table
-/// named by its schema or by a name a catalog query can't hold.
+/// What each view the statement reads or writes through does, through the views it reads in turn
+/// ([`VIEWS_QUERY`]): a view's WHERE runs for a write through it too, under WITH CHECK OPTION. Read
+/// off its definition as the server normalizes it, which a session with the default `sql_mode`
+/// reads as the server does: `Some(None)` where one is of another schema, or this session may not
+/// read its definition, or the grammar refuses it, or the statement names a table by its schema or
+/// by a name a catalog query can't hold.
 pub(crate) fn views(tables: &Tables, host: &Host) -> Lazy<Option<Vec<Does>>> {
-    if tables.read.iter().any(|t| t.contains('.') || unwritable(t)) {
+    let mut named: Vec<&str> = tables.read.iter().chain(&tables.write).map(String::as_str).collect();
+    named.sort_unstable();
+    named.dedup();
+    if named.iter().any(|t| t.contains('.') || unwritable(t)) {
         return Some(None);
     }
-    if tables.read.is_empty() {
+    if named.is_empty() {
         return Some(Some(Vec::new()));
     }
-    let Ok(rows) = host.query(&VIEWS_QUERY.replace("{read}", &list(tables.read.iter().map(String::as_str))), Vec::new(), Scope::Statement)? else { return Some(None) };
+    let Ok(rows) = host.query(&VIEWS_QUERY.replace("{named}", &list(named.into_iter())), Vec::new(), Scope::Statement)? else { return Some(None) };
     let read = |row: &Vec<Value>| {
         let definition = row.first().and_then(Value::as_str).filter(|d| !d.is_empty())?;
         Some(crate::does::read(definition, syntax::mysql::Options::default())?.does(Some(StatementKind::Select)))

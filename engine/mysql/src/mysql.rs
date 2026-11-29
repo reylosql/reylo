@@ -2134,11 +2134,12 @@ fn through_recursive(q: &Query, count: Option<usize>, views: &HashSet<String>, h
 }
 
 /// The functions MySQL reads as built-ins only where the parenthesis follows the name at once
-/// (unless `sql_mode` has IGNORE_SPACE): after a space the name is a stored function's.
+/// (unless `sql_mode` has IGNORE_SPACE): after a space the name is a stored function's. MySQL 8.4's
+/// `SYM_FN` names (`sql/lex.h`).
 pub(crate) const SPACE_SENSITIVE: &[&str] = &[
-    "adddate", "bit_and", "bit_or", "bit_xor", "cast", "count", "curdate", "curtime", "date_add", "date_sub", "extract", "group_concat", "max", "mid", "min", "now",
-    "position", "session_user", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr", "substring", "sum", "sysdate", "system_user", "trim", "variance",
-    "var_pop", "var_samp",
+    "adddate", "bit_and", "bit_or", "bit_xor", "cast", "count", "curdate", "curtime", "date_add", "date_sub", "extract", "group_concat", "json_arrayagg", "json_objectagg",
+    "max", "mid", "min", "now", "position", "session_user", "st_collect", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr", "substring", "sum", "sysdate",
+    "system_user", "trim", "variance", "var_pop", "var_samp",
 ];
 
 /// Why the engine's parser does not read the statement as this server does, if it does not, and

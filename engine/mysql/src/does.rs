@@ -3,11 +3,13 @@
 //! definition among them: the functions it calls, whether it locks the rows it reads, what it sets,
 //! and what a command does ([`Does`], [`command`]).
 //!
-//! A call the grammar reads under a name of its own (`COUNT(…)`, `SUBSTRING(… FROM …)`, `NOW()`,
-//! `VALUES(…)`) is a built-in. One it reads by any other name (`concat(…)`, `app.f(…)`) may be a
-//! stored function's or a loadable one's, and is the server's own only where the engine lists the
-//! built-in ([`listed`]): written without a schema and unquoted, as MySQL resolves a built-in's
-//! name before any function of a user's. Every other call names code the engine does not read.
+//! A call is the server's own only where the engine lists the built-in it names ([`listed`]): one
+//! the grammar reads by a name (`concat(…)`, `app.f(…)`) written without a schema and unquoted, as
+//! MySQL resolves a built-in's name before any function of a user's, and one it reads under a name
+//! of its own (`COUNT(…)`, `SUBSTRING(… FROM …)`, `NOW()`), since the grammar, TiDB's, names some
+//! that MySQL holds no built-in of. A form only MySQL's syntax writes (`VALUES(col)`, `CAST(…)`) is
+//! the server's. Every other call names code the engine does not read: a stored function's, a
+//! loadable one's, or a built-in's the engine does not know.
 
 use reylo_engine_core::errors::Does;
 use reylo_engine_core::types::{Capabilities, StatementKind};
@@ -17,16 +19,32 @@ use syntax::tree::{NodeId, Tree};
 /// The built-ins that leave state on the session: a named lock, the last insert id.
 const SESSION: &[&str] = &["get_lock", "release_lock", "release_all_locks", "last_insert_id"];
 
-/// The built-ins that reach past the connection: a file on the server.
-const EXTERNAL: &[&str] = &["load_file"];
+/// The built-ins that reach past the connection: a file on the server, a wait on replication.
+const EXTERNAL: &[&str] = &["load_file", "master_pos_wait", "source_pos_wait"];
+
+/// MySQL 8.4's native functions (`sql/item_create.cc`) that the engine's other lists leave out,
+/// since none gives one value per call, or the engine reads no type of theirs: none runs code of a
+/// user's.
+const OTHER_NATIVE: &[&str] = &[
+    "benchmark", "can_access_column", "can_access_database", "can_access_event", "can_access_table", "can_access_trigger", "can_access_user", "can_access_view", "connection_id",
+    "convert_cpu_id_mask", "extractvalue", "gtid_subset", "gtid_subtract", "is_free_lock", "is_used_lock", "isnull", "like_range_max", "like_range_min", "master_pos_wait",
+    "ps_current_thread_id", "ps_thread_id", "sha", "sleep", "source_pos_wait", "st_aswkb", "st_aswkt", "st_geomcollfromtxt", "st_geometryfromtext", "st_geometryfromwkb",
+    "st_linestringfromtext", "st_linestringfromwkb", "st_multipointfromtext", "st_multipointfromwkb", "st_multipolygonfromtext", "st_multipolygonfromwkb", "st_numinteriorring",
+    "st_polygonfromtext", "st_polygonfromwkb", "statement_digest", "statement_digest_text", "updatexml",
+];
+
+/// MySQL 8.4's built-ins the grammar reads under names of their own that the engine's lists leave
+/// out: the window functions, and `INTERVAL(n, n1, …)`.
+const OWN_SYNTAX: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value", "interval"];
 
 /// Whether a call of `name`, in lower case, written without a schema, unquoted and with its
 /// parenthesis after it at once, is one of the server's built-ins the engine lists: those
 /// [`crate::mysql_keys::BUILTINS`] vouches for, the aggregates, and the ones whose every call may
-/// differ or that leave state on the session. A built-in a version moved out of the server is none
-/// there ([`crate::mysql::moved_out`]).
+/// differ or that leave state on the session, those only the grammar names ([`OWN_SYNTAX`]), and the
+/// rest of its native functions ([`OTHER_NATIVE`]). A built-in a version moved out of the server is
+/// none there ([`crate::mysql::moved_out`]).
 fn listed(name: &str) -> bool {
-    let known = crate::mysql_keys::BUILTINS.contains(&name) || crate::mysql::AGGREGATES.contains(&name) || crate::mysql_keys::VARYING.contains(&name) || SESSION.contains(&name);
+    let known = crate::mysql_keys::BUILTINS.contains(&name) || crate::mysql::AGGREGATES.contains(&name) || crate::mysql_keys::VARYING.contains(&name) || SESSION.contains(&name) || OWN_SYNTAX.contains(&name) || OTHER_NATIVE.contains(&name);
     known && !crate::mysql::moved_out(name)
 }
 
@@ -74,11 +92,11 @@ fn tree(sql: &str, opts: Options) -> Option<Tree<'_>> {
 /// refuses some of it.
 pub(crate) fn read(sql: &str, opts: Options) -> Option<Read> {
     let tree = tree(sql, opts)?;
-    Some(read_tree(&tree, tree.root))
+    Some(read_tree(&tree, tree.root, opts.ignore_space))
 }
 
-/// What the tree under `top` does.
-fn read_tree(tree: &Tree, top: NodeId) -> Read {
+/// What the tree under `top` does, read by a session with IGNORE_SPACE where `ignore_space`.
+fn read_tree(tree: &Tree, top: NodeId, ignore_space: bool) -> Read {
     let mut out = Read::default();
     // On a stack of its own: a statement may nest deeper than the thread's stack would take.
     let mut stack = vec![(top, None::<NodeId>)];
@@ -95,14 +113,13 @@ fn read_tree(tree: &Tree, top: NodeId) -> Read {
             continue;
         }
         match kind {
-            "FunctionCallGeneric" => {
-                if let Some(unlisted) = generic_call(tree, id) {
-                    out.unlisted.push(unlisted);
-                } else if let Some(name) = call_name(tree, id) {
+            "FunctionCallGeneric" | "FunctionCallKeyword" | "FunctionCallNonKeyword" | "SumExpr" | "WindowFuncCall" => match call(tree, id, ignore_space) {
+                Ok(name) => {
                     out.session |= SESSION.contains(&name.as_str());
                     out.external |= EXTERNAL.contains(&name.as_str());
                 }
-            }
+                Err(written) => out.unlisted.push(written),
+            },
             "SelectLock" => out.locks = true,
             "SelectIntoTarget" => {
                 let file = tree.children(id).iter().any(|&c| matches!(kind_name(tree.node(c).kind), "\"OUTFILE\"" | "\"DUMPFILE\""));
@@ -133,27 +150,26 @@ fn global(variable: &str) -> bool {
     ["@@global.", "@@persist.", "@@persist_only."].iter().any(|scope| lower.starts_with(scope))
 }
 
-/// The name of a call by name (`FunctionCallGeneric`) in lower case, where it is one name alone,
-/// unquoted.
-fn call_name(tree: &Tree, call: NodeId) -> Option<String> {
-    let children = tree.children(call);
-    let first = *children.first()?;
-    let name = tree.slice(first);
-    let plain = kind_name(tree.node(first).kind) == "\"identifier\"" && !name.starts_with(['`', '"']);
-    plain.then(|| name.to_ascii_lowercase())
-}
-
-/// The call by name `call` as written, where [`listed`] does not vouch for it: one with a schema,
-/// a quoted name, a name the engine does not list, or one MySQL reads as a stored function's
-/// because a blank stands before its parenthesis ([`crate::mysql::SPACE_SENSITIVE`]).
-fn generic_call(tree: &Tree, call: NodeId) -> Option<String> {
-    let children = tree.children(call);
-    let written = || children.iter().take_while(|&&c| kind_name(tree.node(c).kind) != "'('").map(|&c| tree.slice(c)).collect::<String>();
-    let Some(name) = call_name(tree, call) else { return Some(written()) };
-    let open = children.get(1).map(|&c| tree.node(c));
-    let spaced = open.is_some_and(|open| open.lead < open.start);
-    let vouched = listed(&name) && !(spaced && crate::mysql::SPACE_SENSITIVE.contains(&name.as_str()));
-    (!vouched).then(written)
+/// A call as the engine takes it: its name in lower case where [`listed`] vouches for it, or else
+/// the call as written up to its parenthesis. A call by name (`FunctionCallGeneric`) is a stored
+/// function's where a schema stands before its name or the name is quoted, whatever built-in
+/// shares it; and so is a call of a name MySQL reads as a built-in only with its parenthesis right
+/// after it ([`crate::mysql::SPACE_SENSITIVE`]), where a blank or a comment stands between and the
+/// session has no IGNORE_SPACE.
+fn call(tree: &Tree, call: NodeId, ignore_space: bool) -> Result<String, String> {
+    let kind = |id: NodeId| kind_name(tree.node(id).kind);
+    let written = || tree.leaves_of(call).take_while(|&l| kind(l) != "'('").map(|l| tree.slice(l)).collect::<String>();
+    let mut leaves = tree.leaves_of(call);
+    let (Some(first), second) = (leaves.next(), leaves.next()) else { return Err(written()) };
+    let text = tree.slice(first);
+    let by_name = kind(call) == "FunctionCallGeneric";
+    if by_name && (kind(first) != "\"identifier\"" || text.starts_with(['`', '"']) || second.is_some_and(|s| kind(s) == "'.'")) {
+        return Err(written());
+    }
+    let name = text.to_ascii_lowercase();
+    let spaced = second.is_some_and(|s| kind(s) == "'('" && tree.node(s).lead < tree.node(s).start);
+    let vouched = listed(&name) && !(spaced && !ignore_space && crate::mysql::SPACE_SENSITIVE.contains(&name.as_str()));
+    if vouched { Ok(name) } else { Err(written()) }
 }
 
 /// The tree of `sql`, as a session of `opts` reads it, with its one statement.
@@ -168,7 +184,7 @@ fn command_tree(sql: &str, opts: Options) -> Option<(Tree<'_>, NodeId)> {
 pub(crate) fn set_command(sql: &str, opts: Options) -> Option<Capabilities> {
     let (tree, statement) = command_tree(sql, opts)?;
     let mut capabilities = Capabilities::default();
-    set(&tree, statement, &mut capabilities).then_some(capabilities)
+    set(&tree, statement, opts.ignore_space, &mut capabilities).then_some(capabilities)
 }
 
 /// Whether an EXPLAIN (or a DESCRIBE) may run its statement: with ANALYZE, or where the engine
@@ -209,10 +225,11 @@ fn has_child(tree: &Tree, id: NodeId, kind: &str) -> bool {
 /// variable, the session's character set or the next transaction's characteristics are the
 /// session's; a global or persisted variable, or the global transaction's characteristics, the
 /// server's; autocommit commits the open transaction; a password or a default role is the
-/// server's to keep, as a GRANT is. A value adds what it reads and calls. False where the engine
-/// does not read the form, or a value runs what it does not read.
-fn set(tree: &Tree, statement: NodeId, capabilities: &mut Capabilities) -> bool {
-    let read = read_tree(tree, statement);
+/// server's to keep in its own tables, as a GRANT is, and commits the open transaction too. A value
+/// adds what it reads and calls. False where the engine does not read the form, or a value runs
+/// what it does not read.
+fn set(tree: &Tree, statement: NodeId, ignore_space: bool, capabilities: &mut Capabilities) -> bool {
+    let read = read_tree(tree, statement, ignore_space);
     if !read.unlisted.is_empty() || read.subquery {
         return false;
     }
@@ -238,6 +255,8 @@ fn set(tree: &Tree, statement: NodeId, capabilities: &mut Capabilities) -> bool 
         }
         ("SetStmt", ["\"SET\"", "\"PASSWORD\"", ..]) | ("SetDefaultRoleStmt", _) => {
             capabilities.ddl = true;
+            capabilities.transaction = true;
+            capabilities.unknown_tables();
             true
         }
         ("SetStmt", ["\"SET\"", "\"GLOBAL\"", "\"TRANSACTION\"", ..]) => {
@@ -256,8 +275,11 @@ fn set(tree: &Tree, statement: NodeId, capabilities: &mut Capabilities) -> bool 
 fn assignment(tree: &Tree, id: NodeId, capabilities: &mut Capabilities) -> bool {
     let children = tree.children(id);
     let Some(&first) = children.first() else { return false };
-    // The variable's own name, for autocommit.
-    let name = |id: NodeId| tree.slice(id).rsplit('.').next().unwrap_or_default().trim_matches('`').to_ascii_lowercase();
+    // The variable's own name, for autocommit, without its `@@`, its scope or its quotes.
+    let name = |id: NodeId| {
+        let written = tree.slice(id).trim_start_matches("@@");
+        written.rsplit('.').next().unwrap_or(written).trim_matches(['`', '"']).to_ascii_lowercase()
+    };
     let named = match kind_name(tree.node(first).kind) {
         "\"GLOBAL\"" | "\"PERSIST\"" | "\"PERSIST_ONLY\"" => {
             capabilities.external = true;
@@ -322,6 +344,11 @@ mod tests {
         assert_eq!(plain, Read { subquery: true, ..Read::default() });
         // A schema's function that `sys` holds is a stored function.
         assert_eq!(of("select sys.format_bytes(1)").unlisted, ["sys.format_bytes"]);
+        // A name the grammar reads itself is checked too: MySQL has no TIDB_CURRENT_TSO, and without
+        // IGNORE_SPACE a spaced JSON_ARRAYAGG is a stored function's.
+        assert_eq!(of("select tidb_current_tso(), json_arrayagg (id), st_collect (g) from t").unlisted, ["json_arrayagg", "st_collect", "tidb_current_tso"]);
+        assert_eq!(read("select json_arrayagg (id), st_collect (g) from t", Options { ignore_space: true, ..Options::default() }).unwrap().unlisted, Vec::<String>::new());
+        assert_eq!(of("select interval(3, 1, 5), row_number() over (), ntile(2) over (), current_user, utc_date(), timestampadd(day, 1, d) from t").unlisted, Vec::<String>::new());
     }
 
     #[test]
@@ -335,6 +362,8 @@ mod tests {
         assert_eq!(of("update t set a := 1").session, false);
         assert_eq!(of("select a from t into outfile '/tmp/a'"), Read { external: true, ..Read::default() });
         assert_eq!(of("select get_lock('a', 1), load_file('/etc/hosts')"), Read { session: true, external: true, ..Read::default() });
+        assert_eq!(of("select isnull(a), sha(a), connection_id(), sleep(0) from t"), Read::default());
+        assert_eq!(of("select source_pos_wait('log', 4)"), Read { external: true, ..Read::default() });
         assert_eq!(of("select @@global.time_zone, @@session.sql_mode").external, true);
         assert_eq!(of("select @@sql_mode").external, false);
     }
@@ -356,15 +385,18 @@ mod tests {
         assert_eq!(flags(set_of("SET @password = ?")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET @x = now(), @y = @@session.sql_mode")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET autocommit = 1, @a := 2")), Some((true, false, true, false, false)));
-        assert_eq!(flags(set_of("SET @@session.autocommit = 0")), Some((true, false, true, false, false)));
+        for autocommit in ["SET @@session.autocommit = 0", "SET @@autocommit = 1", "SET @@`autocommit` = 1", "SET SESSION `autocommit` = 1"] {
+            assert_eq!(flags(set_of(autocommit)), Some((true, false, true, false, false)), "{autocommit}");
+        }
+        assert_eq!(flags(set_command("SET \"autocommit\" = 1", Options { ansi_quotes: true, ..Options::default() })), Some((true, false, true, false, false)));
         assert_eq!(flags(set_of("SET @autocommit_was = @@autocommit")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET GLOBAL max_connections = 10, sql_mode = ''")), Some((true, true, false, false, false)));
         assert_eq!(flags(set_of("SET PERSIST x = 1")), Some((false, true, false, false, false)));
         assert_eq!(flags(set_of("SET NAMES utf8mb4")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")), Some((true, false, false, false, false)));
         assert_eq!(flags(set_of("SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE")), Some((false, true, false, false, false)));
-        assert_eq!(flags(set_of("SET PASSWORD = 'x'")), Some((false, false, false, true, false)));
-        assert_eq!(flags(set_of("SET DEFAULT ROLE ALL TO u")), Some((false, false, false, true, false)));
+        assert_eq!(flags(set_of("SET PASSWORD = 'x'")), Some((false, false, true, true, true)));
+        assert_eq!(flags(set_of("SET DEFAULT ROLE ALL TO u")), Some((false, false, true, true, true)));
         assert_eq!(flags(set_of("SET ROLE ALL")), Some((true, false, false, false, false)));
         // A subquery, or a call of code the engine does not read, runs what it does not read.
         for unread in ["SET @a = (select max(id) from t)", "SET @a = app.f()", "SET RESOURCE GROUP rg FOR 1"] {

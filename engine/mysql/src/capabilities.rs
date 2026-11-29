@@ -121,9 +121,12 @@ pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
             }
         },
         "use" | "prepare" | "deallocate" => capabilities.session = true,
-        // A plan, and what the server shows of its catalog and state: no table's rows. With ANALYZE, the statement runs.
-        "show" | "help" => {}
-        "explain" | "describe" | "desc" if !crate::does::explain_runs(sql, opts) => {}
+        // What the server shows of its catalog and state, and a plan: no table's rows, but what a
+        // WHERE of a SHOW reads and calls, and what the optimizer may evaluate of the statement's
+        // own calls. With ANALYZE, the statement runs.
+        "show" => shown(sql, opts, true, &mut capabilities),
+        "help" => {}
+        "explain" | "describe" | "desc" if !crate::does::explain_runs(sql, opts) => shown(sql, opts, false, &mut capabilities),
         // LOCK TABLES commits the open transaction, and the session holds the locks.
         "lock" | "unlock" => {
             capabilities.unknown_tables();
@@ -149,6 +152,22 @@ pub(crate) fn command(sql: &str, opts: syntax::mysql::Options) -> Capabilities {
         }
     }
     capabilities
+}
+
+/// What a SHOW or a plan runs of the calls it holds ([`crate::does`]): the flags of the server's
+/// built-ins, and code the engine does not read for any other call or where it does not read the
+/// statement; with `reads`, a subquery reads tables it does not name.
+fn shown(sql: &str, opts: syntax::mysql::Options, reads: bool, capabilities: &mut Capabilities) {
+    match crate::does::read(sql, opts) {
+        Some(read) if read.unlisted.is_empty() => {
+            capabilities.session = read.session;
+            capabilities.external = read.external;
+            if reads && read.subquery {
+                capabilities.unknown_tables();
+            }
+        }
+        _ => unread(capabilities),
+    }
 }
 
 /// What a statement that reads a table named by its schema may do, as far as the engine says: any
