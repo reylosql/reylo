@@ -250,12 +250,12 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
 }
 
-/// A resolved type as JSON holds its values, at any depth: each struct with the last of two
-/// fields of one name, a type with a cast of its own to JSON as the JSON that cast writes, and a
-/// slot that may hold JSON's null nullable. Applied once a whole type is resolved, to a document
+/// A resolved type as JSON holds its values, at any depth: a type with a cast of its own to JSON
+/// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
+/// field, two of one name included, which the result's naming rules refuse
+/// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
 /// and to each item of a tuple, whose JSON Schema is written from it.
-fn as_json_holds(mut ty: Type, registry: &TypeRegistry) -> Type {
-    last_of_each_name_within(&mut ty);
+fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
     let mut ty = registry.through_json_casts(ty);
     json_null_slots(&mut ty);
     ty
@@ -1681,9 +1681,8 @@ struct ResolveCtx<'a> {
     probes: &'a [Option<Outcome>],
     registry: &'a TypeRegistry,
     param_oids: &'a [u32],
-    /// Whether the shape is read as JSON, where a row is an object, which keeps the last of two
-    /// fields of one name ([`last_of_each_name_within`], once the type is resolved); a row at a SQL
-    /// position is read by position, every field in its place.
+    /// Whether the shape is read as JSON, where a row is an object; a row at a SQL position is read
+    /// by position, every field in its place.
     document: bool,
 }
 
@@ -1691,38 +1690,6 @@ struct ResolveCtx<'a> {
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
-}
-
-/// `ty` as a document holds it, at any depth: each struct with the last of each name, where the
-/// first of it stood, as JSON reads an object.
-fn last_of_each_name_within(ty: &mut Type) {
-    match &mut ty.kind {
-        Kind::Struct(record) => {
-            record.fields = last_of_each_name(std::mem::take(&mut record.fields));
-            for field in &mut record.fields {
-                last_of_each_name_within(&mut field.ty);
-            }
-            if let Some(extra) = record.extra.as_mut() {
-                last_of_each_name_within(&mut extra.ty);
-            }
-        }
-        Kind::Array(array) => last_of_each_name_within(&mut array.element.ty),
-        Kind::Map(map) => last_of_each_name_within(&mut map.value.ty),
-        Kind::Json(JsonType { content: Some(content), .. }) => last_of_each_name_within(&mut content.ty),
-        _ => {}
-    }
-}
-
-/// `fields` with the last of each name, where the first of it stood.
-fn last_of_each_name(fields: Vec<Field>) -> Vec<Field> {
-    let mut out: Vec<Field> = Vec::with_capacity(fields.len());
-    for field in fields {
-        match out.iter_mut().find(|f| f.name == field.name) {
-            Some(first) => *first = field,
-            None => out.push(field),
-        }
-    }
-    out
 }
 
 impl ResolveCtx<'_> {
