@@ -10388,17 +10388,18 @@ async fn init_leaves_out_what_the_project_excludes_on_postgres() {
     };
     let tools = "
         create schema tool_state; create table tool_state.cursors (id integer primary key);
-        create table flow_state (slot text primary key); insert into flow_state values ('a');
+        create table flow_state (slot text primary key, at text); insert into flow_state values ('a');
         create function track_change() returns trigger language plpgsql as $$begin return new; end$$;
         create trigger track_orders after insert on orders for each row execute function track_change();
         create procedure sync1() language sql as $$select 1$$;
         create function tool_ddl() returns event_trigger language plpgsql as $$begin end$$;
         create event trigger tool_ddl on ddl_command_end execute function tool_ddl();
         create publication tool_pub for table flow_state;
+        create view flow_report as select count(*) as n from orders; create statistics flow_stats on slot, at from flow_state;
     ";
     let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create schema tool_states;
         create function tracker() returns integer language sql as $$select 1$$; create procedure sync10() language sql as $$select 1$$;";
-    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
+    let p = leaves_out_other_tools_objects(p, tools, app, r"(?i)tool_state\.|flow_state|flow_report|flow_stats|track_change|track_orders|sync1\(|tool_ddl|tool_pub", &["orders", "flowers"], "select * from flow_state").await;
     let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
     for kept in ["tool_states", "tracker", "sync10"] {
         assert!(has(&schema, kept), "{kept}: {schema}");
@@ -10406,15 +10407,16 @@ async fn init_leaves_out_what_the_project_excludes_on_postgres() {
     forget(&url).await;
 }
 
-/// On MySQL: tables, triggers, functions, procedures and events, by name, case aside as MySQL's
-/// own names are.
+/// On MySQL: tables, triggers, functions, procedures and events, by name, each compared as the
+/// server compares its names: a routine's in any case, a table's in its own where the server keeps
+/// it (`lower_case_table_names` 0, Linux's default).
 #[tokio::test(flavor = "current_thread")]
 async fn init_leaves_out_what_the_project_excludes_on_mysql() {
     let Some(mut p) = P::new(Dialect::Mysql).await else { return };
     p.exclude = reylo_engine_core::config::Exclude {
-        tables: names(&["flow_*"]),
+        tables: names(&["Flow_*"]),
         triggers: names(&["track_*"]),
-        functions: names(&["track_*"]),
+        functions: names(&["TRACK_*"]),
         procedures: names(&["track_*"]),
         events: names(&["tool_*"]),
         ..Default::default()
@@ -10432,14 +10434,14 @@ async fn init_leaves_out_what_the_project_excludes_on_mysql() {
     assert!(has(&schema, "tracker"), "{schema}");
 }
 
-/// On SQLite: tables and triggers, by name.
+/// On SQLite: tables, by name, with what is on them.
 #[tokio::test(flavor = "current_thread")]
 async fn init_leaves_out_what_the_project_excludes_on_sqlite() {
     let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
-    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*"]), triggers: names(&["track_*"]), ..Default::default() };
-    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger track_orders after insert on orders begin select 1; end;";
+    p.exclude = reylo_engine_core::config::Exclude { tables: names(&["flow_*"]), ..Default::default() };
+    let tools = "create table flow_state (id integer primary key); insert into flow_state values (1); create trigger flow_state_track after insert on flow_state begin select 1; end;";
     let app = "create table orders (id integer primary key); create table flowers (id integer primary key); create trigger tracker after insert on orders begin select 1; end;";
-    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state|track_orders", &["orders", "flowers"], "select * from flow_state").await;
+    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)flow_state", &["orders", "flowers"], "select * from flow_state").await;
     let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
     assert!(has(&schema, "tracker"), "{schema}");
 }
@@ -10452,7 +10454,7 @@ async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &st
     p.exec(sql).await;
     assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, "This database's schema uses tables Reylo leaves out");
+    assert_has!(&out, "This database's schema uses objects Reylo leaves out");
     assert_has!(&out, named);
     assert!(unnamed == "^$" || !has(&out, unnamed), "{out}");
     assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
@@ -10472,6 +10474,28 @@ async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
          create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key); create publication hasura_pub for tables in schema hdb_catalog;",
         r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*publication hasura_pub uses schema hdb_catalog[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
         "diagnostic_summary",
+    )
+    .await;
+    forget(&url).await;
+}
+
+/// What of the project's uses a table in a schema the project file excludes, a type there (an
+/// extension's, which goes with the schema), or a function it excludes: a view, a column, a trigger,
+/// a default.
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_an_excluded_object_on_postgres() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    p.exclude = reylo_engine_core::config::Exclude { schemas: names(&["etl", "kv"]), functions: names(&["public.audit_row", "public.stamp"]), ..Default::default() };
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create schema etl; create table etl.runs (id integer primary key); create view run_count as select count(*) as n from etl.runs;
+         create function audit_row() returns trigger language plpgsql as $$begin return new; end$$;
+         create table orders (id integer primary key); create trigger orders_audit after insert on orders for each row execute function audit_row();
+         create function stamp() returns integer language sql as $$select 1$$; create table items (n integer default stamp());
+         create schema kv; create extension hstore schema kv; create table settings (v kv.hstore);",
+        r"default value for column n of table (public\.)?items uses function (public\.)?stamp\(\)[\s\S]*table (public\.)?settings uses type kv\.hstore[\s\S]*trigger orders_audit on table (public\.)?orders uses function (public\.)?audit_row\(\)[\s\S]*view (public\.)?run_count uses table etl\.runs",
+        "^$",
     )
     .await;
     forget(&url).await;

@@ -33,16 +33,17 @@ pub(crate) const SETTINGS: [(&str, &str); 7] = [
     ("event_triggers", "reylo.exclude_event_triggers"),
 ];
 
-/// The statement that gives a Postgres session `exclude`'s lists, or, where `clear`, takes them off
-/// again; none where every list is empty.
-pub(crate) fn pg_settings(exclude: &Exclude, clear: bool) -> Option<String> {
+/// The statement that gives a Postgres session `exclude`'s lists: those it holds, or, where `every`,
+/// all of them, an empty one taking off what an earlier run left on a session. None where it would
+/// set nothing.
+pub(crate) fn pg_settings(exclude: &Exclude, every: bool) -> Option<String> {
     let lists = exclude.lists();
     let set: Vec<String> = SETTINGS
         .iter()
         .filter_map(|(key, setting)| {
             let list = lists.iter().find(|(k, _)| k == key)?.1;
-            let value = if clear { String::new() } else { list.iter().map(|p| like(p)).collect::<Vec<_>>().join("\n") };
-            (!list.is_empty()).then(|| format!("set_config({}, {}, false)", crate::db::literal(setting), crate::db::literal(&value)))
+            let value = list.iter().map(|p| like(p)).collect::<Vec<_>>().join("\n");
+            (every || !list.is_empty()).then(|| format!("set_config({}, {}, false)", crate::db::literal(setting), crate::db::literal(&value)))
         })
         .collect();
     (!set.is_empty()).then(|| format!("select {}", set.join(", ")))
@@ -114,6 +115,9 @@ pub(crate) fn named(name: &str, patterns: &[String]) -> String {
                 }
                 '*' => out.push('%'),
                 '?' => out.push('_'),
+                // A backslash in a quoted string is an escape under MySQL's default mode and a
+                // character under NO_BACKSLASH_ESCAPES, so it is matched as any one character.
+                '\\' => out.push('_'),
                 _ => out.push(ch),
             }
         }
@@ -128,9 +132,14 @@ pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
     let has: &[&str] = match dialect {
         Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
         Dialect::Mysql => &["tables", "triggers", "functions", "procedures", "events"],
-        Dialect::Sqlite => &["tables", "triggers"],
+        Dialect::Sqlite => &["tables"],
     };
     for (key, list) in exclude.lists() {
+        if dialect == Dialect::Sqlite && key == "triggers" && !list.is_empty() {
+            // A migration that changes a SQLite table's columns makes it again, and the old table's
+            // triggers go with it: one left out would be gone after it, unmade.
+            return Err("migrate.exclude.triggers isn't read on SQLite: a migration that rebuilds a table drops its triggers, so Reylo keeps every trigger in the migrations".into());
+        }
         if !list.is_empty() && !has.contains(&key) {
             let name = match dialect {
                 Dialect::Postgres => "Postgres",
@@ -180,5 +189,6 @@ mod tests {
         assert!(check(&exclude, Dialect::Postgres).is_ok());
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
+        assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
     }
 }
