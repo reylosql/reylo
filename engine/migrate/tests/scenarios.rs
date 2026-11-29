@@ -5534,6 +5534,9 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     let counts = "create table counts (id int not null, v int, primary key (id), key (v)) engine=myisam;";
     p.schema(&format!("{users}{counts}\n"));
     p.file("20991230000000_counts.sql", counts);
+    // Rows under a disabled index, which `enable keys` builds again from every row.
+    p.file("20991230000001_counts_off.sql", "alter table counts disable keys;");
+    p.file("20991230000002_counts_rows.sql", "insert into counts values (1, 1), (2, 2);");
     p.relock();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.file("20991231000000_by_hand_keys.sql", "alter table counts enable keys;");
