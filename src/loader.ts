@@ -9,7 +9,7 @@ import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
 import { libraryProblem, sourceName } from "./project.ts";
 import { rowSource } from "./row.ts";
-import { columnKind, holdsRareKind, READER_EXPORTS, scalarKinds } from "./values.ts";
+import { columnKind, holdsArray, holdsJsonArray, holdsRareKind, READER_EXPORTS, scalarKinds } from "./values.ts";
 import { jsonNumbers } from "./render.ts";
 import { analysisWithBases, analysisWithNestedArrays, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { planLibraries, planOf, type Codecs, type Library, type Plan } from "./codecs.ts";
@@ -173,6 +173,14 @@ function writesJson({ analysis }: ModuleInput): boolean {
 }
 
 /**
+ * Whether a Postgres column holds an array the run time holds to its dimensions (src/decode.ts,
+ * `postgresRows`): any array, or under allow_nested_arrays one of JSON alone, which nests no further.
+ */
+function holdsArrays({ analysis, dialect, allowNestedArrays }: ModuleInput): boolean {
+  return dialect === "postgres" && analysis.columns.some((c) => (allowNestedArrays ? holdsJsonArray : holdsArray)(columnKind(c.type, dialect)));
+}
+
+/**
  * The checks of a parameter's value its statement needs (src/value-checks.ts), by the kinds its
  * parameters bind, as the run time asks for them (src/execute.ts, `checkValue`): a date or a time,
  * binary data, and a NaN or an infinity, which MySQL and SQLite hold for no parameter and Postgres
@@ -223,7 +231,7 @@ export function trimmedStatement(sql: string): string {
  * library a codec builds its values with, by the names the module's definition calls them
  * (`ReyloDecimal`, `ReyloIpAddress`).
  */
-export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolean; typed: boolean; readers: (readonly [kind: string, piece: string])[]; valueChecks: (readonly [check: string, piece: string])[]; pieces: string[]; imports: string[] } {
+export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolean; typed: boolean; readers: (readonly [kind: string, piece: string])[]; valueChecks: (readonly [check: string, piece: string])[]; dimensions: boolean; pieces: string[]; imports: string[] } {
   const { analysis } = m;
   // A decimal library's class by a default import, which every version gives as its class, and
   // ip-address whole.
@@ -253,8 +261,9 @@ export function moduleImports(m: ModuleInput): { checked: boolean; coded: boolea
   if (m.dialect === "postgres") for (const c of analysis.columns) scalarKinds(kind(c.type), kinds);
   const readers = [...kinds].filter((k) => Object.hasOwn(READER_EXPORTS, k)).sort().map((k) => [k, READER_EXPORTS[k]!] as const);
   const valueChecks = moduleValueChecks(m);
-  const pieces = [...(checked ? ["checks"] : []), ...(coded ? ["codecRuntime"] : []), ...(typed ? ["postgresTypes"] : []), ...new Set(readers.map(([, piece]) => piece)), ...(moduleNonFinite(m).some((at) => at !== null) ? ["jsonNumbers"] : []), ...(writesJson(m) ? ["jsonWriter"] : []), ...valueChecks.map(([, piece]) => piece), ...(m.drivers ?? [])];
-  return { checked, coded, typed, readers, valueChecks, pieces, imports };
+  const dimensions = holdsArrays(m);
+  const pieces = [...(dimensions ? ["arrayDimensions"] : []), ...(checked ? ["checks"] : []), ...(coded ? ["codecRuntime"] : []), ...(typed ? ["postgresTypes"] : []), ...new Set(readers.map(([, piece]) => piece)), ...(moduleNonFinite(m).some((at) => at !== null) ? ["jsonNumbers"] : []), ...(writesJson(m) ? ["jsonWriter"] : []), ...valueChecks.map(([, piece]) => piece), ...(m.drivers ?? [])];
+  return { checked, coded, typed, readers, valueChecks, dimensions, pieces, imports };
 }
 
 /**
@@ -285,7 +294,7 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
   const libraries = moduleLibraries(m);
   const library = [...libraries].find((l) => l !== "ip-address");
   const handed = [...(library === undefined ? [] : ["decimal: ReyloDecimal"]), ...(libraries.has("ip-address") ? ["inet: ReyloIpAddress"] : [])];
-  const { checked, coded, typed, readers, valueChecks } = moduleImports(m);
+  const { checked, coded, typed, readers, valueChecks, dimensions } = moduleImports(m);
   const text = compiledText(m);
   // A structured parameter's lists, at JavaScript's offsets into the statement (the engine's are
   // UTF-8 bytes).
@@ -314,6 +323,7 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
     ["nonFinite", nonFinite.some((at) => at !== null) ? literal(nonFinite) : undefined],
     ["jsonNumbers", nonFinite.some((at) => at !== null) ? names.piece("jsonNumbers") : undefined],
     ["jsonWriter", writesJson(m) ? names.piece("jsonWriter") : undefined],
+    ["dimensions", dimensions ? names.piece("arrayDimensions") : undefined],
     ["valueChecks", valueChecks.length ? `{ ${valueChecks.map(([check, piece]) => `${check}: ${names.piece(piece)}`).join(", ")} }` : undefined],
     ["key", analysis.key && JSON.stringify(analysis.key)],
     ["ordered", analysis.ordered ? "true" : undefined],

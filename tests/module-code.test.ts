@@ -41,3 +41,18 @@ test("a Postgres module imports its rarer types where a column or a parameter ho
   assert.equal(typed([], rows(pg("money"))), true);
   assert.equal(typed([], rows(pg("text"))), false);
 });
+
+test("a module imports each piece its parameters and columns need, and no other: the value checks by its parameters' kinds, and the hold of an array column to its dimensions", () => {
+  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
+  const of = (columns: EngineType[], params: EngineType[] = [], dialect: ModuleInput["dialect"] = "postgres", allowNestedArrays = false) =>
+    moduleImports({ ...template, dialect, allowNestedArrays, codecs: {}, analysis: { ...template.analysis, columns: columns.map((type, i) => ({ name: `c${i}`, type })), params: params.map((type, i) => ({ name: `p${i}`, type })) } as ModuleInput["analysis"] }).pieces.filter((p) => /Check$|^arrayDimensions$/.test(p));
+  assert.deepEqual(of([pg("int4")], [pg("int4"), pg("text")]), []);
+  assert.deepEqual(of([array(pg("int4"))]), ["arrayDimensions"]);
+  assert.deepEqual(of([array(pg("int4"))], [], "postgres", true), [], "under allow_nested_arrays an array of no JSON nests freely");
+  assert.deepEqual(of([array(pg("jsonb"))], [], "postgres", true), ["arrayDimensions"]);
+  assert.deepEqual(of([], [pg("timestamptz")]), ["timeCheck"]);
+  assert.deepEqual(of([], [array(pg("date"))]), ["timeCheck"]);
+  assert.deepEqual(of([], [pg("bytea")]), ["binaryCheck"]);
+  assert.deepEqual(of([], [pg("float8")]), ["nonFiniteCheck"]);
+  assert.deepEqual(of([], [pg("numeric")]), ["nonFiniteCheck"]);
+});

@@ -9,7 +9,7 @@ import type { Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
 import type { Checks } from "./checks.ts";
 import { allValueChecks, type ValueChecks } from "./value-checks.ts";
-import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
+import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJson, installPostgresTypes, installReaders, ParameterError, scalarKinds, stale, withinDimensions, type Columns, type JsonNumbers, type PostgresTypes, type Readers } from "./values.ts";
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
@@ -190,6 +190,8 @@ export type QueryDefinition = {
   jsonNumbers?: typeof numbersInJson;
   /** The writer of a JSON parameter's text: a build step passes it where a parameter is JSON. A query defined with `defineQuery` has it. */
   jsonWriter?: typeof writeJson;
+  /** The hold of a Postgres array column to its dimensions (`arrayDimensions`): a build step passes it where a column holds an array. A query defined with `defineQuery` has it. */
+  dimensions?: typeof withinDimensions;
   /** The checks of a parameter's value by its kind (`timeCheck`, `binaryCheck`, `nonFiniteCheck`): a build step passes the ones its parameters need. A query defined with `defineQuery` has every one. */
   valueChecks?: ValueChecks;
   /** The drivers the statement runs on, in the order they are tried: a build step passes the ones its project installs, so that an app bundles those drivers' code and no other. A query defined with `defineQuery` runs on every one. */
@@ -246,7 +248,7 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
   const postgres = def.dialect === "postgres" ? { postgresTypes: def.postgresTypes ?? postgresTypes, readers: def.readers ?? allReaders } : {};
   if (def.dialect === "postgres") installReaders(postgres.readers!);
   const inputs = withKinds(def.inputs, def.dialect);
-  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, ...(drivers ? { drivers } : {}), ...postgres });
+  return define(RUNTIMES[def.dialect] as Runtime<D>, { ...def, ...(inputs ? { inputs } : {}), codecRuntime: def.codecRuntime ?? codecRuntime, jsonNumbers: def.jsonNumbers ?? numbersInJson, jsonWriter: def.jsonWriter ?? writeJson, valueChecks: def.valueChecks ?? allValueChecks, dimensions: def.dimensions ?? withinDimensions, ...(drivers ? { drivers } : {}), ...postgres });
 }
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
@@ -306,6 +308,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     jsonNumbers: def.jsonNumbers,
     jsonWriter: def.jsonWriter,
     valueChecks: def.valueChecks,
+    dimensions: def.dimensions,
   };
   const query: Query<Params, Row, C, D> = {
     dialect,
