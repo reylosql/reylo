@@ -2799,6 +2799,10 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
                 let ty = if unconverted.get(*probe).and_then(|u| u.get(*index)) == Some(&true) { column_type(c) } else { defined_type(c, Some(views), None) };
+                // A TINYINT the server computes may merge a YEAR, which MySQL before 9.2 prepares as
+                // a TINYINT and a document holds whole (2026): inside one it is the SMALLINT MySQL 9.2
+                // merges them into.
+                let ty = if inside && c.r#type == 1 && !table_column(c, Some(views)) { crate::mysql_types::of(2, c.flags, c.charset, c.length) } else { ty };
                 let ty = flows.get(*probe).and_then(|f| f.get(*index)).and_then(|reached| widened(&ty, *reached)).unwrap_or(ty);
                 // A JSON column a CHECK holds to a JSON Schema: the values it admits.
                 let ty = match documents.get(*probe).and_then(|d| d.get(*index)).cloned().flatten() {
