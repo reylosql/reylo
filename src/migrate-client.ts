@@ -89,7 +89,7 @@ export async function take(c: unknown): Promise<Taken | undefined> {
     const session = once<Any>(async () => {
       const client: Any = pooled ? await c.connect() : (c as Any);
       if (pooled) client.on("error", quiet);
-      // pg-native's client has no row mode for the result sets of several statements.
+      // The deploy hasn't been run on pg-native's client, which reads results in code of its own.
       if (client.native) {
         if (pooled) client.release();
         throw new TypeError("reylo: migrate can't run on pg's native client: pass it a client of pg's own, as new pg.Pool()");
