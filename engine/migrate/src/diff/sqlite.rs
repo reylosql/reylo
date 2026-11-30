@@ -1777,7 +1777,7 @@ fn moves_key(text: &str, target: &str, from: &Schema, parent: &Object) -> bool {
     let column = |o: &Object, c: &str| o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c))).map(|p| p.definition());
     let altered = references(text).iter().any(|cols| cols.as_ref().is_none_or(|cols| cols.iter().any(|c| column(old, c) != column(parent, c))));
     let held = keys_of(from, old);
-    let keys_stand = references(target).iter().all(|cols| cols.as_ref().is_some_and(|cols| held.contains(&cols.iter().cloned().collect()) && (Some(cols) != now.as_ref() || now == is)));
+    let keys_stand = references(target).iter().all(|cols| cols.as_ref().is_some_and(|cols| held.contains(&cols.iter().cloned().collect()) && cols.iter().all(|c| column(old, c) == column(parent, c)) && (Some(cols) != now.as_ref() || now == is)));
     altered && keys_stand
 }
 
