@@ -63,25 +63,29 @@ pub fn postgres(sqlstate: &str) -> bool {
 /// a statement the server does not prepare, beside `ER_LOCK_WAIT_TIMEOUT`, and 42000 holds
 /// `ER_MAX_PREPARED_STMT_COUNT_REACHED`, a limit every session's prepared statements count toward). A
 /// number MySQL 8.4 sends a client is the statement's unless [`MYSQL_SERVER`] lists it, or it is
-/// `ER_UNKNOWN_ERROR` with a message that opens `target: ` ([`UNKNOWN_ERROR`]). A number
+/// `ER_UNKNOWN_ERROR` with a message no statement's error has ([`UNKNOWN_ERROR`]). A number
 /// MySQL 8.4 does not send, as a newer server's, is the statement's
 /// only where the server's `sqlstate` is of a class a statement's error has: 42 (syntax and access),
 /// 22 (data), 21 (a row's degree), 0A (not supported) or 3D (no database). Without the SQLSTATE such
 /// a number is not the statement's.
 pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool {
     if known(MYSQL_NUMBERS, number) {
-        return if number == UNKNOWN_ERROR { message.is_none_or(|m| !m.starts_with("target: ")) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
+        return if number == UNKNOWN_ERROR { message.is_some_and(unknown_is_statements) } else { MYSQL_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err() };
     }
     sqlstate.is_some_and(|s| s.len() == 5 && matches!(s.get(..2), Some("42" | "22" | "21" | "0A" | "3D")))
 }
 
-/// MySQL's `ER_UNKNOWN_ERROR`, which Vitess sends for any error of its own that has no number, among
-/// them a statement its parser refuses and a shard with no tablet to ask. A message that opens
-/// `target: `, as Vitess's gateway opens what a shard's tablet answers and the want of one, is not read
-/// as the statement's, and any other is. That does not tell every error apart, as one of the moment
-/// that vtgate raises without the mark, so no analysis that carries this number is kept ([`kept`]).
-/// `vitess-errors.json` holds what a vtgate was seen to send.
+/// MySQL's `ER_UNKNOWN_ERROR`, which Vitess sends for any error of its own that has no number, of a
+/// statement's and of the moment alike. It is the statement's where it is one of the two refusals a
+/// vtgate was seen to send (`vitess-errors.json`), or opens with one of Vitess's codes of a class a
+/// statement's error has (03 an argument that is not valid, 05 not found, 09 a precondition not met,
+/// 12 not implemented). No analysis that carries this number is kept ([`kept`]).
 const UNKNOWN_ERROR: u16 = 1105;
+
+/// Whether an `ER_UNKNOWN_ERROR` with this message is the statement's ([`UNKNOWN_ERROR`]).
+fn unknown_is_statements(message: &str) -> bool {
+    message.starts_with("syntax error at position ") || message == "unknown error: <nil>" || vitess_code(message).is_some_and(|code| matches!(&code[2..4], "03" | "05" | "09" | "12"))
+}
 
 /// The code a message of Vitess's own opens with, `VT` and five digits and a colon, as `VT12001`
 /// (`go/vt/vterrors/code.go`).
@@ -474,7 +478,7 @@ mod tests {
         for number in [1213, 1205, 1317, 1461, 1615, 1412, 1037, 3024, 3169, 1812, 4082, 1815] {
             assert!(!mysql(number, Some("HY000"), None), "{number}");
         }
-        // What a vtgate sent, the run time's twin held to the same file.
+        // What a vtgate sent, and forms of an outage in its source, the run time's twin held to the same file.
         let captured: serde_json::Value = serde_json::from_str(include_str!("vitess-errors.json")).unwrap();
         assert!(!captured["cases"].as_array().unwrap().is_empty());
         for case in captured["cases"].as_array().unwrap() {
@@ -482,8 +486,7 @@ mod tests {
             assert_eq!(mysql(1105, Some("HY000"), Some(message)), case["statement"], "{case}");
             assert!(!kept(Dialect::Mysql, "1105", Some(message)), "{case}");
         }
-        // With no message, which no host gives, as any unmarked one.
-        assert!(mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
+        assert!(!mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
         // A newer server's number, by its SQLSTATE's class.
         assert!(mysql(6999, Some("42000"), None));
         assert!(!mysql(6999, Some("HY000"), None));

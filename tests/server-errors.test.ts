@@ -76,13 +76,13 @@ test("an analysis refused for a privilege is not kept, nor one the server refuse
   }
 });
 
-test("an unknown error is the statement's as the messages a vtgate sent say, and none is kept", () => {
+test("an unknown error is the statement's where the messages of a vtgate and of its source say so, and none is kept", () => {
   const { cases } = JSON.parse(readFileSync(new URL("../engine/native/src/vitess-errors.json", import.meta.url), "utf8")) as { cases: { message: string; statement: boolean }[] };
   assert.ok(cases.length > 0);
   for (const given of cases) {
     assert.equal(statementError("mysql", "1105", "HY000", given.message), given.statement, JSON.stringify(given));
     assert.equal(keptError("mysql", "1105", given.message), false, JSON.stringify(given));
   }
-  assert.equal(statementError("mysql", "1105", "HY000"), true);
+  assert.equal(statementError("mysql", "1105", "HY000"), false);
   assert.equal(keptError("mysql", "1105"), false);
 });
