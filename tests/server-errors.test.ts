@@ -83,5 +83,6 @@ test("an unknown error is the statement's as the messages a vtgate sent say, and
     assert.equal(statementError("mysql", "1105", "HY000", given.message), given.statement, JSON.stringify(given));
     assert.equal(keptError("mysql", "1105", given.message), false, JSON.stringify(given));
   }
+  assert.equal(statementError("mysql", "1105", "HY000"), true);
   assert.equal(keptError("mysql", "1105"), false);
 });

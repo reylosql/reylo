@@ -31,7 +31,7 @@ pub fn of_statement(dialect: Dialect, code: &str, message: Option<&str>) -> bool
 /// on a database, which an account that may not read `mysql` never sees), and no upload moves it
 /// for the file a ClickHouse `url()` or `s3()` reads its schema from, so a statement refused for
 /// either could stay refused after the grant or the upload. The engine still reads such an error
-/// as the statement's answer.
+/// as the statement's answer. Nor is one that carries MySQL's `ER_UNKNOWN_ERROR` ([`UNKNOWN_ERROR`]).
 pub fn kept(dialect: Dialect, code: &str, message: Option<&str>) -> bool {
     of_statement(dialect, code, message)
         && match dialect {
@@ -63,7 +63,7 @@ pub fn postgres(sqlstate: &str) -> bool {
 /// a statement the server does not prepare, beside `ER_LOCK_WAIT_TIMEOUT`, and 42000 holds
 /// `ER_MAX_PREPARED_STMT_COUNT_REACHED`, a limit every session's prepared statements count toward). A
 /// number MySQL 8.4 sends a client is the statement's unless [`MYSQL_SERVER`] lists it, or it is
-/// `ER_UNKNOWN_ERROR` from one of Vitess's shards ([`UNKNOWN_ERROR`]). A number
+/// `ER_UNKNOWN_ERROR` with a message that opens `target: ` ([`UNKNOWN_ERROR`]). A number
 /// MySQL 8.4 does not send, as a newer server's, is the statement's
 /// only where the server's `sqlstate` is of a class a statement's error has: 42 (syntax and access),
 /// 22 (data), 21 (a row's degree), 0A (not supported) or 3D (no database). Without the SQLSTATE such
@@ -75,11 +75,12 @@ pub fn mysql(number: u16, sqlstate: Option<&str>, message: Option<&str>) -> bool
     sqlstate.is_some_and(|s| s.len() == 5 && matches!(s.get(..2), Some("42" | "22" | "21" | "0A" | "3D")))
 }
 
-/// MySQL's `ER_UNKNOWN_ERROR`. Vitess sends it for a statement its parser refuses, and for a shard with
-/// no tablet to ask, whose message opens `target: ` and the shard's name, as its gateway marks every
-/// error of a shard's. The first is the statement's and the second is of the moment. An error of the
-/// moment that vtgate raises before it has a shard has no such mark, so no analysis that carries
-/// this number is kept ([`kept`]). `vitess-errors.json` holds what a vtgate was seen to send.
+/// MySQL's `ER_UNKNOWN_ERROR`, which Vitess sends for any error of its own that has no number, among
+/// them a statement its parser refuses and a shard with no tablet to ask. A message that opens
+/// `target: `, as Vitess's gateway opens what a shard's tablet answers and the want of one, is not read
+/// as the statement's, and any other is. That does not tell every error apart, as one of the moment
+/// that vtgate raises without the mark, so no analysis that carries this number is kept ([`kept`]).
+/// `vitess-errors.json` holds what a vtgate was seen to send.
 const UNKNOWN_ERROR: u16 = 1105;
 
 /// The code a message of Vitess's own opens with, `VT` and five digits and a colon, as `VT12001`
@@ -134,7 +135,7 @@ pub const MYSQL_ONLINE_REFUSED: &[(u16, &str)] = &[
 /// connection's sign-in, the session's own locks and transaction, a read-only server, files, disks and
 /// a table's storage, a table whose definition changed while it was prepared, and a federated table's
 /// remote server. By number, each with its name. `ER_UNKNOWN_ERROR` is not one: Vitess refuses a
-/// statement it cannot plan with it ([`mysql`] reads its message). Nor is `ER_ACCESS_DENIED_ERROR`,
+/// statement it cannot parse with it ([`mysql`] reads its message). Nor is `ER_ACCESS_DENIED_ERROR`,
 /// which a prepare answers for a privilege, the sign-in that also raises it being the connection's.
 pub const MYSQL_SERVER: &[(u16, &str)] = &[
     (1004, "ER_CANT_CREATE_FILE"),
@@ -481,7 +482,8 @@ mod tests {
             assert_eq!(mysql(1105, Some("HY000"), Some(message)), case["statement"], "{case}");
             assert!(!kept(Dialect::Mysql, "1105", Some(message)), "{case}");
         }
-        assert!(!kept(Dialect::Mysql, "1105", None));
+        // With no message, which no host gives, as any unmarked one.
+        assert!(mysql(1105, Some("HY000"), None) && !kept(Dialect::Mysql, "1105", None));
         // A newer server's number, by its SQLSTATE's class.
         assert!(mysql(6999, Some("42000"), None));
         assert!(!mysql(6999, Some("HY000"), None));
