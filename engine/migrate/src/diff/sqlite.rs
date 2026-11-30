@@ -1752,7 +1752,33 @@ fn new_key(text: &str, from: &Schema, parent: &Object) -> bool {
 fn follows(from: &Schema, to: &Schema, p: &str, x: &str, decided: Renamed) -> bool {
     let (Some(was), Some(is), Some(parent)) = (from.objects.get(x), to.objects.get(x), to.objects.get(p)) else { return false };
     let rebuilds = x.strip_prefix("table ").and_then(|name| shape(was, is, decided(name))).is_some_and(|s| s.rebuild);
-    rebuilds && !defers(from, to, x, decided) && lacks_key(was.create.first().map_or("", String::as_str), from, to, parent)
+    let (text, target) = (was.create.first().map_or("", String::as_str), is.create.first().map_or("", String::as_str));
+    rebuilds && !defers(from, to, x, decided) && (lacks_key(text, from, to, parent) || moves_key(text, target, from, parent))
+}
+
+/// Whether `text`, a table's, names a key of table `parent` whose columns the change alters (what a
+/// key compares by or holds), while `target`, the same table's after its own change, names only keys
+/// the parent has already: the change of that table then goes before the parent's, which would
+/// otherwise make the key compare otherwise under the reference still there.
+fn moves_key(text: &str, target: &str, from: &Schema, parent: &Object) -> bool {
+    let Some(old) = from.objects.get(&parent.id) else { return false };
+    let name = fold(&Info::of(parent).name);
+    let (now, is) = (old.create.first().and_then(|sql| primary_key(sql)), parent.create.first().and_then(|sql| primary_key(sql)));
+    let references = |sql: &str| -> Vec<Option<Vec<String>>> {
+        let tokens = tokenize(sql, Dialect::Sqlite);
+        (0..tokens.len())
+            .filter(|&k| tokens[k].upper() == "REFERENCES" && tokens.get(k + 1).and_then(qualifier).as_deref() == Some(name.as_str()))
+            .map(|k| match tokens.get(k + 2).filter(|t| t.text == "(") {
+                Some(_) => listed(&tokens[k + 2..]).map(|(cols, _)| cols.into_iter().map(|(c, _)| c).collect()),
+                None => now.clone(),
+            })
+            .collect()
+    };
+    let column = |o: &Object, c: &str| o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c))).map(|p| p.definition());
+    let altered = references(text).iter().any(|cols| cols.as_ref().is_none_or(|cols| cols.iter().any(|c| column(old, c) != column(parent, c))));
+    let held = keys_of(from, old);
+    let keys_stand = references(target).iter().all(|cols| cols.as_ref().is_some_and(|cols| held.contains(&cols.iter().cloned().collect()) && (Some(cols) != now.as_ref() || now == is)));
+    altered && keys_stand
 }
 
 /// Whether `text` references table `parent` (as the target has it) by a key its target lacks: columns
