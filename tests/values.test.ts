@@ -699,7 +699,10 @@ test("mysql2: Reylo's typeCast only where it is needed, since mysql2 calls it fo
   await execute(pool({ jsonStrings: true }) as never, q([["n", "int"]]));
   await execute(pool({ typeCast: () => null }) as never, q([["n", "int"]]));
   await execute(pool(undefined) as never, q([["n", "int"]]));
-  assert.deepEqual(sent, [true, "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
+  // mysql2 goes by whether an option is truthy, as the 1 of `?decimalNumbers=1` is.
+  await execute(pool({ decimalNumbers: 1 }) as never, q([["amount", "decimal"]]));
+  await execute(pool({ jsonStrings: "yes" }) as never, q([["n", "int"]]));
+  assert.deepEqual(sent, [true, "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
 });
 
 test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers and jsonStrings turned off per query, the app's no reason for the typeCast, and the fractions as the driver gives them", async () => {
@@ -719,6 +722,8 @@ test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers and jso
   assert.deepEqual(await cast({ noBackslashEscapes: true }), [false, false, false]);
   assert.deepEqual(await cast(now, [["at", "timestamp"], ["latest", "timestamp"], ["t", "json"]]), [true, false, false], "a JSON column: mysql2 gives an integer past 2^53 inside a document as a string");
   assert.deepEqual(await cast({ ...now, typeCast: () => null }), [true, false, false], "the app's own typeCast");
+  // mysql2 keeps an option as the app gave it, the 1 of `?noBackslashEscapes=1` too.
+  assert.deepEqual(await cast({ ...now, noBackslashEscapes: 1 }), [false, false, false]);
   // An earlier mysql2, whatever version the app has it send the server.
   const { noBackslashEscapes: _, ...before } = now;
   assert.deepEqual(await cast(before, times, { _client_version: "3.25.0" }), [true, undefined, undefined]);

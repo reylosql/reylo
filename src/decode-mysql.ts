@@ -94,8 +94,8 @@ function wallClock(s: string, decimals: number, type: number): string {
   return type === TIME ? text : text.replace(" ", "T");
 }
 
-/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. */
-type Mysql2Config = { typeCast?: unknown; decimalNumbers?: boolean; jsonStrings?: boolean; queryFormat?: unknown; charsetNumber?: number; noBackslashEscapes?: boolean };
+/** The app's settings, where mysql2 shows them: a promise Pool's, Connection's or PoolConnection's. It keeps an option as the app gave it, the 1 of `?decimalNumbers=1` too, and goes by whether it is truthy. */
+type Mysql2Config = { typeCast?: unknown; decimalNumbers?: unknown; jsonStrings?: unknown; queryFormat?: unknown; charsetNumber?: number; noBackslashEscapes?: unknown };
 const configOf = (m: AnyClient): Mysql2Config | undefined => m.pool?.config?.connectionConfig ?? m.connection?.config;
 
 /**
@@ -105,7 +105,7 @@ const configOf = (m: AnyClient): Mysql2Config | undefined => m.pool?.config?.con
  * not know. The version it sends the server is not read: the app's `connectAttributes` may replace
  * it, and an earlier mysql2 taken for this one would poison another pool's parsers.
  */
-const readsPerQuery = (m: AnyClient): boolean => typeof configOf(m)?.noBackslashEscapes === "boolean";
+const readsPerQuery = (m: AnyClient): boolean => configOf(m)?.noBackslashEscapes !== undefined;
 
 /**
  * Whether the statement needs Reylo's typeCast, which mysql2 calls for every value of the binary
@@ -117,7 +117,7 @@ function needsCast(m: AnyClient, columns: Columns | undefined): boolean {
   if (!columns || columns.some(([, kind]) => kind === "unknown" || kind.split("|").some((k) => k === "geometry" || k === "json" || k.startsWith("json")))) return true;
   const config = configOf(m);
   if (config === undefined || typeof config.typeCast === "function") return true;
-  return !readsPerQuery(m) && (config.decimalNumbers === true || config.jsonStrings === true);
+  return !readsPerQuery(m) && Boolean(config.decimalNumbers || config.jsonStrings);
 }
 
 /** The options of one execute(): the app's `decimalNumbers` and `jsonStrings` turned off where the query can. */
