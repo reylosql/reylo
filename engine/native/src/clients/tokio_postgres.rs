@@ -439,6 +439,11 @@ pub(crate) mod tests {
         for e in refused(&[(b'S', "ВАЖНО"), (b'V', "FATAL"), (b'C', "57P01"), (b'M', "закрытие подключения по команде администратора")]) {
             assert_eq!((e.kind, e.code.as_deref()), (Kind::Ended, Some("57P01")), "{e}");
         }
+        for fields in [&[(b'S', "ПАНИКА"), (b'V', "PANIC"), (b'C', "57P02"), (b'M', "x")], &[(b'S', "ОШИБКА"), (b'V', "ERROR"), (b'C', "08006"), (b'M', "x")]] {
+            for e in refused(fields) {
+                assert_eq!(e.kind, Kind::Ended, "{e}");
+            }
+        }
         for e in refused(&[(b'S', "ОШИБКА"), (b'V', "ERROR"), (b'C', "55P03"), (b'M', "выполнение оператора отменено из-за тайм-аута блокировки")]) {
             assert_eq!((e.kind, e.code.as_deref()), (Kind::Locked, Some("55P03")), "{e}");
         }

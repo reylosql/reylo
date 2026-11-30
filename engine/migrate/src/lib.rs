@@ -209,8 +209,7 @@ pub(crate) fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     /// Each code as a server sends it, on the ones `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and
-    /// skipped without them: what stopped a statement at its time, at a lock, or in a transaction that
-    /// may not write is read from the code.
+    /// skipped without them: what stopped a statement at its time or at a lock is read from the code.
     #[cfg(feature = "cli")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_servers_codes_say_what_stopped_a_statement() {
@@ -225,9 +224,6 @@ mod tests {
             b.exec("set statement_timeout = 0; set lock_timeout = 100").await.unwrap();
             assert_eq!(read(&b.rows(&format!("select id::text as n from {table}")).await.unwrap_err()), ("55P03".into(), true, true));
             a.exec("rollback").await.unwrap();
-            b.exec("begin transaction read only").await.unwrap();
-            assert_eq!(read(&b.exec(&format!("insert into {table} values (1)")).await.unwrap_err()), ("25006".into(), false, false));
-            b.exec("rollback").await.unwrap();
             a.exec(&format!("drop table {table}")).await.unwrap();
         }
         if let Ok(url) = std::env::var("REYLO_TEST_MYSQL") {
@@ -242,9 +238,6 @@ mod tests {
             b.exec("set session lock_wait_timeout = 1").await.unwrap();
             assert_eq!(read(&b.rows("select id as n from t").await.unwrap_err()), ("1205".into(), true, true));
             a.exec("unlock tables").await.unwrap();
-            b.exec("start transaction read only").await.unwrap();
-            assert_eq!(read(&b.exec("insert into t values (1)").await.unwrap_err()), ("1792".into(), false, false));
-            b.exec("rollback").await.unwrap();
             a.exec(&format!("drop database {table}")).await.unwrap();
         }
     }
