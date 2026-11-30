@@ -1691,14 +1691,16 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
-    let text = if dialect == Dialect::Mysql && !lex::MysqlText::ALL.iter().all(|&text| read_as(sql, dialect, text) == read_as(sql, dialect, lex::MysqlText::default())) {
-        match session_text(host)? {
-            Some(text) => text,
-            None => return inner(sql, &[]),
+    let mut text = lex::MysqlText::default();
+    if dialect == Dialect::Mysql {
+        let first = read_as(sql, dialect, text);
+        if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
+            match session_text(host)? {
+                Some(session) => text = session,
+                None => return inner(sql, &[]),
+            }
         }
-    } else {
-        lex::MysqlText::default()
-    };
+    }
     let found = match find_as(sql, dialect, &Server::default(), text) {
         Ok(found) => found,
         Err(e) => return refused(e),

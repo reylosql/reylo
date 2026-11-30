@@ -507,6 +507,7 @@ test("MySQL: a cast inside what the session reads as a string is sent as it is w
     ["NO_BACKSLASH_ESCAPES", "select 'C:\\' as p, :id::int as n", "select 'C:\\' as p, CAST(? AS SIGNED) as n", [5], ["C:\\", 5]],
     ["NO_BACKSLASH_ESCAPES", "select 'a\\' as s, ':r::rows(n int)' as t -- '", "select 'a\\' as s, ':r::rows(n int)' as t -- '", [], ["a\\", ":r::rows(n int)"]],
     ["", "select ':p::text' as t, :id::int as n", "select ':p::text' as t, CAST(? AS SIGNED) as n", [5], [":p::text", 5]],
+    ["ANSI_QUOTES", "select 1 as \"a:p::text\\\", :id::int as n", "select 1 as \"a:p::text\\\", CAST(? AS SIGNED) as n", [5], [1, 5]],
     ["ANSI_QUOTES", "select 1 as \"a:p::text\", :id::int as n", "select 1 as \"a:p::text\", CAST(? AS SIGNED) as n", [5], [1, 5]],
   ];
   try {
