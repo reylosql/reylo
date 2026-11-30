@@ -2429,7 +2429,11 @@ impl Reader<'_> {
                             let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
                             // An element that is an infinite timestamp casts to NULL: an array of a
                             // NULL element beside the operand says its elements may be.
-                            let operands = if infinite { vec![operand, Expr::Array { non_null: true, items: vec![Expr::Unknown], converted: None }] } else { vec![operand] };
+                            // An `ARRAY[…]` is cast element by element, each read as one value's cast is.
+                            let operands = match if infinite { finite_elements(arg, operand, self.trust) } else { Ok(operand) } {
+                                Ok(operand) => vec![operand],
+                                Err(operand) => vec![operand, Expr::Array { non_null: true, items: vec![Expr::Unknown], converted: None }],
+                            };
                             Expr::Every(operands, ty)
                         }
                         _ => Expr::Unknown,
@@ -4137,6 +4141,23 @@ fn finite_time(node: &Node, trust: &Trust) -> bool {
         None => {}
     }
     finite_clock(node, trust)
+}
+
+/// The operand of a cast to an array of `time` or `timetz` with each element of an `ARRAY[…]` read
+/// as the operand of a cast of its own is, since the server casts each one to the target itself;
+/// the operand as it was where it is no such constructor.
+fn finite_elements(node: &Node, operand: Expr, trust: &Trust) -> Result<Expr, Expr> {
+    match (node.node.as_ref(), operand) {
+        (Some(NodeEnum::AArrayExpr(a)), Expr::Array { non_null, items, converted }) if a.elements.len() == items.len() => {
+            let items = a.elements.iter().zip(items).map(|(element, item)| match finite_elements(element, item, trust) {
+                Ok(nested) => nested,
+                Err(item) if finite_time(element, trust) => item,
+                Err(item) => Expr::Guarded(Box::new(item), TIME_CAST_SOURCES),
+            });
+            Ok(Expr::Array { non_null, items: items.collect(), converted })
+        }
+        (_, operand) => Err(operand),
+    }
 }
 
 /// Whether an expression is the clock, or the clock moved to a zone or truncated, none of which is
@@ -5951,6 +5972,13 @@ mod tests {
         let array = |types: Vec<u32>| items_nullable(plan("SELECT $1::time[]", Dialect::Postgres, &typed(types)).head[0].as_ref().expect("a claim"), Some(&[]), &|_| true);
         assert_ne!(array(vec![1183]), Some(true));
         assert_eq!(array(vec![1115]), Some(true));
+        // An `ARRAY[…]` keeps the elements no infinity can be, and no others.
+        let each = |sql: &str, leaves: &[DescribedColumn]| items_nullable(pg(sql).head[0].as_ref().expect("a claim"), Some(leaves), &|t| t >= 1000 && t < 1200 && t != oid::TIMESTAMP && t != oid::TIMESTAMPTZ && t != oid::TIME && t != oid::DATE && t != oid::INTERVAL);
+        assert_ne!(each("SELECT ARRAY[time '12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY['12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[now()]::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[timestamp 'infinity']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[time '12:00', a]::time[] FROM t", &[ts.clone()]), Some(true));
         // An array of them may hold a NULL element, though it is never NULL itself.
         let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
         assert!(resolve(&items, Some(&[col(false, oid::TIMESTAMP)])).non_null);
