@@ -201,11 +201,13 @@ fn pg_tool_relation(c: &str, listed: bool) -> String {
     if !listed {
         return format!("(lower({c}.relname) in ({tools}) or {})", pg_tool_table(c));
     }
-    // A partition, at any depth, goes with its partitioned table, which a wipe empties and a reset
-    // drops with all its partitions, so the project's list names the partitioned table; a composite
-    // type shares the relations' names, and is none.
-    let named = crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = coalesce(pg_partition_root({c}.oid), {c}.oid))"));
-    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and {named})", pg_tool_table(c))
+    // A relation's own name, or that of the partitioned table it is a partition of, at any depth. A
+    // partition whose own name is listed and whose table's isn't is refused as a session opens
+    // ([`crate::exclude::pg_partitions_left_out_alone`]), since a wipe empties a partitioned table and
+    // a reset drops it, with every partition. A composite type shares the relations' names, and is none.
+    let named = |oid: &str| crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = {oid})"));
+    let (own, root) = (named(&format!("{c}.oid")), named(&format!("coalesce(pg_partition_root({c}.oid), {c}.oid)")));
+    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and ({own} or {root}))", pg_tool_table(c))
 }
 
 /// Whether the `pg_class` row `c` is no history table, no table of another tool's

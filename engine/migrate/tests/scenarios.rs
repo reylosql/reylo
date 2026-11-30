@@ -10525,12 +10525,14 @@ async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
          create table orders (id integer) partition by range (id); create index orders_id_idx on orders (id); create table orders_a partition of orders for values from (0) to (10) partition by range (id); create table orders_a1 partition of orders_a for values from (0) to (5);
          create table part_state.orders_b partition of orders for values from (10) to (20);
          create table root_state.logs (id integer) partition by list (id); create table logs_a partition of root_state.logs for values in (1);
+         create table root_state.archive (id integer) partition by list (id); create table _prisma_migrations partition of root_state.archive for values in (1);
          create extension if not exists file_fdw; create server files foreign data wrapper file_fdw; create foreign table orders_f partition of orders for values from (20) to (30) server files options (filename '/dev/null');",
     )
     .await;
     let lists = |tables: &[&str], schemas: &[&str]| reylo_engine_core::config::Exclude { tables: names(tables), schemas: names(schemas), ..Default::default() };
     for (exclude, out, kept) in [
         (lists(&["public.orders_a1"], &[]), "public.orders_a1", "public.orders"),
+        (lists(&["public.orders_a"], &[]), "public.orders_a", "public.orders"),
         (lists(&["public.orders_f"], &[]), "public.orders_f", "public.orders"),
         (lists(&[], &["part_state"]), "part_state.orders_b", "public.orders"),
         (lists(&[], &["root_state"]), "root_state.logs", "public.logs_a"),
@@ -10542,8 +10544,10 @@ async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
         assert_eq!(refused.message, format!("migrate.exclude leaves out {out} and not {kept}, but a partition goes with its partitioned table: leave out both or neither"));
         assert!(!p.dir.join("schema.sql").exists());
     }
-    // An index named like a partition, and a partitioned table named, leave the rest as it was.
-    for exclude in [lists(&["public.orders_a1_id_idx"], &[]), lists(&["public.orders"], &["part_state"])] {
+    // An index named, a partitioned table named, and a table's schema beside its partition's own name
+    // (another's left out already, as a history table) split no table from its partitions. Nor does a
+    // list that names neither answer for a partition Reylo leaves out of itself.
+    for exclude in [lists(&["public.orders_a1_id_idx"], &[]), lists(&["public.orders"], &["part_state"]), lists(&["public.logs_a"], &["root_state"])] {
         p.exclude = exclude;
         let opts = p.opts();
         let mut log = |_: &str| {};

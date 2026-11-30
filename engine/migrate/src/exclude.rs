@@ -56,26 +56,23 @@ pub(crate) fn pg_named(key: &str, name: &str) -> String {
     format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
 }
 
-/// The partitioned tables and partitions, at any depth, of which the project's lists leave out one
-/// and not the other on a Postgres session, each as the relation left out and the one kept: by the
-/// name of a partition whose partitioned table the lists don't name, or by the schema of either. A
-/// wipe empties a partitioned table and a reset drops it, with every partition, so a list leaves out
-/// both or neither. A name on the list that is the partitioned table's takes its partitions along.
+/// The partitions, at any depth, that the project's lists have every read of a Postgres session leave
+/// out without their partitioned table, or the other way round, each as the relation left out and the
+/// one kept, as the catalog tells them ([`crate::catalog::pg_left_out_relation`]). A wipe empties a
+/// partitioned table and a reset drops it, with every partition, so the lists leave out both or
+/// neither. What Reylo leaves out of itself is no choice of the project's, and is not refused here.
 pub(crate) fn pg_partitions_left_out_alone() -> String {
-    let named = |n: &str, c: &str| pg_named("tables", &format!("({n}.nspname || '.' || {c}.relname)"));
-    let schema = |n: &str| crate::catalog::pg_tool_schema(&format!("{n}.nspname"));
+    let (part, root) = (crate::catalog::pg_left_out_relation("c", "n"), crate::catalog::pg_left_out_relation("r", "rn"));
+    let listed = |n: &str, c: &str| format!("({} or {})", pg_named("tables", &format!("({n}.nspname || '.' || {c}.relname)")), pg_named("schemas", &format!("{n}.nspname")));
     let name = |n: &str, c: &str| format!("format('%I.%I', {n}.nspname, {c}.relname)");
-    let (part, root) = (name("n", "c"), name("rn", "r"));
+    let (part_name, root_name) = (name("n", "c"), name("rn", "r"));
     format!(
-        "select case when {sn} or {np} then {part} else {root} end as part, case when {sn} or {np} then {root} else {part} end as root
+        "select case when {part} then {part_name} else {root_name} end as part, case when {part} then {root_name} else {part_name} end as root
         from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = pg_partition_root(c.oid) join pg_namespace rn on rn.oid = r.relnamespace
-        where c.relispartition and c.relkind in ('r', 'p', 'f') and not {nr}
-          and (({sn} or {np}) and not {sr} or {sr} and not {sn})
+        where c.relispartition and c.relkind in ('r', 'p', 'f') and ({part} and not {root} and {} or {root} and not {part} and {})
         order by 1, 2",
-        np = named("n", "c"),
-        nr = named("rn", "r"),
-        sn = schema("n"),
-        sr = schema("rn"),
+        listed("n", "c"),
+        listed("rn", "r")
     )
 }
 
