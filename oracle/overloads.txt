@@ -1,6 +1,6 @@
 # Every built-in overload in pg_operator and pg_proc, on PostgreSQL 14, 18 and 19 (the servers CI's
 # oracle runs on), of the names `postgres_operator_names` and `postgres_function_names` give, and
-# every cast in pg_cast to a type of pg_catalog. The oracle fails a run on a server with an overload
+# every built-in cast in pg_cast to a type of pg_catalog. The oracle fails a run on a server with an overload
 # this file does not list or notes `unchecked` (oracle/src/overloads.rs): `--bless` adds a missing
 # one as `unchecked`, and its note is replaced once it is read against what the rules claim of it.
 #
@@ -687,10 +687,10 @@ operator # (path) returns integer
 operator # (polygon) returns integer
 operator # (smallint, smallint) returns smallint
 operator #- (jsonb, text[]) returns jsonb
-operator #> (json, text[]) returns json  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator #> (jsonb, text[]) returns jsonb  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator #>> (json, text[]) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator #>> (jsonb, text[]) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator #> (json, text[]) returns json  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator #> (jsonb, text[]) returns jsonb  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator #>> (json, text[]) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator #>> (jsonb, text[]) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
 operator % (bigint, bigint) returns bigint
 operator % (integer, integer) returns integer
 operator % (numeric, numeric) returns numeric
@@ -841,14 +841,14 @@ operator - (timestamp with time zone, interval) returns timestamp with time zone
 operator - (timestamp with time zone, timestamp with time zone) returns interval
 operator - (timestamp without time zone, interval) returns timestamp without time zone
 operator - (timestamp without time zone, timestamp without time zone) returns interval
-operator -> (json, integer) returns json  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator -> (json, text) returns json  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator -> (jsonb, integer) returns jsonb  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator -> (jsonb, text) returns jsonb  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator ->> (json, integer) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator ->> (json, text) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator ->> (jsonb, integer) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
-operator ->> (jsonb, text) returns text  # NULL for a missing key or a JSON null: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator -> (json, integer) returns json  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator -> (json, text) returns json  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator -> (jsonb, integer) returns jsonb  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator -> (jsonb, text) returns jsonb  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator ->> (json, integer) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator ->> (json, text) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator ->> (jsonb, integer) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
+operator ->> (jsonb, text) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
 operator / (bigint, bigint) returns bigint
 operator / (bigint, integer) returns bigint
 operator / (bigint, smallint) returns bigint
