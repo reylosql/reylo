@@ -928,9 +928,8 @@ pub struct Hazard {
 /// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
 /// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
-/// them from every row while it blocks reads and writes. MySQL answers those alike, and takes any of them with
-/// `algorithm=instant`, so the table's engine and the statement's own clauses tell them apart
-/// ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
+/// them from every row while it blocks reads and writes. MySQL answers those alike, so
+/// the table's engine, its keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
@@ -945,7 +944,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
         let taken: BTreeSet<String> = db.rows("select table_name as t from information_schema.tables where table_schema = database()").await?.iter().map(|r| r.text("t").to_lowercase()).collect();
         let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !taken.contains(c)).expect("a free name");
         let mut hazards = Vec::new();
-        for (at, s) in statements.iter().enumerate().filter(|(_, s)| crate::sql::alters_table(s)) {
+        for s in statements.iter().filter(|s| crate::sql::alters_table(s)) {
             let Some((table, tried)) = with_option(&s.text, Some(&copy), "algorithm=instant") else { continue };
             if !there.contains(&table.to_lowercase()) {
                 continue;
@@ -959,8 +958,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
                 }
                 Err(_) => true,
             };
-            let before: Vec<&str> = statements[..at].iter().filter(|b| with_option(&b.text, None, "").is_some_and(|(t, _)| t.eq_ignore_ascii_case(&table))).map(|b| b.text.as_str()).collect();
-            if refused || rebuilds_keys(db, &table, &s.text, &before).await? {
+            if refused {
                 hazards.push(Hazard { what: mysql_hazard(&s.text, &table, true), table });
             }
         }
@@ -1001,7 +999,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
     match db.script(&with_lock("shared")).await {
         Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }]),
         Err(e) if online_refused(&e) => {
-            let rebuilds = rebuilds_keys(db, &table, written, &[]).await?;
+            let rebuilds = rebuilds_keys(db, &table, written).await?;
             run(db, m).await?;
             Ok(if !rebuilds { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] })
         }
@@ -1011,8 +1009,8 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
 
 /// Whether an `alter table` enables the keys of a MyISAM table that has disabled ones, which MySQL then
 /// rebuilds from every row: with every key active it has nothing to do, and no other engine has keys to
-/// disable. `before` is the statements of the file that run ahead of it, where one disables them.
-async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str, before: &[&str]) -> Result<bool, Error> {
+/// disable. Asked as the statement is about to run, of the keys as they then are.
+async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str) -> Result<bool, Error> {
     // The table as the server resolves the name, by its own rules for a name's case; the name as
     // hex, which every `sql_mode` reads alike, compared by the column's own collation.
     let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
@@ -1022,8 +1020,7 @@ async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str, before: &[&str
     let mut version = r.text("v").split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
     let version = version.next().unwrap_or(0) * 10000 + version.next().unwrap_or(0) * 100 + version.next().unwrap_or(0);
     let options = syntax::mysql::Options { backslash_escapes: !mode("NO_BACKSLASH_ESCAPES"), ansi_quotes: mode("ANSI_QUOTES"), version, ..Default::default() };
-    let disabled = before.iter().filter_map(|s| switches_keys(s, options)).last().map_or(r.text("d") != "0", |enables| !enables);
-    Ok(disabled && switches_keys(statement, options) == Some(true))
+    Ok(r.text("d") != "0" && switches_keys(statement, options) == Some(true))
 }
 
 /// Whether an `alter table` enables keys or disables them, by the last of its clauses that does either,
