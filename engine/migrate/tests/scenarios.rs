@@ -5542,12 +5542,16 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     let mut tries = vec![("enable", "alter table counts enable keys;".to_string(), "counts", Some("counts")), ("rename_enable", "alter table counts rename to tallies, enable keys;".to_string(), "tallies", Some("counts")), ("locked", "lock tables counts write;\nalter table counts enable keys;\nunlock tables;".to_string(), "counts", Some("counts"))];
     tries.extend([("disable", "disable keys", "counts"), ("rename_to", "rename to tallies", "tallies"), ("rename_as", "rename as tallies", "tallies"), ("rename", "rename tallies", "tallies"), ("last", "enable keys, disable keys", "counts")].map(|(name, change, after)| (name, format!("alter table counts {change};"), after, None)));
     // No other engine rebuilds: InnoDB and MEMORY answer that they have nothing to enable.
-    let cache = "create table cache (id int not null, primary key (id)) engine=memory;";
+    // Nor does MyISAM where its keys are already active.
+    let cache = "create table cache (id int not null, primary key (id)) engine=memory;\ncreate table calm (id int not null, v int, primary key (id), key (v)) engine=myisam;";
     p.schema(&format!("{users}{counts}\n{cache}\n"));
-    p.file("20991230000003_cache.sql", cache);
+    for (n, table) in cache.lines().enumerate() {
+        p.file(&format!("2099123000000{}_cache.sql", n + 3), table);
+    }
+    p.file("20991230000005_calm_rows.sql", "insert into calm values (1, 1), (2, 2);");
     p.relock();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
-    tries.extend([("innodb", "alter table users enable keys;".to_string(), "counts", None), ("memory", "alter table cache enable keys;".to_string(), "counts", None)]);
+    tries.extend([("innodb", "alter table users enable keys;".to_string(), "counts", None), ("memory", "alter table cache enable keys;".to_string(), "counts", None), ("active", "alter table calm enable keys;".to_string(), "counts", None), ("active_locked", "lock tables calm write;\nalter table calm enable keys;\nunlock tables;".to_string(), "counts", None), ("active_last", "alter table calm disable keys, enable keys;".to_string(), "counts", None), ("off_and_on", "lock tables calm write;\nalter table calm disable keys;\ninsert into calm values (3, 3);\nalter table calm enable keys;\nunlock tables;".to_string(), "counts", Some("calm")), ("on_and_on", "lock tables counts write;\nalter table counts disable keys;\nalter table counts enable keys;\nunlock tables;".to_string(), "counts", Some("counts"))]);
     for (name, change, after, warns) in tries {
         p.schema(&format!("{users}{}\n{cache}\n", counts.replace("table counts", &format!("table {after}"))));
         let file = format!("20991231000000_by_hand_{name}.sql");
