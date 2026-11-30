@@ -31,5 +31,5 @@
   {"message": "target: shop.0.primary: failed to automatically buffer and retry failed request during failover. original err (type=<nil>): <nil>: primary buffer is full", "captured": false, "source": "vitessio/vitess 96ae128, go/vt/vtgate/tabletgateway.go:588 and go/vt/vtgate/buffer/buffer.go:49", "statement": false},
   {"message": "target: shop.0.primary: vttablet: rpc error: code = FailedPrecondition desc = disallowed due to rule: enforce denied tables", "captured": false, "source": "vitessio/vitess 96ae128, go/vt/vtgate/tabletgateway.go:588 and go/vt/vtgate/buffer/buffer.go:75", "statement": false},
   {"message": "upstream shards are not available", "captured": false, "source": "vitessio/vitess 96ae128, go/vt/vtgate/executorcontext/vcursor_impl.go:783", "statement": false},
-  {"message": "VT12001: unsupported: t", "captured": false, "source": "vitessio/vitess 96ae128, go/vt/vterrors/code.go:112", "statement": true}
+  {"message": "VT09015: schema tracking required", "captured": false, "source": "vitessio/vitess 96ae128, go/vt/vtgate/semantics/errors.go:276", "statement": true}
 ]}
