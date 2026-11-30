@@ -614,29 +614,6 @@ struct Live<'a> {
     at_target: &'a std::cell::RefCell<BTreeSet<String>>,
 }
 
-/// The affinity a SQLite column's declared type gives it, by SQLite's rules (datatype3.html, 3.1),
-/// which a comparison of its values follows: INTEGER, TEXT, BLOB (no type), REAL or NUMERIC; a
-/// STRICT table's ANY column, which keeps each value as it was given, has none of them.
-fn comparison_affinity(def: &str, strict: bool) -> &'static str {
-    const ENDS: [&str; 11] = ["CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS"];
-    let declared: Vec<&str> = def.split_whitespace().take_while(|w| !ENDS.contains(&w.to_ascii_uppercase().as_str())).collect();
-    let t = declared.join(" ").to_ascii_uppercase();
-    if strict && t == "ANY" {
-        return "ANY";
-    }
-    if t.contains("INT") {
-        "INTEGER"
-    } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
-        "TEXT"
-    } else if t.is_empty() || t.contains("BLOB") {
-        "BLOB"
-    } else if t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") {
-        "REAL"
-    } else {
-        "NUMERIC"
-    }
-}
-
 /// The affinity of a SQLite column's declared type, by SQLite's rules (datatype3.html, 3.1), as far as
 /// a change between two affinities can lose values.
 fn affinity(def: &str) -> super::TypeClass {
@@ -1072,60 +1049,42 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     // The tables it makes at their target, recorded once its statements are all written.
     let mut pending: Vec<String> = Vec::new();
     // Where the order is known, a table whose change is a rebuild still to come is made at its
-    // target here wherever each key its target names stands by then: on a table this rebuild
-    // makes, as it writes it; on another, as the plan has left it.
+    // target here wherever each table its target names is at its own by then, or the plan leaves it
+    // as it is.
     if let (Some(l), Some((f, t))) = (live, schemas) {
         let names: BTreeMap<String, usize> = children.iter().enumerate().map(|(k, (x, _))| (fold(&Info::of(x).name), k)).collect();
         let targeted: Vec<bool> = (0..children.len()).map(|k| carried[k].3.is_some() || now[k] != Now::Old).collect();
-        let at_target = |k: usize| targeted[k];
-        // The key a table offers then (its keys and primary key) and, where it is still as it was,
-        // its target too: a reference the target names binds as it will only where that key is
-        // the same on both sides, on columns that keep their definitions, collation and type.
-        type Keys = (Vec<BTreeSet<String>>, Option<Vec<String>>);
-        let keys_then = |name: &str| -> Option<(Keys, Option<(Keys, &Object, &Object)>)> {
+        // A table a target reference names offers the key that reference binds to only where it is
+        // at its target by then, or the plan doesn't change it: otherwise what the key compares by,
+        // holds or is may still change.
+        let unchanged = |id: &str| f.objects.get(id).zip(t.objects.get(id)).is_some_and(|(was, is)| was.def == is.def);
+        let keys_then = |name: &str| -> Option<(Vec<BTreeSet<String>>, Option<Vec<String>>)> {
             let id = format!("table {name}");
-            let done = l.written.altered.contains(&id) || l.written.created.contains(&id);
-            let target = if name == fold(&a.name) { true } else if let Some(&k) = names.get(name) { at_target(k) } else { done || l.at_target.borrow().contains(&id) || !f.objects.contains_key(&id) };
-            if target && !f.objects.contains_key(&id) && !l.written.created.contains(&id) {
+            let at_target = match (name == fold(&a.name), names.get(name)) {
+                (true, _) => true,
+                (_, Some(&k)) => targeted[k],
+                _ => l.written.altered.contains(&id) || l.written.created.contains(&id) || l.at_target.borrow().contains(&id),
+            };
+            if !at_target && !unchanged(&id) {
                 return None;
             }
-            let keys = |schema: &Schema, o: &Object| (keys_of(schema, o), o.create.first().and_then(|sql| primary_key(sql)));
-            if target {
-                let o = t.objects.get(&id)?;
-                return Some((keys(t, o), None));
+            let (is, was) = (t.objects.get(&id)?, f.objects.get(&id));
+            let mut keys = keys_of(t, is);
+            // A key the plan has yet to make, or to drop, is on the table no longer or not yet.
+            if !at_target {
+                let held = keys_of(f, was?);
+                keys.retain(|k| held.contains(k));
             }
-            let (was, is) = (f.objects.get(&id)?, t.objects.get(&id)?);
-            Some((keys(f, was), Some((keys(t, is), was, is))))
+            Some((keys, is.create.first().and_then(|sql| primary_key(sql))))
         };
-        // What a foreign key compares a column's values by: its type's affinity and its collation,
-        // the last outside parentheses, BINARY where it names none.
-        let compared = |o: &Object, c: &str| -> Option<(&'static str, String, Option<String>)> {
-            let part = o.create.first().and_then(|sql| parts(sql).into_iter().find(|p| p.column.as_deref() == Some(c)))?;
-            let mut depth = 0;
-            let at = part.tokens.iter().enumerate().filter(|(_, t)| {
-                depth += i32::from(t.text == "(") - i32::from(t.text == ")");
-                depth == 0 && t.upper() == "COLLATE"
-            }).map(|(k, _)| k).last();
-            let collation = at.and_then(|k| part.tokens.get(k + 1)).map_or_else(|| "BINARY".to_string(), |t| unquote(t).to_uppercase());
-            // A generated column's values are its expression's, which a change can alter, and whether
-            // they are stored can't.
-            let generated = part.words().iter().any(|w| w == "AS").then(|| part.definition().split_whitespace().filter(|w| !["GENERATED", "ALWAYS", "VIRTUAL", "STORED"].contains(&w.to_ascii_uppercase().as_str())).collect::<Vec<_>>().join(" "));
-            let strict = o.def.lines().next().unwrap_or_default().split_whitespace().any(|w| w.eq_ignore_ascii_case("strict"));
-            Some((comparison_affinity(&part.definition(), strict), collation, generated))
-        };
-        let same_columns = |was: &Object, is: &Object, cols: &[String]| -> bool { cols.iter().all(|c| compared(was, c).is_some() && compared(was, c) == compared(is, c)) };
         let stands = |text: &str| -> bool {
             let tokens = tokenize(text, Dialect::Sqlite);
             (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES").all(|k| {
                 let Some(name) = tokens.get(k + 1).and_then(qualifier) else { return true };
-                let Some(((keys, primary), later)) = keys_then(&name) else { return false };
+                let Some((keys, primary)) = keys_then(&name) else { return false };
                 match tokens.get(k + 2).filter(|t| t.text == "(") {
-                    Some(_) => listed(&tokens[k + 2..]).is_some_and(|(cols, _)| {
-                        let cols: Vec<String> = cols.into_iter().map(|(c, _)| c).collect();
-                        let set: BTreeSet<String> = cols.iter().cloned().collect();
-                        keys.contains(&set) && later.is_none_or(|((target_keys, _), was, is)| target_keys.contains(&set) && same_columns(was, is, &cols))
-                    }),
-                    None => primary.as_ref().is_some_and(|pk| later.is_none_or(|((_, target_pk), was, is)| target_pk.as_ref() == Some(pk) && same_columns(was, is, pk))),
+                    Some(_) => listed(&tokens[k + 2..]).is_some_and(|(cols, _)| keys.contains(&cols.into_iter().map(|(c, _)| c).collect())),
+                    None => primary.is_some(),
                 }
             })
         };

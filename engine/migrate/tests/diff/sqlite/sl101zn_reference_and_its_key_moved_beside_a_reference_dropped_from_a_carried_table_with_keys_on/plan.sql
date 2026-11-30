@@ -1,5 +1,5 @@
 create table new_b (id integer primary key, code int unique);
-create table new_c (id integer primary key, code int references a (id), zid int not null, bid int references new_b (code));
+create table new_c (id integer primary key, code int references a (code), zid int not null references z (id) on delete set null, bid int);
 insert into new_b (id, code) select id, code from b;
 insert into new_c (id, code, zid, bid) select id, code, zid, bid from c;
 drop table c;
@@ -12,8 +12,8 @@ create table new_z (id integer primary key, aid int references new_a (id));
 insert into new_a (id, code) select id, code from a;
 insert into new_c (id, code, zid, bid) select id, code, zid, bid from c;
 insert into new_z (id, aid) select id, aid from z;
-drop table z;
 drop table c;
+drop table z;
 drop table a;
 alter table new_a rename to a;
 alter table new_c rename to c;
