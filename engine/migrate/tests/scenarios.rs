@@ -5539,11 +5539,18 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
     p.file("20991230000002_counts_rows.sql", "insert into counts values (1, 1), (2, 2);");
     p.relock();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
-    p.file("20991231000000_by_hand_keys.sql", "alter table counts enable keys;");
-    p.relock();
-    p.output();
-    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"_by_hand_keys\.sql\n      ! It blocks reads and writes to counts while it reads every row");
+    for (name, change, after, warns) in [("enable", "enable keys", "counts", true), ("rename_enable", "rename to tallies, enable keys", "tallies", true), ("disable", "disable keys", "counts", false), ("rename_to", "rename to tallies", "tallies", false), ("rename_as", "rename as tallies", "tallies", false), ("rename", "rename tallies", "tallies", false)] {
+        p.schema(&format!("{users}{}\n", counts.replace("table counts", &format!("table {after}"))));
+        let file = format!("20991231000000_by_hand_{name}.sql");
+        p.file(&file, &format!("alter table counts {change};"));
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{name}: {}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&file), "{name}: {said}");
+        assert_eq!(said.contains(&format!("{file}\n      ! It blocks reads and writes to counts while it reads every row")), warns, "{name}: {said}");
+        std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
+    }
 }
 
 mod adversarial {
