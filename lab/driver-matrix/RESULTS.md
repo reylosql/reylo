@@ -2,7 +2,7 @@
 
 Generated 2026-11-27T02:15:38.192Z by `./run.sh` against the working tree at fd4bd1771 (uncommitted changes in src/: no; src/execute.ts dff24a17e159, src/index.ts 0fec96da0d83). The report and the diagnoses are in [README.md](README.md).
 
-The `postgres@4.2.0` rows are from a later run of that job alone, `DM_PG_URL=<Postgres 18.6> node runner.ts --only postgres@`, on 2026-11-29 at 566e683f8 with the change that added the job. `--only` rewrites no results, so they were copied here from its output, and the counts below add them. Their Target is the job's label; the server was Postgres 18.6.
+The `postgres@4.2.0` rows are from a later filtered run, `DM_PG_URL=<Postgres 18.6> node runner.ts --only postgres@`, on 2026-11-29 at 566e683f8 with the change that added the job. The filter matched the three postgres.js jobs and `@vercel/postgres`, which had no Neon proxy and did not run. `--only` rewrites no results, so the 4.2.0 rows were copied here from its output, and the counts below add them; every other row is the full run's. `--only postgres@4.2.0` runs that job alone. Their Target is the job's label; the server was Postgres 18.6.
 
 6700 rows: 6563 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 11 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
 
