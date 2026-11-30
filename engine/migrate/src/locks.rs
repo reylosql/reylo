@@ -929,7 +929,7 @@ pub struct Hazard {
 /// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
 /// them from every row while it blocks reads and writes. MySQL answers those alike, so
-/// the table's engine, its keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
+/// the table's keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
@@ -1007,15 +1007,15 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
     }
 }
 
-/// Whether an `alter table` enables the keys of a MyISAM table that has disabled ones, which MySQL then
-/// rebuilds from every row: with every key active it has nothing to do, and no other engine has keys to
-/// disable. Asked as the statement is about to run, of the keys as they then are.
+/// Whether an `alter table` enables the keys of a table that has disabled ones, which MySQL then rebuilds
+/// from every row: with every key active it has nothing to do, and only MyISAM can disable one. Asked as
+/// the statement is about to run, of the keys as they then are.
 async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str) -> Result<bool, Error> {
     // The table as the server resolves the name, by its own rules for a name's case; the name as
     // hex, which every `sql_mode` reads alike, compared by the column's own collation.
     let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
-    let rows = db.rows(&format!("select engine as e, @@session.sql_mode as m, version() as v, (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?;
-    let Some(r) = rows.first().filter(|r| r.text("e").eq_ignore_ascii_case("MyISAM")) else { return Ok(false) };
+    let rows = db.rows(&format!("select @@session.sql_mode as m, version() as v, (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?;
+    let Some(r) = rows.first() else { return Ok(false) };
     let mode = |name: &str| r.text("m").split(',').any(|m| m == name);
     let mut version = r.text("v").split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
     let version = version.next().unwrap_or(0) * 10000 + version.next().unwrap_or(0) * 100 + version.next().unwrap_or(0);
