@@ -395,9 +395,9 @@ function deployOnClient(client: object): Promise<string[]> {
 }
 
 async function deployOn(client: object): Promise<string[]> {
-  const files = await deployFiles();
-  // Before a session is taken, so that a runtime that can't compile it takes none.
+  // Before anything else, so that a runtime that can't compile it says so, and takes no session.
   await deployModule();
+  const files = await deployFiles();
   const taken = await take(client);
   if (!taken) throw new TypeError("reylo: migrate takes a Postgres or MySQL client it can run statements on: pg's Pool or Client, postgres.js's sql, or a mysql2 pool or connection");
   let run;

@@ -236,10 +236,13 @@ test("migrate(client) runs the locked migrations on a mysql2 pool and connection
 
 // A Worker can't compile WebAssembly from bytes, so its bundle takes no deploy module, by package.json's
 // `#deploy-module` conditions, and `migrate(client)` refuses there; every other bundle takes the module.
-test("a Worker's bundle of migrate takes no deploy module, and a server's takes it", async () => {
+test("a Worker's bundle of migrate takes no deploy module and refuses a client, and a server's takes it", async () => {
   const { build } = await import("esbuild");
   const held = async (conditions: string[]) => {
-    const { metafile } = await build({ stdin: { contents: `import { migrate } from "./src/index.ts";\nexport default (s) => migrate(s);\n`, resolveDir: ROOT, loader: "ts" }, bundle: true, platform: "neutral", format: "esm", conditions, write: false, metafile: true, logLevel: "silent", external: ["node:*"], absWorkingDir: ROOT });
+    const { metafile, outputFiles } = await build({ stdin: { contents: `import { migrate } from "./src/index.ts";\nexport default (s) => migrate(s);\n`, resolveDir: ROOT, loader: "ts" }, bundle: true, platform: "neutral", format: "esm", conditions, write: false, metafile: true, logLevel: "silent", external: ["node:*"], absWorkingDir: ROOT });
+    // What the bundle does with a client, run here: no module to compile is refused on any runtime.
+    const { default: run } = (await import(`data:text/javascript;base64,${Buffer.from(outputFiles![0]!.text).toString("base64")}`)) as { default: (client: unknown) => Promise<unknown> };
+    if (conditions.length) await assert.rejects(run({ query() {}, connect() {}, connectionParameters: { host: "h", database: "d" } }), /runs on Node, Bun and Deno, and a Worker can't compile its WebAssembly/);
     return Object.keys(Object.values(metafile.outputs)[0]!.inputs).filter((path) => /^src\/migrate-module/.test(path));
   };
   assert.deepEqual(await held(["workerd", "worker"]), ["src/migrate-module-worker.ts"]);
