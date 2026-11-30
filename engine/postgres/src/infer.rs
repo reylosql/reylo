@@ -375,9 +375,6 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
 /// `timestamp` and `timestamptz`, whose infinities have no time of day and cast to NULL
 /// (`'infinity'::timestamp::time`, `'infinity'::timestamptz::timetz`).
 const TIME_CAST_SOURCES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::TIME, TIMETZ, oid::INTERVAL];
-/// The arrays of [`TIME_CAST_SOURCES`], whose cast to an array of `time` or `timetz` keeps every
-/// element's nullability: `_text`, `_varchar`, `_bpchar`, `_name`, `_time`, `_timetz` and `_interval`.
-const TIME_CAST_SOURCE_ARRAYS: &[u32] = &[1009, 1015, 1014, 1003, 1183, 1270, 1187];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
 const SQLITE_TOTAL_CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text", "varchar"];
@@ -4130,13 +4127,12 @@ pub(crate) fn fixed_operand(node: &Node, trust: &Trust) -> Option<Operand> {
 }
 
 /// Whether the operand of a cast to `time` or `timetz` is no infinite timestamp for certain: a
-/// literal, which is read as the time itself; a parameter of a type [`TIME_CAST_SOURCES`] names, or
-/// of an array of one; and
+/// literal, which is read as the time itself; a parameter of a type [`TIME_CAST_SOURCES`] names; and
 /// the clock, which is never infinite (`now()::time`, `current_timestamp::time`).
 fn finite_time(node: &Node, trust: &Trust) -> bool {
     match fixed_operand(node, trust) {
         Some(Operand::Unknown | Operand::Opaque) => return true,
-        Some(Operand::Param(ty)) => return ty.is_some_and(|t| TIME_CAST_SOURCES.contains(&t) || TIME_CAST_SOURCE_ARRAYS.contains(&t)),
+        Some(Operand::Param(ty)) => return ty.is_some_and(|t| TIME_CAST_SOURCES.contains(&t)),
         Some(Operand::Is(t)) => return TIME_CAST_SOURCES.contains(&t),
         None => {}
     }
@@ -4148,6 +4144,10 @@ fn finite_time(node: &Node, trust: &Trust) -> bool {
 /// the operand as it was where it is no such constructor.
 fn finite_elements(node: &Node, operand: Expr, trust: &Trust) -> Result<Expr, Expr> {
     match (node.node.as_ref(), operand) {
+        // Beside a nested `ARRAY[…]` any other element is an array too, a string literal spelling one
+        // that may hold a NULL (`ARRAY[ARRAY[time '12:00'], '{NULL}']`).
+        (Some(NodeEnum::AArrayExpr(a)), operand @ Expr::Array { .. })
+            if a.elements.iter().any(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) && !a.elements.iter().all(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) => Err(operand),
         (Some(NodeEnum::AArrayExpr(a)), Expr::Array { non_null, items, converted }) if a.elements.len() == items.len() => {
             let items = a.elements.iter().zip(items).map(|(element, item)| match finite_elements(element, item, trust) {
                 Ok(nested) => nested,
@@ -5968,16 +5968,15 @@ mod tests {
         let params = |trust: &Trust| -> Vec<bool> { plan("SELECT $1::time", Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(&[])).non_null).collect() };
         assert_eq!(params(&typed(vec![oid::TIME])), [true]);
         assert_eq!(params(&typed(vec![oid::TIMESTAMP])), [false]);
-        // A parameter of an array of times is cast element by element, none of them infinite.
-        let array = |types: Vec<u32>| items_nullable(plan("SELECT $1::time[]", Dialect::Postgres, &typed(types)).head[0].as_ref().expect("a claim"), Some(&[]), &|_| true);
-        assert_ne!(array(vec![1183]), Some(true));
-        assert_eq!(array(vec![1115]), Some(true));
         // An `ARRAY[…]` keeps the elements no infinity can be, and no others.
         let each = |sql: &str, leaves: &[DescribedColumn]| items_nullable(pg(sql).head[0].as_ref().expect("a claim"), Some(leaves), &|t| t >= 1000 && t < 1200 && t != oid::TIMESTAMP && t != oid::TIMESTAMPTZ && t != oid::TIME && t != oid::DATE && t != oid::INTERVAL);
         assert_ne!(each("SELECT ARRAY[time '12:00']::time[]", &[]), Some(true));
         assert_ne!(each("SELECT ARRAY['12:00']::time[]", &[]), Some(true));
         assert_ne!(each("SELECT ARRAY[now()]::time[]", &[]), Some(true));
         assert_eq!(each("SELECT ARRAY[timestamp 'infinity']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[ARRAY[time '12:00'], '{NULL}']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY['{NULL}', ARRAY[time '12:00']]::timetz[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[ARRAY[time '12:00'], ARRAY[time '13:00']]::time[]", &[]), Some(true));
         assert_eq!(each("SELECT ARRAY[time '12:00', a]::time[] FROM t", &[ts.clone()]), Some(true));
         // An array of them may hold a NULL element, though it is never NULL itself.
         let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
