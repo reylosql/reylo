@@ -56,9 +56,9 @@ pub(crate) fn pg_named(key: &str, name: &str) -> String {
     format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
 }
 
-/// The partitions, at any depth, that the project's lists have every read of a Postgres session leave
-/// out without their partitioned table, or the other way round, each as the relation left out and the
-/// one kept, as the catalog tells them ([`crate::catalog::pg_left_out_relation`]). A wipe empties a
+/// The partitions that the project's lists have every read of a Postgres session leave out without a
+/// partitioned table above them, at any depth, or the other way round, each as the relation left out
+/// and the one kept, as the catalog tells them ([`crate::catalog::pg_left_out_relation`]). A wipe empties a
 /// partitioned table and a reset drops it, with every partition, so the lists leave out both or
 /// neither. What Reylo leaves out of itself is no choice of the project's, and is not refused here.
 pub(crate) fn pg_partitions_left_out_alone() -> String {
@@ -68,7 +68,7 @@ pub(crate) fn pg_partitions_left_out_alone() -> String {
     let (part_name, root_name) = (name("n", "c"), name("rn", "r"));
     format!(
         "select case when {part} then {part_name} else {root_name} end as part, case when {part} then {root_name} else {part_name} end as root
-        from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = pg_partition_root(c.oid) join pg_namespace rn on rn.oid = r.relnamespace
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace cross join lateral pg_partition_ancestors(c.oid) a (relid) join pg_class r on r.oid = a.relid and r.oid <> c.oid join pg_namespace rn on rn.oid = r.relnamespace
         where c.relispartition and c.relkind in ('r', 'p', 'f') and ({part} and not {root} and {} or {root} and not {part} and {})
         order by 1, 2",
         listed("n", "c"),

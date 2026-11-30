@@ -10526,6 +10526,7 @@ async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
          create table part_state.orders_b partition of orders for values from (10) to (20);
          create table root_state.logs (id integer) partition by list (id); create table logs_a partition of root_state.logs for values in (1);
          create table root_state.archive (id integer) partition by list (id); create table _prisma_migrations partition of root_state.archive for values in (1);
+         create schema hdb_catalog; create table hdb_catalog.events (id integer) partition by range (id); create table events_mid partition of hdb_catalog.events for values from (0) to (10) partition by range (id); create table events_leaf partition of events_mid for values from (0) to (5);
          create extension if not exists file_fdw; create server files foreign data wrapper file_fdw; create foreign table orders_f partition of orders for values from (20) to (30) server files options (filename '/dev/null');",
     )
     .await;
@@ -10533,6 +10534,7 @@ async fn a_partition_and_its_table_are_excluded_together_or_not_at_all() {
     for (exclude, out, kept) in [
         (lists(&["public.orders_a1"], &[]), "public.orders_a1", "public.orders"),
         (lists(&["public.orders_a"], &[]), "public.orders_a", "public.orders"),
+        (lists(&["public.events_leaf"], &[]), "public.events_leaf", "public.events_mid"),
         (lists(&["public.orders_f"], &[]), "public.orders_f", "public.orders"),
         (lists(&[], &["part_state"]), "part_state.orders_b", "public.orders"),
         (lists(&[], &["root_state"]), "root_state.logs", "public.logs_a"),
