@@ -103,7 +103,7 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
     create trigger audit_likes after insert on likes begin insert into audit (what) values ('like'); end;
     create table events (id integer primary key, autoincrement_hint text);
     create virtual table docs
-    using fts5(body);
+using fts5(body);
   `)}`;
   const [read, view, inserted, deleted, triggered, begin, pragma, ddl, event, search, quoted, commented, indexed] = await same(url, [
     "select id, name from users where id = :id",
@@ -133,7 +133,7 @@ test("analyze says what a SQLite statement may do: the tables it reaches, throug
   assert.deepEqual(pragma!.capabilities, { tables: {}, ddl: true, session: true });
   assert.deepEqual(ddl!.capabilities, { tables: "unknown", ddl: true });
   // What SQLite holds of each table decides, whatever its DDL's text spells: a column named like
-  // the keyword is no AUTOINCREMENT, and a built-in module is one wherever its USING is written.
+  // the keyword is no AUTOINCREMENT, and a built-in module is one wherever its USING is written (at the start of a line here).
   assert.deepEqual(event!.capabilities, { tables: { events: "write" } });
   assert.deepEqual(search!.capabilities, { tables: { docs: "read" } });
   // A write to one also writes the tables that hold its index, which the statement does not name.

@@ -22,7 +22,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 7;
+pub const TREE_VERSION: u32 = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -95,13 +95,9 @@ pub struct TreeError {
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct SchemaError {
-    /// The DDL step that failed; absent where `function` is set, and where `own` is.
+    /// The DDL step that failed; absent where `function` is set.
     #[serde(default)]
     pub index: usize,
-    /// Set when the failed step is the replay's own, which stands an empty trigger in for each of
-    /// the schema's on a view; absent otherwise.
-    #[serde(default)]
-    pub own: bool,
     /// Set when the failed step registered a host function rather than replaying DDL; absent
     /// otherwise.
     #[serde(default)]
@@ -162,8 +158,6 @@ pub struct TableInfo {
     pub replaces: bool,
     /// The table's key is AUTOINCREMENT: an INSERT counts it in `sqlite_sequence`.
     pub autoincrement: bool,
-    /// The table's CHECKs.
-    pub checks: Vec<Node>,
     pub columns: Vec<ColumnInfo>,
     pub unique_keys: Vec<Vec<String>>,
 }
@@ -175,10 +169,10 @@ pub struct ColumnInfo {
     pub declared: String,
     pub affinity: String,
     pub not_null: bool,
+    /// A CHECK of the table tests the column IS NOT NULL among its conjuncts: a write of NULL fails.
+    pub checked_not_null: bool,
     /// A generated column, which no INSERT writes.
     pub generated: bool,
-    /// A generated column's expression; null for any other column.
-    pub expression: Option<Node>,
     /// The column declares a DEFAULT other than the bare `NULL`, which an INSERT that leaves it out
     /// writes.
     pub has_default: bool,
@@ -566,9 +560,6 @@ pub struct Node {
     /// What a FILTER keeps, an aggregate's as well as a window call's; absent where there is none.
     #[serde(default)]
     pub filter_where: Option<Box<Node>>,
-    /// A `truth` node's: `x IS NOT TRUE` or `x IS NOT FALSE`, the test of `x` against its `right`.
-    #[serde(default)]
-    pub is_not: bool,
     // The operands: `left` a cast's, an IN's, a BETWEEN's, a CASE's, a row value's and a
     // select_column's, null where it has none; `list` an IN's (or `select`), a BETWEEN's, a CASE's
     // and a row value's; `select` a subquery's. Any other operator writes the operands it has.
@@ -613,7 +604,7 @@ impl Members for SchemaError {
         "a failed DDL step".into()
     }
     fn required(&self) -> Vec<&'static str> {
-        if self.function.is_some() || self.own { Vec::new() } else { vec!["index"] }
+        if self.function.is_some() { Vec::new() } else { vec!["index"] }
     }
 }
 
@@ -666,7 +657,6 @@ impl Members for Node {
             "between" | "case" | "vector" => members.extend(["left", "list"]),
             "select" | "exists" => members.push("select"),
             "select_column" => members.extend(["index", "left"]),
-            "truth" => members.extend(["isNot", "left", "right"]),
             _ => {}
         }
         members

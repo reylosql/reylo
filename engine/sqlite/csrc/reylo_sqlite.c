@@ -1,7 +1,7 @@
 /*
 ** SQLite's own resolved parse tree, as JSON, for the engine's SQLite analysis.
 **
-** Built as ONE translation unit with the patched amalgamation (csrc/patch-sqlite.py inserts six
+** Built as ONE translation unit with the patched amalgamation (csrc/patch-sqlite.py inserts seven
 ** one-line hooks, five of them right after name resolution), so the SQLITE_PRIVATE internals are
 ** callable here. The engine gives this file the schema DDL and one statement; the hooks fire while
 ** SQLite prepares the statement against an in-memory replay of that schema, and the walker
@@ -29,12 +29,14 @@ typedef void (*reylo_update_fn)(struct Parse*, struct Table*, struct ExprList*, 
 typedef void (*reylo_delete_fn)(struct Parse*, struct Table*, struct Expr*);
 typedef void (*reylo_returning_fn)(struct Parse*, struct Table*, struct ExprList*);
 typedef void (*reylo_insert_select_fn)(struct Parse*, struct Select*);
+typedef void (*reylo_trigger_fn)(struct Parse*, int, int, struct IdList*, struct SrcList*);
 static reylo_select_fn reylo_select_hook;
 static reylo_insert_fn reylo_insert_hook;
 static reylo_update_fn reylo_update_hook;
 static reylo_delete_fn reylo_delete_hook;
 static reylo_returning_fn reylo_returning_hook;
 static reylo_insert_select_fn reylo_insert_select_hook;
+static reylo_trigger_fn reylo_trigger_hook;
 
 #include "sqlite3-patched.c"
 
@@ -43,7 +45,10 @@ static reylo_insert_select_fn reylo_insert_select_hook;
 static sqlite3 *gDb;            /* the in-memory schema replay */
 static char *gDdlKey;           /* the DDL it was built from */
 static char *gReplayErrors;     /* what its replay reported, as openSchema's errors list them */
-static char *gTriggers;          /* the schema's triggers as SQLite parsed them, as settleTriggers lists them */
+static char *gTriggers;          /* the headers of the schema's triggers as SQLite parsed them, as JSON (triggerHook) */
+static sqlite3_str *gHeaders;    /* those, while the schema replays */
+static sqlite3_str *gStandIns;   /* an empty trigger for each INSTEAD OF one among them */
+static int gnHeaders;
 static char *gPragma;            /* the statement's PRAGMA as SQLite read it, as statementAuth records it */
 static char *gDeniedFn;          /* the first function functionAuth refused while this statement was prepared */
 static sqlite3_str *gStmt;      /* the top-level SELECT, or a DML's SELECT source */
@@ -161,7 +166,6 @@ static const char *opName(int op){
     case TK_ISNULL: return "isnull"; case TK_NOTNULL: return "notnull"; case TK_SELECT: return "select"; case TK_EXISTS: return "exists";
     case TK_CASE: return "case"; case TK_COLLATE: return "collate"; case TK_VECTOR: return "vector"; case TK_SELECT_COLUMN: return "select_column";
     case TK_IF_NULL_ROW: return "if_null_row"; case TK_REGISTER: return "register"; case TK_ID: return "id"; case TK_ROW: return "row";
-    case TK_TRUTH: return "truth"; case TK_DOT: return "dot";
     default: return "other";
   }
 }
@@ -360,13 +364,6 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
     case TK_SELECT_COLUMN:
       kv_int(s, "index", p->iColumn);
       key(s, "left"); expr(s, p->pLeft, pSel); sqlite3_str_appendchar(s, 1, ',');
-      break;
-    /* `x IS TRUE`, `x IS NOT FALSE` and the like, which resolving turns an IS whose right side is
-    ** TRUE or FALSE into: a test of the truth of `x`, not its equality with 1 or 0. */
-    case TK_TRUTH:
-      kv_bool(s, "isNot", p->op2==TK_ISNOT);
-      key(s, "left"); expr(s, p->pLeft, pSel); sqlite3_str_appendchar(s, 1, ',');
-      key(s, "right"); expr(s, p->pRight, pSel); sqlite3_str_appendchar(s, 1, ',');
       break;
     default:
       if( !ExprHasProperty(p, EP_TokenOnly) ){
@@ -763,6 +760,30 @@ static void returningHook(Parse *pParse, Table *pTab, ExprList *pNew){
 
 /* ---- tables: columns and unique keys ------------------------------------------------------- */
 
+/* Whether a CHECK refuses NULL in column iCol: one of its conjuncts tests the column IS NOT NULL,
+** which NULL makes false where any other test of it would be NULL, and so pass. The CHECK's names
+** are resolved (TK_COLUMN) once the table is built, and still names (TK_ID) before. */
+static int refusesNull(Expr *p, Table *pTab, int iCol){
+  Expr *x;
+  if( p==0 ) return 0;
+  if( p->op==TK_AND ) return refusesNull(p->pLeft, pTab, iCol) || refusesNull(p->pRight, pTab, iCol);
+  if( p->op!=TK_NOTNULL ) return 0;
+  for(x=p->pLeft; x && x->op==TK_COLLATE; x=x->pLeft){}
+  if( x==0 ) return 0;
+  if( x->op==TK_COLUMN ) return x->iColumn==iCol;
+  if( x->op==TK_ID ) return sqlite3StrICmp(x->u.zToken, pTab->aCol[iCol].zCnName)==0;
+  return 0;
+}
+static int checkedNotNull(Table *pTab, int iCol){
+#ifndef SQLITE_OMIT_CHECK
+  int k;
+  for(k=0; pTab->pCheck && k<pTab->pCheck->nExpr; k++){
+    if( refusesNull(pTab->pCheck->a[k].pExpr, pTab, iCol) ) return 1;
+  }
+#endif
+  return 0;
+}
+
 /* Whether the table declares a constraint ON CONFLICT IGNORE (a NOT NULL, a UNIQUE or the PRIMARY
 ** KEY): a write that breaks it skips the row, unless the statement's own OR clause says otherwise. */
 static int ignoresConflict(Table *pTab){
@@ -819,15 +840,6 @@ static void tables(sqlite3_str *s){
     kv_bool(s, "replaces", replacesConflict(pTab));
     /* An INSERT into an AUTOINCREMENT table counts its keys in sqlite_sequence. */
     kv_bool(s, "autoincrement", (pTab->tabFlags & TF_Autoincrement)!=0);
-    /* The table's CHECKs, which refuse NULL in a column where they are false wherever it is NULL.
-    ** Their names are resolved (TK_COLUMN) once the table is built, and still names (TK_ID) before. */
-    key(s, "checks");
-#ifndef SQLITE_OMIT_CHECK
-    exprList(s, pTab->pCheck, 0);
-#else
-    sqlite3_str_appendall(s, "[]");
-#endif
-    sqlite3_str_appendchar(s, 1, ',');
     key(s, "columns"); sqlite3_str_appendchar(s, 1, '[');
     for(i=0; i<pTab->nCol; i++){
       Column *pCol = &pTab->aCol[i];
@@ -836,11 +848,10 @@ static void tables(sqlite3_str *s){
       kv_str(s, "declared", sqlite3ColumnType(pCol, ""));
       kv_str(s, "affinity", affName(pCol->affinity));
       kv_bool(s, "notNull", pCol->notNull!=0 && !IsVirtual(pTab));
+      kv_bool(s, "checkedNotNull", checkedNotNull(pTab, i));
       /* A generated column keeps its expression where a default would be (iDflt), and is written
-      ** by no INSERT; the expression, its names resolved once the table is built, is what a NOT
-      ** NULL on it refuses NULL in its other columns by. */
+      ** by no INSERT. */
       kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
-      key(s, "expression"); expr(s, (pCol->colFlags & COLFLAG_GENERATED) ? sqlite3ColumnExpr(pTab, pCol) : 0, 0); sqlite3_str_appendchar(s, 1, ',');
       kv_bool(s, "hasDefault", hasDefault(pTab, pCol));
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
@@ -1264,64 +1275,66 @@ static int methodIndex(const char *zDdl){
   return 0;
 }
 
-/* The triggers the replay made, as SQLite parsed them: each one's table, its timing (`before`,
-** `after`, or `instead` for one on a view, which SQLite holds as BEFORE) and its event, listed in
-** gTriggers for the analysis, which reads which rows a trigger may skip. A trigger's WHEN and body
-** may call a function only the application registers, and SQLite resolves them as it codes a
-** write the trigger fires on, so none of them stays: a trigger on a table is dropped, and one on a
-** view made again with an empty body, from its parsed header, since it is what lets a write to
-** the view through (SQLite refuses a write to a view with no INSTEAD OF trigger for it, `UPDATE OF
-** a` only for the columns it names); a WHEN only decides at run time whether the body runs. */
-static void settleTriggers(sqlite3_str *errors){
-  sqlite3_str *list, *redo;
+/* A CREATE TRIGGER's header as SQLite's grammar read it: its table, its timing (`before`, which an
+** unwritten one is, `after` or `instead`) and its event, which say which rows a trigger may skip.
+** SQLite calls this before it checks what the header names and before it reads the body, so the
+** header is known of every trigger the schema holds: one on a shadow table, or that writes one,
+** which the replay's defensive mode refuses to make, and one whose body this build does not parse.
+** For an INSTEAD OF trigger it writes a stand-in with an empty body, which settleTriggers makes. */
+static void triggerHook(Parse *pParse, int tr_tm, int op, IdList *pColumns, SrcList *pTableName){
+  const char *zEvent = op==TK_INSERT ? "insert" : op==TK_UPDATE ? "update" : "delete";
+  const char *zTable;
+  int i;
+  if( pParse->db->init.busy || pTableName==0 || pTableName->nSrc<1 ) return;
+  zTable = pTableName->a[0].zName;
+  gnHeaders++;
+  sqlite3_str_appendchar(gHeaders, 1, '{');
+  kv_str(gHeaders, "table", zTable);
+  kv_str(gHeaders, "timing", tr_tm==TK_INSTEAD ? "instead" : tr_tm==TK_AFTER ? "after" : "before");
+  kv_str(gHeaders, "event", zEvent);
+  closeObj(gHeaders); sqlite3_str_appendchar(gHeaders, 1, ',');
+  if( tr_tm!=TK_INSTEAD ) return;
+  sqlite3_str_appendf(gStandIns, "CREATE TRIGGER \"reylo instead %d\" INSTEAD OF %s", gnHeaders, zEvent);
+  for(i=0; pColumns && i<pColumns->nId; i++) sqlite3_str_appendf(gStandIns, "%s\"%w\"", i ? ", " : " OF ", pColumns->a[i].zName);
+  sqlite3_str_appendf(gStandIns, " ON \"%w\" BEGIN SELECT 1; END;", zTable);
+}
+
+/* Leaves in the replay no trigger but the stand-ins. A trigger's WHEN and body may call a function
+** only the application registers, and SQLite resolves them as it codes a write the trigger fires
+** on, so each one made is dropped; an INSTEAD OF trigger's stand-in lets a write to its view
+** through, which SQLite refuses with none for it (`UPDATE OF a` only for the columns it names). A
+** stand-in for a trigger whose view did not replay fails, and so does every statement on that view. */
+static void settleTriggers(void){
+  sqlite3_str *drop = sqlite3_str_new(0);
   sqlite3_stmt *pLoad = 0;
-  char *zRedo, *zErr = 0;
-  int iDb, i;
+  char *zDrop, *zMake;
+  const char *z;
+  int iDb;
   /* A step that failed after it changed the schema (a virtual table of a module the replay lacks)
   ** leaves every schema unloaded until a statement reads one: this one does. */
   sqlite3_prepare_v2(gDb, "SELECT 1 FROM sqlite_schema", -1, &pLoad, 0);
   sqlite3_finalize(pLoad);
-  list = sqlite3_str_new(0);
-  redo = sqlite3_str_new(0);
-  sqlite3_str_appendchar(list, 1, '[');
   for(iDb=0; iDb<gDb->nDb; iDb++){
     Schema *pSchema = gDb->aDb[iDb].pSchema;
     HashElem *e;
-    if( pSchema==0 ) continue;
-    for(e=sqliteHashFirst(&pSchema->trigHash); e; e=sqliteHashNext(e)){
-      Trigger *p = (Trigger*)sqliteHashData(e);
-      Table *pTab = p->pTabSchema ? (Table*)sqlite3HashFind(&p->pTabSchema->tblHash, p->table) : 0;
-      const char *zEvent = p->op==TK_INSERT ? "insert" : p->op==TK_UPDATE ? "update" : "delete";
-      int view = pTab!=0 && IsView(pTab);
-      sqlite3_str_appendchar(list, 1, '{');
-      kv_str(list, "table", pTab ? pTab->zName : p->table);
-      kv_str(list, "timing", view ? "instead" : p->tr_tm==TRIGGER_BEFORE ? "before" : "after");
-      kv_str(list, "event", zEvent);
-      closeObj(list); sqlite3_str_appendchar(list, 1, ',');
-      sqlite3_str_appendf(redo, "DROP TRIGGER \"%w\".\"%w\";", gDb->aDb[iDb].zDbSName, p->zName);
-      if( !view ) continue;
-      /* A temporary trigger names its view's schema; any other is in its view's own. */
-      if( iDb==1 ) sqlite3_str_appendf(redo, "CREATE TEMP TRIGGER \"%w\" INSTEAD OF %s", p->zName, zEvent);
-      else sqlite3_str_appendf(redo, "CREATE TRIGGER \"%w\".\"%w\" INSTEAD OF %s", gDb->aDb[iDb].zDbSName, p->zName, zEvent);
-      for(i=0; p->pColumns && i<p->pColumns->nId; i++) sqlite3_str_appendf(redo, "%s\"%w\"", i ? ", " : " OF ", p->pColumns->a[i].zName);
-      if( iDb==1 ) sqlite3_str_appendf(redo, " ON \"%w\".\"%w\"", gDb->aDb[sqlite3SchemaToIndex(gDb, pTab->pSchema)].zDbSName, pTab->zName);
-      else sqlite3_str_appendf(redo, " ON \"%w\"", pTab->zName);
-      sqlite3_str_appendall(redo, " BEGIN SELECT 1; END;");
+    for(e=pSchema ? sqliteHashFirst(&pSchema->trigHash) : 0; e; e=sqliteHashNext(e)){
+      sqlite3_str_appendf(drop, "DROP TRIGGER \"%w\".\"%w\";", gDb->aDb[iDb].zDbSName, ((Trigger*)sqliteHashData(e))->zName);
     }
   }
-  closeArr(list);
-  sqlite3_free(gTriggers);
-  gTriggers = sqlite3_str_finish(list);
-  zRedo = sqlite3_str_finish(redo);
-  if( zRedo && sqlite3_exec(gDb, zRedo, 0, 0, &zErr)!=SQLITE_OK ){
-    /* No step of the DDL's: the replay's own. */
-    sqlite3_str_appendchar(errors, 1, '{');
-    kv_bool(errors, "own", 1);
-    kv_str(errors, "message", zErr);
-    closeObj(errors); sqlite3_str_appendchar(errors, 1, ',');
+  zDrop = sqlite3_str_finish(drop);
+  if( zDrop ) sqlite3_exec(gDb, zDrop, 0, 0, 0);
+  zMake = sqlite3_str_finish(gStandIns); gStandIns = 0;
+  for(z=zMake; z && *z; ){
+    sqlite3_stmt *pMake = 0;
+    const char *zTail = 0;
+    if( sqlite3_prepare_v2(gDb, z, -1, &pMake, &zTail)==SQLITE_OK ) sqlite3_step(pMake);
+    sqlite3_finalize(pMake);
+    if( zTail==0 || zTail==z ) break;
+    z = zTail;
   }
-  sqlite3_free(zErr);
-  sqlite3_free(zRedo);
+  sqlite3_free(zDrop); sqlite3_free(zMake);
+  closeArr(gHeaders);
+  gTriggers = sqlite3_str_finish(gHeaders); gHeaders = 0;
 }
 
 /* Replays the DDL into a fresh in-memory database; errors are reported, not fatal. The host's
@@ -1387,9 +1400,13 @@ static int openSchema(
   sqlite3_free(aMissing);
   sqlite3_db_config(gDb, SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)0);
   sqlite3_set_authorizer(gDb, replayAuth, 0);
+  gHeaders = sqlite3_str_new(0); gStandIns = sqlite3_str_new(0); gnHeaders = 0;
+  sqlite3_str_appendchar(gHeaders, 1, '[');
+  reylo_trigger_hook = triggerHook;
   for(i=0; i<nDdl; i++){
     char *zErr = 0;
     int nTry, rcExec = SQLITE_OK;
+    const int nHeaders = gnHeaders;
     /* A CHECK, an index's expression or a generated column that calls a function the host's
     ** connection does not have (an extension the application loads, such as sqlite-jsonschema's
     ** jsonschema_matches) stops CREATE TABLE and CREATE INDEX, though reading the table never
@@ -1406,7 +1423,8 @@ static int openSchema(
        || sqlite3_create_function_v2(gDb, &zErr[sizeof(zNoFunction)-1], -1, flags, 0, hostFunctionStub, 0, 0, 0)!=SQLITE_OK ) break;
       sqlite3_free(zErr); zErr = 0;
     }
-    if( rcExec!=SQLITE_OK && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
+    /* A trigger is wanted for its header alone, which it has given. */
+    if( rcExec!=SQLITE_OK && gnHeaders==nHeaders && !internalTable(azDdl[i], zErr) && !methodIndex(azDdl[i]) ){
       sqlite3_str_appendchar(errors, 1, '{');
       kv_int(errors, "index", i);
       kv_str(errors, "message", zErr);
@@ -1414,7 +1432,8 @@ static int openSchema(
     }
     sqlite3_free(zErr);
   }
-  settleTriggers(errors);
+  reylo_trigger_hook = 0;
+  settleTriggers();
   /* The statement is prepared as the application's SQLite prepares it, which writes a virtual
   ** table's shadow table directly unless the application turns defensive mode on itself. */
   sqlite3_set_authorizer(gDb, 0, 0);
@@ -1531,7 +1550,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 7
+#define REYLO_TREE_VERSION 8
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
