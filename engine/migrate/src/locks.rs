@@ -1098,32 +1098,15 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
                     faithful = copied;
-                    let answer = match db.script(&t.instant).await {
-                        Ok(()) => (!t.in_place).then_some(false),
-                        Err(e) if online_refused(&e) => match &t.own {
-                            Some(in_place) => {
-                                let before = table_id(db, &copy).await;
-                                match db.script(in_place).await {
-                                    Err(e) if online_refused(&e) => (copies || t.guessed && guessable).then_some(true),
-                                    Ok(()) => match t.beside {
-                                        None => None,
-                                        Some(true) => Some(true),
-                                        // A table InnoDB rebuilds in place is a new one, with an id of its
-                                        // own; where the ids can't be read, it is taken to read every row.
-                                        Some(false) => match (before, table_id(db, &copy).await) {
-                                            (Some(before), Some(after)) => Some(before != after),
-                                            _ => Some(true),
-                                        },
-                                    },
-                                    Err(_) => None,
-                                }
-                            }
-                            None => Some(true),
-                        },
-                        // The copy has none of the table's foreign keys, nor what an earlier statement made.
-                        Err(_) => None,
-                    };
-                    db.exec(&format!("drop table {copy}")).await?;
+                    let refused = copies || t.guessed && guessable;
+                    let (mut answer, failed) = probe(db, &copy, t, refused).await?;
+                    // A copy that took the earlier statements may not take this one where the table would,
+                    // as a foreign key to a column the copy alone has changed: the table as it was before
+                    // the file is tried instead, and only what MySQL copies it for is taken.
+                    if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
+                        db.exec(&copy_of(&copy, &table)).await?;
+                        answer = probe(db, &copy, t, refused).await?.0.filter(|blocks| *blocks);
+                    }
                     answer
                 }
                 // Where no copy can be made to try it on, it is taken to block.
@@ -1268,6 +1251,39 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
     Some(crate::sql::Statement { tokens: crate::sql::tokenize(&text, Dialect::Mysql), text })
 }
 
+/// What MySQL answers `t` with on the empty copy `copy`, which it then drops; and whether it refused the
+/// change for another reason than how it would run it. Refused it in place too, MySQL is taken to copy
+/// the table where `refused` says so.
+async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool) -> Result<(Option<bool>, bool), Error> {
+    let answer = match db.script(&t.instant).await {
+        Ok(()) => ((!t.in_place).then_some(false), false),
+        Err(e) if online_refused(&e) => match &t.own {
+            Some(in_place) => {
+                let before = table_id(db, copy).await;
+                match db.script(in_place).await {
+                    Err(e) if online_refused(&e) => (refused.then_some(true), false),
+                    Ok(()) => match t.beside {
+                        None => (None, false),
+                        Some(true) => (Some(true), false),
+                        // A table InnoDB rebuilds in place is a new one, with an id of its own; where the
+                        // ids can't be read, it is taken to read every row.
+                        Some(false) => match (before, table_id(db, copy).await) {
+                            (Some(before), Some(after)) => (Some(before != after), false),
+                            _ => (Some(true), false),
+                        },
+                    },
+                    Err(_) => (None, false),
+                }
+            }
+            None => (Some(true), false),
+        },
+        // The copy has none of the table's foreign keys, nor what an earlier statement made.
+        Err(_) => (None, true),
+    };
+    db.exec(&format!("drop table {copy}")).await?;
+    Ok(answer)
+}
+
 /// The ids InnoDB gives `table` of the database, or each of its partitions, which a rebuild changes; None
 /// where they can't be read, as without the PROCESS privilege.
 async fn table_id(db: &mut Db, table: &str) -> Option<String> {
@@ -1276,8 +1292,8 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
     rows.first().map(|r| r.text("id").to_string()).filter(|id| !id.is_empty())
 }
 
-/// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
-/// that add, drop or rename them (`changes`, each statement's clauses together) left them, where those
+/// Makes an empty copy of `table` named `copy`, with its columns and indexes as the earlier statements
+/// of the file that change them (`changes`, each statement's clauses together) left them, where those
 /// are `known`. Whether the copy took them all: one it couldn't add is left off; and where it couldn't
 /// drop or rename one, the copy keeps only its primary key and the indexes MySQL won't drop, as an
 /// AUTO_INCREMENT column's, since an index only adds to what MySQL copies a table for, and the table
@@ -1358,8 +1374,8 @@ fn holds_rows(engine: &str) -> bool {
     matches!(engine, "InnoDB" | "MyISAM" | "MEMORY" | "ARCHIVE" | "CSV")
 }
 
-/// A clause that adds, drops or renames an index, which the copies of its table take after the
-/// statement that has it.
+/// A clause that adds, drops or renames an index or changes a column, which the copies of its table take
+/// after the statement that has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Replay {
     clause: String,
@@ -1383,7 +1399,8 @@ struct Read {
     renames: Option<Option<String>>,
     /// Whether it drops a check, or may.
     unchecks: bool,
-    /// Its clauses that add, drop or rename an index, which the copies of its table take after it.
+    /// Its clauses that add, drop or rename an index or change a column, which the copies of its table
+    /// take after it.
     indexes: Vec<Replay>,
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
@@ -1535,15 +1552,29 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let kind = |w: &str| matches!(w, "INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY");
         words[0] == "ADD" && (words.get(1).is_some_and(|w| kind(w)) || words.get(1).is_some_and(|w| w == "CONSTRAINT") && words.iter().skip(2).take(2).any(|w| kind(w)))
     };
+    // A column's change, which takes the column's indexes with it.
+    let column = |id: u32| {
+        let words = words(id);
+        let second = words.get(1).map(String::as_str);
+        match words[0].as_str() {
+            "MODIFY" | "CHANGE" => true,
+            "RENAME" => second == Some("COLUMN"),
+            "ALTER" => !matches!(second, Some("CHECK" | "CONSTRAINT")),
+            "DROP" => !matches!(second, Some("INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK" | "CONSTRAINT" | "PARTITION")),
+            "ADD" => !matches!(second, Some("INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY" | "CONSTRAINT" | "FOREIGN" | "CHECK" | "PARTITION")),
+            _ => false,
+        }
+    };
     // A constraint dropped is one of the copy's indexes only where it was the table's: the copy's checks
     // have other names, and it has no foreign key. An index added goes on the copy too, so that what
-    // replaces one is there for a later statement; a foreign key doesn't, as the copy has none.
+    // replaces one is there for a later statement; a foreign key doesn't, as the copy has none. Each
+    // column's change goes on it, with what that does to the column's indexes.
     let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
         [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false }),
         _ => {
             let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
             let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
-            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds).then(|| Replay { clause: text(id), only_if: None, adds, primary })
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column(id)).then(|| Replay { clause: text(id), only_if: None, adds, primary })
         }
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
