@@ -170,10 +170,14 @@ pub struct Server {
     /// (`utf8mb4_unicode_ci` under mysql2), and a comparison with a table's column of another
     /// one fails with "Illegal mix of collations".
     pub collation: Option<(String, String)>,
+    /// The server's own collation of utf8mb4, which a read's text takes in a database of another
+    /// character set: converted to that character set, a character it lacks would be read as `?`.
+    pub utf8mb4: Option<String>,
 }
 
-/// The server's version, which names MariaDB, and the database's character set and collation.
-pub const MYSQL_SERVER_QUERY: &str = "select version(), @@character_set_database, @@collation_database";
+/// The server's version, which names MariaDB, the database's character set and collation, and the
+/// server's own collation of utf8mb4.
+pub const MYSQL_SERVER_QUERY: &str = "select version(), @@character_set_database, @@collation_database, (select collation_name from information_schema.collations where character_set_name = 'utf8mb4' and is_default = 'Yes')";
 
 impl Server {
     /// The facts in the rows [`MYSQL_SERVER_QUERY`] answered with.
@@ -188,6 +192,7 @@ impl Server {
                 (Some(cs), Some(co)) if plain(&cs) && plain(&co) => Some((cs, co)),
                 _ => None,
             },
+            utf8mb4: text(3).filter(plain),
         }
     }
 }
@@ -1538,8 +1543,16 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    let read = match &server.collation {
-                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`reylo.j`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
+                    // The JSON_TABLE's own text is utf8mb4, which keeps every character, so it takes
+                    // the database's collation where that is a utf8mb4 one, and the server's own
+                    // utf8mb4 collation where the database's character set is another.
+                    let collation = match &server.collation {
+                        Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => Some(collation),
+                        Some(_) => server.utf8mb4.as_ref(),
+                        None => None,
+                    };
+                    let read = match collation {
+                        Some(collation) if text_member(m) && !server.mariadb => format!("CONVERT(`reylo.j`.{} USING utf8mb4) COLLATE {collation}", q(&m.name)),
                         _ => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
@@ -2589,13 +2602,19 @@ mod tests {
         Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("utf8mb4"), serde_json::json!("utf8mb4_0900_ai_ci")]])
     }
 
+    /// A database of latin1 on MySQL 8.4.
+    fn latin1() -> Server {
+        Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci"), serde_json::json!("utf8mb4_0900_ai_ci")]])
+    }
+
     fn mariadb() -> Server {
         Server::of(&[vec![serde_json::json!("11.8.9-MariaDB"), serde_json::json!("utf8mb4"), serde_json::json!("utf8mb4_general_ci")]])
     }
 
     #[test]
     fn the_server_is_read_from_its_version_and_the_databases_collation() {
-        assert_eq!(mysql_8(), Server { mariadb: false, collation: Some(("utf8mb4".into(), "utf8mb4_0900_ai_ci".into())) });
+        assert_eq!(mysql_8(), Server { mariadb: false, collation: Some(("utf8mb4".into(), "utf8mb4_0900_ai_ci".into())), utf8mb4: None });
+        assert_eq!(latin1().utf8mb4.as_deref(), Some("utf8mb4_0900_ai_ci"));
         assert!(mariadb().mariadb);
         // A name that is not a plain collation name is never written into the statement.
         assert_eq!(Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("utf8mb4"), serde_json::json!("x) or (1")]]).collation, None);
@@ -2610,6 +2629,9 @@ mod tests {
             my(&mysql_8()),
             "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
+        // In a database of another character set, the text stays utf8mb4, in the server's own utf8mb4 collation.
+        assert!(my(&latin1()).contains("CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`"));
+        assert!(!my(&latin1()).contains("latin1"));
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
         // MariaDB compares its JSON_TABLE's text with any column already, and reads a JSON null as SQL NULL.

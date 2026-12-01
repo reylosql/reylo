@@ -752,6 +752,37 @@ test("MySQL: a rows table's text compares with a column of any collation, a lite
   }
 });
 
+test("MySQL: in a database of another character set, a rows read keeps every character, compares with a column of either character set, and an insert that selects it stores what was given", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_latin1");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set latin1`);
+    await my.db.query("create table t (id bigint primary key, x varchar(32) not null)");
+    await my.db.query("create table u (id bigint primary key, x varchar(32) character set utf8mb4 collate utf8mb4_0900_ai_ci not null)");
+    await my.db.query("create table w (b text character set utf8mb4)");
+    await my.db.query("insert into t values (1, 'a'), (2, 'é')");
+    await my.db.query("insert into u values (1, 'a'), (2, 'é'), (3, '😀')");
+    const cases: [string, Record<string, unknown>, object[]][] = [
+      ["select r.b from :p::rows(b text not null) r", { p: [{ b: "😀" }, { b: "é" }, { b: "x" }] }, [{ b: "😀" }, { b: "é" }, { b: "x" }]],
+      ["select t.id from t join :p::rows(x varchar(32) not null) r on r.x = t.x order by t.id", { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }]],
+      ["select u.id from u join :p::rows(x varchar(32) not null) r on r.x = u.x order by u.id", { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }, { id: 3n }]],
+      ["select r.x from :p::rows(x varchar(32) not null) r where r.x = :q", { p: [{ x: "😀" }, { x: "a" }], q: "😀" }, [{ x: "😀" }]],
+    ];
+    let n = 0;
+    for (const [sql, params, want] of cases) {
+      const q = await built(root, my.url, `latin1_${n++}`, sql);
+      assert.deepEqual(plain(await q.run(my.db, params)), want, sql);
+    }
+    const insert = await built(root, my.url, "latin1_insert", "insert into w (b) select r.b from :p::rows(b text not null) r");
+    await insert.run(my.db, { p: [{ b: "😀" }] });
+    const [stored] = await my.db.query("select hex(b) as h from w");
+    assert.deepEqual(plain(stored), [{ h: "F09F9880" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("MySQL: an insert's rows take the row alias written after the column list, which ON DUPLICATE KEY UPDATE reads", { skip: mysqlLive }, async () => {
   const my = await mysqlDatabase("reylo_row_alias");
   const root = project("mysql2");
