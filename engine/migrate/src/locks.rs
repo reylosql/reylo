@@ -1046,18 +1046,15 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     // told, and whether one may have of any table.
     let (mut unknown_indexes, mut any_unknown_indexes) = (BTreeSet::new(), false);
     for s in statements {
+        // An index made or dropped on its own is the `alter table` that makes or drops it.
+        let tokens = if options.version == 0 { s.tokens.clone() } else { crate::sql::tokenize_on(&s.text, Dialect::Mysql, options.version.into()) };
+        let as_alter = index_as_alter(&tokens);
+        let s = as_alter.as_ref().unwrap_or(s);
         if !crate::sql::alters_table(s) {
-            // An index dropped on its own is dropped from the table's copies as `alter table` drops one,
-            // read as the server reads it.
-            let tokens = if options.version == 0 { s.tokens.clone() } else { crate::sql::tokenize_on(&s.text, Dialect::Mysql, options.version.into()) };
+            // One that isn't read leaves the indexes of the table it drops one of unknown.
             let words = words_of(&tokens);
             if words.len() > 1 && words[0] == "DROP" && words[1] == "INDEX" {
-                match &tokens[..] {
-                    [_, _, name, on, table, rest @ ..] if on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") => {
-                        indexes.entry(unquoted(table).to_lowercase()).or_default().push(vec![(format!("drop index {}", name.text), None)]);
-                    }
-                    _ => any_unknown_indexes = true,
-                }
+                any_unknown_indexes = true;
             }
             // A trigger leaves its table as it is.
             let trigger = matches!(s.tokens[0].upper().as_str(), "CREATE" | "DROP") && s.tokens.iter().take(8).any(|t| t.upper() == "TRIGGER") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty();
@@ -1200,6 +1197,62 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         }
     }
     Ok(found)
+}
+
+/// The `alter table` a `create index` or `drop index` statement's tokens (as the server reads them) say,
+/// its algorithm and lock among its clauses; none where they aren't read, as for a table named with
+/// its database.
+fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement> {
+    let words = words_of(tokens);
+    let word = |k: usize| words.get(k).map(String::as_str);
+    let (made, at) = match (word(0)?, word(1)?) {
+        ("CREATE", "UNIQUE" | "FULLTEXT" | "SPATIAL") => (Some(format!("{} ", tokens[1].text)), 2),
+        ("CREATE", _) => (Some(String::new()), 1),
+        ("DROP", _) => (None, 1),
+        _ => return None,
+    };
+    if word(at)? != "INDEX" {
+        return None;
+    }
+    let name = &tokens.get(at + 1)?.text;
+    let mut k = at + 2;
+    // An index type written before the table, which `alter table` writes before the key parts.
+    let mut kind = String::new();
+    if made.is_some() && word(k) == Some("USING") {
+        kind = format!(" {} {}", tokens[k].text, tokens.get(k + 1)?.text);
+        k += 2;
+    }
+    if word(k)? != "ON" || tokens.get(k + 2).is_some_and(|t| t.text == ".") {
+        return None;
+    }
+    let table = &tokens.get(k + 1)?.text;
+    let (mut body, mut clauses, mut depth, mut k) = (Vec::new(), Vec::new(), 0, k + 2);
+    while let Some(t) = tokens.get(k) {
+        match (depth, word(k)) {
+            (0, Some(option @ ("ALGORITHM" | "LOCK"))) => {
+                let value = if word(k + 1) == Some("=") { k + 2 } else { k + 1 };
+                clauses.push(format!("{}={}", option.to_lowercase(), tokens.get(value)?.text));
+                k = value + 1;
+                continue;
+            }
+            _ => {
+                depth += match t.text.as_str() {
+                    "(" => 1,
+                    ")" => -1,
+                    _ => 0,
+                };
+                body.push(t.text.as_str());
+            }
+        }
+        k += 1;
+    }
+    let change = match made {
+        Some(unique) => format!("add {unique}index {name}{kind} {}", body.join(" ")),
+        None if body.is_empty() => format!("drop index {name}"),
+        None => return None,
+    };
+    let text = std::iter::once(format!("alter table {table} {change}")).chain(clauses).collect::<Vec<_>>().join(", ");
+    Some(crate::sql::Statement { tokens: crate::sql::tokenize(&text, Dialect::Mysql), text })
 }
 
 /// The ids InnoDB gives `table` of the database, or each of its partitions, which a rebuild changes; None
@@ -2255,6 +2308,22 @@ mod tests {
 
     #[test]
     fn asks_mysql_to_change_a_table_letting_writes_through() {
+        // An index made or dropped on its own, as `alter table` says it.
+        let as_alter = |sql: &str| index_as_alter(&crate::sql::tokenize(sql, Dialect::Mysql)).map(|s| s.text);
+        for (sql, alter) in [
+            ("create index i on t (v)", Some("alter table t add index i ( v )")),
+            ("create unique index i using btree on `t` (a(10), b desc) comment 'x' algorithm = inplace lock=none", Some("alter table `t` add unique index i using btree ( a ( 10 ) , b desc ) comment 'x', algorithm=inplace, lock=none")),
+            ("CREATE FULLTEXT INDEX f ON t (s)", Some("alter table t add FULLTEXT index f ( s )")),
+            ("drop index i on t lock=none", Some("alter table t drop index i, lock=none")),
+            ("drop index `i` on t", Some("alter table t drop index `i`")),
+            ("drop index i on db.t", None),
+            ("create index i on db.t (v)", None),
+            ("create table t (id int)", None),
+            ("drop table t", None),
+            ("create trigger i before insert on t for each row set new.v = 1", None),
+        ] {
+            assert_eq!(as_alter(sql).as_deref(), alter, "{sql}");
+        }
         let options = syntax::mysql::Options::default();
         for enables in ["alter table t enable keys", "alter table `t` rename to u, enable keys", "ALTER TABLE t ENABLE /* x */ KEYS, rename as u", "alter table t /*!50000 enable keys */", "alter table t disable keys, enable keys"] {
             assert_eq!(switches_keys(enables, options), Some(true), "{enables}");
