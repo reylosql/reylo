@@ -174,7 +174,6 @@ mod tests {
         ("data_type", "a column's type without its modifiers, which column_type writes"),
         ("table_type", "whether a table is a view, which the views rows say"),
         ("auto_increment", "a word of extra, which the columns rows hold"),
-        ("is_default", "a character set's default collation, which the server's version fixes"),
     ];
 
     /// Every column of `information_schema` a query of the engine's names, the fingerprint names
