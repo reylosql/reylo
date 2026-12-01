@@ -1495,11 +1495,18 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let unchecks = clauses.iter().any(|&id| matches!(check(id), Some(Check::Drop | Check::Alter(false))) || begins(id, "DROP", &["CONSTRAINT"]));
     let single = of("AlterTableSpecSingleOpt").first().copied().filter(|&id| !words(id).is_empty());
     let of_partition = |id: u32, what: &[&str]| what.iter().any(|w| begins(id, w, &["PARTITION"]));
+    // An index added, which MySQL builds from every row.
+    let builds = |id: u32| {
+        let words = words(id);
+        let kind = |w: &str| matches!(w, "INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY");
+        words[0] == "ADD" && (words.get(1).is_some_and(|w| kind(w)) || words.get(1).is_some_and(|w| w == "CONSTRAINT") && words.iter().skip(2).take(2).any(|w| kind(w)))
+    };
     // A constraint dropped is one of the copy's indexes only where it was the table's: the copy's checks
-    // have other names, and it has no foreign key.
+    // have other names, and it has no foreign key. An index added goes on the copy too, so that what
+    // replaces one is there for a later statement; a foreign key doesn't, as the copy has none.
     let indexes: Vec<(String, Option<String>)> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
         [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| (format!("drop index {}", tree.slice(name)), Some(unquote(tree.slice(name))))),
-        _ => (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"])).then(|| (text(id), None)),
+        _ => (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || builds(id) && !words(id).iter().any(|w| w == "FOREIGN")).then(|| (text(id), None)),
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
@@ -1580,12 +1587,6 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let drops_key = |id: u32| begins(id, "DROP", &["FOREIGN", "CONSTRAINT"]);
     let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id));
     let adds = single.is_none() && clauses.iter().all(|&id| words(id)[0] == "ADD");
-    // An index added, which MySQL builds from every row.
-    let builds = |id: u32| {
-        let words = words(id);
-        let kind = |w: &str| matches!(w, "INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY");
-        words[0] == "ADD" && (words.get(1).is_some_and(|w| kind(w)) || words.get(1).is_some_and(|w| w == "CONSTRAINT") && words.iter().skip(2).take(2).any(|w| kind(w)))
-    };
     let guessed = beside && !own && engine.is_none() && !clauses.iter().any(|&id| keys(id));
     let beside = beside.then(|| clauses.iter().any(|&id| builds(id)));
     read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside, guessed }), adds)
