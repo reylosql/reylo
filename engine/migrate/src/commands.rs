@@ -127,6 +127,11 @@ pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
+    // A run that failed may have left the session in a transaction, whose locks would outlast it on
+    // a session the host keeps; outside one, a rollback is only a warning.
+    if code.is_err() {
+        let _ = db.exec("rollback").await;
+    }
     let unlocked = unlock(db).await;
     let code = code?;
     unlocked?;
@@ -552,8 +557,12 @@ async fn ensure_history(db: &mut Db) -> Result<(), Error> {
             let _ = db.exec("rollback").await;
         }
         made?;
+    } else if d != Dialect::Postgres {
+        // On Postgres the table is there by now: made above, or found, its name read off it. A
+        // `create … if not exists` would only send the session a notice, which an app's own client
+        // may print.
+        db.exec(&history_ddl(d, &history)).await?;
     }
-    db.exec(&history_ddl(d, &history)).await?;
     if !has_fingerprint(db).await? {
         db.exec(&format!("alter table {history} add column fingerprint text")).await?;
     }

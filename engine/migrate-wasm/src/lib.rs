@@ -26,6 +26,8 @@
 //!   answers it, `{ "status": "config", "config" }` or `{ "status": "configError", "error" }`, for a
 //!   host with no engine that has to find the project's migrations.
 //!
+//! - `reylo_abi() -> u32`: the version of these calls, [`ABI`], which a host checks before any other.
+//!
 //! The one import is the clock, `reylo.reylo_now_ms() -> f64` (`reylo-migrate`'s `time`).
 
 use reylo_migrate::db::{Answer, Db, Row, Session};
@@ -271,6 +273,14 @@ unsafe fn bytes_at(ptr: *mut u8, len: usize) -> Box<[u8]> {
 unsafe fn text_at(ptr: *mut u8, len: usize) -> String {
     // SAFETY: the caller's.
     String::from_utf8_lossy(&unsafe { bytes_at(ptr, len) }).into_owned()
+}
+
+/// The version of the calls above, raised by any change a host must follow.
+pub const ABI: u32 = 1;
+
+#[no_mangle]
+pub extern "C" fn reylo_abi() -> u32 {
+    ABI
 }
 
 #[no_mangle]
