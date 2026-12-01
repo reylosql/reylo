@@ -7,7 +7,8 @@
 //! The calls, every text UTF-8 JSON in the module's memory, written where `reylo_alloc` gave room:
 //! - `reylo_start(ptr, len) -> handle`: a run, of `{ "command": "deploy" | "status" | "release", "dialect":
 //!   "postgres" | "mysql" | "sqlite", "url", "files": [[name, text]], "lock", "schema", "oldLock" }`,
-//!   `oldLock` true where the lock's name before 0.8.0 is beside the files. `release` takes no files:
+//!   `oldLock` true where the lock's name before 0.8.0 is beside the files, and `exclude` the project
+//!   file's `migrate.exclude`. `release` takes no files:
 //!   it puts back a session a run that stopped partway left, out of any transaction, without its lock.
 //! - `reylo_poll(handle) -> 0 | 1`: 0 where it waits on the request `reylo_request` gives, 1 where it
 //!   has finished and `reylo_result` gives its outcome.
@@ -183,6 +184,11 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
         other => return Err(format!("no command named {other:?}")),
     };
     let text = |key: &str| request[key].as_str().map(String::from);
+    // The project file's `migrate.exclude`, as the engine read it.
+    let exclude = match request.get("exclude") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| format!("migrate.exclude: {e}"))?,
+        _ => Default::default(),
+    };
     let files = request["files"].as_array().map(|files| files.iter().filter_map(|f| Some((f[0].as_str()?.to_string(), f[1].as_str().unwrap_or_default().to_string()))).collect()).unwrap_or_default();
     // The files are the host's, so no path is read: each names where the command line would find it.
     let home = PathBuf::from("reylo");
@@ -194,6 +200,7 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: PathBuf::new(),
+        exclude,
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
     Ok((options, dialect, command))
@@ -214,6 +221,20 @@ fn start(request: &str) -> Run {
     let session = Hosted { dialect, exchange: exchange.clone() };
     let future = async move {
         let mut db = Db::Host(Box::new(session));
+        // A transaction the app has open would be ended by the run's own, or committed by a MySQL
+        // migration's DDL, its work with it: refused before anything is sent that could end it. On
+        // Postgres a statement inside one starts after its transaction did. On MySQL InnoDB lists it
+        // once it has touched a table, to an account that may read the list (PROCESS); one that may
+        // not, or a server with no such list (Vitess), isn't asked.
+        let open = match (dialect, command) {
+            (_, Command::Release) => false,
+            (Dialect::Postgres, _) => db.rows("select statement_timestamp() <> transaction_timestamp() as open").await?.first().is_some_and(|r| r.flag("open")),
+            (Dialect::Mysql, _) => db.rows("select count(*) > 0 as open from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()").await.ok().and_then(|rows| rows.first().map(|r| r.flag("open"))).unwrap_or(false),
+            (Dialect::Sqlite, _) => false,
+        };
+        if open {
+            return Err(Error::new("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins".into()));
+        }
         if let Command::Release = command {
             reylo_migrate::release_on_host(&mut db).await?;
             return Ok(json!({ "code": 0, "lines": [], "problems": [] }));

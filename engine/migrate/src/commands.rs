@@ -135,11 +135,6 @@ async fn deploy_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
             (code, HOST_RUN.with(std::cell::RefCell::take))
         })
         .await;
-    // A run that failed may have left the session in a transaction, whose locks would outlast it on
-    // a session the host keeps; outside one, a rollback is only a warning.
-    if code.is_err() {
-        let _ = db.exec("rollback").await;
-    }
     let unlocked = unlock(db).await;
     let code = code?;
     unlocked?;
