@@ -1514,7 +1514,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
             // A binary member is read as its hexadecimal text and decoded with UNHEX().
             // A text member a read selects is declared in the database's character set, so that a
             // character the set lacks is an error rather than a `?` (a column with none takes the
-            // connection's); one whose type names its own is kept as written.
+            // connection's), and in its collation, which picks an ENUM's or a SET's label; one whose
+            // type names its own set is kept as written.
             let own = |m: &Member| match &server.collation {
                 Some((charset, collation)) if text_member(m) && !text_qualified(m) && !server.mariadb => Some((charset, collation)),
                 _ => None,
@@ -1534,8 +1535,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         json_type(m, dialect)
                     } else if binary(m, dialect) {
                         "longtext".to_string()
-                    } else if let Some((charset, _)) = own(m).filter(|_| read) {
-                        format!("{} CHARACTER SET {charset}", m.ty)
+                    } else if let Some((charset, collation)) = own(m).filter(|_| read) {
+                        format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
                     } else {
                         m.ty.clone()
                     };
@@ -2648,16 +2649,16 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
         // In a database of another character set, the member is declared in it, so that a character it lacks is an error, and compares in its collation.
         let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
-        assert!(my(&latin1).contains("`reylo.j`.`x` COLLATE latin1_swedish_ci AS `x`") && my(&latin1).contains("`x` varchar(32) CHARACTER SET latin1 PATH"), "{}", my(&latin1));
+        assert!(my(&latin1).contains("`reylo.j`.`x` COLLATE latin1_swedish_ci AS `x`") && my(&latin1).contains("`x` varchar(32) CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH"), "{}", my(&latin1));
         // A member whose type names its character set, or `binary` for its binary collation, is read as written.
         let sql = "select r.y from :p::rows(y varchar(8) character set utf8mb4, z enum('a (b)', 'c d'), w char(2) binary) r";
         let written = expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql;
         assert!(written.contains("`reylo.j`.`y` AS `y`") && written.contains("`y` varchar(8) character set utf8mb4 PATH"), "{written}");
-        assert!(written.contains("`reylo.j`.`z` COLLATE latin1_swedish_ci AS `z`") && written.contains("CHARACTER SET latin1 PATH '$.\"z\"'"), "{written}");
+        assert!(written.contains("`reylo.j`.`z` COLLATE latin1_swedish_ci AS `z`") && written.contains("CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH '$.\"z\"'"), "{written}");
         assert!(written.contains("`reylo.j`.`w` AS `w`"), "{written}");
         // An insert's members take the target columns' character sets when stored, so they are declared as written.
         let sql = "insert into t :p::rows(x varchar(32) not null)";

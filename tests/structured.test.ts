@@ -793,6 +793,23 @@ test("MySQL: in a database of another character set, a rows read compares as tha
   }
 });
 
+test("MySQL: a rows read picks an ENUM's label in the database's collation", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_label_collation");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set utf8mb4 collate utf8mb4_bin`);
+    await my.db.query("create table w (e enum('a', 'A'))");
+    const read = await built(root, my.url, "label_read", "select r.e from :p::rows(e enum('a', 'A')) r");
+    assert.deepEqual(plain(await read.run(my.db, { p: [{ e: "A" }] })), [{ e: "A" }]);
+    const insert = await built(root, my.url, "label_insert", "insert into w (e) select r.e from :p::rows(e enum('a', 'A')) r");
+    await insert.run(my.db, { p: [{ e: "A" }] });
+    assert.deepEqual(plain((await my.db.query("select hex(e) as e from w"))[0]), [{ e: "41" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("MySQL: an insert's rows take the row alias written after the column list, which ON DUPLICATE KEY UPDATE reads", { skip: mysqlLive }, async () => {
   const my = await mysqlDatabase("reylo_row_alias");
   const root = project("mysql2");
