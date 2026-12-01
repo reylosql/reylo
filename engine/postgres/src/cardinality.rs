@@ -4664,6 +4664,18 @@ mod tests {
     }
 
     #[test]
+    fn a_column_named_as_an_expression_prints_is_that_column_and_never_the_expression() {
+        let mut c = joined();
+        // `create table users (…, "(lower(name))" text unique)`: a column, which the catalog
+        // reports with no type of an expression's.
+        c.unique_keys.get_mut("users").expect("users").push(vec!["(lower(name))".into()]);
+        c.column_types.get_mut("users").expect("users").insert("(lower(name))".into(), oid::TEXT);
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        assert!(at("select id from users where lower(name) = $1").is_err());
+        assert_eq!(at(r#"select id from users where "(lower(name))" = $1"#), Ok(()));
+    }
+
+    #[test]
     fn a_unique_index_over_an_expression_or_with_a_predicate_bounds_what_it_covers() {
         let mut c = joined();
         // `create unique index on users (lower(email))`, `… on posts (title) where score is null`,

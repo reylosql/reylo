@@ -6134,7 +6134,7 @@ mod tests {
                             .filter(|(_, name, _)| named(name))
                             .map(|(oid, name, definition)| vec![json!(oid), json!(name), json!(1), json!(true), if definition.is_empty() { Value::Null } else { json!(definition) }, json!("id"), json!(true)])
                             .collect(),
-                        cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([23]), Value::Null]],
+                        cardinality::UNIQUE_KEYS_QUERY if named("todos") => vec![vec![json!("todos"), json!(["id"]), json!([null]), Value::Null]],
                         _ => vec![],
                     };
                     answers.insert(id, Answer::Rows { rows });
