@@ -196,11 +196,14 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       // A transaction the app has open, which a migration's DDL would commit with its work: MySQL
       // says so in the status of its reply to any statement (SERVER_STATUS_IN_TRANS), as no table
       // of its says reliably. Refused before anything else is sent.
-      const [reply] = (await conn.query({ sql: "do 0", ...asWritten }).catch(fail)) as [{ serverStatus?: number }];
-      if (((reply?.serverStatus ?? 0) & 1) !== 0) {
-        // A pooled one was handed back mid-transaction: closed, as every pooled session the run took is.
+      // A pooled session the check refuses, or fails on, is closed here, as every pooled session the
+      // run took is: the run holds no other hold on it.
+      try {
+        const [reply] = (await conn.query({ sql: "do 0", ...asWritten }).catch(fail)) as [{ serverStatus?: number }];
+        if (((reply?.serverStatus ?? 0) & 1) !== 0) throw new HostFailure("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins");
+      } catch (e) {
         if (pooled) conn.destroy();
-        throw new HostFailure("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins");
+        throw e;
       }
       return conn;
     });
