@@ -72,15 +72,15 @@ for (const file of readdirSync(reylo, { recursive: true, encoding: "utf8" }).fil
 // Reylo Migrate's deploy as WebAssembly, which `migrate(client)` runs (src/migrate-host.ts), written
 // into src/migrate-module.js gzipped and in base64, so that every runtime and bundler takes it as
 // the module it imports: `--migrate-wasm`, else the one beside the binaries (.github/scripts/
-// build-binary.sh builds it beside each), else cargo's build of it here.
+// build-binary.sh builds it beside linux-x64's), else one built here, as CI builds it.
 const wasmPath = (() => {
   if (args["migrate-wasm"]) return args["migrate-wasm"];
   const beside = args.binaries ? join(args.binaries, "engine-linux-x64", "reylo_migrate_wasm.wasm") : args.binary ? join(dirname(args.binary), "reylo_migrate_wasm.wasm") : undefined;
   if (beside && existsSync(beside)) return beside;
   if (args.binaries) throw new Error(`${beside} is missing: --binaries needs the deploy's WebAssembly module beside linux-x64's engine, as .github/scripts/build-binary.sh writes it, or --migrate-wasm`);
-  execFileSync("rustup", ["target", "add", "wasm32-unknown-unknown"], { cwd: root, stdio: "inherit" });
-  execFileSync("cargo", ["build", "--release", "--locked", "-p", "reylo-migrate-wasm", "--target", "wasm32-unknown-unknown"], { cwd: root, env: { ...process.env, CARGO_PROFILE_RELEASE_OPT_LEVEL: "s", CARGO_PROFILE_RELEASE_STRIP: "symbols" }, stdio: "inherit" });
-  return join(root, "target", "wasm32-unknown-unknown", "release", "reylo_migrate_wasm.wasm");
+  const built = join(root, "target", "wasm32-unknown-unknown", "wasm", "reylo_migrate_wasm.wasm");
+  execFileSync("bash", [join(root, ".github", "scripts", "build-migrate-wasm.sh"), built], { cwd: root, stdio: "inherit" });
+  return built;
 })();
 const wasmBytes = readFileSync(wasmPath);
 if (wasmBytes.subarray(0, 4).toString("hex") !== "0061736d") throw new Error(`${wasmPath} is not a WebAssembly module`);
@@ -133,7 +133,7 @@ execFileSync(process.execPath, ["-e", "require(process.argv[1])", join(reylo, "s
 // The deploy's module as `migrate(client)` reads it, through package.json's `#deploy-module`:
 // inflated from what was written above and compiled, with every call the host makes.
 const hostModule = pathToFileURL(join(reylo, "src", "migrate-host.js")).href;
-const calls = ["reylo_alloc", "reylo_free", "reylo_start", "reylo_poll", "reylo_request", "reylo_answer", "reylo_result", "reylo_end", "reylo_panic"];
+const calls = ["reylo_abi", "reylo_alloc", "reylo_free", "reylo_start", "reylo_poll", "reylo_request", "reylo_answer", "reylo_result", "reylo_end", "reylo_panic", "reylo_config"];
 execFileSync(process.execPath, ["--input-type=module", "-e", `const names = WebAssembly.Module.exports(await (await import(${JSON.stringify(hostModule)})).deployModule()).map((e) => e.name); const missing = ${JSON.stringify(calls)}.filter((c) => !names.includes(c)); if (missing.length) throw new Error("the deploy's module has no " + missing.join(", "));`], { stdio: "inherit" });
 console.log(`dist/reylo: ${files.length} files, package ${built.name}@${built.version}`);
 
