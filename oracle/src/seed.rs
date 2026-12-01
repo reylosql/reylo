@@ -721,30 +721,47 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             // A NULL the engine let a parameter take, which the database refuses
                             // with a NOT NULL or a CHECK violation, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // each of them given a value of its pool succeeds; one that fails
+                            // otherwise, as on a key the values repeat, says nothing of them, so
+                            // each pool's values are tried in turn until a run does. Then each
+                            // that is refused alone, the others given those values, is named.
                             if refuses_null(&e) {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).map(String::as_str) == Some("NULL") && params[i]["nullable"].as_bool().unwrap_or(false) && bound.pools.get(i).is_some_and(|pool| pool.iter().any(|v| v != "NULL"))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<String> {
+                                let given = |i: usize| -> Vec<&String> { bound.pools[i].iter().filter(|v| *v != "NULL").collect() };
+                                // Every NULL but `keep`'s given the k-th value of its pool.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<String> {
                                     let mut other = values.clone();
                                     for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = bound.pools[i].iter().find(|v| *v != "NULL").cloned().unwrap_or_default();
+                                        let pool = given(i);
+                                        other[i] = pool[k % pool.len()].clone();
                                     }
                                     other
                                 };
                                 let mut blamed: Vec<(usize, String)> = Vec::new();
-                                if !nulls.is_empty() {
+                                let widest = nulls.iter().map(|&i| given(i).len()).max().unwrap_or(0);
+                                let mut ran = None;
+                                for k in 0..widest {
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    let outcome = client.simple_query(&text_of(&filled(None))).await;
+                                    let outcome = client.simple_query(&text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    if !outcome.as_ref().is_err_and(refuses_null) {
+                                    match outcome {
+                                        Ok(_) => {
+                                            ran = Some(k);
+                                            break;
+                                        }
+                                        Err(e) if refuses_null(&e) => break,
+                                        Err(_) => {}
+                                    }
+                                }
+                                if let Some(k) = ran {
+                                    {
                                         for &i in &nulls {
                                             if nulls.len() == 1 {
                                                 blamed.push((i, message(&e)));
                                                 continue;
                                             }
                                             client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                            let outcome = client.simple_query(&text_of(&filled(Some(i)))).await;
+                                            let outcome = client.simple_query(&text_of(&filled(Some(i), k))).await;
                                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                             if let Err(alone) = &outcome {
                                                 if refuses_null(alone) {
@@ -1847,19 +1864,24 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             // A NULL the engine let a parameter take, which SQLite refuses with a
                             // NOT NULL or a CHECK constraint, is a parameter typed nullable that
                             // may not be null. The NULLs are to blame where the same run with each
-                            // of them given a value of its pool is not refused so; then each that
-                            // is refused alone, the others given values, is named.
+                            // of them given values of its pool succeeds, tried as on Postgres; then
+                            // each that is refused alone, the others given those values, is named.
                             if sqlite_refuses_null(&e) {
                                 use rusqlite::types::Value::Null;
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i) == Some(&Null) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|v| *v != Null))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<rusqlite::types::Value> {
+                                let given = |i: usize| -> Vec<&rusqlite::types::Value> { pools[i].iter().filter(|v| **v != Null).collect() };
+                                // Every NULL but `keep`'s given the k-th value of its pool.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<rusqlite::types::Value> {
                                     let mut other = values.clone();
                                     for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = pools[i].iter().find(|v| **v != Null).cloned().unwrap_or(Null);
+                                        let pool = given(i);
+                                        other[i] = pool[k % pool.len()].clone();
                                     }
                                     other
                                 };
-                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<Option<String>, String> {
+                                // How a run with these values went: None where it succeeded, else
+                                // its refusal of a NULL, or None inside where it failed otherwise.
+                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<Option<Option<String>>, String> {
                                     db.run_batch("SAVEPOINT q").map_err(|e| e.to_string())?;
                                     let (_, outcome) = run_sqlite_statement(db, &text, &bind(&values), timeout_ms, |_| {});
                                     if db.in_autocommit() {
@@ -1868,11 +1890,23 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                     } else {
                                         db.run_batch("ROLLBACK TO q; RELEASE q").map_err(|e| e.to_string())?;
                                     }
-                                    Ok(outcome.err().filter(sqlite_refuses_null).map(|e| e.to_string()))
+                                    Ok(outcome.err().map(|e| Some(e).filter(sqlite_refuses_null).map(|e| e.to_string())))
                                 };
-                                if !nulls.is_empty() && probe(filled(None))?.is_none() {
+                                // Each pool's values in turn, until a run succeeds; one still refused a NULL clears them.
+                                let mut ran = None;
+                                for k in 0..nulls.iter().map(|&i| given(i).len()).max().unwrap_or(0) {
+                                    match probe(filled(None, k))? {
+                                        None => {
+                                            ran = Some(k);
+                                            break;
+                                        }
+                                        Some(Some(_)) => break,
+                                        Some(None) => {}
+                                    }
+                                }
+                                if let Some(k) = ran {
                                     for &i in &nulls {
-                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i)))? };
+                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i), k))?.flatten() };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }

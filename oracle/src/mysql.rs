@@ -1062,39 +1062,37 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             // A NULL the engine let a parameter take, which the server refuses
                             // as a NOT NULL column's or a CHECK's, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // each of them given values of its pool succeeds, tried as on Postgres;
+                            // then each that is refused alone, the others given those values, is
+                            // named.
                             if refused {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).is_some_and(|b| b.value == My::NULL) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|b| b.value != My::NULL))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<Bound> {
+                                let given = |i: usize| -> Vec<&Bound> { pools[i].iter().filter(|b| b.value != My::NULL).collect() };
+                                // Every NULL but `keep`'s given the k-th value of its pool.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<Bound> {
                                     let mut other = values.clone();
                                     for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        if let Some(value) = pools[i].iter().find(|b| b.value != My::NULL) {
-                                            other[i] = value.clone();
-                                        }
+                                        let pool = given(i);
+                                        other[i] = pool[k % pool.len()].clone();
                                     }
                                     other
                                 };
-                                // Whether the run with these values is refused so; `None` where the timeout stopped it.
-                                let mut tries: Vec<Vec<Bound>> = Vec::new();
-                                if !nulls.is_empty() {
-                                    tries.push(filled(None));
-                                    if nulls.len() > 1 {
-                                        tries.extend(nulls.iter().map(|&i| filled(Some(i))));
-                                    }
-                                }
-                                // Each try's refusal, `Some(None)` where it was not refused so; `None` where the timeout stopped it.
+                                // First every NULL given values, each pool's in turn, until a run
+                                // succeeds: one that fails otherwise, as on a key the values repeat,
+                                // says nothing of the NULLs. Then each NULL alone, with those values.
+                                let widest = nulls.iter().map(|&i| given(i).len()).max().unwrap_or(0);
+                                let mut tries: Vec<Vec<Bound>> = (0..widest).map(|k| filled(None, k)).collect();
+                                // The values that ran, and each NULL's refusal alone: `Some(None)` where it was not refused so, `None` where the timeout stopped it.
+                                let mut ran: Option<usize> = None;
                                 let mut answers: Vec<Option<Option<String>>> = Vec::new();
-                                for other in &tries {
-                                    // Past the first, a try is needed only where the first was not refused.
-                                    if answers.first().is_some_and(|a| a.as_ref().is_none_or(Option::is_some)) {
-                                        break;
-                                    }
+                                let mut t = 0;
+                                while t < tries.len() {
+                                    let other = tries[t].clone();
                                     let mut none = |_: &[Returned], _: &[My]| {};
-                                    let literal = literal_of(other);
+                                    let literal = literal_of(&other);
                                     let (again, killed) = {
                                         let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<Returned>, usize), mysql_async::Error>> + '_>> = match statement {
-                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(other), &mut none)),
+                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(&other), &mut none)),
                                             None => Box::pin(query(&mut state.conn, &literal, &mut none)),
                                         };
                                         match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut run).await {
@@ -1107,17 +1105,29 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                     };
                                     if killed {
                                         let _ = state.conn.query_drop("DO 0").await;
-                                        answers.push(None);
-                                    } else {
-                                        answers.push(Some(match &again {
-                                            Err(mysql_async::Error::Server(e)) if refuses_null(e.code) => Some(format!("{} ({})", e.message, e.code)),
-                                            _ => None,
-                                        }));
                                     }
+                                    let refusal = match &again {
+                                        Err(mysql_async::Error::Server(e)) if refuses_null(e.code) => Some(format!("{} ({})", e.message, e.code)),
+                                        _ => None,
+                                    };
+                                    match ran {
+                                        None if killed || refusal.is_some() => break,
+                                        None if again.is_ok() => {
+                                            ran = Some(t);
+                                            if nulls.len() == 1 {
+                                                break;
+                                            }
+                                            tries.truncate(t + 1);
+                                            tries.extend(nulls.iter().map(|&i| filled(Some(i), t)));
+                                        }
+                                        None => {}
+                                        Some(_) => answers.push(if killed { None } else { Some(refusal) }),
+                                    }
+                                    t += 1;
                                 }
-                                if answers.first() == Some(&Some(None)) {
+                                if ran.is_some() {
                                     for (k, &i) in nulls.iter().enumerate() {
-                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k + 1).cloned().flatten().flatten() };
+                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k).cloned().flatten().flatten() };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }
