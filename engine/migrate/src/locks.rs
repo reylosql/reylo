@@ -1316,9 +1316,10 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
         if !clauses.is_empty() && db.exec(&alter(&clauses)).await.is_err() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
             // copy with fewer of the table's indexes is copied for no change the table isn't. A primary
-            // key stays with the one it replaces, and else both stay as they were.
+            // key stays with the one it replaces, and else both stay as they were. A column's change the
+            // copy refuses, as one a check it keeps names, is left off it, the indexes' changes kept.
             let (mut last, mut took) = (clauses.len(), false);
-            let steps: [fn(&Replay) -> bool; 2] = [|r| !r.adds || r.primary, |r| !r.adds && !r.primary];
+            let steps: [fn(&Replay) -> bool; 4] = [|r| !r.adds || r.primary, |r| !r.adds && !r.primary, |r| !r.column && (!r.adds || r.primary), |r| !r.column && !r.adds && !r.primary];
             for keep in steps {
                 let kept: Vec<&Replay> = clauses.iter().copied().filter(|r| keep(r)).collect();
                 if kept.len() == last {
@@ -1385,6 +1386,8 @@ struct Replay {
     adds: bool,
     /// Whether it drops or adds the primary key.
     primary: bool,
+    /// Whether it changes a column.
+    column: bool,
 }
 
 /// An `alter table` under `lock tables`, as its grammar says it, or its text alone where the grammar
@@ -1570,11 +1573,12 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     // replaces one is there for a later statement; a foreign key doesn't, as the copy has none. Each
     // column's change goes on it, with what that does to the column's indexes.
     let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false }),
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false }),
         _ => {
             let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
             let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
-            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column(id)).then(|| Replay { clause: text(id), only_if: None, adds, primary })
+            let column = column(id);
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column })
         }
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
