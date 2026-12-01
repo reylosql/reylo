@@ -2412,7 +2412,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         for r in db
             .rows(
                 r"select distinct format('%s', d.classid::regclass) as cls, d.objid, d.objsubid, format('%s', f.oid::regprocedure) as func, format_type(f.proargtypes[0], null) as src, format_type(m[1]::oid, null) as tgt,
-                  (select c.oid from pg_cast c where c.castfunc = f.oid and c.casttarget = m[1]::oid) as cast,
+                  (select string_agg(c.oid::text, ',') from pg_cast c where c.castfunc = f.oid and c.casttarget = m[1]::oid) as casts,
                   (select format('%s', c.castfunc::regprocedure) from pg_cast c where c.castsource = f.proargtypes[0] and c.casttarget = m[1]::oid and c.castfunc <> 0) as now
                 from pg_depend d join pg_proc f on d.refclassid = 'pg_proc'::regclass and f.oid = d.refobjid
                 cross join lateral regexp_matches(coalesce(case d.classid
@@ -2430,9 +2430,12 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             .await?
         {
             let Some(id) = ids.of(r.text("cls"), oid(&r, "objid"), r.text("objsubid").parse().unwrap_or(0)) else { continue };
-            match r.get("cast").and_then(|c| ids.casts.get(&c.parse().unwrap_or(0))) {
-                Some(cast) => {
-                    by_cast.entry(id).or_default().insert(cast.clone());
+            // One function may convert from several sources to one target, each a cast of its own, and
+            // an extension's cast is the extension's: every one there is stands for the conversion.
+            match r.get("casts") {
+                Some(casts) => {
+                    let made = casts.split(',').filter_map(|c| ids.of("pg_cast", c.parse().unwrap_or(0), 0));
+                    by_cast.entry(id).or_default().extend(made);
                 }
                 None => {
                     let now = match r.get("now") {

@@ -4423,6 +4423,7 @@ on!(
     a_replaced_cast_is_seen_while_its_old_function_backs_another_cast,
     a_cast_whose_function_converts_by_another_cast_is_made_after_it,
     a_column_whose_collation_changes_under_a_replaced_cast_is_refused,
+    a_view_converting_by_a_function_two_casts_share_is_made,
     a_table_renamed_to_a_name_postgres_quotes_or_shortens_keeps_its_constraints,
     a_table_renamed_keeps_the_sequences_its_columns_use,
     a_table_renamed_keeps_the_counter_its_column_draws_from,
@@ -7358,6 +7359,11 @@ mod adversarial {
         p.output();
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
         assert_has!(p.output(), r"✗ Reylo can't make the column \S*orders\.label again\n");
+    }
+
+    pub async fn a_view_converting_by_a_function_two_casts_share_is_made(mut p: P) {
+        p.schema("create type mood as enum ('ok');\ncreate function to_mood(text) returns mood language sql immutable return 'ok'::mood;\ncreate cast (text as mood) with function to_mood(text);\ncreate cast (varchar as mood) with function to_mood(text);\ncreate table source (s varchar);\ncreate view converted as select s::mood as m from source;\n");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
     }
 
     pub async fn a_database_time_zone_does_not_change_defaults(mut p: P) {
