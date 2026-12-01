@@ -5,12 +5,15 @@ backticked_count_subquery_limit.sql: many () -> { id: bigint, n: bigint? }
 backticked_lower.sql: many (e: varchar) -> { id: bigint }
 backticked_max.sql: many () -> { n: bigint? }
 other_table_without_the_column.sql: many () -> { n: bigint? }
+own_schema_beside_alias.sql: many () -> { c: bigint? }
 own_schema_beside_with_query.sql: many (id: int32) -> { id: bigint }
 own_schema_column_and_star.sql: at_most_one (id: bigint) -> { id: bigint, email: varchar(≤40)?, name: varchar(≤20) }
 own_schema_delete.sql: none (id: bigint) -> {  }
+own_schema_dual.sql: many () -> { x: bigint | int }
 own_schema_function.sql: many () -> { n: bigint? }
 own_schema_insert.sql: none (id: bigint, user_id: bigint, title: varchar(≤20)) -> {  }
 own_schema_join.sql: at_most_one (id: bigint) -> { title: varchar(≤20), name: varchar(≤20)? }
+own_schema_reserved_word.sql: many (id: int32) -> { v: int }
 own_schema_table.sql: at_most_one (id: bigint) -> { id: bigint }
 own_schema_update.sql: none (name: varchar(≤20), id: bigint) -> {  }
 qualified_coalesce.sql: many () -> { o: json? }

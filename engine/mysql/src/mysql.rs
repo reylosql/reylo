@@ -224,7 +224,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         false => host.query(crate::mysql_names::CURRENT_DATABASE_QUERY, Vec::new(), Scope::Session).map(|rows| rows.ok().and_then(|rows| crate::mysql_names::Current::of(&rows))),
     };
     let reading = match &current {
-        Some(Some(current)) => crate::mysql_names::within_own_database(&rewritten.sql, &prefixes, current),
+        Some(Some(current)) => crate::mysql_names::within_own_database(&rewritten.sql, &prefixes, current, dialect.options()),
         _ => rewritten.sql.clone(),
     };
     let misread = match text {

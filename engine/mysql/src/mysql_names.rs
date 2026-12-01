@@ -182,36 +182,62 @@ pub(crate) struct Prefix {
     pub(crate) end: usize,
 }
 
-/// Each database's name a statement writes before a table's ([`Prefix`]). A name whose table a
+/// Where the statement names a table by its database ([`database_prefixes`]), and what else in it
+/// may be named like a table: an alias, of a table, a derived table or a JSON_TABLE.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Prefixes {
+    /// In a table's name: in FROM, an INSERT, an UPDATE or a DELETE.
+    pub(crate) tables: Vec<Prefix>,
+    /// In a column reference or a wildcard.
+    pub(crate) columns: Vec<Prefix>,
+    pub(crate) aliases: Vec<String>,
+}
+
+impl Prefixes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.columns.is_empty()
+    }
+}
+
+/// Each database's name a statement writes before a table's ([`Prefixes`]). A name whose table a
 /// WITH query anywhere in the statement may be named alike is left out: `app.t` reads the table
-/// where `t` would read the WITH query. A function's schema (`app.f()`) is no table's: written,
-/// it reaches the stored function where the bare name may reach a built-in. A statement the
-/// grammar does not read has none.
-pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> Vec<Prefix> {
+/// where `t` would read the WITH query. So is `app.dual`, unquoted, since `dual` alone is no
+/// table. A function's schema (`app.f()`) is no table's: written, it reaches the stored function
+/// where the bare name may reach a built-in. A statement the grammar does not read has none.
+pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> Prefixes {
     if !sql.contains('.') {
-        return Vec::new();
+        return Prefixes::default();
     }
     let tree = syntax::mysql::parse_tree_with(sql, options);
     if !tree.errors.is_empty() {
-        return Vec::new();
+        return Prefixes::default();
     }
     let kind = |id: syntax::NodeId| syntax::mysql::kind_name(tree.node(id).kind);
     let ids = 0..tree.nodes.len() as syntax::NodeId;
     let with_queries: Vec<String> = ids.clone().filter(|&id| kind(id) == "CommonTableExpr").filter_map(|id| tree.children(id).first().map(|&c| unquote(tree.slice(c)))).collect();
-    let mut out = Vec::new();
+    let mut out = Prefixes::default();
     for id in ids {
         let c = tree.children(id);
         let shape: Vec<&str> = c.iter().map(|&k| kind(k)).collect();
-        let named = matches!(
-            (kind(id), shape.as_slice()),
-            ("TableName", ["Identifier", "'.'", "Identifier"])
-                | ("SimpleIdent" | "ColumnName", ["Identifier", "'.'", "Identifier", "'.'", "Identifier"])
-                | ("Field", ["Identifier", "'.'", "Identifier", "'.'", "'*'"])
-        );
-        if !named || with_queries.iter().any(|w| may_match(w, &unquote(tree.slice(c[2])))) {
+        let column = match (kind(id), shape.as_slice()) {
+            ("TableName", ["Identifier", "'.'", "Identifier"]) => false,
+            ("SimpleIdent" | "ColumnName", ["Identifier", "'.'", "Identifier", "'.'", "Identifier"]) | ("Field", ["Identifier", "'.'", "Identifier", "'.'", "'*'"]) => true,
+            ("TableAsName" | "TableAsNameOptDelete", _) => {
+                out.aliases.extend(c.last().filter(|&&a| kind(a) == "Identifier").map(|&a| unquote(tree.slice(a))));
+                continue;
+            }
+            _ => continue,
+        };
+        let table = unquote(tree.slice(c[2]));
+        if with_queries.iter().any(|w| may_match(w, &table)) || tree.slice(c[2]).eq_ignore_ascii_case("dual") {
             continue;
         }
-        out.push(Prefix { database: unquote(tree.slice(c[0])), table: unquote(tree.slice(c[2])), start: tree.node(c[0]).start as usize, end: tree.node(c[1]).end as usize });
+        let prefix = Prefix { database: unquote(tree.slice(c[0])), table, start: tree.node(c[0]).start as usize, end: tree.node(c[1]).end as usize };
+        if column {
+            out.columns.push(prefix);
+        } else {
+            out.tables.push(prefix);
+        }
     }
     out
 }
@@ -220,16 +246,26 @@ pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> V
 /// database written over with spaces, so that `app.users` reads as `users`, the same table, whose
 /// keys, labels and columns the engine reads by its name in the session's database. The text keeps
 /// its length, so every offset into it points where it did. A prefix stays where the statement
-/// also names a table of that name in another database, which it alone tells apart. The statement
-/// the server prepares and the app runs keeps its prefixes: the app may connect with another
-/// database as its own.
-pub(crate) fn within_own_database(sql: &str, prefixes: &[Prefix], current: &Current) -> String {
-    let elsewhere = |table: &str| prefixes.iter().any(|q| !current.is(&q.database) && may_match(&q.table, table));
+/// also names a table of that name in another database, which it alone tells apart; and in a
+/// column reference or a wildcard, where anything in the statement has an alias named like the
+/// table, which `t.c` would reach where `app.t.c` reaches only the session's table. Where the text
+/// would then not read, as where the table is named by a reserved word (`app.order`), it is read
+/// as written. The statement the server prepares and the app runs keeps its prefixes: the app may
+/// connect with another database as its own.
+pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Current, options: syntax::mysql::Options) -> String {
+    let all = || prefixes.tables.iter().chain(&prefixes.columns);
+    let elsewhere = |table: &str| all().any(|q| !current.is(&q.database) && may_match(&q.table, table));
+    let aliased = |table: &str| prefixes.aliases.iter().any(|a| may_match(a, table));
     let mut out = sql.to_string();
-    for p in prefixes.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table)) {
+    let read = prefixes.tables.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table));
+    let referred = prefixes.columns.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table) && !aliased(&p.table));
+    for p in read.chain(referred) {
         out.replace_range(p.start..p.end, &" ".repeat(p.end - p.start));
     }
-    out
+    match syntax::mysql::parse_tree_with(&out, options).errors.is_empty() {
+        true => out,
+        false => sql.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -240,7 +276,7 @@ mod tests {
     fn a_table_named_with_the_session_database_reads_as_its_bare_name() {
         let options = syntax::mysql::Options::default();
         let app = Current { name: "app".into(), folds: false };
-        let read = |sql: &str, current: &Current| within_own_database(sql, &database_prefixes(sql, options.clone()), current);
+        let read = |sql: &str, current: &Current| within_own_database(sql, &database_prefixes(sql, options), current, options);
         assert_eq!(read("select id from app.users where id = ?", &app), "select id from     users where id = ?");
         assert_eq!(read("select `app`.`users`.id, app.users.* from `app`.`users`", &app), "select       `users`.id,     users.* from       `users`");
         assert_eq!(read("update app.users set name = ? where app.users.id = ?", &app), "update     users set name = ? where     users.id = ?");
@@ -251,6 +287,12 @@ mod tests {
         // A table of that name in another database: the prefix is what tells the two apart.
         assert_eq!(read("select app.items.kind from items cross join other.items", &app), "select app.items.kind from items cross join other.items");
         assert_eq!(read("select app.items.kind from app.items join other.users on true", &app), "select     items.kind from     items join other.users on true");
+        // An alias named like the table, here another database's: `users.name` would reach it,
+        // where `app.users.name` reaches only the session's table.
+        assert_eq!(read("select (select count(app.users.name) from other.e as users) as c from app.users", &app), "select (select count(app.users.name) from other.e as users) as c from     users");
+        // `dual` alone is no table, and a reserved word alone does not read as one.
+        assert_eq!(read("select 1 as x from app.dual", &app), "select 1 as x from app.dual");
+        assert_eq!(read("select app.order.v from app.order", &app), "select app.order.v from app.order");
         // A WITH query named like the table: the prefix is what reads the table.
         assert_eq!(read("with users as (select 1 as id) select u.id from app.users u", &app), "with users as (select 1 as id) select u.id from app.users u");
         // Case: kept where the server compares names by case, folded where it does not.
