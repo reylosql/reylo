@@ -1047,11 +1047,13 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     let (mut unknown_indexes, mut any_unknown_indexes) = (BTreeSet::new(), false);
     for s in statements {
         if !crate::sql::alters_table(s) {
-            // An index dropped on its own is dropped from the table's copies as `alter table` drops one.
+            // An index dropped on its own is dropped from the table's copies as `alter table` drops one,
+            // where its name and table are written before any executable comment.
             let words = words_of(&s.tokens);
             if words.len() > 1 && words[0] == "DROP" && words[1] == "INDEX" {
+                let plain = crate::sql::tokenize(s.text.find("/*!").map_or(s.text.as_str(), |at| &s.text[..at]), Dialect::Mysql).len() >= 5;
                 match &s.tokens[..] {
-                    [_, _, name, on, table, rest @ ..] if on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty() => {
+                    [_, _, name, on, table, rest @ ..] if plain && on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") => {
                         indexes.entry(unquoted(table).to_lowercase()).or_default().push(vec![(format!("drop index {}", name.text), None)]);
                     }
                     _ => any_unknown_indexes = true,
@@ -1210,8 +1212,9 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 
 /// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
 /// that drop or rename them (`changes`, each statement's clauses together) left them, where those are
-/// `known`. Whether the copy took them all: where it didn't, it keeps only its primary key, since an
-/// index only adds to what MySQL copies a table for, and the table may no longer have one the copy has.
+/// `known`. Whether the copy took them all: where it didn't, it keeps only its primary key and the
+/// indexes MySQL won't drop, as an AUTO_INCREMENT column's, since an index only adds to what MySQL
+/// copies a table for, and the table may no longer have one the copy has.
 async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     for change in changes.into_iter().flatten().filter(|_| known) {
@@ -1235,15 +1238,18 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
     Ok(true)
 }
 
-/// Drops every index of `copy` but its primary key, or the copy where it can't.
+/// Drops each index of `copy` but its primary key that MySQL lets it.
 async fn strip(db: &mut Db, copy: &str) -> Result<bool, Error> {
-    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await?;
-    let drops: Vec<String> = names.iter().map(|r| format!("drop index `{}`", r.text("i").replace('`', "``"))).collect();
-    if !drops.is_empty() {
-        if let Err(e) = db.exec(&format!("alter table {copy} {}", drops.join(", "))).await {
+    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await;
+    let names = match names {
+        Ok(names) => names,
+        Err(e) => {
             db.exec(&format!("drop table {copy}")).await?;
             return Err(e);
         }
+    };
+    for r in names {
+        let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await;
     }
     Ok(false)
 }
