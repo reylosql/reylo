@@ -4416,6 +4416,11 @@ on!(
     an_index_made_by_a_cast_since_replaced_is_refused_with_why,
     a_cast_replaced_under_an_index_leaves_the_index_alone,
     a_cast_changed_keeps_a_column_whose_default_calls_its_function,
+    a_table_whose_check_converts_by_an_inout_cast_is_made_after_it,
+    a_generated_column_made_by_a_cast_since_replaced_is_refused_with_its_table,
+    a_cast_whose_function_calls_a_helper_of_its_type_is_made_after_both,
+    a_column_kept_under_a_replaced_cast_takes_not_null_and_keeps_its_default,
+    a_replaced_cast_is_seen_while_its_old_function_backs_another_cast,
     a_table_renamed_to_a_name_postgres_quotes_or_shortens_keeps_its_constraints,
     a_table_renamed_keeps_the_sequences_its_columns_use,
     a_table_renamed_keeps_the_counter_its_column_draws_from,
@@ -7297,6 +7302,45 @@ mod adversarial {
         p.schema(&made.replace("with function mood_text(mood);", "with function mood_text(mood) as assignment;"));
         assert_eq!(p.db_push().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select 1 from orders where label = 'kept'").await.len(), 1);
+    }
+
+    pub async fn a_table_whose_check_converts_by_an_inout_cast_is_made_after_it(mut p: P) {
+        p.schema("create type lvl as enum ('1', '2');\ncreate cast (lvl as integer) with inout;\ncreate table levels (id int primary key, l lvl not null check (l::integer > 0));\n");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into levels values (1, '2')").await;
+    }
+
+    pub async fn a_generated_column_made_by_a_cast_since_replaced_is_refused_with_its_table(mut p: P) {
+        p.schema(&format!("{MOOD}create table tagged (id int primary key, m mood not null, label text generated always as (m::text) stored);\ndrop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n"));
+        p.output();
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ Reylo can't make the column \S*tagged\.label again\n");
+        assert!(p.rows("select 1 from pg_class where relname = 'tagged'").await.is_empty());
+    }
+
+    pub async fn a_cast_whose_function_calls_a_helper_of_its_type_is_made_after_both(mut p: P) {
+        p.schema("create type mood as enum ('a', 'b');\ncreate function z_helper(m mood) returns text language sql immutable begin atomic select 'h'; end;\ncreate function a_cast(m mood) returns text language sql immutable begin atomic select z_helper(m); end;\ncreate cast (mood as text) with function a_cast(mood);\n");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select 1 from pg_cast where castfunc = 'a_cast(mood)'::regprocedure").await.len(), 1);
+    }
+
+    pub async fn a_column_kept_under_a_replaced_cast_takes_not_null_and_keeps_its_default(mut p: P) {
+        let table = "create table orders (id int primary key, label text default ('a'::mood)::text);\n";
+        p.schema(&format!("{MOOD}{table}"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.schema(&format!("{MOOD}{}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n", table.replace("::text);", "::text not null);")));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into orders (id) values (1)").await;
+        assert_eq!(p.rows("select 1 from orders where label = 'a'").await.len(), 1);
+    }
+
+    pub async fn a_replaced_cast_is_seen_while_its_old_function_backs_another_cast(mut p: P) {
+        p.schema("create type mood as enum ('a', 'b');\ncreate function old_cast(mood) returns text language sql immutable as $$ select 'old' $$;\ncreate cast (mood as text) with function old_cast(mood);\ncreate cast (mood as varchar) with function old_cast(mood);\ncreate table moods (id int primary key, m mood not null);\ncreate view mood_texts as select id, m::text as t from moods;\ncreate function labelled(x text default ('a'::mood)::text) returns text language sql immutable as $$ select x $$;\ndrop cast (mood as text);\ncreate function new_cast(mood) returns text language sql immutable as $$ select 'new' $$;\ncreate cast (mood as text) with function new_cast(mood);\n");
+        p.output();
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(out.clone(), r"✗ Reylo can't make the view \S*mood_texts again\n");
+        assert_has!(out, r"✗ Reylo can't make the function \S*labelled\(text\) again\n");
     }
 
     pub async fn a_database_time_zone_does_not_change_defaults(mut p: P) {

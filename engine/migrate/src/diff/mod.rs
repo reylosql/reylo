@@ -176,6 +176,12 @@ impl Schema {
 /// cannot be and is replaced.
 pub trait Alterer: Send {
     fn alter(&self, from: &Object, to: &Object) -> Option<Vec<String>>;
+    /// Whether changing `from` to `to` in place has the server read its stored expressions again
+    /// from their text, as a default set again does, where a cast may now read them another way.
+    fn reads_again(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        true
+    }
     /// Statements that rename a column in place, keeping its rows.
     fn rename(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let _ = (from, to);
@@ -2209,7 +2215,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // What can't be made again, and why, where the op would make it: the object itself, changed in
     // place or set again, or made, with each object made inside its owner's statement.
     let refused = |id: &str, made: bool| -> Option<(String, String)> {
-        let own = to.objects.get(id).and_then(|o| o.unmakeable.clone()).map(|why| (id.to_string(), why));
+        let read_again = made || from.objects.get(id).zip(to.objects.get(id)).is_none_or(|(a, b)| alterer.reads_again(a, b));
+        let own = to.objects.get(id).and_then(|o| o.unmakeable.clone()).filter(|_| read_again).map(|why| (id.to_string(), why));
         own.or_else(|| {
             made.then(|| to.objects.values().find(|c| c.inline && c.owner.as_deref() == Some(id) && created_with_owner(&c.id) && c.unmakeable.is_some())).flatten().map(|c| (c.id.clone(), c.unmakeable.clone().unwrap_or_default()))
         })
@@ -2237,8 +2244,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 }
                 plan.statements.extend(o.drop.clone());
             }
-            Op::Alter(id) | Op::Rehook(id) if refused(id, false).is_some() => {
+            Op::Alter(id) if refused(id, false).is_some() => {
                 let (id, why) = refused(id, false).unwrap_or_default();
+                plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
+                plan.unmakeable.push((id, why));
+                continue;
+            }
+            // A default set again after a rewrite is read again from its text.
+            Op::Rehook(id) if refused(id, true).is_some() => {
+                let (id, why) = refused(id, true).unwrap_or_default();
                 plan.statements.push(format!("-- {} can't be made again. {why}.", last_written(&id)));
                 plan.unmakeable.push((id, why));
                 continue;
