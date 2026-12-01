@@ -1298,8 +1298,9 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
         }
         if !clauses.is_empty() && db.exec(&format!("alter table {copy} {}", clauses.join(", "))).await.is_err() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
-            // copy with fewer of the table's indexes is copied for no change the table isn't.
-            let kept: Vec<&str> = clauses.iter().copied().filter(|c| !c.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("add "))).collect();
+            // copy with fewer of the table's indexes is copied for no change the table isn't. A primary
+            // key stays with the one it replaces.
+            let kept: Vec<&str> = clauses.iter().copied().filter(|c| !c.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("add ")) || c.to_ascii_uppercase().split_whitespace().any(|w| w == "PRIMARY")).collect();
             if kept.len() == clauses.len() || !kept.is_empty() && db.exec(&format!("alter table {copy} {}", kept.join(", "))).await.is_err() {
                 return strip(db, copy).await;
             }
