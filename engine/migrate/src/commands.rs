@@ -5378,7 +5378,10 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut out = Vec::new();
     for m in pending {
         let pg_cron = shadows.before(lane, &m.sql).await?;
-        let watched = crate::locks::run_watched(shadows.db(lane), m).await;
+        let watched = match crate::held::written(&m.sql, d) {
+            Ok(()) => crate::locks::run_watched(shadows.db(lane), m).await,
+            Err(e) => Err(e),
+        };
         let watched = match watched {
             Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
             Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Vec::new()),

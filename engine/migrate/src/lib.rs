@@ -33,6 +33,8 @@ pub mod lock;
 #[cfg(feature = "cli")]
 pub mod locks;
 #[cfg(feature = "cli")]
+mod held;
+#[cfg(feature = "cli")]
 mod replay;
 pub mod sql;
 pub mod terminal;
