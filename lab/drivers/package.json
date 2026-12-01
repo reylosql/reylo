@@ -24,6 +24,7 @@
     "@types/bun": "^1.4.2",
     "@types/node": "^26.6.1",
     "@types/pg": "^8.23.1",
+    "@types/sql.js": "^1.16.1",
     "better-sqlite3": "^13.0.3",
     "drizzle-orm": "1.0.0-rc.6",
     "knex": "^3.3.0",
