@@ -249,8 +249,8 @@ pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> P
 /// also names a table of that name in another database, which it alone tells apart; and in a
 /// column reference or a wildcard, where anything in the statement has an alias named like the
 /// table, which `t.c` would reach where `app.t.c` reaches only the session's table; and where the
-/// prefix holds a character past ASCII or a line break, whose spaces would move the line and
-/// column the parameters are placed by. Where the text would then not read as the same tokens but
+/// prefix holds a character past ASCII, whose spaces would move the columns the parameters are
+/// placed by. A line break in a prefix stays, so the lines do not move either. Where the text would then not read as the same tokens but
 /// the prefixes', it is read as written: a reserved word does not read as a table's name alone
 /// (`app.order`), and a prefix after `-` would start a line comment (`1--app.t.c`). The statement
 /// the server prepares and the app runs keeps its prefixes: the app may connect with another
@@ -259,7 +259,7 @@ pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Curr
     let all = || prefixes.tables.iter().chain(&prefixes.columns);
     let elsewhere = |table: &str| all().any(|q| !current.is(&q.database) && may_match(&q.table, table));
     let aliased = |table: &str| prefixes.aliases.iter().any(|a| may_match(a, table));
-    let plain = |p: &Prefix| sql[p.start..p.end].bytes().all(|b| b.is_ascii() && b != b'\n' && b != b'\r');
+    let plain = |p: &Prefix| sql[p.start..p.end].is_ascii();
     let read = prefixes.tables.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table));
     let referred = prefixes.columns.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table) && !aliased(&p.table));
     let blanked: Vec<&Prefix> = read.chain(referred).filter(|p| plain(p)).collect();
@@ -268,7 +268,8 @@ pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Curr
     }
     let mut out = sql.to_string();
     for p in &blanked {
-        out.replace_range(p.start..p.end, &" ".repeat(p.end - p.start));
+        let mask: String = sql[p.start..p.end].chars().map(|c| if c == '\n' || c == '\r' { c } else { ' ' }).collect();
+        out.replace_range(p.start..p.end, &mask);
     }
     // The text of each token a text reads as, but those that start in a blanked prefix.
     let tokens = |text: &str, skipped: &[&Prefix]| -> Option<Vec<String>> {
@@ -310,9 +311,10 @@ mod tests {
         assert_eq!(read("select app.order.v from app.order", &app), "select app.order.v from app.order");
         // A prefix after `-`, as spaces, would start a line comment.
         assert_eq!(read("select 1--app.users.id as x from app.users", &app), "select 1--app.users.id as x from app.users");
-        // A prefix past ASCII or across a line keeps its place, which the parameters are placed by.
+        // A prefix past ASCII stays, which the parameters' columns are placed by; one across a line
+        // keeps its line break.
         assert_eq!(read("insert into 库.t(a, b) values (?, ?)", &Current { name: "库".into(), folds: false }), "insert into 库.t(a, b) values (?, ?)");
-        assert_eq!(read("select id from app\n.users", &app), "select id from app\n.users");
+        assert_eq!(read("select app\n.users.id from app\n.users", &app), "select    \n users.id from    \n users");
         // A WITH query named like the table: the prefix is what reads the table.
         assert_eq!(read("with users as (select 1 as id) select u.id from app.users u", &app), "with users as (select 1 as id) select u.id from app.users u");
         // Case: kept where the server compares names by case, folded where it does not.

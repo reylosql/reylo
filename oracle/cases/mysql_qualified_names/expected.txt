@@ -5,6 +5,7 @@ backticked_count_subquery_limit.sql: many () -> { id: bigint, n: bigint? }
 backticked_lower.sql: many (e: varchar) -> { id: bigint }
 backticked_max.sql: many () -> { n: bigint? }
 other_table_without_the_column.sql: many () -> { n: bigint? }
+own_schema_across_lines.sql: at_most_one (id: bigint) -> { id: bigint, n: bigint }
 own_schema_after_minus.sql: many () -> { x: bigint }
 own_schema_beside_alias.sql: many () -> { c: bigint? }
 own_schema_beside_with_query.sql: many (id: int32) -> { id: bigint }
