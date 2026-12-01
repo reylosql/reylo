@@ -17,19 +17,21 @@ const skip = existsSync(DRIZZLE) ? false : "lab/drivers is not installed";
 
 /**
  * Every SQLite driver drizzle-orm ships, by its directory: those this file runs (tursodatabase by its
- * Node entry, whose client its wasm entry shares), and for each other why it does not. A driver a new drizzle-orm adds fails the last test until it is one or the other.
+ * Node entry), the one it checks Reylo refuses, and for each other why it does not. A driver a new
+ * drizzle-orm adds fails the last test until it is one of them.
  */
 const RUN = ["node-sqlite", "better-sqlite3", "sql-js", "libsql", "tursodatabase/database"] as const;
+const REFUSED = ["tursodatabase-serverless"] as const;
 const ELSEWHERE: Record<string, string> = {
-  "bun-sqlite": "Bun's own SQLite, which this Node cannot load; the driver matrix runs it under Bun",
+  "bun-sqlite": "Bun's own SQLite, which this Node cannot load; the driver matrix runs drizzle-orm 0.45's under Bun",
   "bun-sql/sqlite": "Bun.sql, which this Node cannot load",
-  d1: "Cloudflare D1, which needs workerd; the driver matrix runs it in Miniflare",
+  d1: "Cloudflare D1, which needs workerd; the driver matrix runs drizzle-orm 0.45's in Miniflare",
   "durable-sqlite": "a Durable Object's storage, which needs workerd; execute.test.ts runs its shape",
-  "tursodatabase-sync": "Turso's sync client, the same promise API as tursodatabase/database",
-  "tursodatabase-serverless": "Turso Cloud over HTTP, which needs a server",
+  "tursodatabase-sync": "Turso's sync client, @tursodatabase/sync, which lab/drivers does not install",
   "sqlite-cloud": "SQLite Cloud, which needs a server",
   "sqlite-proxy": "a callback that sends SQL elsewhere, which holds no client Reylo can run on",
   "expo-sqlite": "React Native",
+  "expo-sqlite/async": "React Native",
   "op-sqlite": "React Native",
   "effect-d1": "Effect, whose queries run through reylo/effect",
   "effect-libsql": "Effect, whose queries run through reylo/effect",
@@ -100,6 +102,13 @@ for (const name of RUN) {
   });
 }
 
+test("SQLite: Turso Cloud's HTTP client, and a Drizzle database over it, are refused rather than run with one value bound", { skip }, async () => {
+  const client = driver("@tursodatabase/serverless").connect({ url: "https://reylo.invalid", authToken: "t" });
+  const refused = /Reylo does not run on @tursodatabase\/serverless/;
+  await assert.rejects(add.run(client, { id: 2, name: "b" }), refused);
+  await assert.rejects(add.run(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client }), { id: 2, name: "b" }), refused);
+});
+
 test("SQLite: TypeScript takes a Drizzle database over each driver, and its transactions, where run time does", { skip, timeout: 120_000 }, () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-drizzle-types-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
@@ -126,28 +135,35 @@ test("SQLite: TypeScript takes a Drizzle database over each driver, and its tran
       `const get = defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", "sqlite">({ dialect: "sqlite", sql: "select id, name from t where id = :id", params: ["id"] });`,
       `const pg = defineQuery<{ id: number }, { id: number }, "maybeOne", "postgres">({ dialect: "postgres", sql: "select :id::int as id", params: ["id"] });`,
       `declare const sqlJsClient: SqlJsDatabase;`,
-      `const sync = [nodeSqlite({ client: new DatabaseSync("app.db") }), betterSqlite3({ client: new Database("app.db") }), sqlJs(sqlJsClient)];`,
-      `const promised = [libsql({ client: createClient({ url: "file:app.db" }) }), turso({ client: await connect("app.db") })];`,
-      `for (const db of sync) {`,
-      `  const row: { id: number; name: string } | null = get.runSync(db, { id: 1 });`,
-      `  await get.run(db, { id: 1 });`,
-      `  get.runSync(db.$client, { id: 1 });`,
-      `  db.transaction((tx) => get.runSync(tx, { id: 1 }));`,
-      `  // @ts-expect-error a parameter of the wrong type`,
-      `  get.runSync(db, { id: "1" });`,
-      `  // @ts-expect-error a Postgres query`,
-      `  pg.run(db, { id: 1 });`,
-      `  void row;`,
-      `}`,
-      `for (const db of promised) {`,
-      `  await get.run(db, { id: 1 });`,
-      `  await get.run(db.$client, { id: 1 });`,
-      `  await db.transaction(async (tx) => get.run(tx, { id: 1 }));`,
-      `  // @ts-expect-error a client that answers through a promise`,
-      `  get.runSync(db, { id: 1 });`,
-      `  // @ts-expect-error a Postgres query`,
-      `  pg.run(db, { id: 1 });`,
-      `}`,
+      // One block per database: a refusal checked against a union of them would pass on any one member's.
+      ...[`nodeSqlite({ client: new DatabaseSync("app.db") })`, `betterSqlite3({ client: new Database("app.db") })`, `sqlJs(sqlJsClient)`].flatMap((make) => [
+        `{`,
+        `  const db = ${make};`,
+        `  const row: { id: number; name: string } | null = get.runSync(db, { id: 1 });`,
+        `  await get.run(db, { id: 1 });`,
+        `  get.runSync(db.$client, { id: 1 });`,
+        `  db.transaction((tx) => get.runSync(tx, { id: 1 }));`,
+        `  // @ts-expect-error a parameter of the wrong type`,
+        `  get.runSync(db, { id: "1" });`,
+        `  // @ts-expect-error a Postgres query`,
+        `  pg.run(db, { id: 1 });`,
+        `  void row;`,
+        `}`,
+      ]),
+      ...[`libsql({ client: createClient({ url: "file:app.db" }) })`, `turso({ client: await connect("app.db") })`].flatMap((make) => [
+        `{`,
+        `  const db = ${make};`,
+        `  await get.run(db, { id: 1 });`,
+        `  await get.run(db.$client, { id: 1 });`,
+        `  await db.transaction(async (tx) => get.run(tx, { id: 1 }));`,
+        `  // @ts-expect-error a client that answers through a promise`,
+        `  get.runSync(db, { id: 1 });`,
+        `  // @ts-expect-error a transaction of one`,
+        `  await db.transaction(async (tx) => get.runSync(tx, { id: 1 }));`,
+        `  // @ts-expect-error a Postgres query`,
+        `  pg.run(db, { id: 1 });`,
+        `}`,
+      ]),
       ``,
     ].join("\n"),
   );
@@ -156,19 +172,22 @@ test("SQLite: TypeScript takes a Drizzle database over each driver, and its tran
 });
 
 test("SQLite: every SQLite driver drizzle-orm ships is run here, or says why not", { skip }, () => {
-  // A driver is a directory whose session is over the SQLite dialect: each top-level one, or one inside
-  // a directory that holds a driver for each dialect (bun-sql/sqlite).
-  const sessions = (dir: string): string[] => (existsSync(join(DRIZZLE, dir, "session.d.ts")) && /sqlite-core/.test(readFileSync(join(DRIZZLE, dir, "session.d.ts"), "utf8")) ? [dir] : []);
+  // A driver is a directory, at any depth, whose session is over the SQLite dialect.
   const shipped: string[] = [];
-  for (const top of readdirSync(DRIZZLE, { withFileTypes: true })) {
-    if (!top.isDirectory() || top.name === "sqlite-core") continue;
-    const own = sessions(top.name);
-    shipped.push(...own);
-    if (own.length === 0) for (const sub of readdirSync(join(DRIZZLE, top.name), { withFileTypes: true })) if (sub.isDirectory()) shipped.push(...sessions(`${top.name}/${sub.name}`));
-  }
-  const run = RUN.map((path) => (path.startsWith("tursodatabase/") ? "tursodatabase" : path));
-  const missing = shipped.filter((dir) => !run.includes(dir as never) && !(dir in ELSEWHERE));
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(join(DRIZZLE, dir), { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === "node_modules" || (dir === "" && entry.name === "sqlite-core")) continue;
+      const path = dir ? `${dir}/${entry.name}` : entry.name;
+      const session = join(DRIZZLE, path, "session.d.ts");
+      if (existsSync(session) && /sqlite-core/.test(readFileSync(session, "utf8"))) shipped.push(path);
+      walk(path);
+    }
+  };
+  walk("");
+  const run: string[] = RUN.map((path) => (path.startsWith("tursodatabase/") ? "tursodatabase" : path));
+  const known = [...run, ...REFUSED, ...Object.keys(ELSEWHERE)];
+  const missing = shipped.filter((dir) => !known.includes(dir));
   assert.deepEqual(missing, [], "a SQLite driver this file neither runs nor explains");
-  const gone = [...run, ...Object.keys(ELSEWHERE)].filter((dir) => !shipped.includes(dir));
+  const gone = known.filter((dir) => !shipped.includes(dir));
   assert.deepEqual(gone, [], "a driver drizzle-orm no longer ships");
 });
