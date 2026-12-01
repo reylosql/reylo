@@ -1098,7 +1098,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                             Some(in_place) => {
                                 let before = table_id(db, &copy).await;
                                 match db.script(in_place).await {
-                                    Err(e) if online_refused(&e) => copies.then_some(true),
+                                    Err(e) if online_refused(&e) => (copies || t.guessed).then_some(true),
                                     Ok(()) => match t.beside {
                                         None => None,
                                         Some(true) => Some(true),
@@ -1379,6 +1379,9 @@ struct Try {
     /// quotes, or an index's change sits beside the rest: refused that as well, MySQL copies the table,
     /// and else the change may read no row.
     own: Option<String>,
+    /// Whether it is tried in place only as an index's change on a table whose engine isn't known:
+    /// refused that, MySQL is taken to copy the table, as its instant try refused says.
+    guessed: bool,
 }
 
 /// The statements on a partition that run apart from the algorithm they name, and read its rows or
@@ -1570,8 +1573,9 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let kind = |w: &str| matches!(w, "INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY");
         words[0] == "ADD" && (words.get(1).is_some_and(|w| kind(w)) || words.get(1).is_some_and(|w| w == "CONSTRAINT") && words.iter().skip(2).take(2).any(|w| kind(w)))
     };
+    let guessed = beside && !own && engine.is_none() && !clauses.iter().any(|&id| keys(id));
     let beside = beside.then(|| clauses.iter().any(|&id| builds(id)));
-    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside }), adds)
+    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside, guessed }), adds)
 }
 
 /// How an `alter table` the grammar doesn't read is tried, by its words alone.
@@ -2354,7 +2358,7 @@ mod tests {
         let reads = |s: &str| read_alter(s, "probe", options, engine).asks;
         let tried = |instant: &str, own: bool, in_place: bool, beside: Option<bool>| {
             let with = |algorithm: &str| format!("alter table probe algorithm={algorithm}{instant}");
-            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), beside }))
+            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), beside, guessed: false }))
         };
         let tries = |instant: &str, own: bool, in_place: bool| tried(instant, own, in_place, None);
         for (sql, instant) in [
@@ -2397,9 +2401,6 @@ mod tests {
             ("alter table t drop index a, add fulltext index f (s)", ", drop index a, add fulltext index f (s)", true),
             ("alter table nokey rename index a to b, add column n int", ", rename index a to b, add column n int", false),
             ("alter table t drop foreign key f, algorithm=inplace, rename column a to b", ", drop foreign key f, rename column a to b", false),
-            // On a table whose engine isn't known, which InnoDB may make an index's change of in place only.
-            ("alter table m rename index a to b", ", rename index a to b", false),
-            ("alter table m drop index a", ", drop index a", false),
             // Without a primary key of its own, the index InnoDB takes as the table's may be the one dropped.
             ("alter table nokey drop index a", ", drop index a", false),
             ("alter table nokey drop key a, comment 'x'", ", drop key a, comment 'x'", false),
@@ -2407,8 +2408,14 @@ mod tests {
             ("alter table nokey drop index a, add index a (n, m)", ", drop index a, add index a (n, m)", true),
         ] {
             assert_eq!(reads(sql), tried(instant, true, false, Some(builds)), "{sql}");
-
         }
+        // On a table whose engine isn't known, which InnoDB may make an index's change of in place only,
+        // and which is else taken to be copied.
+        for (sql, instant) in [("alter table m rename index a to b", ", rename index a to b"), ("alter table m drop index a", ", drop index a")] {
+            let Some(Asks::Try(t)) = tried(instant, true, false, Some(false)) else { unreachable!() };
+            assert_eq!(reads(sql), Some(Asks::Try(Try { guessed: true, ..t })), "{sql}");
+        }
+        assert!(matches!(reads("alter table m rename index a to b, lock=none"), Some(Asks::Try(Try { guessed: false, .. }))));
         for (sql, instant, in_place) in [
             ("alter table t algorithm inplace, rename to u, modify column v int, lock=none", ", modify column v int", false),
             ("alter table t lock=none partition by hash (id) partitions 4", " partition by hash (id) partitions 4", false),
