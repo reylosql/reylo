@@ -774,13 +774,54 @@ static int refusesNull(Expr *p, Table *pTab, int iCol){
   if( x->op==TK_ID ) return sqlite3StrICmp(x->u.zToken, pTab->aCol[iCol].zCnName)==0;
   return 0;
 }
+/* Whether expression p is NULL wherever column iCol is: the column itself, or an operator SQLite
+** answers NULL for when an operand is NULL (arithmetic, a comparison, a concatenation, a sign, a
+** NOT, a cast) with the column among its operands. A function counts for nothing: SQLite keeps
+** no record of which ones answer NULL for NULL. */
+static int nullWith(Expr *p, Table *pTab, int iCol){
+  if( p==0 ) return 0;
+  switch( p->op ){
+    case TK_COLUMN: return p->iColumn==iCol;
+    case TK_ID: return sqlite3StrICmp(p->u.zToken, pTab->aCol[iCol].zCnName)==0;
+    case TK_SPAN: case TK_COLLATE: case TK_UPLUS: case TK_UMINUS: case TK_BITNOT: case TK_NOT: case TK_CAST:
+      return nullWith(p->pLeft, pTab, iCol);
+    case TK_PLUS: case TK_MINUS: case TK_STAR: case TK_SLASH: case TK_REM: case TK_CONCAT:
+    case TK_BITAND: case TK_BITOR: case TK_LSHIFT: case TK_RSHIFT:
+    case TK_LT: case TK_LE: case TK_GT: case TK_GE: case TK_EQ: case TK_NE:
+      return nullWith(p->pLeft, pTab, iCol) || nullWith(p->pRight, pTab, iCol);
+  }
+  return 0;
+}
+
+/* Whether generated column iGen is NULL wherever column iCol is: its expression is, directly or
+** through another generated column it reads, each at most once (`seen`, a bit per column of the
+** first 64, which bounds the chain). */
+static int generatedNullWith(Table *pTab, int iGen, int iCol, u64 seen){
+  int j;
+  Expr *pGen = sqlite3ColumnExpr(pTab, &pTab->aCol[iGen]);
+  if( nullWith(pGen, pTab, iCol) ) return 1;
+  for(j=0; j<pTab->nCol && j<64; j++){
+    if( j==iGen || (seen & ((u64)1<<j)) || (pTab->aCol[j].colFlags & COLFLAG_GENERATED)==0 ) continue;
+    if( nullWith(pGen, pTab, j) && generatedNullWith(pTab, j, iCol, seen | ((u64)1<<iGen)) ) return 1;
+  }
+  return 0;
+}
+
+/* Whether a write of NULL to column iCol fails a constraint other than its own NOT NULL: a CHECK
+** that tests it IS NOT NULL, or a NOT NULL generated column that is NULL wherever it is. */
 static int checkedNotNull(Table *pTab, int iCol){
+  int g;
 #ifndef SQLITE_OMIT_CHECK
   int k;
   for(k=0; pTab->pCheck && k<pTab->pCheck->nExpr; k++){
     if( refusesNull(pTab->pCheck->a[k].pExpr, pTab, iCol) ) return 1;
   }
 #endif
+  for(g=0; g<pTab->nCol && !IsVirtual(pTab); g++){
+    Column *pGen = &pTab->aCol[g];
+    if( g==iCol || (pGen->colFlags & COLFLAG_GENERATED)==0 || pGen->notNull==0 ) continue;
+    if( generatedNullWith(pTab, g, iCol, 0) ) return 1;
+  }
   return 0;
 }
 
