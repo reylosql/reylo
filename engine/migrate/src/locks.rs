@@ -1328,6 +1328,18 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 last = kept.len();
                 if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
                     took = true;
+                    // A column whose change is left off loses its indexes on the copy, which the table
+                    // may have lost with it.
+                    let left: Vec<&str> = clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.changes.as_deref()).collect();
+                    if left.iter().any(|column| column.contains('\\')) {
+                        return strip(db, copy).await;
+                    }
+                    for column in left {
+                        let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY' and lower(column_name) = lower('{}')", column.replace('\'', "''"))).await?;
+                        for r in names {
+                            let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await;
+                        }
+                    }
                     break;
                 }
             }
@@ -1388,6 +1400,8 @@ struct Replay {
     primary: bool,
     /// Whether it changes a column.
     column: bool,
+    /// The column of the table's it changes, where it changes one the table has.
+    changes: Option<String>,
 }
 
 /// An `alter table` under `lock tables`, as its grammar says it, or its text alone where the grammar
@@ -1573,12 +1587,14 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     // replaces one is there for a later statement; a foreign key doesn't, as the copy has none. Each
     // column's change goes on it, with what that does to the column's indexes.
     let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false }),
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, changes: None }),
         _ => {
             let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
             let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
             let column = column(id);
-            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column })
+            let at = if words(id).get(1).is_some_and(|w| w == "COLUMN") { 2 } else { 1 };
+            let changes = (column && words(id)[0] != "ADD").then(|| tree.leaves_of(id).nth(at).map(|leaf| unquote(tree.slice(leaf)))).flatten();
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column, changes })
         }
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
