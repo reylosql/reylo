@@ -2785,7 +2785,7 @@ mod tests {
         assert_eq!(f.alias, None);
         // On MariaDB a JSON member is written as SQL NULL for a JSON null.
         let sql = "insert into t :p::row(meta json('{}'))";
-        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("SELECT NULLIF(`p`.`meta`, 'null') FROM JSON_TABLE"));
+        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("(SELECT NULLIF(`reylo.j`.`meta`, 'null') AS `meta` FROM JSON_TABLE"));
     }
 
     #[test]
@@ -2982,7 +2982,7 @@ mod tests {
         // MySQL: unchanged, the lists the run time writes again per call.
         let sql = "insert into accounts :a::rows(name varchar(9) not null, role? varchar(9) not null)";
         let (a, seen) = drive(sql, Dialect::Mysql, Vec::new());
-        assert!(seen.last().unwrap().starts_with("insert into accounts (`name`, `role`) SELECT `a`.`name`, `a`.`role` FROM JSON_TABLE("), "{}", seen.last().unwrap());
+        assert!(seen.last().unwrap().starts_with("insert into accounts (`name`, `role`) SELECT `a`.`name`, `a`.`role` FROM (SELECT "), "{}", seen.last().unwrap());
         assert_eq!((a.structured.len(), a.structured[0].lists.len()), (1, 2));
         assert!(serde_json::to_value(&a).unwrap()["structured"].is_array());
     }
