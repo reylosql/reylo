@@ -67,6 +67,7 @@ const runtime = (): Globals => globalThis as unknown as Globals;
 
 type Exports = {
   memory: { buffer: ArrayBuffer };
+  reylo_abi(): number;
   reylo_alloc(len: number): number;
   reylo_start(ptr: number, len: number): number;
   reylo_poll(handle: number): number;
@@ -77,6 +78,9 @@ type Exports = {
   reylo_panic(): bigint;
   reylo_config(ptr: number, len: number): bigint;
 };
+
+/** The version of the module's calls this host makes. */
+const ABI = 1;
 
 let compiled: Promise<object> | undefined;
 
@@ -104,6 +108,8 @@ async function inflate(base64: string): Promise<Uint8Array> {
 async function instance() {
   const made = await wasm().instantiate(await deployModule(), { reylo: { reylo_now_ms: () => Date.now() } });
   const x = made.exports as unknown as Exports;
+  // The calls this host makes, as the module numbers them (`ABI` in engine/migrate-wasm/src/lib.rs).
+  if (x.reylo_abi() !== ABI) throw new Error(`reylo: the deploy's module speaks version ${x.reylo_abi()} of its calls, and this reylo speaks ${ABI}: install reylo again`);
   const { TextEncoder, TextDecoder } = runtime();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();

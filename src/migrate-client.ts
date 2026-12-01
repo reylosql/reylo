@@ -45,8 +45,13 @@ function shown(scheme: string, o: { user?: unknown; username?: unknown; host?: u
   return `${scheme}://${user ? `${encodeURIComponent(String(user))}@` : ""}${host}${port !== undefined && port !== null && port !== "" ? `:${port}` : ""}/${encodeURIComponent(String(o.database ?? o.db ?? ""))}`;
 }
 
-// TextDecoder and URL, which every runtime has, typed here since a project's TypeScript lib may not have them.
-const globals = globalThis as unknown as { TextDecoder: new () => { decode(bytes: Uint8Array): string }; URL: new (url: string) => { username: string; hostname: string; port: string; pathname: string } };
+// TextDecoder, URL and timers, which every runtime has, typed here since a project's TypeScript lib may not have them.
+const globals = globalThis as unknown as {
+  TextDecoder: new () => { decode(bytes: Uint8Array): string };
+  URL: new (url: string) => { username: string; hostname: string; port: string; pathname: string };
+  setTimeout(done: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+};
 const decoder = new globals.TextDecoder();
 
 /** The URL of a connection string, for `shown`, with no password; undefined where it isn't one. */
@@ -113,7 +118,22 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       done: async () => {
         const client: Any | undefined = await session.made()?.catch(() => undefined);
         if (!client) return;
-        if (pooled) client.release(true);
+        if (!pooled) return;
+        // Closed rather than handed back, and only once it has closed does the run end: a session
+        // still closing when the app's next step ends it would raise its error on the pool.
+        const pool = c as Any;
+        await new Promise<void>((done) => {
+          // At most a few seconds, whatever the pool does.
+          const timer = globals.setTimeout(() => finish(), 5000);
+          const finish = () => {
+            globals.clearTimeout(timer);
+            pool.removeListener("remove", on);
+            done();
+          };
+          const on = (gone: unknown) => gone === client && finish();
+          pool.on("remove", on);
+          client.release(true);
+        });
       },
     };
   }
@@ -126,20 +146,38 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       return all.filter((r) => Array.isArray(r.columns) && r.columns.length).map((r) => ({ columns: r.columns.map((col: Any) => col.name), values: Array.from(r as unknown as ArrayLike<unknown[]>, (row) => row.map(text)) }));
     };
     const options: Any = (c as Any).options ?? {};
-    const fail = (e: unknown) => Promise.reject(pgFailure(e));
+    // The failure that ended the session: postgres.js throws outside any promise, which stops the
+    // process, when a statement is sent on a reserved connection that has closed, so none is sent on
+    // it again. A connection's loss (08), the server ending the session (57P) or postgres.js's own.
+    let lost: unknown;
+    const ends = (e: unknown) => {
+      const { code, errno } = (e ?? {}) as { code?: unknown; errno?: unknown };
+      return errno !== undefined || (typeof code === "string" && (/^(08|57P)/.test(code) || ["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED"].includes(code)));
+    };
+    const use = async <T>(statement: (reserved: Any) => Promise<T>): Promise<T> => {
+      if (lost !== undefined) throw pgFailure(lost);
+      const reserved = await session.get();
+      try {
+        return await statement(reserved);
+      } catch (e) {
+        if (ends(e)) lost = e;
+        throw pgFailure(e);
+      }
+    };
     return {
       connection: {
         dialect: "postgres",
         url: shown("postgres", { user: options.user, host: options.host, port: options.port, database: options.database }),
         // The simple protocol, as the command line's client sends a script: several statements in
         // one, each value as the server's text (`raw`).
-        rows: async (sql) => sets(await ((await session.get()).unsafe(sql) as Any).simple().raw().catch(fail)),
-        exec: async (sql) => void (await ((await session.get()).unsafe(sql) as Any).simple().catch(fail)),
-        execWith: async (sql, params) => void (await (await session.get()).unsafe(sql, [...params]).catch(fail)),
+        rows: (sql) => use(async (reserved) => sets(await (reserved.unsafe(sql) as Any).simple().raw())),
+        exec: (sql) => use(async (reserved) => void (await (reserved.unsafe(sql) as Any).simple())),
+        execWith: (sql, params) => use(async (reserved) => void (await reserved.unsafe(sql, [...params]))),
       },
       done: async () => {
         const reserved: Any | undefined = await session.made()?.catch(() => undefined);
         if (!reserved) return;
+        if (lost !== undefined) return reserved.release();
         // Back to the pool as another of the app's queries would find it: no setting, and no session
         // lock a migration took, which would stop the sessions that wait for it.
         await (reserved.unsafe("reset all; select pg_advisory_unlock_all()") as Any).simple().catch(() => undefined);
@@ -152,27 +190,32 @@ export async function take(c: unknown): Promise<Taken | undefined> {
     const pooled = typeof mysql.getConnection === "function";
     const session = once<Any>(async () => (pooled ? await mysql.getConnection() : mysql));
     const config: Any = mysql.pool?.config?.connectionConfig ?? mysql.connection?.config ?? mysql.config ?? {};
+    // A `queryFormat` of the app's would be handed each migration's text to rewrite.
+    if (typeof config.queryFormat === "function") throw new TypeError("reylo: migrate can't run on a mysql2 client with a queryFormat of its own, which would rewrite each migration's SQL: pass it one made without queryFormat");
     const fail = (e: unknown) => {
       const err = e as { sqlMessage?: string; message?: string; errno?: number };
       return Promise.reject(new HostFailure(err.sqlMessage ?? String(err.message ?? e), typeof err.errno === "number" ? String(err.errno) : undefined));
     };
-    // Each value as the server's text, as mysql_async and sqlx read MySQL's text protocol.
+    // Each value as the server's text, as mysql_async and sqlx read MySQL's text protocol. Every
+    // statement goes as written, whatever the app's `namedPlaceholders`: a migration's `:name`,
+    // in a comment or a string, is no placeholder of mysql2's.
     const typeCast = (field: { string(): string | null }) => field.string();
+    const asWritten = { namedPlaceholders: false };
     return {
       connection: {
         dialect: "mysql",
         url: shown("mysql", config),
         rows: async (sql) => {
           // Positionally, whatever the app's own `nestTables`.
-          const [rows, fields] = (await (await session.get()).query({ sql, rowsAsArray: true, nestTables: false, typeCast }).catch(fail)) as [unknown[][], Any[] | undefined];
+          const [rows, fields] = (await (await session.get()).query({ sql, rowsAsArray: true, nestTables: false, typeCast, ...asWritten }).catch(fail)) as [unknown[][], Any[] | undefined];
           return Array.isArray(fields) && fields.length ? [{ columns: fields.map((f) => f.name), values: rows.map((row) => row.map(text)) }] : [];
         },
-        exec: async (sql) => void (await (await session.get()).query(sql).catch(fail)),
+        exec: async (sql) => void (await (await session.get()).query({ sql, ...asWritten }).catch(fail)),
         // Bound by the server, as the command line binds them: mysql2's own escaping doesn't follow
         // the session's sql_mode (NO_BACKSLASH_ESCAPES), which the run sets to the server's.
         execWith: async (sql, params) => {
           const conn = await session.get();
-          await conn.execute(sql, [...params]).catch((e: { errno?: number }) => (e?.errno === 1295 ? conn.query(sql, [...params]) : Promise.reject(e))).catch(fail);
+          await conn.execute({ sql, ...asWritten }, [...params]).catch((e: { errno?: number }) => (e?.errno === 1295 ? conn.query({ sql, ...asWritten }, [...params]) : Promise.reject(e))).catch(fail);
         },
       },
       done: async () => {

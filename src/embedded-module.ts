@@ -230,10 +230,10 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
+export async function projectFiles(root: string, reader?: Pick<Engine, "call">): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read: a
   // `direct_url` that runs a command doesn't run it.
-  const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
+  const project = resolveProject(reader ?? (await projectEngine()), root, process.env, { urlGiven: true });
   const dir = dirname(project.cache);
   const migrationsDir = join(dir, "migrations");
   const lockPath = join(dir, "reylo.lock");

@@ -36,6 +36,16 @@ function project(dev: string): { root: string; migration: string } {
   return { root, migration: migration! };
 }
 
+/**
+ * Ends a client of the test's, before its database is dropped. pg's Pool resolves `end()` while its
+ * clients' sockets are still closing, and the drop's `force` then ends them, which the pool raises
+ * as an error of its own: from here on, the test is done with it, so that error is no failure.
+ */
+async function closed(client: { end(): Promise<unknown>; on?(event: string, listener: () => void): unknown }) {
+  client.on?.("error", () => {});
+  await client.end();
+}
+
 /** `reylo migrate status` on `url` in the project: 0 where every migration ran as locked. */
 function status(root: string, url: string) {
   const r = spawnSync(nativeBinary(), ["migrate", "status", "--url", url], { cwd: root, encoding: "utf8" });
@@ -79,7 +89,7 @@ test("migrate(client) runs the locked migrations on pg's Pool and Client and on 
         // The app's own queries go on on the same client.
         await (kind === "postgres.js" ? client`select 1` : client.query("select 1"));
       } finally {
-        await client.end();
+        await closed(client);
         await db.drop();
       }
     }
@@ -98,7 +108,7 @@ test("migrate(client): two instances that start at once run each migration once"
     const ran = await inProject(root, () => Promise.all(pools.map((p) => migrate(p))));
     assert.deepEqual(ran.flat(), [migration]);
   } finally {
-    await Promise.all(pools.map((p) => p.end()));
+    await Promise.all(pools.map((p) => closed(p)));
     await db.drop();
     await dev.drop();
   }
@@ -149,7 +159,7 @@ test("migrate(client) refuses the lock under its name before 0.8.0, a migration 
     await assert.rejects(inProject(root, () => migrate(pool)), /reylo-lock\.yaml/);
     assert.deepEqual(await db.sql`select to_regclass('users') as t`.then((rows: { t: unknown }[]) => rows[0]!.t), null);
   } finally {
-    await pool.end();
+    await closed(pool);
     await camel.end();
     await db.drop();
     await dev.drop();
@@ -171,7 +181,7 @@ test("migrate(client) refuses a migration edited after the database ran it, runn
     );
     assert.deepEqual(await db.sql`select to_regclass('extra') as t`.then((rows: { t: unknown }[]) => rows[0]!.t), null);
   } finally {
-    await pool.end();
+    await closed(pool);
     await db.drop();
     await dev.drop();
   }
@@ -206,13 +216,16 @@ test("migrate(client) refuses a transaction pooler before it connects, saying wh
 test("migrate(client) runs the locked migrations on a mysql2 pool and connection, each once, as reylo migrate status reads them", { skip: mysqlLive }, async () => {
   const dev = await mysqlDatabase("mclient_dev");
   const { root, migration } = project(dev.url);
+  // A comment is no edit to the lock, and its `:id` no placeholder.
+  appendFileSync(join(root, "reylo", "migrations", migration), "-- see :id\n");
   const mysql = driver("mysql2/promise");
   try {
     for (const kind of ["pool", "connection"] as const) {
       const db = await mysqlDatabase(`mclient_${kind}`);
       const u = new URL(db.url);
-      // The app's own nestTables, which the run reads its rows past.
-      const options = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1), nestTables: true };
+      // The app's own nestTables and namedPlaceholders, past which the run reads its rows and sends
+      // each statement as written.
+      const options = { host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1), nestTables: true, namedPlaceholders: true };
       const client = kind === "pool" ? mysql.createPool(options) : await mysql.createConnection(options);
       try {
         // The app's own lock wait, which the run sets back on a connection the app holds.
@@ -293,6 +306,76 @@ test("migrate(client) gives postgres.js its session back without a migration's o
     assert.deepEqual(await sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and objid = 44226`.then((rows: { n: number }[]) => rows[0]!.n), 0);
   } finally {
     await sql.end();
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+/** Waits until `ready` holds, as a test waits on another session's state. */
+async function until(ready: () => Promise<boolean>, what: string) {
+  for (let i = 0; i < 200; i++) {
+    if (await ready()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`never: ${what}`);
+}
+
+// A connection lost mid-run rejects the call, and the app goes on: postgres.js stops the process if a
+// statement is sent on a reserved connection that has closed, so none is.
+test("migrate(client) rejects when its session is ended mid-migration, and the app's client goes on", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev8");
+  const { root } = project(dev.url);
+  rmSync(join(root, "reylo", "reylo.lock"));
+  writeFileSync(join(root, "reylo", "migrations", "20990101000000_slow.sql"), "select pg_sleep(30);\n");
+  const pg = driver("pg");
+  const postgres = driver("postgres");
+  try {
+    for (const kind of ["postgres.js", "pool"] as const) {
+      const db = await postgresDatabase(`mclient_lost_${kind.replace(".", "")}`);
+      const client = kind === "pool" ? new pg.Pool({ connectionString: db.url }) : postgres(db.url, { max: 1, onnotice: () => {} });
+      try {
+        const ran = inProject(root, () => migrate(client));
+        const slow = async () => (await db.sql`select pid from pg_stat_activity where datname = current_database() and query like '%pg_sleep(30)%' and pid <> pg_backend_pid()`) as { pid: number }[];
+        await until(async () => (await slow()).length > 0, "the slow migration runs");
+        await db.sql`select pg_terminate_backend(${(await slow())[0]!.pid})`;
+        await assert.rejects(ran, kind);
+        // A new connection of the client's own.
+        assert.deepEqual(kind === "pool" ? (await client.query("select 1 as one")).rows : [...(await client`select 1 as one`)], [{ one: 1 }], kind);
+      } finally {
+        await closed(client);
+        await db.drop();
+      }
+    }
+  } finally {
+    await dev.drop();
+  }
+});
+
+// A migration that waits past its lock limit runs again after a pause, on the app's client as on
+// the command line's.
+test("migrate(client) runs a migration again once the lock it waited for is free", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev9");
+  const { root, migration } = project(dev.url);
+  rmSync(join(root, "reylo", "reylo.lock"));
+  const db = await postgresDatabase("mclient_retry");
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: db.url });
+  const holder = new pg.Client({ connectionString: db.url });
+  await holder.connect();
+  try {
+    assert.deepEqual(await inProject(root, () => migrate(pool)), [migration]);
+    writeFileSync(join(root, "reylo", "migrations", "20990101000000_note.sql"), "alter table users add column note text;\n");
+    await holder.query("begin");
+    await holder.query("lock table users in access exclusive mode");
+    const ran = inProject(root, () => migrate(pool));
+    // Past the first try's limit, then the lock is let go.
+    await new Promise((r) => setTimeout(r, 1500));
+    await holder.query("commit");
+    assert.deepEqual(await ran, ["20990101000000_note.sql"]);
+    assert.equal((await pool.query("select count(*)::int as n from information_schema.columns where table_name = 'users' and column_name = 'note'")).rows[0].n, 1);
+  } finally {
+    await holder.end();
+    await closed(pool);
     await db.drop();
     await dev.drop();
   }
