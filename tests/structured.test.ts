@@ -537,7 +537,9 @@ test("Postgres: a member whose name is longer than the 63 bytes Postgres keeps i
     for (const name of ["k".repeat(64), "é".repeat(32)]) {
       const sql = `select r."${name}" as v from :p::rows("${name}" text) r`;
       const a = await analysis(root, own.url, sql);
-      assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /cuts a name to 63/.test(d.message)]), [[20, `"${name}"`, true]], sql);
+      // A diagnostic's offsets are UTF-8 bytes.
+      const bytes = Buffer.from(sql);
+      assert.deepEqual(a.diagnostics.map((d) => [d.code, bytes.subarray(d.start, d.start + d.length).toString(), /cuts a name to 63/.test(d.message)]), [[20, `"${name}"`, true]], sql);
     }
     // A name of 63 bytes is taken and read.
     const q = await built(root, own.url, "long_name_63", `select r."${"k".repeat(63)}" as v from :p::rows("${"k".repeat(63)}" text) r`);
