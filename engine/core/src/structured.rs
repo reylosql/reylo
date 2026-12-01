@@ -1565,13 +1565,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     } else {
                         m.ty.clone()
                     };
-                    // A one-row insert's text column names the database's collation, which one that
-                    // names none would take from the connection, so that its value compares with its
-                    // table's columns, as in ON DUPLICATE KEY UPDATE. A many-row insert's columns
-                    // name none. A character set other than JSON's own would convert the JSON's text
-                    // into it.
+                    // An insert's text column names the database's collation, which one that names
+                    // none would take from the connection, so that its value compares as a read's
+                    // does, as in ON DUPLICATE KEY UPDATE. A character set other than JSON's own would
+                    // convert the JSON's text into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if !read && found.one && m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if !read && m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -2729,15 +2728,15 @@ mod tests {
         // An insert's members take the target columns' character sets when stored, so they are declared as written.
         let sql = "insert into t :p::rows(x varchar(32) not null)";
         assert!(!expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql.contains("CHARACTER SET"));
-        // A one-row insert's text columns take the collation: not a label list, not a
-        // type that names its character set, and no column of a many-row insert.
+        // An insert's text columns take the collation: not a label list, and not a type that
+        // names its character set.
         let members = "(a varchar(40) not null, b char varying(9), c text, d enum('x','y'), e set('x'), f varchar(9) character set latin1, g int)";
         let of = |sql: &str, server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
-        let one = of(&format!("insert into t :p::row{members}"), &mysql_8());
-        for column in ["`a` varchar(40) COLLATE utf8mb4_0900_ai_ci PATH", "`b` char varying(9) COLLATE utf8mb4_0900_ai_ci PATH", "`c` text COLLATE utf8mb4_0900_ai_ci PATH", "`d` enum('x','y') PATH", "`e` set('x') PATH", "`f` varchar(9) character set latin1 PATH", "`g` int PATH"] {
-            assert!(one.contains(column), "{column} in {one}");
+        for insert in [of(&format!("insert into t :p::row{members}"), &mysql_8()), of(&format!("insert into t :p::rows{members}"), &mysql_8())] {
+            for column in ["`a` varchar(40) COLLATE utf8mb4_0900_ai_ci PATH", "`b` char varying(9) COLLATE utf8mb4_0900_ai_ci PATH", "`c` text COLLATE utf8mb4_0900_ai_ci PATH", "`d` enum('x','y') PATH", "`e` set('x') PATH", "`f` varchar(9) character set latin1 PATH", "`g` int PATH"] {
+                assert!(insert.contains(column), "{column} in {insert}");
+            }
         }
-        assert!(!of(&format!("insert into t :p::rows{members}"), &mysql_8()).contains("COLLATE"));
         for server in [&latin1, &mariadb(), &Server::default()] {
             assert!(!of(&format!("insert into t :p::row{members}"), server).contains("COLLATE"));
         }
