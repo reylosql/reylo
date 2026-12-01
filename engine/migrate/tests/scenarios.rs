@@ -10565,7 +10565,20 @@ async fn a_dry_run_reads_the_session_as_the_deploy_does(mut p: P) {
     p.file("20990101010002_count.sql", "insert into t values (null);\ninsert into audit values (row_count(), 'a;b');");
     p.file("20990101010003_execute.sql", "execute reylo_statement;");
     p.file("20990101010004_deallocate.sql", "deallocate prepare reylo_statement;");
+    // A routine that prepares under the name of one prepared before: what it runs is read again.
+    p.file("20990101010005_q.sql", "prepare q from 'select 1';");
+    p.file("20990101010006_routine.sql", "create procedure swap() begin prepare q from 'set names gbk'; end;");
+    p.file("20990101010007_call.sql", "call swap();");
+    p.file("20990101010008_execute.sql", "execute q;");
+    p.file("20990101010009_after.sql", "insert into t values (null);");
     p.output();
+    // The session reads text as gbk once the routine's statement runs, which the shadow refuses.
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"20990101010008_execute\.sql[\s\S]*gbk");
+    std::fs::remove_file(p.dir.join("migrations/20990101010009_after.sql")).unwrap();
+    for f in ["20990101010008_execute.sql", "20990101010007_call.sql", "20990101010006_routine.sql", "20990101010005_q.sql"] {
+        std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+    }
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select count(*) as n from audit where n = 1").await[0].text("n"), "2");

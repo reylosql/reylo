@@ -95,6 +95,10 @@ pub(crate) async fn next<'t>(db: &mut Db, text: &'t str) -> Result<(&'t str, &'t
         "ExecuteStmt" if tree.errors.is_empty() => known(&name, |known| known.prepared.get(&statement_name(one)).copied()).unwrap_or(true),
         other => !tree.errors.is_empty() || SETS.contains(&other),
     };
+    // A routine, or a statement the grammar can't read, may prepare or drop a statement of any name.
+    if !tree.errors.is_empty() || kind(&tree) == "CallStmt" {
+        known(&name, |known| known.prepared.clear());
+    }
     if sets {
         // A routine sets its caller's character set back when it returns.
         let charset = kind(&tree) != "CallStmt";
@@ -191,10 +195,14 @@ pub(crate) fn changed(db: &Db) {
     }
 }
 
-/// The name a `prepare` or an `execute` gives its statement, as the server compares it.
+/// The name a `prepare` or an `execute` gives its statement, as the server compares it: without its
+/// quotes, a backtick's or (under `ANSI_QUOTES`, the only mode a name may take them in) a double
+/// quote's, and in any case.
 fn statement_name(one: &str) -> String {
     let t = crate::sql::tokenize(one, Dialect::Mysql);
-    t.get(1).map(|x| x.text.trim_matches('`').replace("``", "`").to_lowercase()).unwrap_or_default()
+    let Some(name) = t.get(1).map(|x| x.text.as_str()) else { return String::new() };
+    let bare = ['`', '"'].into_iter().find_map(|q| Some(name.strip_prefix(q)?.strip_suffix(q)?.replace(&format!("{q}{q}"), &q.to_string())));
+    bare.unwrap_or_else(|| name.to_string()).to_lowercase()
 }
 
 /// The statements that may change how a session reads the next.
@@ -430,7 +438,7 @@ pub(crate) async fn readable(db: &mut Db) -> Result<(), Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(());
     }
-    let rows = db.rows("select current_setting('standard_conforming_strings') as strings, current_setting('client_encoding') as encoding").await?;
+    let rows = db.rows("select pg_catalog.current_setting('standard_conforming_strings') as strings, pg_catalog.current_setting('client_encoding') as encoding").await?;
     let (strings, encoding) = rows.first().map(|r| (r.text("strings").to_string(), r.text("encoding").to_string())).unwrap_or_default();
     if strings == "on" && encoding.eq_ignore_ascii_case("UTF8") {
         return Ok(());
@@ -512,6 +520,7 @@ mod tests {
         assert_eq!(statement_name("prepare Upd from 'update t set n = 1'"), "upd");
         assert_eq!(statement_name("execute `upd`"), "upd");
         assert_eq!(statement_name("execute upd using @a"), "upd");
+        assert_eq!(statement_name("prepare \"Q\" from 'set names gbk'"), "q");
     }
 
     #[test]
