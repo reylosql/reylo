@@ -127,11 +127,15 @@ export type TursoClient = {
   prepare(sql: string): TursoStatement | PromiseLike<TursoStatement>;
   /** postgres.js's transaction has a prepare(name) of any type too; exec() tells Turso's apart. */
   exec(sql: string): Promise<unknown>;
+  /** Turso Cloud's HTTP client, @tursodatabase/serverless, has reconnect(), and its statement's all() takes one array: run refuses it. */
+  reconnect?: never;
 };
 type TursoStatement = { all(...params: any[]): Promise<unknown[]> };
 /** The sqlite3 package's callback Database: all(sql, params, callback). */
 export type Sqlite3Client = {
   all(sql: string, params: any[], callback: (error: Error | null, rows: any[]) => void): unknown;
+  /** Turso Cloud's HTTP client has an all(sql, ...values) that this type would take, and reconnect(), which sqlite3's Database lacks. */
+  reconnect?: never;
 };
 /** The sqlite package's promise Database: all(sql, params) → rows. */
 export type SqlitePromiseClient = {

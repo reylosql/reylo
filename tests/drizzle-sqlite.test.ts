@@ -135,9 +135,17 @@ test("SQLite: TypeScript takes a Drizzle database over each driver, and its tran
       `import { drizzle as sqlJs } from "drizzle-orm/sql-js";`,
       `import { drizzle as libsql } from "drizzle-orm/libsql";`,
       `import { drizzle as turso } from "drizzle-orm/tursodatabase/database";`,
+      `import { connect as cloud } from "@tursodatabase/serverless";`,
+      `import { drizzle as tursoCloud } from "drizzle-orm/tursodatabase-serverless";`,
       `const get = defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", "sqlite">({ dialect: "sqlite", sql: "select id, name from t where id = :id", params: ["id"] });`,
       `const pg = defineQuery<{ id: number }, { id: number }, "maybeOne", "postgres">({ dialect: "postgres", sql: "select :id::int as id", params: ["id"] });`,
       `declare const sqlJsClient: SqlJsDatabase;`,
+      // Turso Cloud's HTTP client, which run time refuses, bare and under Drizzle.
+      `const cloudClient = cloud({ url: "https://example.turso.io" });`,
+      `// @ts-expect-error Turso Cloud's HTTP client`,
+      `get.run(cloudClient, { id: 1 });`,
+      `// @ts-expect-error a Drizzle database over it`,
+      `get.run(tursoCloud({ client: cloudClient }), { id: 1 });`,
       // One block per database: a refusal checked against a union of them would pass on any one member's.
       ...[`nodeSqlite({ client: new DatabaseSync("app.db") })`, `betterSqlite3({ client: new Database("app.db") })`, `sqlJs(sqlJsClient)`].flatMap((make) => [
         `{`,

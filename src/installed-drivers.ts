@@ -58,7 +58,8 @@ const DRIVERS: Partial<Record<Dialect, readonly Entry[]>> = {
     ["syncSqliteDriver", [ALWAYS, "better-sqlite3", "libsql", "@tursodatabase/database", "@tursodatabase/database-wasm", "@prisma/adapter-better-sqlite3"]],
     ["bunSqliteDriver", [BUN]],
     // Astro DB's `db` and Payload's SQLite adapter run on libSQL's client.
-    ["libsqlDriver", ["@libsql/client", "@libsql/client-wasm", "@prisma/adapter-libsql", "@astrojs/db", "@payloadcms/db-sqlite"]],
+    // @tursodatabase/serverless's compat client is libSQL's shape.
+    ["libsqlDriver", ["@libsql/client", "@libsql/client-wasm", "@prisma/adapter-libsql", "@astrojs/db", "@payloadcms/db-sqlite", "@tursodatabase/serverless"]],
     // With @tursodatabase/serverless, Turso Cloud's HTTP client, which this driver refuses by name.
     ["tursoDriver", ["@tursodatabase/database", "@tursodatabase/database-wasm", "@tursodatabase/sync", "@tursodatabase/serverless"]],
     ["sqlitePackageDriver", ["sqlite"]],
