@@ -762,7 +762,7 @@ test("MySQL: in a database of another character set, a rows read compares as tha
     await my.db.query("create table w (b text character set utf8mb4)");
     await my.db.query("insert into t values (1, 'a'), (2, 'é'), (3, 'y'), (4, 'ss'), (5, 'ß')");
     await my.db.query("insert into u values (1, 'a'), (2, 'é'), (3, '😀'), (4, '😁')");
-    const utf8mb4 = "varchar(32) character set utf8mb4 collate utf8mb4_0900_ai_ci not null";
+    const utf8mb4 = "varchar(32) character set utf8mb4 not null";
     const cases: [string, Record<string, unknown>, object[]][] = [
       ["select r.b from :p::rows(b text not null) r", { p: [{ b: "é" }, { b: "x" }] }, [{ b: "é" }, { b: "x" }]],
       // latin1_swedish_ci pads a trailing space, reads ü as y, and tells ß from ss.

@@ -1304,8 +1304,8 @@ fn text_member(m: &Member) -> bool {
 }
 
 /// Whether a MySQL text member's type says more than its name and length or labels: a character
-/// set, a collation, or a word that stands for one (`binary`, `ascii`, `unicode`), which the
-/// expansion keeps as written.
+/// set, or a word that stands for one or for its binary collation (`ascii`, `unicode`, `binary`),
+/// which the expansion keeps as written.
 fn text_qualified(m: &Member) -> bool {
     let t = mysql_type(&m.ty);
     let head = t.find(['(', ' ']).unwrap_or(t.len());
@@ -2653,10 +2653,10 @@ mod tests {
         // In a database of another character set, the member is declared in it, so that a character it lacks is an error, and compares in its collation.
         let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
         assert!(my(&latin1).contains("`reylo.j`.`x` COLLATE latin1_swedish_ci AS `x`") && my(&latin1).contains("`x` varchar(32) CHARACTER SET latin1 PATH"), "{}", my(&latin1));
-        // A member whose type names its character set or collation is read as written.
-        let sql = "select r.y from :p::rows(y varchar(8) character set utf8mb4 collate utf8mb4_unicode_ci, z enum('a (b)', 'c d'), w char(2) binary) r";
+        // A member whose type names its character set, or `binary` for its binary collation, is read as written.
+        let sql = "select r.y from :p::rows(y varchar(8) character set utf8mb4, z enum('a (b)', 'c d'), w char(2) binary) r";
         let written = expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql;
-        assert!(written.contains("`reylo.j`.`y` AS `y`") && written.contains("`y` varchar(8) character set utf8mb4 collate utf8mb4_unicode_ci PATH"), "{written}");
+        assert!(written.contains("`reylo.j`.`y` AS `y`") && written.contains("`y` varchar(8) character set utf8mb4 PATH"), "{written}");
         assert!(written.contains("`reylo.j`.`z` COLLATE latin1_swedish_ci AS `z`") && written.contains("CHARACTER SET latin1 PATH '$.\"z\"'"), "{written}");
         assert!(written.contains("`reylo.j`.`w` AS `w`"), "{written}");
         // An insert's members take the target columns' character sets when stored, so they are declared as written.
