@@ -2423,6 +2423,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
         types
     };
+    // The casts each object calls the function of, which its own record shows it converts by.
+    let called: BTreeMap<String, BTreeSet<String>> = s.objects.values().map(|o| (o.id.clone(), o.deps.iter().filter_map(|d| cast_of.get(d)).flatten().cloned().collect())).collect();
     let casts: BTreeMap<String, BTreeSet<String>> = s
         .objects
         .values()
@@ -2458,9 +2460,11 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
         false
     };
-    // First each edge the records alone contradict, then each that closes a circle with the others,
-    // so that one taken from a type alone never pushes out one an expression needs.
-    let edges: Vec<(String, String)> = casts.iter().flat_map(|(o, cs)| cs.iter().map(move |c| (o.clone(), c.clone()))).collect();
+    // First each edge the records alone contradict, then each that closes a circle with the others:
+    // those taken from a type alone before those of a cast whose function the object calls, so that
+    // a guess never pushes out an edge an expression needs.
+    let mut edges: Vec<(String, String)> = casts.iter().flat_map(|(o, cs)| cs.iter().map(move |c| (o.clone(), c.clone()))).collect();
+    edges.sort_by_key(|(o, c)| called.get(o).is_some_and(|k| k.contains(c)));
     for (o, c) in &edges {
         if reaches(&BTreeMap::new(), c, o) {
             casts.entry(o.clone()).or_default().remove(c);

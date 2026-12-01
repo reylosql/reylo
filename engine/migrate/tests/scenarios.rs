@@ -7346,7 +7346,7 @@ mod adversarial {
     }
 
     pub async fn a_cast_whose_function_converts_by_another_cast_is_made_after_it(mut p: P) {
-        p.schema("create type mood as enum ('a');\ncreate function z_int(mood) returns integer language sql immutable begin atomic select 42; end;\ncreate cast (mood as integer) with function z_int(mood);\ncreate function a_bool(m mood) returns boolean language sql immutable begin atomic select m::integer > 0; end;\ncreate cast (mood as boolean) with function a_bool(mood);\n");
+        p.schema("create type mood as enum ('a');\ncreate function z_int(mood) returns integer language sql immutable begin atomic select 42; end;\ncreate cast (mood as integer) with function z_int(mood);\ncreate function a_bool(m mood) returns boolean language sql immutable begin atomic select m::integer > 0; end;\ncreate cast (mood as boolean) with function a_bool(mood);\ncreate function z_bigint(mood) returns bigint language sql immutable begin atomic select 43::bigint; end;\ncreate cast (mood as bigint) with function z_bigint(mood);\n");
         assert_eq!(p.db_push().await, 0, "{}", p.peek());
     }
 
