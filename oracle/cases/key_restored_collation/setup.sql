@@ -1,8 +1,9 @@
 -- An index on one string column cast to a domain over a string type, and on nothing else, compares
 -- under the domain's own collation, and is a key where that is the index's and the statement
 -- spells the cast node for node. `ci` finds 'a' and 'A' equal and 'a' and 'á' apart; `loose` finds all
--- three equal. A part beside one, a predicate under `ci` and a JSON_VALUE keep no key: a value
--- whose collation is not seen, as a range's bound, may compare them under another.
+-- three equal. A part beside one and a predicate under `ci` keep no key: a value whose collation
+-- is not seen, as a range's bound, may compare them under another. SQL/JSON's are
+-- key_restored_collation_json's, on Postgres 17 and later.
 create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 create collation loose (provider = icu, locale = 'und-u-ks-level1', deterministic = false);
 create domain ci_text as text collate ci;
@@ -40,10 +41,6 @@ insert into implicit values (1, 'a', 'x'), (2, 'A', 'x');
 create table ci_column (id int primary key, email text collate ci not null);
 create unique index on ci_column ((lower(email)) collate "C") where email <> 'z';
 insert into ci_column values (1, 'a'), (2, 'á');
-create table docs (id int primary key, doc jsonb not null);
-create unique index on docs ((json_value(doc, '$.t' returning text)));
-create unique index on docs ((json_value(doc, '$.c' returning ci_text)) collate "C");
-insert into docs values (1, '{"t": "a", "c": "a"}'), (2, '{"t": "A", "c": "A"}');
 create table tags (id int primary key, name text collate ci not null, plain text not null);
 insert into tags values (1, 'a', 'a');
 -- A cast of a literal inside the cast's operand makes it another expression: 'a' is four bytes as a

@@ -7,10 +7,6 @@ domain_array_cast.sql: many () -> { id: int4 } key (id)
 implicit.sql: many () -> { id: int4 } key (id)
 in_predicate.sql: many () -> { id: int4 } key (id)
 inner_collate.sql: many () -> { id: int4 } key (id)
-json_domain.sql: many () -> { id: int4 } key (id)
-json_text.sql: many () -> { id: int4 } key (id)
-json_text_column.sql: many () -> { id: int4 }
-json_text_loose.sql: many () -> { id: int4 } key (id)
 keep_char.sql: at_most_one () -> { id: int4 }
 keep_own_literal.sql: at_most_one () -> { id: int4 }
 keep_varchar.sql: at_most_one () -> { id: int4 }
