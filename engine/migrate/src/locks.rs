@@ -1041,7 +1041,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     let (mut any_changed, mut any_renamed) = (false, false);
     // The indexes each earlier statement dropped or renamed, as one clause list each, which each table's
     // copy takes as the statement did.
-    let mut indexes: BTreeMap<String, Vec<Vec<(String, Option<String>)>>> = BTreeMap::new();
+    let mut indexes: BTreeMap<String, Vec<Vec<Replay>>> = BTreeMap::new();
     // The tables an earlier statement may have dropped or renamed an index of as the copies can't be
     // told, and whether one may have of any table.
     let (mut unknown_indexes, mut any_unknown_indexes) = (BTreeSet::new(), false);
@@ -1282,26 +1282,39 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 /// drop or rename one, the copy keeps only its primary key and the indexes MySQL won't drop, as an
 /// AUTO_INCREMENT column's, since an index only adds to what MySQL copies a table for, and the table
 /// may no longer have one the copy has.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>, known: bool) -> Result<bool, Error> {
+async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     let mut faithful = known;
     for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses = Vec::new();
-        for (clause, index) in change {
-            let has = match index {
+        for replay in change {
+            let has = match &replay.only_if {
                 Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
                 _ => true,
             };
             if has {
-                clauses.push(clause.as_str());
+                clauses.push(replay);
             }
         }
-        if !clauses.is_empty() && db.exec(&format!("alter table {copy} {}", clauses.join(", "))).await.is_err() {
+        let alter = |kept: &[&Replay]| format!("alter table {copy} {}", kept.iter().map(|r| r.clause.as_str()).collect::<Vec<_>>().join(", "));
+        if !clauses.is_empty() && db.exec(&alter(&clauses)).await.is_err() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
             // copy with fewer of the table's indexes is copied for no change the table isn't. A primary
-            // key stays with the one it replaces.
-            let kept: Vec<&str> = clauses.iter().copied().filter(|c| !c.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("add ")) || c.to_ascii_uppercase().split_whitespace().any(|w| w == "PRIMARY")).collect();
-            if kept.len() == clauses.len() || !kept.is_empty() && db.exec(&format!("alter table {copy} {}", kept.join(", "))).await.is_err() {
+            // key stays with the one it replaces, and else both stay as they were.
+            let (mut last, mut took) = (clauses.len(), false);
+            let steps: [fn(&Replay) -> bool; 2] = [|r| !r.adds || r.primary, |r| !r.adds && !r.primary];
+            for keep in steps {
+                let kept: Vec<&Replay> = clauses.iter().copied().filter(|r| keep(r)).collect();
+                if kept.len() == last {
+                    continue;
+                }
+                last = kept.len();
+                if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
+                    took = true;
+                    break;
+                }
+            }
+            if !took {
                 return strip(db, copy).await;
             }
             faithful = false;
@@ -1345,6 +1358,19 @@ fn holds_rows(engine: &str) -> bool {
     matches!(engine, "InnoDB" | "MyISAM" | "MEMORY" | "ARCHIVE" | "CSV")
 }
 
+/// A clause that adds, drops or renames an index, which the copies of its table take after the
+/// statement that has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Replay {
+    clause: String,
+    /// The index it drops, where it drops one only if the copy has that index.
+    only_if: Option<String>,
+    /// Whether it adds an index.
+    adds: bool,
+    /// Whether it drops or adds the primary key.
+    primary: bool,
+}
+
 /// An `alter table` under `lock tables`, as its grammar says it, or its text alone where the grammar
 /// doesn't read it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1357,9 +1383,8 @@ struct Read {
     renames: Option<Option<String>>,
     /// Whether it drops a check, or may.
     unchecks: bool,
-    /// Its clauses that drop or rename an index, which the copies of its table take after it, each with
-    /// the index it drops where it is one only if the copy has that index.
-    indexes: Vec<(String, Option<String>)>,
+    /// Its clauses that add, drop or rename an index, which the copies of its table take after it.
+    indexes: Vec<Replay>,
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
     neutral: bool,
@@ -1513,9 +1538,13 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     // A constraint dropped is one of the copy's indexes only where it was the table's: the copy's checks
     // have other names, and it has no foreign key. An index added goes on the copy too, so that what
     // replaces one is there for a later statement; a foreign key doesn't, as the copy has none.
-    let indexes: Vec<(String, Option<String>)> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| (format!("drop index {}", tree.slice(name)), Some(unquote(tree.slice(name))))),
-        _ => (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || builds(id) && !words(id).iter().any(|w| w == "FOREIGN")).then(|| (text(id), None)),
+    let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false }),
+        _ => {
+            let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
+            let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds).then(|| Replay { clause: text(id), only_if: None, adds, primary })
+        }
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
