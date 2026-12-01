@@ -767,7 +767,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | Two tables, aliases or `WITH` queries whose names differ only in case, as `t A` beside `t a`, which MySQL tells apart on Linux and not on macOS or Windows: their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
 | A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
-| A `rows(…)` or `row(…)` text member a query reads, in a database whose character set isn't `utf8mb4`: it holds that set's characters alone, and one the set lacks is an error | Name the set in the member's type: `b text character set utf8mb4` |
+| A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
 | `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](/docs/inference#bulk-inserts) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |
