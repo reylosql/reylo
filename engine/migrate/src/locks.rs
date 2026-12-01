@@ -1047,13 +1047,11 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     let (mut unknown_indexes, mut any_unknown_indexes) = (BTreeSet::new(), false);
     for s in statements {
         if !crate::sql::alters_table(s) {
-            // An index dropped on its own is dropped from the table's copies as `alter table` drops one,
-            // where its name and table are written before any executable comment.
+            // An index dropped on its own is dropped from the table's copies as `alter table` drops one.
             let words = words_of(&s.tokens);
             if words.len() > 1 && words[0] == "DROP" && words[1] == "INDEX" {
-                let plain = crate::sql::tokenize(s.text.find("/*!").map_or(s.text.as_str(), |at| &s.text[..at]), Dialect::Mysql).len() >= 5;
                 match &s.tokens[..] {
-                    [_, _, name, on, table, rest @ ..] if plain && on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") => {
+                    [_, _, name, on, table, rest @ ..] if on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") => {
                         indexes.entry(unquoted(table).to_lowercase()).or_default().push(vec![(format!("drop index {}", name.text), None)]);
                     }
                     _ => any_unknown_indexes = true,
