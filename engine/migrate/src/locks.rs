@@ -1048,6 +1048,10 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     for s in statements {
         // An index made or dropped on its own is the `alter table` that makes or drops it.
         let tokens = if options.version == 0 { s.tokens.clone() } else { crate::sql::tokenize_on(&s.text, Dialect::Mysql, options.version.into()) };
+        // One the server skips whole changes nothing.
+        if tokens.is_empty() {
+            continue;
+        }
         let as_alter = index_as_alter(&tokens);
         let s = as_alter.as_ref().unwrap_or(s);
         if !crate::sql::alters_table(s) {
@@ -1493,9 +1497,9 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let of_partition = |id: u32, what: &[&str]| what.iter().any(|w| begins(id, w, &["PARTITION"]));
     // A constraint dropped is one of the copy's indexes only where it was the table's: the copy's checks
     // have other names, and it has no foreign key.
-    let indexes: Vec<(String, Option<String>)> = clauses.iter().copied().filter(|&id| !words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY")).filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => Some((format!("drop index {}", tree.slice(name)), Some(unquote(tree.slice(name))))),
-        _ => (begins(id, "DROP", &["INDEX", "KEY"]) || begins(id, "RENAME", &["INDEX", "KEY"])).then(|| (text(id), None)),
+    let indexes: Vec<(String, Option<String>)> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| (format!("drop index {}", tree.slice(name)), Some(unquote(tree.slice(name))))),
+        _ => (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"])).then(|| (text(id), None)),
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
