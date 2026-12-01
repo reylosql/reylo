@@ -4412,6 +4412,10 @@ macro_rules! on {
 
 on!(
     Postgres,
+    an_index_by_a_users_cast_is_made_after_the_cast,
+    an_index_made_by_a_cast_since_replaced_is_refused_with_why,
+    a_cast_replaced_under_an_index_leaves_the_index_alone,
+    a_cast_changed_keeps_a_column_whose_default_calls_its_function,
     a_table_renamed_to_a_name_postgres_quotes_or_shortens_keeps_its_constraints,
     a_table_renamed_keeps_the_sequences_its_columns_use,
     a_table_renamed_keeps_the_counter_its_column_draws_from,
@@ -7256,6 +7260,43 @@ mod adversarial {
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select handle from a.invoices").await[0].text("handle"), "ada");
+    }
+
+    // An index records the function a cast converts by, never the cast, while the server reads its
+    // `::` by the cast: made before it, the index would convert by another way, or be refused.
+    const MOOD: &str = "create type mood as enum ('a', 'b');\ncreate function mood_text(mood) returns text language sql immutable as $$ select case when $1 = 'a' then 'a' else 'b' end $$;\ncreate cast (mood as text) with function mood_text(mood);\ncreate table moods (id int primary key, m mood not null);\ncreate unique index moods_m on moods ((m::text));\n";
+
+    pub async fn an_index_by_a_users_cast_is_made_after_the_cast(mut p: P) {
+        p.schema(MOOD);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into moods values (1, 'a')").await;
+        assert_eq!(p.rows("select id from moods where m::text = 'a'").await.len(), 1);
+    }
+
+    pub async fn an_index_made_by_a_cast_since_replaced_is_refused_with_why(mut p: P) {
+        p.schema(&format!("{MOOD}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n"));
+        p.output();
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ Reylo can't make the index \S*moods_m again\n.*It converts \S*mood to text by \S*mood_text\(\S*mood\), which the cast between them has replaced with \S*mood_z\(\S*mood\), so made again it would convert another way\.");
+    }
+
+    pub async fn a_cast_replaced_under_an_index_leaves_the_index_alone(mut p: P) {
+        p.schema(MOOD);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.schema(&format!("{MOOD}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select 1 from pg_indexes where indexname = 'moods_m'").await.len(), 1);
+        assert_eq!(p.rows("select 1 from pg_cast where castfunc = 'mood_z(mood)'::regprocedure").await.len(), 1);
+    }
+
+    pub async fn a_cast_changed_keeps_a_column_whose_default_calls_its_function(mut p: P) {
+        let made = format!("{MOOD}create table orders (id int primary key, label text default mood_text('a'));\n");
+        p.schema(&made);
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.exec("insert into orders (id, label) values (1, 'kept')").await;
+        p.schema(&made.replace("with function mood_text(mood);", "with function mood_text(mood) as assignment;"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select 1 from orders where label = 'kept'").await.len(), 1);
     }
 
     pub async fn a_database_time_zone_does_not_change_defaults(mut p: P) {
