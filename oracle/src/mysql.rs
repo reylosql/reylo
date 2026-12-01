@@ -172,6 +172,77 @@ pub async fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, 
     Ok((lines, unchecked))
 }
 
+/// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
+/// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
+pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    build(server, &db, &setup).await?;
+    let outcome = async {
+        let mut conn = session(&server.opts, Some(&db), None).await?;
+        let mut checked = crate::generate::Checked::default();
+        for (file, sql) in statements {
+            checked.add(file, sql, analyze(&mut conn, sql).await);
+        }
+        if let Err(e) = same_under_other_settings(server, &db, None, &name, &checked.analyzed, &Map::new()).await {
+            checked.problems.push(e);
+        }
+        let mut state = State { db: &db, setup: &setup, mode: None, conn, tables: Vec::new(), counters: HashMap::new() };
+        let report = check(server, &mut state, &checked.analyzed, timeout_ms).await;
+        let _ = state.conn.disconnect().await;
+        checked.absorb(report?);
+        Ok(checked)
+    }
+    .await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    outcome
+}
+
+/// The first row of each query on a database built by the case's `setup.sql` alone, each value
+/// as text (`NULL` for NULL): what a generated statement read where it failed.
+pub(crate) async fn first_rows(case: &Path, server: &mut Server, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    build(server, &db, &setup).await?;
+    let mut conn = session(&server.opts, Some(&db), None).await?;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        let row: Result<Option<mysql_async::Row>, _> = conn.query_first(q.as_str()).await;
+        out.push(match row {
+            Ok(Some(row)) => Ok(Some(row.unwrap().into_iter().map(|v| if v == My::NULL { "NULL".to_string() } else { v.as_sql(false) }).collect())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    let _ = conn.disconnect().await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    Ok(out)
+}
+
+/// Whether the server prepares the statement: for the NULL sweep, which reads no catalog of
+/// MySQL's functions and tries each name with each number of arguments.
+pub(crate) async fn prepares(server: &mut Server, sql: &str) -> bool {
+    match server.admin.prep(sql).await {
+        Ok(statement) => {
+            let _ = server.admin.close(statement).await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Each row of a query on the server, each value as text: the NULL sweep's catalog.
+pub(crate) async fn rows(server: &mut Server, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let rows: Vec<mysql_async::Row> = server.admin.query(sql).await.map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|row| row.unwrap().into_iter().map(|v| match v {
+        My::Bytes(b) => String::from_utf8_lossy(&b).to_string(),
+        My::NULL => "NULL".to_string(),
+        v => v.as_sql(false),
+    }).collect()).collect())
+}
+
 /// A case's mutations, checked over its seeded states as the case's statements are: each statement
 /// an entry names analyzed, the entry's value put in its analysis, and the result run under the
 /// entry's own name ([`crate::Mutation::label`]).
