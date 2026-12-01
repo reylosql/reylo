@@ -9,4 +9,4 @@ import type { Migration } from "./migrate.ts";
 export const embedded: readonly Migration[] | { readonly error: string } | undefined = undefined;
 
 /** The project's migration files as they are, its lock and its schema.sql, why they couldn't be read, or none. */
-export const files: { readonly files: [string, string][]; readonly lock?: string; readonly schema?: string; readonly oldLock?: boolean } | { readonly error: string } | undefined = undefined;
+export const files: { readonly files: [string, string][]; readonly lock?: string; readonly schema?: string; readonly oldLock?: boolean; readonly exclude?: unknown } | { readonly error: string } | undefined = undefined;

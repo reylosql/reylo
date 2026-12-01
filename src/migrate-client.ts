@@ -138,6 +138,9 @@ export async function take(c: unknown): Promise<Taken | undefined> {
     };
   }
   if (isPostgresJs(c)) {
+    // postgres.js 3 throws outside any promise, which stops the process, when a statement is sent on
+    // a reserved connection the server has closed, and it gets no more fixes; 4 has `stats`.
+    if (!("stats" in (c as Any))) throw new TypeError("reylo: migrate runs on postgres.js 4 or later: postgres.js 3 stops the app's process when a connection closes under a reserved session, so upgrade it to run the migrations on it");
     const transform: Any = (c as Any).options?.transform ?? {};
     if (transform.column?.from || transform.row?.from) throw new TypeError("reylo: migrate can't run on a postgres.js client whose transform renames columns or changes rows, since the deploy reads its own columns by name: pass it one made without transform, as postgres(url)");
     const session = once<Any>(() => (c as Any).reserve());
@@ -146,13 +149,13 @@ export async function take(c: unknown): Promise<Taken | undefined> {
       return all.filter((r) => Array.isArray(r.columns) && r.columns.length).map((r) => ({ columns: r.columns.map((col: Any) => col.name), values: Array.from(r as unknown as ArrayLike<unknown[]>, (row) => row.map(text)) }));
     };
     const options: Any = (c as Any).options ?? {};
-    // The failure that ended the session: postgres.js throws outside any promise, which stops the
-    // process, when a statement is sent on a reserved connection that has closed, so none is sent on
-    // it again. A connection's loss (08), the server ending the session (57P) or postgres.js's own.
+    // The failure that ended the session, after which nothing is sent on it again: the socket's own
+    // failure, postgres.js's word that the connection closed, or an error the server ends the
+    // session with, by its severity (FATAL, PANIC) and not its code.
     let lost: unknown;
     const ends = (e: unknown) => {
-      const { code, errno } = (e ?? {}) as { code?: unknown; errno?: unknown };
-      return errno !== undefined || (typeof code === "string" && (/^(08|57P)/.test(code) || ["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED"].includes(code)));
+      const { code, errno, severity } = (e ?? {}) as { code?: unknown; errno?: unknown; severity?: unknown };
+      return errno !== undefined || severity === "FATAL" || severity === "PANIC" || (typeof code === "string" && ["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED"].includes(code));
     };
     const use = async <T>(statement: (reserved: Any) => Promise<T>): Promise<T> => {
       if (lost !== undefined) throw pgFailure(lost);

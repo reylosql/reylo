@@ -403,10 +403,6 @@ async function deployOn(client: object): Promise<string[]> {
   let run;
   try {
     run = await runOnHost(taken.connection, files);
-  } catch (e) {
-    // A run that stopped partway may have left the session in a transaction, holding the lock.
-    await runOnHost(taken.connection, { files: [] }, "release").catch(() => undefined);
-    throw e;
   } finally {
     await taken.done();
   }

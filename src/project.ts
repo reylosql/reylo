@@ -34,6 +34,8 @@ export type ProjectFile = {
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
   js?: { codecs?: Codecs };
+  /** Reylo Migrate's settings, which its own code reads. */
+  migrate?: { exclude?: unknown };
 };
 
 export type ResolvedProject = {
@@ -69,6 +71,8 @@ export type ResolvedProject = {
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
   unread?: string | undefined;
+  /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
+  exclude?: unknown;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What the project is told when it has no connection: where to set one. */
@@ -510,7 +514,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, notice, missingUrl };
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), notice, missingUrl };
 }
 
 /**

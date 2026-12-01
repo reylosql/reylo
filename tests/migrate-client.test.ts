@@ -140,7 +140,7 @@ test("migrate(client) runs one deploy at a time on one connection of the app's, 
   }
 });
 
-test("migrate(client) refuses the lock under its name before 0.8.0, a migration it can't read, and a postgres.js client whose transform renames columns, running nothing", { skip: pgLive }, async () => {
+test("migrate(client) refuses the lock under its name before 0.8.0, a migration it can't read, postgres.js 3, and a postgres.js client whose transform renames columns, running nothing", { skip: pgLive }, async () => {
   const dev = await postgresDatabase("mclient_dev5");
   const { root } = project(dev.url);
   const db = await postgresDatabase("mclient_refused");
@@ -150,6 +150,9 @@ test("migrate(client) refuses the lock under its name before 0.8.0, a migration 
   const camel = postgres(db.url, { max: 1, transform: postgres.camel });
   try {
     await assert.rejects(inProject(root, () => migrate(camel)), /transform/);
+    // postgres.js 3's `sql`, which has no `stats`.
+    const three = Object.assign(() => {}, { unsafe() {}, reserve() {}, begin() {}, options: {} });
+    await assert.rejects(inProject(root, () => migrate(three)), /postgres\.js 4 or later/);
     // A migration's name the command line can't read as a file.
     const unreadable = join(root, "reylo", "migrations", "20990101000000_later.sql");
     mkdirSync(unreadable);
@@ -376,6 +379,75 @@ test("migrate(client) runs a migration again once the lock it waited for is free
   } finally {
     await holder.end();
     await closed(pool);
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+// What the project file's `migrate.exclude` leaves out, the deploy leaves out too, on the app's client.
+test("migrate(client) leaves out what the project file's migrate.exclude names", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev10");
+  const { root, migration } = project(dev.url);
+  rmSync(join(root, "reylo", "reylo.lock"));
+  const db = await postgresDatabase("mclient_exclude");
+  const pg = driver("pg");
+  const pool = new pg.Pool({ connectionString: db.url });
+  try {
+    assert.deepEqual(await inProject(root, () => migrate(pool)), [migration]);
+    // A table another tool keeps, made outside the migrations.
+    await pool.query("create table cron_runs (id int)");
+    writeFileSync(join(root, "reylo", "migrations", "20990101000000_more.sql"), "create table more (id int);\n");
+    await assert.rejects(inProject(root, () => migrate(pool)), /changed outside its migrations/);
+    appendFileSync(join(root, ".reylo.yaml"), "migrate:\n  exclude:\n    tables: [public.cron_*]\n");
+    assert.deepEqual(await inProject(root, () => migrate(pool)), ["20990101000000_more.sql"]);
+  } finally {
+    await closed(pool);
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+// A transaction the app has open on its own connection would be ended by the run's: the run refuses
+// it before sending anything that could, and the app's work stays its own to commit.
+test("migrate(client) refuses a session inside a transaction the app opened, and leaves the transaction as it was", { skip: pgLive }, async () => {
+  const dev = await postgresDatabase("mclient_dev11");
+  const { root } = project(dev.url);
+  const db = await postgresDatabase("mclient_open", "create table notes (id int)");
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: db.url });
+  await client.connect();
+  try {
+    await client.query("begin");
+    await client.query("insert into notes values (1)");
+    await assert.rejects(inProject(root, () => migrate(client)), /inside a transaction/);
+    await client.query("commit");
+    assert.equal((await client.query("select count(*)::int as n from notes")).rows[0].n, 1);
+    assert.equal((await client.query("select to_regclass('users') is null as none")).rows[0].none, true);
+  } finally {
+    await closed(client);
+    await db.drop();
+    await dev.drop();
+  }
+});
+
+// On MySQL a migration's DDL would commit a transaction the app has open: refused too.
+test("migrate(client) refuses a mysql2 connection inside a transaction the app opened, and leaves the transaction as it was", { skip: mysqlLive }, async () => {
+  const dev = await mysqlDatabase("mclient_dev12");
+  const { root } = project(dev.url);
+  const db = await mysqlDatabase("mclient_open");
+  const mysql = driver("mysql2/promise");
+  const u = new URL(db.url);
+  const conn = await mysql.createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    await conn.query("create table notes (id int) engine=InnoDB");
+    await conn.query("start transaction");
+    await conn.query("insert into notes values (1)");
+    await assert.rejects(inProject(root, () => migrate(conn)), /inside a transaction/);
+    await conn.query("rollback");
+    assert.equal((await conn.query("select count(*) as n from notes"))[0][0].n, 0);
+    assert.equal((await conn.query("select count(*) as n from information_schema.tables where table_schema = database() and table_name = 'users'"))[0][0].n, 0);
+  } finally {
+    await conn.end();
     await db.drop();
     await dev.drop();
   }

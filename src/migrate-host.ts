@@ -33,7 +33,7 @@ export class HostFailure extends Error {
 }
 
 /** The project's files a deploy reads: each entry of its migrations directory with its text, its lock and its schema.sql, and whether the lock's name before 0.8.0 is beside them, which the deploy refuses. */
-export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined; oldLock?: boolean | undefined };
+export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined; oldLock?: boolean | undefined; exclude?: unknown };
 
 /** What a run answered: the command's exit code, what it printed, each problem it found, and its result. */
 export type DeployRun = {
@@ -183,5 +183,9 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
     return outcome;
   } finally {
     if (!trapped) x.reylo_end(handle);
+    // A module that stopped partway may have left the session in the run's transaction, holding
+    // its lock: a fresh one puts it back. The run had refused a session in the app's own
+    // transaction before it began, so the transaction ended is the run's.
+    else if (command !== "release") await runOnHost(connection, { files: [] }, "release").catch(() => undefined);
   }
 }
