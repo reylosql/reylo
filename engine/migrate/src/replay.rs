@@ -213,7 +213,12 @@ impl<'s> Shadows<'s> {
             let pg_cron = self.before(l, &step.sql).await?;
             let lane = &mut self.lanes[l];
             let db = &mut lane.shadow.as_mut().expect("a shadow").db;
-            let result = match crate::held::written(&step.sql, d) {
+            // What runs is read as the grammar reads it, or not run.
+            let checked = match crate::held::written(&step.sql, d) {
+                Ok(()) => crate::held::readable(db).await,
+                Err(e) => Err(e),
+            };
+            let result = match checked {
                 Err(e) => Err(e),
                 Ok(()) if step.schema => db.script(&step.sql).await,
                 Ok(()) => run(db, &Migration { name: step.label.clone(), time: String::new(), path: PathBuf::new(), sql: step.sql.clone() }).await,
@@ -243,10 +248,6 @@ impl<'s> Shadows<'s> {
     /// [`Shadows::after`] names it back, whether or not it has pg_cron already: what runs may drop it
     /// first, in ways no reading of the text can follow (a procedure it calls).
     pub(crate) async fn before(&mut self, l: usize, sql: &str) -> Result<PgCron, Error> {
-        // What runs is read as the grammar reads it, whatever the last text set.
-        if let Some(shadow) = self.lanes[l].shadow.as_mut() {
-            crate::held::settle(&mut shadow.db).await?;
-        }
         if self.server.dialect() != Dialect::Postgres || !sql.to_ascii_lowercase().contains("pg_cron") || !crate::commands::extensions_in(sql).iter().any(|e| e == "pg_cron") {
             return Ok(PgCron::Unneeded);
         }
@@ -277,8 +278,13 @@ impl<'s> Shadows<'s> {
     /// Runs the migration `m` on lane `l`'s database, for a command that writes to it.
     pub(crate) async fn run(&mut self, l: usize, m: &Migration) -> Result<(), Error> {
         let pg_cron = self.before(l, &m.sql).await?;
-        let result = match crate::held::written(&m.sql, self.server.dialect()) {
-            Ok(()) => run(self.db(l), m).await,
+        let d = self.server.dialect();
+        let db = self.db(l);
+        let result = match crate::held::written(&m.sql, d) {
+            Ok(()) => match crate::held::readable(db).await {
+                Ok(()) => run(db, m).await,
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         self.after(l, pg_cron, result).await?

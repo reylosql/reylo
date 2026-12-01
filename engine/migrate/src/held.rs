@@ -30,6 +30,10 @@ struct Known {
     /// Whether the statement being sent may change the session's character set, which is read again as
     /// soon as it has run, before anything else is sent.
     charset: bool,
+    /// Whether what each statement the migration prepared, by its name, may change how the session
+    /// reads text: an `execute` of one that can't is followed by no query of ours, which would change
+    /// what the next statement sees (`row_count()`).
+    prepared: BTreeMap<String, bool>,
 }
 
 /// How a MySQL session reads a text.
@@ -79,11 +83,19 @@ pub(crate) async fn next<'t>(db: &mut Db, text: &'t str) -> Result<(&'t str, &'t
             None => None,
         };
         let Some(prepared) = prepared else { return Err(Error::new(format!("{}\nThe text it prepares can't be read, so what it runs can't be told.\n{AGAIN}", crate::sql::shown(one)))) };
+        let mut sets = true;
         if let Some(text) = prepared {
-            hold(db, &name, &session, &text, &syntax::mysql::parse_tree_with(&text, session.options())).await?;
+            let inner = syntax::mysql::parse_tree_with(&text, session.options());
+            hold(db, &name, &session, &text, &inner).await?;
+            sets = !inner.errors.is_empty() || SETS.contains(&kind(&inner));
         }
+        known(&name, |known| known.prepared.insert(statement_name(one), sets));
     }
-    if !tree.errors.is_empty() || SETS.contains(&kind(&tree)) {
+    let sets = match kind(&tree) {
+        "ExecuteStmt" if tree.errors.is_empty() => known(&name, |known| known.prepared.get(&statement_name(one)).copied()).unwrap_or(true),
+        other => !tree.errors.is_empty() || SETS.contains(&other),
+    };
+    if sets {
         // A routine sets its caller's character set back when it returns.
         let charset = kind(&tree) != "CallStmt";
         known(&name, |known| {
@@ -145,6 +157,9 @@ async fn first<'t>(db: &mut Db, name: &str, text: &'t str) -> Result<(&'t str, &
     }
     let session = now(db, name).await?;
     session.readable(text)?;
+    if let Some(split) = by_grammar(text, &session) {
+        return Ok(split);
+    }
     let Err(refused) = single(db, &session, text).await? else { return Ok((text, "")) };
     for (at, _) in text.match_indices(';') {
         // What follows a `;` in a line comment is comment too, so it ends no statement.
@@ -176,18 +191,60 @@ pub(crate) fn changed(db: &Db) {
     }
 }
 
+/// The name a `prepare` or an `execute` gives its statement, as the server compares it.
+fn statement_name(one: &str) -> String {
+    let t = crate::sql::tokenize(one, Dialect::Mysql);
+    t.get(1).map(|x| x.text.trim_matches('`').replace("``", "`").to_lowercase()).unwrap_or_default()
+}
+
 /// The statements that may change how a session reads the next.
 const SETS: &[&str] = &["SetStmt", "CallStmt", "ExecuteStmt"];
 
 /// The character sets a client may name in which a character's later bytes may be ASCII ones.
 const WIDE: &[&str] = &["big5", "cp932", "gb18030", "gbk", "sjis"];
 
+/// The statements whose body may hold another, which only the server ends where it ends them.
+const BODIES: &[&str] = &["CreateProcedureStmt", "CreateFunctionStmt", "CreateTriggerStmt", "CreateEventStmt", "AlterEventStmt"];
+
+/// The first statement of `text` and what is left, where the grammar reads that statement whole under
+/// `session` and it holds no body: the server is then asked nothing, since a query of ours between two
+/// statements changes what the second sees (`row_count()`, the warnings).
+fn by_grammar<'t>(text: &'t str, session: &Session) -> Option<(&'t str, &'t str)> {
+    let tree = syntax::mysql::parse_tree_with(text, session.options());
+    let &(start, end) = syntax::statements(syntax::Dialect::Mysql, &tree).first()?;
+    let (start, end) = (start as usize, end as usize);
+    if BODIES.contains(&kind(&tree)) || tree.errors.iter().any(|e| e.start as usize <= end) || !text.get(..start)?.trim().is_empty() {
+        return None;
+    }
+    let (one, after) = match text.get(..end)?.strip_suffix(';') {
+        Some(one) => (one, text.get(end..)?),
+        None => {
+            let after = text.get(end..)?.trim_start();
+            match after.strip_prefix(';') {
+                Some(after) => (text.get(..end)?, after),
+                None if after.is_empty() => return Some((text, "")),
+                None => return None,
+            }
+        }
+    };
+    Some((one, after.trim_start_matches(|c: char| c == ';' || c.is_ascii_whitespace())))
+}
+
+/// A name for a prepared statement of ours that no migration's is: preparing a name a migration holds
+/// would take its statement away.
+fn probe_name() -> String {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("reylo_probe_{:x}_{}_{}", nanos, std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether the server takes `text` as one statement, or why it doesn't.
 async fn single(db: &mut Db, session: &Session, text: &str) -> Result<Result<(), Error>, Error> {
     let escaped = if session.on("NO_BACKSLASH_ESCAPES") { text.to_string() } else { text.replace('\\', "\\\\") };
-    match db.exec(&format!("prepare reylo_statement from '{}'", escaped.replace('\'', "''"))).await {
+    let name = probe_name();
+    match db.exec(&format!("prepare {name} from '{}'", escaped.replace('\'', "''"))).await {
         // Nothing the migration runs later can execute it.
-        Ok(()) => db.exec("deallocate prepare reylo_statement").await.map(Ok),
+        Ok(()) => db.exec(&format!("deallocate prepare {name}")).await.map(Ok),
         Err(e) => match e.code.as_deref() {
             // ER_UNSUPPORTED_PS and ER_EMPTY_QUERY, of one that is whole.
             Some("1295" | "1065") => Ok(Ok(())),
@@ -335,7 +392,7 @@ pub(crate) fn written(text: &str, d: Dialect) -> Result<(), Error> {
         let own = plain(own.map(|(start, end)| (*start, *end, text[*start..*end].to_string())));
         refuse(&own, d)?;
         if let Some(why) = crate::past::reaches(&own, d) {
-            return Err(Error::new(format!("{own}\n{why}\n{AGAIN}")));
+            return Err(Error::new(format!("{}\n{why}\n{AGAIN}", crate::sql::shown_in(&own, d))));
         }
     }
     // Where the grammar can't read it, what begins after any `;` may begin a statement.
@@ -343,27 +400,42 @@ pub(crate) fn written(text: &str, d: Dialect) -> Result<(), Error> {
         for part in text.split(';') {
             refuse(part, d)?;
             if let Some(why) = crate::past::reaches(part.trim(), d) {
-                return Err(Error::new(format!("{}\n{why}\n{AGAIN}", part.trim())));
+                return Err(Error::new(format!("{}\n{why}\n{AGAIN}", crate::sql::shown_in(part.trim(), d))));
             }
         }
     }
     Ok(())
 }
 
-/// Whether a Postgres text, which a query of ours reads as a value, is one expression the grammar reads
-/// whole, and so no statement of its own.
+/// Whether a Postgres text, which a query of ours reads as a sequence, is one of the two Reylo's own
+/// plans write: the sequence's name as a string, or `pg_get_serial_sequence` of two strings. Any other
+/// expression could run a function, so it is never evaluated.
 pub(crate) fn one_expression(text: &str) -> bool {
-    let query = format!("select ({text})::regclass");
-    let tree = syntax::parse(syntax::Dialect::Postgres, &query);
-    tree.errors.is_empty() && syntax::statements(syntax::Dialect::Postgres, &tree).len() == 1
+    use crate::sql::TokenKind::{Str, Symbol, Word};
+    let t = crate::sql::tokenize(text, Dialect::Postgres);
+    let is = |k: usize, kind: crate::sql::TokenKind, s: &str| t.get(k).is_some_and(|x| x.kind == kind && (s.is_empty() || x.text.eq_ignore_ascii_case(s)));
+    let plain = |k: usize| is(k, Str, "") && t[k].text.starts_with('\'');
+    match t.len() {
+        1 => plain(0),
+        6 => is(0, Word, "pg_get_serial_sequence") && is(1, Symbol, "(") && plain(2) && is(3, Symbol, ",") && plain(4) && is(5, Symbol, ")"),
+        _ => false,
+    }
 }
 
-/// Sets a Postgres shadow's session to read a text as the grammar does, whatever the last one set.
-pub(crate) async fn settle(db: &mut Db) -> Result<(), Error> {
-    match db.dialect() {
-        Dialect::Postgres => db.exec("set standard_conforming_strings = on; set client_encoding = 'UTF8'").await,
-        _ => Ok(()),
+/// Refuses a Postgres shadow whose session reads a text otherwise than the grammar does, as one an
+/// earlier migration set (`standard_conforming_strings`, `client_encoding`) reads it. A deploy runs every
+/// migration on one session, so the shadow keeps what they set rather than set it back: what the next
+/// one makes would differ from what the deploy makes.
+pub(crate) async fn readable(db: &mut Db) -> Result<(), Error> {
+    if db.dialect() != Dialect::Postgres {
+        return Ok(());
     }
+    let rows = db.rows("select current_setting('standard_conforming_strings') as strings, current_setting('client_encoding') as encoding").await?;
+    let (strings, encoding) = rows.first().map(|r| (r.text("strings").to_string(), r.text("encoding").to_string())).unwrap_or_default();
+    if strings == "on" && encoding.eq_ignore_ascii_case("UTF8") {
+        return Ok(());
+    }
+    Err(Error::new(format!("The shadow's session reads text with standard_conforming_strings {strings} and client_encoding {encoding}, as a migration before set it, so what the next one does can't be told.\n{AGAIN}")))
 }
 
 #[cfg(test)]
@@ -391,6 +463,9 @@ mod tests {
     fn a_value_read_from_a_file_is_one_expression() {
         assert!(one_expression("'public.users_id_seq'"));
         assert!(one_expression("pg_get_serial_sequence('users', 'id')"));
+        assert!(!one_expression("nextval('s')"));
+        assert!(!one_expression("public.f('x')"));
+        assert!(!one_expression("E'users_id_seq'"));
         assert!(!one_expression("'pg_class'); create role hidden nologin ; select ('pg_class'"));
         assert!(!one_expression("'pg_class')::regclass; drop table t; select (1"));
         assert!(refused("create table t (id int); vacuum into 'x.db'; select (", Dialect::Sqlite).is_some());
@@ -413,5 +488,36 @@ mod tests {
         assert!(Session { version: "8.0.38".into(), ..session("") }.readable("/*!80038 drop table x */").is_ok());
         assert!(Session { charset: "gbk".into(), ..session("") }.readable("select 1").is_err());
         assert_eq!(session("").plain("drop  table\t`a b`, x /* c */ .y -- z"), "drop table `a b`, x .y");
+    }
+
+    #[test]
+    fn a_statement_the_grammar_ends_needs_no_question() {
+        fn split<'t>(sql: &'t str, mode: &str) -> Option<(&'t str, &'t str)> {
+            by_grammar(sql, &Session { mode: mode.into(), charset: "utf8mb4".into(), version: "8.4.11".into() })
+        }
+        assert_eq!(split("insert into t values (null);\ninsert into audit values (row_count(), ';');", ""), Some(("insert into t values (null)", "insert into audit values (row_count(), ';');")));
+        assert_eq!(split("insert into audit values (row_count(), ';');\n", ""), Some(("insert into audit values (row_count(), ';')", "")));
+        assert_eq!(split("select ';'", ""), Some(("select ';'", "")));
+        assert_eq!(split("create table event (begin int, n int); drop database main", ""), Some(("create table event (begin int, n int)", "drop database main")));
+        // A body only the server ends, a statement the grammar can't read, or a comment before it.
+        for sql in ["create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; drop database main", "insert into a values ('x'; drop table b", "-- c\ndrop table b; select 1"] {
+            assert_eq!(split(sql, ""), None, "{sql:?}");
+        }
+        // Where a backslash ends no string, the session reads the `;` outside one.
+        assert_eq!(split("insert into a values ('\\'); drop table b", "NO_BACKSLASH_ESCAPES"), Some(("insert into a values ('\\')", "drop table b")));
+    }
+
+    #[test]
+    fn a_prepared_statement_is_known_by_its_name() {
+        assert_eq!(statement_name("prepare Upd from 'update t set n = 1'"), "upd");
+        assert_eq!(statement_name("execute `upd`"), "upd");
+        assert_eq!(statement_name("execute upd using @a"), "upd");
+    }
+
+    #[test]
+    fn every_probe_has_a_name_of_its_own() {
+        let (a, b) = (probe_name(), probe_name());
+        assert_ne!(a, b);
+        assert!(a.starts_with("reylo_probe_") && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'), "{a}");
     }
 }

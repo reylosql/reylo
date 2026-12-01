@@ -745,7 +745,13 @@ pub fn shadow_problem(sql: &str, dialect: Dialect) -> Option<String> {
 /// A MySQL statement as [`quoted`] shows it.
 #[cfg(feature = "cli")]
 pub(crate) fn shown(text: &str) -> String {
-    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, Dialect::Mysql) })
+    shown_in(text, Dialect::Mysql)
+}
+
+/// A statement of `dialect` as [`quoted`] shows it, every string hidden.
+#[cfg(feature = "cli")]
+pub(crate) fn shown_in(text: &str, dialect: Dialect) -> String {
+    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, dialect) })
 }
 
 /// The statement on one line, as written but for its spacing, its first 16 tokens of a long one,
