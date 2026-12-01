@@ -107,6 +107,9 @@ test("SQLite: Turso Cloud's HTTP client, and a Drizzle database over it, are ref
   const refused = /Reylo does not run on @tursodatabase\/serverless/;
   await assert.rejects(add.run(client, { id: 2, name: "b" }), refused);
   await assert.rejects(add.run(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client }), { id: 2, name: "b" }), refused);
+  // Its Transaction, which transactionAsync() hands its callback after a round trip, by its shape.
+  const transaction = { prepare() {}, all() {}, batch() {}, execute() {}, finish() {}, exec() {} };
+  await assert.rejects(add.run(transaction as never, { id: 2, name: "b" }), refused);
 });
 
 test("SQLite: TypeScript takes a Drizzle database over each driver, and its transactions, where run time does", { skip, timeout: 120_000 }, () => {
