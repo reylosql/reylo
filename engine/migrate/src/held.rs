@@ -64,7 +64,7 @@ pub(crate) async fn next<'t>(db: &mut Db, text: &'t str) -> Result<(&'t str, &'t
     let tree = syntax::mysql::parse_tree_with(one, last.options());
     // Asked only where it may matter: a query of ours between two statements is one the second can see
     // (`row_count()`).
-    let asked = stale || !one.is_ascii() || one.contains(['"', '\\']) || !tree.errors.is_empty() || kind(&tree) == "PreparedStmt";
+    let asked = stale || !one.is_ascii() || one.contains(['"', '\\']) || !tree.errors.is_empty() || crate::past::changes_outside(&tree) || kind(&tree) == "PreparedStmt";
     let session = if asked { now(db, &name).await? } else { last };
     let tree = syntax::mysql::parse_tree_with(one, session.options());
     hold(db, &name, &session, one, &tree).await?;
@@ -110,8 +110,15 @@ async fn hold(db: &mut Db, name: &str, session: &Session, one: &str, tree: &synt
     session.readable(one)?;
     let plain = session.plain(one);
     refuse(&plain, Dialect::Mysql)?;
-    let _ = (db, name, tree);
-    Ok(())
+    let named = one.is_ascii() || session.charset.starts_with("utf8");
+    let why = match tree.errors.is_empty() {
+        true => crate::past::refusal(db, name, one, tree, named).await,
+        false => crate::past::unread(db, name, one, &plain).await,
+    };
+    match why {
+        Some(why) => Err(Error::new(why)),
+        None => Ok(()),
+    }
 }
 
 /// The text `source`, a `prepare`'s literal or variable, is as the server reads it now: None where that
@@ -327,11 +334,17 @@ pub(crate) fn written(text: &str, d: Dialect) -> Result<(), Error> {
         let own = tokens[from..].iter().take_while(|(_, at)| *at <= end as usize);
         let own = plain(own.map(|(start, end)| (*start, *end, text[*start..*end].to_string())));
         refuse(&own, d)?;
+        if let Some(why) = crate::past::reaches(&own, d) {
+            return Err(Error::new(format!("{own}\n{why}\n{AGAIN}")));
+        }
     }
     // Where the grammar can't read it, what begins after any `;` may begin a statement.
     if !tree.errors.is_empty() {
         for part in text.split(';') {
             refuse(part, d)?;
+            if let Some(why) = crate::past::reaches(part.trim(), d) {
+                return Err(Error::new(format!("{}\n{why}\n{AGAIN}", part.trim())));
+            }
         }
     }
     Ok(())
@@ -363,10 +376,10 @@ mod tests {
 
     #[test]
     fn no_statement_hides_in_anothers_text() {
-        for sql in ["create domain atomic as int; create table function (begin atomic); create role hidden login", "-- c\rcreate role hidden", "create\x0brole hidden", "create schema s create table t (id int) grant connect on database other to public", "select E'\\xe9'; create domain atomic as int; create table function (begin atomic); create role hidden", "create function f() returns int language sql begin atomic select case when true then 1 end; end; alter system set work_mem = 1"] {
+        for sql in ["create domain atomic as int; create table function (begin atomic); create role hidden login", "-- c\rcreate role hidden", "create\x0brole hidden", "create schema s create table t (id int) grant connect on database other to public", "create user mapping superuser", "drop user if exists mapping, victim", "select E'\\xe9'; create domain atomic as int; create table function (begin atomic); create role hidden", "create function f() returns int language sql begin atomic select case when true then 1 end; end; alter system set work_mem = 1"] {
             assert!(refused(sql, Dialect::Postgres).is_some(), "{sql:?}");
         }
-        for sql in ["create table trigger (begin int); attach 'x.db' as x", "create table t (a int); create trigger begin after insert on t begin select 1; end; attach 'x.db' as x", "\u{feff}attach 'x.db' as x", "select $a::b('x;y) ; attach 'x.db' as x"] {
+        for sql in ["create table trigger (begin int); attach 'x.db' as x", "create table t (a int); create trigger begin after insert on t begin select 1; end; attach 'x.db' as x", "\u{feff}attach 'x.db' as x", "select $a::b('x;y) ; attach 'x.db' as x", "vacuum into 'x.db'"] {
             assert!(refused(sql, Dialect::Sqlite).is_some(), "{sql:?}");
         }
         for (sql, dialect) in [("create function f() returns int language sql begin atomic select case when true then 1 end; end; create table t (id int)", Dialect::Postgres), ("do $$ begin execute 'create role r'; end $$", Dialect::Postgres), ("create user mapping if not exists for current_user server s", Dialect::Postgres), ("drop user mapping if exists for public server s", Dialect::Postgres), ("create schema s create table t (id int) grant select on t to public", Dialect::Postgres), ("create table t (a int); create trigger r after insert on t begin select case when 1 then 2 end; end; vacuum", Dialect::Sqlite)] {
@@ -380,6 +393,7 @@ mod tests {
         assert!(one_expression("pg_get_serial_sequence('users', 'id')"));
         assert!(!one_expression("'pg_class'); create role hidden nologin ; select ('pg_class'"));
         assert!(!one_expression("'pg_class')::regclass; drop table t; select (1"));
+        assert!(refused("create table t (id int); vacuum into 'x.db'; select (", Dialect::Sqlite).is_some());
     }
 
     #[test]

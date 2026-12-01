@@ -67,6 +67,8 @@ struct Lane {
 
 pub(crate) struct Shadows<'s> {
     pub(crate) server: &'s mut Server,
+    /// The target's URL.
+    url: String,
     cache: Option<Cache>,
     lanes: Vec<Lane>,
 }
@@ -76,7 +78,7 @@ impl<'s> Shadows<'s> {
     /// step the run may replay.
     pub(crate) async fn new(server: &'s mut Server, url: &str, root: &Path, cache: &Path, texts: &[&str]) -> Shadows<'s> {
         let cache = Cache::open(server, url, root, cache, texts).await;
-        Shadows { server, cache, lanes: vec![] }
+        Shadows { server, url: url.to_string(), cache, lanes: vec![] }
     }
 
     pub(crate) fn lane(&mut self) -> usize {
@@ -195,6 +197,7 @@ impl<'s> Shadows<'s> {
             if k > 0 && d == Dialect::Sqlite && !self.lanes[l].steps[k - 1].schema {
                 shadow.db.exec("pragma foreign_keys = on").await?;
             }
+            crate::past::made(&shadow.name, self.server, &self.url);
             let lane = &mut self.lanes[l];
             lane.shadow = Some(shadow);
             lane.at = k;
