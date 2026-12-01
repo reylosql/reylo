@@ -27,14 +27,9 @@ impl Rng {
 }
 
 /// One seed made from several numbers, so that each part of a run draws from a stream of its own.
+/// Each number is folded into a state already mixed, so that no two lists of small numbers meet.
 pub fn mix(parts: &[u64]) -> u64 {
-    let mut rng = Rng::new(0x5EED);
-    let mut out = 0;
-    for &part in parts {
-        rng.0 ^= part;
-        out = rng.next();
-    }
-    out
+    parts.iter().fold(0x5EED, |state, &part| Rng::new(state ^ part).next())
 }
 
 /// The most choices one case may make, so that a generator that recurses never runs away.
@@ -195,6 +190,16 @@ mod tests {
         assert_eq!(short.below(3), 2);
         assert_eq!(short.below(3), 0);
         assert!(!Draw::replay(&[]).chance(99));
+    }
+
+    #[test]
+    fn mixed_seeds_differ() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..64 {
+            for case in 0..64 {
+                assert!(seen.insert(mix(&[seed, case, 1])), "seed {seed}, case {case}");
+            }
+        }
     }
 
     #[test]

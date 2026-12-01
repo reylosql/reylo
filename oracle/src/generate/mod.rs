@@ -62,7 +62,11 @@ impl Checked {
                 Some(why) => self.refused.push((file.to_string(), why)),
                 None => self.analyzed.push((file.to_string(), sql.to_string(), a)),
             },
-            Err(e) => self.failed.push((file.to_string(), sql.to_string(), e)),
+            // A statement the database took and the engine cannot analyze is a failure of its own.
+            Err(e) => {
+                self.problems.push(format!("{file}: the engine could not analyze it: {}", e.split_whitespace().collect::<Vec<_>>().join(" ")));
+                self.failed.push((file.to_string(), sql.to_string(), e));
+            }
         }
     }
 
@@ -83,17 +87,32 @@ fn refusal(analysis: &Value) -> Option<String> {
     analysis["diagnostics"].as_array()?.iter().find(|d| d["server_code"].is_string()).map(|d| d["message"].as_str().unwrap_or("").to_string())
 }
 
+/// An error an analysis reports with no server's code (Reylo's code 6): on SQLite, whose errors
+/// carry none, either the database's refusal or the engine's own failure, which the caller tells
+/// apart by preparing the statement on the database.
+pub(crate) fn uncoded_error(analysis: &Value) -> Option<String> {
+    analysis["diagnostics"].as_array()?.iter().find(|d| d["code"] == 6 && !d["server_code"].is_string()).map(|d| d["message"].as_str().unwrap_or("").to_string())
+}
+
 /// What a problem says, without the names and numbers that change as a case shrinks: shrinking
 /// keeps a candidate only where it fails with a problem of the same kind.
 fn kind(problem: &str) -> String {
     let body = problem.split_once(": ").map(|(_, rest)| rest).unwrap_or(problem);
-    let body = body.split(" with (").next().unwrap_or(body);
+    // `with (…)` on Postgres, MySQL and SQLite, `(with …)` on ClickHouse.
+    let (body, values) = body.split_once(" with (").or_else(|| body.split_once(" (with ")).unwrap_or((body, ""));
     let mut words: Vec<&str> = body.split_whitespace().collect();
     if matches!(words.first(), Some(&"column") | Some(&"parameter")) && words.len() > 1 {
         words.remove(1);
     }
-    words.truncate(7);
-    words.join(" ").chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()
+    words.truncate(9);
+    // How the run that failed was made, which a MySQL problem and the empty state's say after
+    // the values: a problem of one way of running is not one of another.
+    let how: Vec<&str> = values.rsplit_once(')').map(|(inside, _)| inside).unwrap_or(values).split("; ").skip(1).collect();
+    let mut out: String = words.join(" ").chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+    for h in how {
+        out.push_str(&format!("; {h}"));
+    }
+    out
 }
 
 /// The servers a run reaches, each connected on first use.
@@ -183,7 +202,8 @@ pub(super) fn write_case(dir: &Path, target: Target, setup: &str, statements: &[
 pub(super) struct Options {
     target: Target,
     seed: u64,
-    cases: u64,
+    /// How many cases to draw (100), or for the sweep how many of its cases to run (all).
+    cases: Option<u64>,
     only: Option<u64>,
     statements: usize,
     shrinks: usize,
@@ -194,6 +214,21 @@ pub(super) struct Options {
     show_refused: bool,
     /// Draw no new case after this many minutes.
     minutes: Option<u64>,
+    /// When the run began, which `minutes` counts from.
+    started: Instant,
+}
+
+impl Options {
+    /// The options that draw case `k` again.
+    fn replay(&self, k: u64) -> String {
+        format!("--seed {} --case {k} --statements {} --timeout {}", self.seed, self.statements, self.timeout_ms)
+    }
+
+    /// Whether a shrink should stop: a quarter of an hour past the run's minutes, so that a job
+    /// that draws for its minutes ends inside the time it was given.
+    fn late(&self) -> bool {
+        self.minutes.is_some_and(|m| self.started.elapsed().as_secs() >= (m + 15) * 60)
+    }
 }
 
 /// The schema a tape draws, and its setup.
@@ -251,7 +286,7 @@ pub(crate) async fn main(args: &[String]) -> ExitCode {
     let mut target = None;
     let mut sweep = None;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut o = Options { target: Target { dialect: Dialect::Postgres, libsql: false }, seed: now, cases: 100, only: None, statements: 20, shrinks: 400, timeout_ms: 2000, out: PathBuf::from("oracle/generated"), work: std::env::temp_dir().join("reylo-oracle-generated"), show_refused: false, minutes: None };
+    let mut o = Options { target: Target { dialect: Dialect::Postgres, libsql: false }, seed: now, cases: None, only: None, statements: 20, shrinks: 400, timeout_ms: 2000, out: PathBuf::from("oracle/generated"), work: std::env::temp_dir().join("reylo-oracle-generated"), show_refused: false, minutes: None, started: Instant::now() };
     let mut it = args.iter();
     let number = |v: Option<&String>, flag: &str| -> Result<u64, String> { v.and_then(|v| v.parse().ok()).ok_or_else(|| format!("{flag} takes a number")) };
     while let Some(arg) = it.next() {
@@ -263,7 +298,7 @@ pub(crate) async fn main(args: &[String]) -> ExitCode {
                 "--mysql-url" => servers.mysql_url = it.next().cloned(),
                 "--clickhouse-url" => servers.clickhouse_url = it.next().cloned(),
                 "--seed" => o.seed = number(it.next(), "--seed")?,
-                "--cases" => o.cases = number(it.next(), "--cases")?,
+                "--cases" => o.cases = Some(number(it.next(), "--cases")?),
                 "--case" => o.only = Some(number(it.next(), "--case")?),
                 "--statements" => o.statements = number(it.next(), "--statements")? as usize,
                 "--shrinks" => o.shrinks = number(it.next(), "--shrinks")? as usize,
@@ -305,12 +340,13 @@ fn case_statements(o: &Options, case: u64, schema: &sql::Schema) -> Vec<(String,
 
 async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
     let target = o.target;
-    println!("generating {} cases of {} statement(s) on {}, seed {}", o.only.map(|_| 1).unwrap_or(o.cases), o.statements, target.name(), o.seed);
-    let started = Instant::now();
+    let count = o.cases.unwrap_or(100);
+    println!("generating {} cases of {} statement(s) on {}, seed {}", o.only.map(|_| 1).unwrap_or(count), o.statements, target.name(), o.seed);
+    let started = o.started;
     let mut tally = Tally::default();
     let cases: Vec<u64> = match o.only {
         Some(k) => vec![k],
-        None => (0..o.cases).collect(),
+        None => (0..count).collect(),
     };
     for k in cases {
         if o.minutes.is_some_and(|m| started.elapsed().as_secs() >= m * 60) {
@@ -331,13 +367,15 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
         tally.cases += 1;
         let checked = match servers.check(target, &dir, &statements, o.timeout_ms).await {
             Ok(c) => c,
-            Err(e) if e.starts_with("setup.sql") || e.starts_with("setup.sql on libSQL") => {
+            Err(e) if e.starts_with("setup.sql") => {
                 tally.setups_refused += 1;
                 *tally.refusals.entry(format!("setup: {}", error_kind(&e))).or_default() += 1;
                 continue;
             }
             Err(e) => {
-                println!("case {k}: the run failed before its checks: {e}");
+                tally.failures += 1;
+                println!("FAILED {} {}: the run failed before its checks: {e}", target.name(), o.replay(k));
+                kept(o, k, "case", &setup, &statements, &format!("the run failed before its checks: {e}"));
                 continue;
             }
         };
@@ -367,35 +405,39 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             tally.engine_errors.entry(error_kind(e)).or_insert((0, sql.clone())).0 += 1;
         }
         println!("case {k}: {} statement(s), {} refused, {} the engine could not analyze, {} never ran, {} problem(s)", statements.len(), checked.refused.len(), checked.failed.len(), checked.unchecked.len(), checked.problems.len());
-        // Each statement that failed is shrunk once, by its first problem; a kind already shrunk in
-        // this case is not shrunk again.
+        // Each statement that failed is shrunk, by its first problem, unless one of the same kind
+        // already shrank in this case. One that does not fail again alone is kept as drawn.
         let mut shrunk_kinds = HashSet::new();
         for (file, sql, tape) in &drawn {
             let Some(problem) = checked.problems.iter().find(|p| p.starts_with(&format!("{file}: "))) else { continue };
             tally.failures += 1;
             let kind = kind(problem);
-            println!("FAILED {} --seed {} --case {k} --statements {} {file}: {problem}", target.name(), o.seed, o.statements);
+            println!("FAILED {} {} {file}: {problem}", target.name(), o.replay(k));
             println!("    {sql}");
-            if !shrunk_kinds.insert(kind.clone()) {
+            if shrunk_kinds.contains(&kind) {
+                println!("  a failure of a kind this case shrank already; kept as drawn in {}", kept(o, k, file.trim_end_matches(".sql"), &setup, &[(file.clone(), sql.clone())], problem).display());
                 continue;
             }
-            match shrink(servers, o, k, file, &schema_tape, tape, &kind).await {
+            match shrink(servers, o, k, file, sql, &schema_tape, tape, &kind).await {
                 Ok(Some((dir, setup, statement, problem))) => {
+                    shrunk_kinds.insert(kind);
                     println!("  shrunk to {}: {problem}", dir.display());
                     for line in setup.lines() {
                         println!("    {line}");
                     }
-                    println!("    -- {}\n    {statement}", file);
+                    println!("    -- {file}\n    {statement}");
                 }
-                Ok(None) => println!("  did not fail again alone; kept as drawn"),
-                Err(e) => println!("  shrinking stopped: {e}"),
+                Ok(None) => println!("  did not fail again alone; kept as drawn in {}", kept(o, k, file.trim_end_matches(".sql"), &setup, &[(file.clone(), sql.clone())], problem).display()),
+                Err(e) => println!("  shrinking stopped ({e}); kept as drawn in {}", kept(o, k, file.trim_end_matches(".sql"), &setup, &[(file.clone(), sql.clone())], problem).display()),
             }
         }
-        if checked.problems.iter().any(|p| !drawn.iter().any(|(f, _, _)| p.starts_with(&format!("{f}: ")))) {
-            for p in checked.problems.iter().filter(|p| !drawn.iter().any(|(f, _, _)| p.starts_with(&format!("{f}: ")))) {
-                tally.failures += 1;
-                println!("FAILED {} --seed {} --case {k} --statements {}: {p}", target.name(), o.seed, o.statements);
-            }
+        let untied: Vec<&String> = checked.problems.iter().filter(|p| !drawn.iter().any(|(f, _, _)| p.starts_with(&format!("{f}: ")))).collect();
+        for p in &untied {
+            tally.failures += 1;
+            println!("FAILED {} {}: {p}", target.name(), o.replay(k));
+        }
+        if let Some(p) = untied.first() {
+            println!("  kept as drawn in {}", kept(o, k, "case", &setup, &statements, p).display());
         }
     }
     println!("{} case(s) in {:.0?}: {} statement(s), {} the database refused, {} the engine could not analyze, {} ran; {} setup(s) refused", tally.cases, started.elapsed(), tally.statements, tally.refused, tally.failed, tally.ran, tally.setups_refused);
@@ -441,27 +483,43 @@ async fn attempt(servers: &mut Servers, o: &Options, dir: &Path, schema_tape: &[
         return Ok(None);
     }
     *runs += 1;
-    let statements = vec![("statement.sql".to_string(), statement.clone())];
-    write_case(dir, target, &setup, &statements)?;
-    let checked = match servers.check(target, dir, &statements, o.timeout_ms).await {
+    Ok(fails(servers, o, dir, &setup, &statement, kind_of).await?.map(|p| (sd.tape().to_vec(), td.tape().to_vec(), setup, statement, p)))
+}
+
+/// A setup and a statement run as a case of their own: its problem of the kind sought, if it has one.
+async fn fails(servers: &mut Servers, o: &Options, dir: &Path, setup: &str, statement: &str, kind_of: &str) -> Result<Option<String>, String> {
+    let statements = vec![("statement.sql".to_string(), statement.to_string())];
+    write_case(dir, o.target, setup, &statements)?;
+    let checked = match servers.check(o.target, dir, &statements, o.timeout_ms).await {
         Ok(c) => c,
         Err(e) if e.starts_with("setup.sql") => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(checked.problems.iter().find(|p| kind(p) == kind_of).map(|p| (sd.tape().to_vec(), td.tape().to_vec(), setup, statement, p.clone())))
+    Ok(checked.problems.into_iter().find(|p| kind(p) == kind_of))
+}
+
+/// A failure kept as it was drawn, in `--out`, where it was not shrunk: its directory.
+fn kept(o: &Options, k: u64, what: &str, setup: &str, statements: &[(String, String)], problem: &str) -> PathBuf {
+    let out = o.out.join(format!("generated_{}_{}_{k}_{what}", o.target.name(), o.seed));
+    let header = format!("-- Drawn by reylo-oracle --generate {} {}, not shrunk:\n-- {}\n", o.target.name(), o.replay(k), problem.replace('\n', " "));
+    if let Err(e) = write_case(&out, o.target, &format!("{header}{setup}"), statements) {
+        println!("  {e}");
+    }
+    out
 }
 
 /// A failing statement shrunk: its schema's tape and its own made smaller while the case still
 /// fails with a problem of the same kind, then written to `--out`. None where it does not fail
 /// again alone.
-async fn shrink(servers: &mut Servers, o: &Options, k: u64, file: &str, schema_tape: &[u64], tape: &[u64], kind_of: &str) -> Result<Option<(PathBuf, String, String, String)>, String> {
+#[allow(clippy::too_many_arguments)]
+async fn shrink(servers: &mut Servers, o: &Options, k: u64, file: &str, drawn: &str, schema_tape: &[u64], tape: &[u64], kind_of: &str) -> Result<Option<(PathBuf, String, String, String)>, String> {
     let target = o.target;
     let dir = o.work.join(format!("s_{}_{}_{k}", target.name(), o.seed));
     let mut tried: HashSet<(String, String)> = HashSet::new();
     let mut runs = 0usize;
     let Some(mut best) = attempt(servers, o, &dir, schema_tape, tape, kind_of, &mut tried, &mut runs).await? else { return Ok(None) };
     let mut improved = true;
-    while improved && runs < o.shrinks {
+    while improved && runs < o.shrinks && !o.late() {
         improved = false;
         // The statement first, then the schema, each from its simplest candidate on.
         for side in [1, 0] {
@@ -485,10 +543,29 @@ async fn shrink(servers: &mut Servers, o: &Options, k: u64, file: &str, schema_t
             }
         }
     }
-    let (_, _, setup, statement, problem) = best;
+    // Then each line of the setup the failure does not need, a table or a view the statement does
+    // not read: the schema's tape cannot drop one without drawing everything after it anew.
+    let (_, _, mut setup, statement, mut problem) = best;
+    let mut pruned = true;
+    while pruned && runs < o.shrinks * 2 && !o.late() {
+        pruned = false;
+        let lines: Vec<&str> = setup.lines().collect();
+        for at in (0..lines.len()).rev() {
+            let candidate: String = lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| format!("{l}\n")).collect();
+            runs += 1;
+            if let Some(p) = fails(servers, o, &dir, &candidate, &statement, kind_of).await? {
+                setup = candidate;
+                problem = p;
+                pruned = true;
+                break;
+            }
+        }
+    }
     let name = format!("generated_{}_{}_{k}_{}", target.name(), o.seed, file.trim_end_matches(".sql"));
     let out = o.out.join(&name);
-    let header = format!("-- Drawn by reylo-oracle --generate {} --seed {} --case {k} --statements {} ({file}), then shrunk:\n-- {}\n", target.name(), o.seed, o.statements, problem.replace('\n', " "));
+    // The statement as drawn too, which the shrunk one stands for: a shrink keeps the kind of
+    // problem, which another bug of the same kind may share.
+    let header = format!("-- Drawn by reylo-oracle --generate {} {} ({file}), then shrunk:\n-- {}\n-- It was drawn as: {}\n", target.name(), o.replay(k), problem.replace('\n', " "), drawn.replace('\n', " "));
     write_case(&out, target, &format!("{header}{setup}"), &[("statement.sql".to_string(), statement.clone())])?;
     let _ = fs::remove_dir_all(&dir);
     Ok(Some((out, setup, statement, format!("{problem} (after {runs} run(s))"))))
@@ -503,6 +580,9 @@ mod tests {
         assert_eq!(kind("s03.sql: column c2 typed non-null is NULL with (1, 'a')"), kind("statement.sql: column c0 typed non-null is NULL with ()"));
         assert_eq!(kind("s03.sql: proven one, returned 0 rows with (); every table empty"), "proven one, returned # rows");
         assert_ne!(kind("s03.sql: column c2 typed non-null is NULL"), kind("s03.sql: proven one, returned 2 rows"));
+        assert_eq!(kind("s01.sql: column c0 typed text came back as bytea (protocol type 253) with (X'00'; written into the text)"), "column typed text came back as bytea (protocol type; written into the text");
+        assert_ne!(kind("s: proven one, returned 0 rows with (1)"), kind("s: proven one, returned 0 rows with (1; every table empty)"));
+        assert_eq!(kind("s07.sql: column c1 came back as a Nullable(String), typed String (with p1 = -1; every table empty)"), "column came back as a Nullable(String), typed String; every table empty");
     }
 
     #[test]

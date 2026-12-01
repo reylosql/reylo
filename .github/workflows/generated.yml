@@ -29,7 +29,8 @@ jobs:
     if: ${{ !github.event.repository.private }}
     name: ${{ matrix.run }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # An hour of drawing, the build before it, and the shrinking of the last case's failures after.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -98,10 +99,11 @@ jobs:
           if [ "$mode" = generate ]; then
             target/release/reylo-oracle --generate "$dialect" "${servers[@]}" --seed "$SEED" --cases 100000 --minutes "$MINUTES" --out "$RUNNER_TEMP/generated"
           else
-            target/release/reylo-oracle --sweep "$dialect" "${servers[@]}" --out "$RUNNER_TEMP/generated"
+            target/release/reylo-oracle --sweep "$dialect" "${servers[@]}" --seed "$SEED" --minutes "$MINUTES" --out "$RUNNER_TEMP/generated"
           fi
       # Each failure shrunk to a case in oracle/cases/'s layout, to copy into the fix's pull request.
-      - if: failure()
+      # A job the timeout stopped keeps what it found too.
+      - if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.run }}

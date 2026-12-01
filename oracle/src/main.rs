@@ -534,11 +534,16 @@ pub(crate) async fn connect_admin(url: &str) -> Result<(Client, Config, i32), St
     Ok((client, config, version.parse().unwrap_or(0)))
 }
 
+/// The name of the database a case runs in, on Postgres and MySQL, from the name of its directory.
+pub(crate) fn case_database(case: &Path) -> String {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>())
+}
+
 /// A database of the case's own on the server, dropped first if a run left it, and built by its
 /// `setup.sql`: its name and a session on it.
 pub(crate) async fn postgres_case(case: &Path, admin: &Client, admin_config: &Config) -> Result<(String, Client), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+    let db = case_database(case);
     // Two messages: in one, CREATE DATABASE would run inside the batch's implicit transaction.
     admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).await.map_err(|e| format!("drop {db}: {}", pg_message(&e)))?;
     admin.batch_execute(&format!("CREATE DATABASE {db}")).await.map_err(|e| format!("create {db}: {}", pg_message(&e)))?;
@@ -671,7 +676,14 @@ fn run_sqlite(case: &Path, timeout_ms: u64, given: &Map<String, Value>, dumped: 
 /// A generated case on Postgres: as [`run_postgres`], but a statement the database refuses, or the
 /// engine cannot analyze, is set aside rather than failing the case ([`generate::Checked`]).
 pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config: &Config, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
-    let (db, client) = postgres_case(case, admin, admin_config).await?;
+    // A setup the server refused leaves its database, which no later case's name reuses.
+    let (db, client) = match postgres_case(case, admin, admin_config).await {
+        Ok(built) => built,
+        Err(e) => {
+            let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", case_database(case))).await;
+            return Err(e);
+        }
+    };
     let outcome = async {
         let mut checked = generate::Checked::default();
         for (file, sql) in statements {
@@ -680,9 +692,12 @@ pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config
         if let Err(e) = same_under_other_settings(&client, "", &checked.analyzed, &Map::new()).await {
             checked.problems.push(e);
         }
-        let report = seed::check(&client, &checked.analyzed, timeout_ms).await?;
-        checked.absorb(report);
-        Ok(checked)
+        // A seeding that stopped keeps what the case found before it, and fails the case.
+        match seed::check(&client, &checked.analyzed, timeout_ms).await {
+            Ok(report) => checked.absorb(report),
+            Err(e) => checked.problems.push(format!("seeding: {e}")),
+        }
+        Ok::<_, String>(checked)
     }
     .await;
     drop(client);
@@ -695,11 +710,24 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
     let (file, db) = sqlite_case(case)?;
     let mut checked = generate::Checked::default();
     for (name, sql) in statements {
-        checked.add(name, sql, analyze_sqlite(&db, sql));
+        let analysis = analyze_sqlite(&db, sql);
+        // SQLite's errors carry no code of the server's: one the analysis reports is SQLite's
+        // refusal where SQLite does not prepare the statement either, and else the engine's own.
+        if let Some(why) = analysis.as_ref().ok().and_then(generate::uncoded_error) {
+            match db.prepare(sql) {
+                Err(_) => checked.refused.push((name.clone(), why)),
+                Ok(_) => checked.problems.push(format!("{name}: the engine refuses a statement SQLite prepares: {why}")),
+            }
+            continue;
+        }
+        checked.add(name, sql, analysis);
     }
     let report = check_sqlite_case(case, &file, db, &checked.analyzed, timeout_ms);
     let _ = fs::remove_file(&file);
-    checked.absorb(report?);
+    match report {
+        Ok(report) => checked.absorb(report),
+        Err(e) => checked.problems.push(format!("seeding: {e}")),
+    }
     Ok(checked)
 }
 
@@ -722,29 +750,40 @@ pub(crate) async fn first_rows_postgres(case: &Path, admin: &Client, admin_confi
     Ok(out)
 }
 
-/// As [`first_rows_postgres`], on SQLite.
+/// As [`first_rows_postgres`], on SQLite, or on libSQL for a libSQL case.
 pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    use rusqlite::types::Value as V;
     let (file, db) = sqlite_case(case)?;
-    let text = |v: rusqlite::types::ValueRef| match v {
-        rusqlite::types::ValueRef::Null => "NULL".to_string(),
-        rusqlite::types::ValueRef::Integer(n) => n.to_string(),
-        rusqlite::types::ValueRef::Real(f) => format!("{f:?}"),
-        rusqlite::types::ValueRef::Text(t) => format!("'{}'", String::from_utf8_lossy(t).replace('\'', "''")),
-        rusqlite::types::ValueRef::Blob(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02X}")).collect::<String>()),
+    let text = |v: &V| match v {
+        V::Null => "NULL".to_string(),
+        V::Integer(n) => n.to_string(),
+        V::Real(f) => format!("{f:?}"),
+        V::Text(t) => format!("'{}'", t.replace('\'', "''")),
+        V::Blob(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02X}")).collect::<String>()),
     };
-    let out = queries
-        .iter()
-        .map(|q| {
-            let mut statement = db.prepare(q).map_err(|e| e.to_string())?;
-            let n = statement.column_count();
-            let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-            match rows.next().map_err(|e| e.to_string())? {
-                Some(row) => Ok(Some((0..n).map(|i| row.get_ref(i).map(text).unwrap_or_default()).collect())),
-                None => Ok(None),
-            }
-        })
-        .collect();
-    drop(db);
+    let first = |conn: &dyn seed::SqliteDb| -> Vec<Result<Option<Vec<String>>, String>> {
+        queries
+            .iter()
+            .map(|q| {
+                let mut row: Option<Vec<String>> = None;
+                conn.each_row(q, &[], &mut |r| {
+                    if row.is_none() {
+                        row = Some(r.iter().map(text).collect());
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(row)
+            })
+            .collect()
+    };
+    // Each connection is closed before the next is opened, as the case's own runs do.
+    let out = if case.join("libsql").exists() {
+        drop(db);
+        let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
+        first(&lib)
+    } else {
+        first(&db)
+    };
     let _ = fs::remove_file(&file);
     Ok(out)
 }

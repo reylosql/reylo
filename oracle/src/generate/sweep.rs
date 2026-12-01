@@ -16,6 +16,9 @@
 //! nullable in turn, and all three nullable. Every statement is then checked as a generated
 //! statement is, and where one returns a NULL its column was typed against, the first row of its
 //! arguments that gives the NULL is found and shown.
+//!
+//! A catalog may hold more calls than a run has minutes for (MySQL's does). With `--minutes`, a run
+//! starts at the case its seed picks and goes round, so that runs on other seeds sweep the rest.
 
 use super::{write_case, Options, Servers, Target};
 use super::sql::Dialect;
@@ -74,6 +77,11 @@ const POSTGRES: &[SweepType] = &[
     st("name", &["''", "'a'"]),
     st("\"char\"", &["'a'"]),
     st("mood", &["'a'", "'c'"]),
+    st("jsonpath", &["'$'", "'$.a'", "'$[*]'", "'strict $.a'"]),
+    st("bit", &["B'0'", "B'1'"]),
+    st("int8range", &["'empty'", "'[1,3)'", "'(,)'"]),
+    st("tsrange", &["'empty'", "'[2024-01-01,)'"]),
+    st("numeric[]", &["'{}'", "'{1.5,NULL}'"]),
 ];
 
 const MYSQL: &[SweepType] = &[
@@ -254,6 +262,8 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                 })
             };
             let polymorphic = |args: &[String]| args.iter().any(|a| a.starts_with("any") || a == "\"any\"");
+            // The functions taking a type the sweep has no table of, by the first such type.
+            let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
             for row in &functions {
                 let name: String = row.get(0);
                 let args: Vec<String> = row.get(1);
@@ -262,9 +272,12 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                 let template = format!("pg_catalog.{}({})", quote_pg(&name), (0..n).map(|i| format!("{{{i}}}")).collect::<Vec<_>>().join(", "));
                 for inst in if polymorphic(&args) { &instances[..] } else { &instances[..1] } {
                     let resolved: Option<Vec<usize>> = args.iter().map(|a| concrete(a, *inst).and_then(|c| index(&c))).collect();
-                    if let Some(resolved) = resolved {
-                        let label = if polymorphic(&args) { format!("{label} as {}", inst.0) } else { label.clone() };
-                        out.push(Call { label, template: template.clone(), args: resolved });
+                    match resolved {
+                        Some(resolved) => {
+                            let label = if polymorphic(&args) { format!("{label} as {}", inst.0) } else { label.clone() };
+                            out.push(Call { label, template: template.clone(), args: resolved });
+                        }
+                        None => *skipped.entry(args.iter().find(|a| concrete(a, *inst).and_then(|c| index(&c)).is_none()).cloned().unwrap_or_default()).or_default() += 1,
                     }
                 }
             }
@@ -282,6 +295,10 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                         out.push(Call { label, template, args: resolved });
                     }
                 }
+            }
+            if !skipped.is_empty() {
+                let listed: Vec<String> = skipped.iter().map(|(t, n)| format!("{n} taking {t}")).collect();
+                println!("skipped, for a type the sweep has no table of: {}", listed.join(", "));
             }
             Ok(out)
         }
@@ -312,9 +329,10 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                 servers.mysql = Some(crate::mysql::connect(&url).await?);
             }
             let server = servers.mysql.as_mut().expect("connected above");
-            let names = crate::mysql::rows(server, "SELECT DISTINCT name FROM mysql.help_topic WHERE name REGEXP '^[A-Z_][A-Z0-9_]*$' ORDER BY 1").await?;
+            // A topic is a function's name, or its name and FUNCTION where the name is another
+            // topic's too (`IF FUNCTION`, beside the `IF` statement's).
+            let names = crate::mysql::rows(server, "SELECT DISTINCT regexp_replace(name, ' FUNCTION$', '') FROM mysql.help_topic WHERE name REGEXP '^[A-Z_][A-Z0-9_]*( FUNCTION)?$' ORDER BY 1").await?;
             let refused = ["SLEEP", "BENCHMARK", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK", "LOAD_FILE", "MASTER_POS_WAIT", "SOURCE_POS_WAIT", "WAIT_FOR_EXECUTED_GTID_SET", "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS", "VALUES", "NAME_CONST", "DEFAULT"];
-            let typed: Vec<usize> = (0..types.len()).collect();
             let mut out = Vec::new();
             for row in names {
                 let name = row[0].clone();
@@ -328,7 +346,7 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                         continue;
                     }
                     let template = format!("{name}({})", (0..n).map(|i| format!("{{{i}}}")).collect::<Vec<_>>().join(", "));
-                    for args in type_combinations(&typed, n) {
+                    for args in mysql_combinations(types, n) {
                         out.push(Call { label: format!("{name}/{n} ({})", args.iter().map(|&a| types[a].sql).collect::<Vec<_>>().join(", ")), template: template.clone(), args });
                     }
                 }
@@ -382,6 +400,23 @@ fn type_combinations(types: &[usize], n: usize) -> Vec<Vec<usize>> {
     }
 }
 
+/// The argument types tried for a MySQL function, which converts nearly any argument and so is
+/// prepared with nearly any: each type for one argument; for two, each type twice and each pair of
+/// the commonest; for three, the commonest three of a kind.
+fn mysql_combinations(types: &[SweepType], n: usize) -> Vec<Vec<usize>> {
+    let all: Vec<usize> = (0..types.len()).collect();
+    let common: Vec<usize> = ["int", "varchar(20)", "decimal(10,2)", "datetime(6)", "json"].iter().filter_map(|t| types.iter().position(|x| x.sql == *t)).collect();
+    match n {
+        1 => type_combinations(&all, 1),
+        2 => {
+            let mut out: Vec<Vec<usize>> = all.iter().map(|&t| vec![t, t]).collect();
+            out.extend(common.iter().flat_map(|&a| common.iter().filter(move |&&b| b != a).map(move |&b| vec![a, b])));
+            out
+        }
+        _ => type_combinations(&common, n),
+    }
+}
+
 /// How many statements one case of the sweep holds: one schema, seeded once, for all of them.
 const BATCH: usize = 300;
 
@@ -408,14 +443,26 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
     }
     let batches: Vec<&[(String, String, String)]> = statements.chunks(BATCH).collect();
     println!("sweeping {} call(s) of {} in {} statement(s), {} case(s) of {BATCH}", calls.len(), target.name(), statements.len(), batches.len());
+    // A run that has too few minutes for every case starts where its seed says and goes round, so
+    // that runs on other seeds cover the rest.
+    let start = (o.seed % batches.len().max(1) as u64) as usize;
     let chosen: Vec<usize> = match o.only {
         Some(k) => vec![k as usize],
-        None => (0..batches.len()).take(o.cases as usize).collect(),
+        None => (0..batches.len()).map(|i| (start + i) % batches.len()).take(o.cases.map_or(usize::MAX, |n| n as usize)).collect(),
     };
+    if o.only.is_none() && o.minutes.is_some() {
+        println!("from case {start}, for {} minute(s)", o.minutes.unwrap_or(0));
+    }
     let (mut ran, mut refused, mut failed_analyses) = (0usize, 0usize, 0usize);
+    // Failures no statement's: a case whose run failed, a problem of no one statement.
+    let mut broken = 0usize;
     let mut failures: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut engine_errors: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for k in chosen {
+        if o.minutes.is_some_and(|m| started.elapsed().as_secs() >= m * 60) {
+            println!("stopped after {} minute(s), before case {k}", o.minutes.unwrap_or(0));
+            break;
+        }
         let Some(batch) = batches.get(k) else { continue };
         let files: Vec<(String, String)> = batch.iter().enumerate().map(|(i, (sql, _, _))| (format!("s{i:03}.sql"), sql.clone())).collect();
         let dir = o.work.join(format!("sweep_{}_{k}", target.name()));
@@ -426,8 +473,10 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
         let checked = match servers.check(target, &dir, &files, o.timeout_ms).await {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("case {k}: {e}");
-                return ExitCode::from(2);
+                // A failure, and the run goes on to the next case.
+                println!("FAILED {} --sweep --case {k}: the run failed before its checks: {e}", target.name());
+                broken += 1;
+                continue;
             }
         };
         ran += checked.analyzed.len() - checked.unchecked.len().min(checked.analyzed.len());
@@ -444,7 +493,13 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
                 failing.push((i, p.clone()));
             }
         }
-        let witnesses: Vec<String> = failing.iter().map(|(i, _)| batch[*i].1.clone()).collect();
+        for p in checked.problems.iter().filter(|p| !files.iter().any(|(f, _)| p.starts_with(&format!("{f}: ")))) {
+            println!("FAILED {} --sweep --case {k}: {p}", target.name());
+            broken += 1;
+        }
+        // A NULL in a column typed non-null, as each dialect's checks say it.
+        let null = |p: &str| p.contains(" typed non-null is NULL") || p.contains(" holds NULL, typed non-null");
+        let witnesses: Vec<String> = failing.iter().filter(|(_, p)| null(p)).map(|(i, _)| batch[*i].1.clone()).collect();
         let found = if witnesses.is_empty() {
             Ok(Vec::new())
         } else {
@@ -458,13 +513,17 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
                 Dialect::Clickhouse => crate::clickhouse::first_rows(&dir, servers.clickhouse.as_mut().expect("connected by the check"), &witnesses),
             }
         };
-        let found = found.unwrap_or_else(|e| vec![Err(e); witnesses.len()]);
-        for ((i, problem), witness) in failing.into_iter().zip(found) {
+        let mut found = found.unwrap_or_else(|e| vec![Err(e); witnesses.len()]).into_iter();
+        for (i, problem) in failing {
             let (sql, _, shown) = &batch[i];
-            let witness = match witness {
-                Ok(Some(row)) => Some(format!("({})", row.join(", "))),
-                Ok(None) => None,
-                Err(e) => Some(format!("(the witness query failed: {e})")),
+            let witness = if null(&problem) {
+                match found.next() {
+                    Some(Ok(Some(row))) => Some(format!("({})", row.join(", "))),
+                    Some(Ok(None)) | None => None,
+                    Some(Err(e)) => Some(format!("(the witness query failed: {e})")),
+                }
+            } else {
+                None
             };
             let problem = problem.split_once(": ").map(|(_, p)| p.to_string()).unwrap_or(problem);
             println!("FAILED {} --sweep, case {k}: {shown}: {problem}", target.name());
@@ -495,8 +554,8 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
             println!("the failing statements are in {}", out.display());
         }
     }
-    println!("{} failure(s)", failures.len());
-    if failures.is_empty() {
+    println!("{} failure(s)", failures.len() + broken);
+    if failures.is_empty() && broken == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

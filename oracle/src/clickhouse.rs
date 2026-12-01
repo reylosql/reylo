@@ -108,10 +108,14 @@ fn first_word(sql: &str) -> String {
 
 /// A case's two databases, made anew: the one its `setup.sql` seeds, then the one that holds its
 /// tables and no row. Their names, and a client of each.
+/// The two databases a case runs in: the one `setup.sql` fills, and the one it leaves empty.
+fn databases(case: &Path) -> [String; 2] {
+    let db = crate::case_database(case);
+    [db.clone(), format!("{db}_empty")]
+}
+
 fn build(case: &Path, server: &Server) -> Result<([String; 2], Vec<Http>), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
-    let empty = format!("{db}_empty");
+    let [db, empty] = databases(case);
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
     let mut states = Vec::new();
     for (database, seeded) in [(&db, true), (&empty, false)] {
@@ -180,7 +184,16 @@ pub fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, given:
 /// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
 /// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
 pub(crate) fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
-    let (databases, states) = build(case, server)?;
+    // A setup the server refused leaves its databases, which no later case's names reuse.
+    let (databases, states) = match build(case, server) {
+        Ok(built) => built,
+        Err(e) => {
+            for database in databases(case) {
+                let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+            }
+            return Err(e);
+        }
+    };
     let mut checked = crate::generate::Checked::default();
     for (file, sql) in statements {
         let analysis = answers::analyze(&states[0], sql, &mut AnswerCache::default()).map_err(|e| e.to_string()).and_then(|a| serde_json::to_value(&a).map_err(|e| e.to_string()));
