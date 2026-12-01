@@ -239,6 +239,9 @@ test("sqlite: the statement goes as written, with -0 and an infinity bound as th
   const d1Like = { batch: async () => [], prepare: () => ({ first: async () => null, bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0], u: v[1], m: v[2] }] }) }) }) };
   await assert.rejects(Promise.resolve().then(() => execute(d1Like, lq, { r: 1, u: -Infinity })), /^TypeError: Parameter "u" is -Infinity, which D1 sends as null/);
   assert.deepEqual(await execute(d1Like, lq, { r: -0, u: 2.5 }), [{ r: -0, u: 2.5, m: -0 }]);
+  // A wrapper around D1 whose statement has bind() and all(...values) but no first() refuses it too.
+  const wrapped = { batch: async () => [], prepare: () => ({ bind: (...v: unknown[]) => ({ all: async () => ({ results: [{ r: v[0] }] }) }), all: async (...v: unknown[]) => [{ r: v[0], u: v[1], m: v[2] }] }) };
+  await assert.rejects(Promise.resolve().then(() => execute(wrapped, lq, { r: Infinity, u: 1 })), /^TypeError: Parameter "r" is Infinity, which D1 sends as null/);
   // On node:sqlite, each value comes back as it went in.
   const db = new DatabaseSync(":memory:");
   const read = (rows: unknown) => (rows as Record<string, number>[]).map((r) => ({ r: r.r, u: r.u, m: r.m, sign: Object.is(r.r, -0) }));

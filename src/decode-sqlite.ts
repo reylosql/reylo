@@ -497,8 +497,9 @@ export const d1Driver: SqliteDriver = {
     // A database that answers at once is its own driver's, which this module may not have: never D1's.
     if (typeof c.prepare !== "function" || typeof c.unsafe === "function" || typeof c.execute === "function" || (typeof c.all === "function" && typeof c.exec === "function") || typeof c.getDatabaseInstance === "function" || isTurso(c) || isSyncSqlite(c) || isDurableObjectSql(c)) return undefined;
     const prepared = c.prepare(text);
+    // A statement with bind() is D1's, or a wrapper's around it that may skip first().
+    if (typeof prepared.bind === "function") refuseInfinities(names, values);
     if (typeof prepared.first !== "function") return prepared.all(...values).then((rows: unknown[]) => normalize(rows, query.columns));
-    refuseInfinities(names, values);
     const type = typeAt(query, names);
     return prepared.bind(...values.map((v, i) => numberOrDigits(v, type(i), "d1"))).all().then((r: { results: unknown[] }) => normalize(r.results, query.columns, { d1: true }));
   },
