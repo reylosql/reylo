@@ -541,6 +541,13 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
         }
         let (content, close) = descriptor_text(sql, paren)?;
         let members = members(&content, (paren, close + 1))?;
+        // A MySQL member is read at the JSON path its name makes, written as a string, where a
+        // backslash or a double quote reads by the session's sql_mode, as an escape or as the end of
+        // the key: the member would then be read, and stored, from another key, as null.
+        if let Some(m) = members.iter().find(|m| dialect == Dialect::Mysql && m.name.contains(['\\', '"'])) {
+            let held = if m.name.contains('\\') { "a backslash" } else { "a double quote" };
+            return error(format!("`{}` holds {held}, which MySQL reads in the JSON path the member is read at, so its value could be read from another key, as null: rename the member, and for an insert its column.", m.name), m.name_span.0, m.name_span.1);
+        }
         let mut region = (p.start, close + 1);
         // `INTO <table>`, or on Postgres and SQLite `INTO <table> AS <alias>`.
         let table = after_into(sql, p.start, &lexed.opaque).or_else(|| if dialect == Dialect::Mysql { None } else { after_into_aliased(sql, p.start, &lexed.opaque) });
@@ -2470,6 +2477,24 @@ mod tests {
         assert!(find("select :p::int8 limit :n::int", Dialect::Postgres, &Server::default()).unwrap().is_empty());
         // A `::` inside a string or after something other than a parameter is no cast of one.
         assert!(find("select ':p::int', col from t", Dialect::Mysql, &Server::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mysql_member_whose_name_holds_a_backslash_or_a_double_quote_is_refused_at_its_name() {
+        for sql in [r"select * from :p::rows(`a\b` text) as r", r"insert into t :p::rows(id int, `a\` text)", r"insert into t :p::row(`\\` text)", r#"select * from t join :q::rows(id int, `a"."b` text) as r"#, r#"select * from :p::rows("a\b" text) as r"#, r#"insert into t :p::rows(id int, `a"b` text)"#] {
+            let e = find(sql, Dialect::Mysql, &Server::default()).expect_err(sql);
+            assert!(e.message.contains("rename the member"), "{sql}: {}", e.message);
+            let at = &sql[e.start..e.end];
+            assert!(at.len() > 2 && at.contains(['\\', '"']) && !at.contains(' '), "{sql}: {at}");
+        }
+        // Every other name is taken, and a backslash or a quote elsewhere in the list is no name's.
+        for sql in ["select * from :p::rows(`it's` text) as r", "select * from :p::rows(`a.b` text) as r", "select * from :p::rows(`a b` text) as r", r#"select * from :p::rows(doc json('{"pattern": "\\d"}')) as r"#] {
+            assert!(find(sql, Dialect::Mysql, &Server::default()).is_ok(), "{sql}");
+        }
+        // SQLite's paths and Postgres's column names take both.
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            assert!(find(r#"select * from :p::rows("a\b" text, "a""b" text) as r"#, dialect, &Server::default()).is_ok());
+        }
     }
 
     #[test]
