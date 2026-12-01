@@ -221,16 +221,12 @@ fn start(request: &str) -> Run {
     let session = Hosted { dialect, exchange: exchange.clone() };
     let future = async move {
         let mut db = Db::Host(Box::new(session));
-        // A transaction the app has open would be ended by the run's own, or committed by a MySQL
-        // migration's DDL, its work with it: refused before anything is sent that could end it. On
-        // Postgres a statement inside one starts after its transaction did. On MySQL InnoDB lists it
-        // once it has touched a table, to an account that may read the list (PROCESS); one that may
-        // not, or a server with no such list (Vitess), isn't asked.
+        // A transaction the app has open would be ended by the run's own, its work with it: refused
+        // before anything is sent that could end it. On Postgres a statement inside one starts after
+        // its transaction did. MySQL says so only in its protocol's status, which the host reads.
         let open = match (dialect, command) {
-            (_, Command::Release) => false,
-            (Dialect::Postgres, _) => db.rows("select statement_timestamp() <> transaction_timestamp() as open").await?.first().is_some_and(|r| r.flag("open")),
-            (Dialect::Mysql, _) => db.rows("select count(*) > 0 as open from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()").await.ok().and_then(|rows| rows.first().map(|r| r.flag("open"))).unwrap_or(false),
-            (Dialect::Sqlite, _) => false,
+            (Dialect::Postgres, Command::Deploy | Command::Status) => db.rows("select statement_timestamp() <> transaction_timestamp() as open").await?.first().is_some_and(|r| r.flag("open")),
+            _ => false,
         };
         if open {
             return Err(Error::new("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins".into()));

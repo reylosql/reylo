@@ -191,7 +191,19 @@ export async function take(c: unknown): Promise<Taken | undefined> {
   const mysql = mysql2Promise(c);
   if (mysql) {
     const pooled = typeof mysql.getConnection === "function";
-    const session = once<Any>(async () => (pooled ? await mysql.getConnection() : mysql));
+    const session = once<Any>(async () => {
+      const conn: Any = pooled ? await mysql.getConnection() : mysql;
+      // A transaction the app has open, which a migration's DDL would commit with its work: MySQL
+      // says so in the status of its reply to any statement (SERVER_STATUS_IN_TRANS), as no table
+      // of its says reliably. Refused before anything else is sent.
+      const [reply] = (await conn.query({ sql: "do 0", ...asWritten }).catch(fail)) as [{ serverStatus?: number }];
+      if (((reply?.serverStatus ?? 0) & 1) !== 0) {
+        // A pooled one was handed back mid-transaction: closed, as every pooled session the run took is.
+        if (pooled) conn.destroy();
+        throw new HostFailure("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins");
+      }
+      return conn;
+    });
     const config: Any = mysql.pool?.config?.connectionConfig ?? mysql.connection?.config ?? mysql.config ?? {};
     // A `queryFormat` of the app's would be handed each migration's text to rewrite.
     if (typeof config.queryFormat === "function") throw new TypeError("reylo: migrate can't run on a mysql2 client with a queryFormat of its own, which would rewrite each migration's SQL: pass it one made without queryFormat");

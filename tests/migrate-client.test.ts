@@ -440,7 +440,9 @@ test("migrate(client) refuses a mysql2 connection inside a transaction the app o
   const conn = await mysql.createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   try {
     await conn.query("create table notes (id int) engine=InnoDB");
+    // Open, though it has touched no table yet, so InnoDB lists no transaction for it.
     await conn.query("start transaction");
+    await assert.rejects(inProject(root, () => migrate(conn)), /inside a transaction/);
     await conn.query("insert into notes values (1)");
     await assert.rejects(inProject(root, () => migrate(conn)), /inside a transaction/);
     await conn.query("rollback");
