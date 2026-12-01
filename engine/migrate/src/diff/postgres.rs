@@ -2458,7 +2458,14 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
         false
     };
+    // First each edge the records alone contradict, then each that closes a circle with the others,
+    // so that one taken from a type alone never pushes out one an expression needs.
     let edges: Vec<(String, String)> = casts.iter().flat_map(|(o, cs)| cs.iter().map(move |c| (o.clone(), c.clone()))).collect();
+    for (o, c) in &edges {
+        if reaches(&BTreeMap::new(), c, o) {
+            casts.entry(o.clone()).or_default().remove(c);
+        }
+    }
     for (o, c) in edges {
         if reaches(&casts, &c, &o) {
             casts.entry(o).or_default().remove(&c);
@@ -4096,6 +4103,15 @@ struct Column {
     not_valid: bool,
 }
 
+/// Whether changing column `from` to `to` in place sets its default again, from its text: where the
+/// default changes, or the column's type or collation does, or the function the default calls. The
+/// alterer sets it again on these terms, and a default that can't be read again is refused on them.
+fn default_set_again(from: &Object, to: &Object) -> bool {
+    let (a, b) = (parse_column(&from.def), parse_column(&to.def));
+    let calls = |def: &str| def.split_once(CALLS).map(|(_, c)| c.to_string());
+    b.default.is_some() && (a.default != b.default || a.ty != b.ty || a.collation != b.collation || calls(&from.def) != calls(&to.def))
+}
+
 fn parse_column(def: &str) -> Column {
     let mut c = Column::default();
     let mut rest = bare(def).to_string();
@@ -4595,12 +4611,8 @@ fn type_class(ty: &str) -> TypeClass {
 impl Alterer for PostgresAlterer {
     fn reads_again(&self, from: &Object, to: &Object) -> bool {
         match to.kind {
-            // A column's default and generated expression are set again only where one of them or
-            // the column's type changes: a NOT NULL added leaves them as the server stored them.
-            Some(Kind::Column) => {
-                let (a, b) = (parse_column(&from.def), parse_column(&to.def));
-                a.default != b.default || a.generated != b.generated || a.ty != b.ty
-            }
+            // A NOT NULL added leaves a column's expressions as the server stored them.
+            Some(Kind::Column) => default_set_again(from, to) || parse_column(&from.def).generated != parse_column(&to.def).generated,
             _ => true,
         }
     }
@@ -5077,7 +5089,6 @@ impl Alterer for PostgresAlterer {
                 if recalls && a.generated.is_some() && a.generated == b.generated {
                     return None;
                 }
-                let reset = type_changes || recalls;
                 if a.identity.is_some() && b.identity.is_none() {
                     out.push(format!("{at} drop identity"));
                 }
@@ -5132,7 +5143,7 @@ impl Alterer for PostgresAlterer {
                     }
                     out.extend(remake);
                 }
-                if b.default.is_some() && (a.default != b.default || reset) {
+                if default_set_again(from, to) {
                     if let Some(d) = declared_default {
                         b.default = Some(d);
                     }

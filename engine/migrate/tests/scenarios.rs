@@ -4421,6 +4421,8 @@ on!(
     a_cast_whose_function_calls_a_helper_of_its_type_is_made_after_both,
     a_column_kept_under_a_replaced_cast_takes_not_null_and_keeps_its_default,
     a_replaced_cast_is_seen_while_its_old_function_backs_another_cast,
+    a_cast_whose_function_converts_by_another_cast_is_made_after_it,
+    a_column_whose_collation_changes_under_a_replaced_cast_is_refused,
     a_table_renamed_to_a_name_postgres_quotes_or_shortens_keeps_its_constraints,
     a_table_renamed_keeps_the_sequences_its_columns_use,
     a_table_renamed_keeps_the_counter_its_column_draws_from,
@@ -7341,6 +7343,21 @@ mod adversarial {
         let out = p.output();
         assert_has!(out.clone(), r"✗ Reylo can't make the view \S*mood_texts again\n");
         assert_has!(out, r"✗ Reylo can't make the function \S*labelled\(text\) again\n");
+    }
+
+    pub async fn a_cast_whose_function_converts_by_another_cast_is_made_after_it(mut p: P) {
+        p.schema("create type mood as enum ('a');\ncreate function z_int(mood) returns integer language sql immutable begin atomic select 42; end;\ncreate cast (mood as integer) with function z_int(mood);\ncreate function a_bool(m mood) returns boolean language sql immutable begin atomic select m::integer > 0; end;\ncreate cast (mood as boolean) with function a_bool(mood);\n");
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_column_whose_collation_changes_under_a_replaced_cast_is_refused(mut p: P) {
+        let table = "create table orders (id int primary key, label text default ('a'::mood)::text);\n";
+        p.schema(&format!("{MOOD}{table}"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        p.schema(&format!("{MOOD}{}drop cast (mood as text);\ncreate function mood_z(mood) returns text language sql immutable as $$ select 'z'::text $$;\ncreate cast (mood as text) with function mood_z(mood);\n", table.replace("label text default", "label text collate \"C\" default")));
+        p.output();
+        assert_eq!(p.db_push().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"✗ Reylo can't make the column \S*orders\.label again\n");
     }
 
     pub async fn a_database_time_zone_does_not_change_defaults(mut p: P) {
