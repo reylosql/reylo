@@ -1545,6 +1545,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 Some((charset, collation)) if text_member(m) && !text_qualified(m) && !server.mariadb => Some((charset, collation)),
                 _ => None,
             };
+            // An insert's plain text member is selected in the database's collation, named on the
+            // value; its JSON_TABLE column is declared in utf8mb4, since one declared in none takes
+            // the connection's character set, which that collation may not fit.
+            let explicit = |m: &Member| match &server.collation {
+                Some((charset, collation)) if m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => Some(collation),
+                _ => None,
+            };
             let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
@@ -1562,6 +1569,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         "longtext".to_string()
                     } else if let Some((charset, collation)) = own(m).filter(|_| read) {
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
+                    } else if !read && explicit(m).is_some() {
+                        format!("{} CHARACTER SET utf8mb4", m.ty)
                     } else {
                         m.ty.clone()
                     };
@@ -1589,14 +1598,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 // UPDATE, and one named on that column would clash with a table's column of another
                 // collation. A character set other than JSON's own would convert the JSON's text
                 // into it, and an ENUM's or a SET's labels are matched where the value is stored.
-                let explicit = |m: &Member| match &server.collation {
-                    Some((charset, collation)) if m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => Some(collation),
-                    _ => None,
-                };
+                // Every other member passes through as the JSON_TABLE reads it, and is decoded in
+                // the list the insert writes, so ON DUPLICATE KEY UPDATE sees it as it always has.
                 w.push("(");
                 w.list(ms.iter().map(|m| q(&m.name)).collect(), &mut lists);
                 w.push(") SELECT ");
-                w.list(ms.iter().map(|m| format!("{alias}.{}", q(&m.name))).collect(), &mut lists);
+                w.list(ms.iter().map(|m| value(m, &alias)).collect(), &mut lists);
                 w.push(" FROM (SELECT ");
                 if !found.one {
                     w.push("`reylo.j`.`reylo.n`, ");
@@ -1605,11 +1612,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    let read = match explicit(m) {
-                        Some(collation) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
-                        None => value(m, "`reylo.j`"),
-                    };
-                    w.member(k, &format!("{read} AS {}", q(&m.name)));
+                    let collate = explicit(m).map(|collation| format!(" COLLATE {collation}")).unwrap_or_default();
+                    w.member(k, &format!("`reylo.j`.{}{collate} AS {}", q(&m.name), q(&m.name)));
                 }
                 w.push(" FROM ");
                 table(&mut w, !found.one, "`reylo.j`", false);
@@ -2750,7 +2754,7 @@ mod tests {
         let members = "(a varchar(40) not null, b char varying(9), c text, d enum('x','y'), e set('x'), f varchar(9) character set latin1, g int)";
         let of = |sql: &str, server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         for insert in [of(&format!("insert into t :p::row{members}"), &mysql_8()), of(&format!("insert into t :p::rows{members}"), &mysql_8())] {
-            for column in ["`reylo.j`.`a` COLLATE utf8mb4_0900_ai_ci AS `a`", "`reylo.j`.`b` COLLATE utf8mb4_0900_ai_ci AS `b`", "`reylo.j`.`c` COLLATE utf8mb4_0900_ai_ci AS `c`", "`reylo.j`.`d` AS `d`", "`reylo.j`.`e` AS `e`", "`reylo.j`.`f` AS `f`", "`reylo.j`.`g` AS `g`", "`a` varchar(40) PATH", "`f` varchar(9) character set latin1 PATH"] {
+            for column in ["`reylo.j`.`a` COLLATE utf8mb4_0900_ai_ci AS `a`", "`reylo.j`.`b` COLLATE utf8mb4_0900_ai_ci AS `b`", "`reylo.j`.`c` COLLATE utf8mb4_0900_ai_ci AS `c`", "`reylo.j`.`d` AS `d`", "`reylo.j`.`e` AS `e`", "`reylo.j`.`f` AS `f`", "`reylo.j`.`g` AS `g`", "`a` varchar(40) CHARACTER SET utf8mb4 PATH", "`d` enum('x','y') PATH", "`f` varchar(9) character set latin1 PATH"] {
                 assert!(insert.contains(column), "{column} in {insert}");
             }
         }
@@ -2778,14 +2782,19 @@ mod tests {
         assert_eq!(f.alias.as_deref(), Some("new"));
         assert_eq!(
             expand(sql, vec![f], Dialect::Mysql, &mysql_8()).sql,
-            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR)) AS `reylo.j`) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
+            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 PATH '$.\"x\"' ERROR ON ERROR)) AS `reylo.j`) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
         );
         // Without AS the next word is the statement's, and without an alias the parameter names the table.
         let f = one("insert into t :p::rows(id bigint) on duplicate key update id = p.id", Dialect::Mysql);
         assert_eq!(f.alias, None);
         // On MariaDB a JSON member is written as SQL NULL for a JSON null.
         let sql = "insert into t :p::row(meta json('{}'))";
-        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("(SELECT NULLIF(`reylo.j`.`meta`, 'null') AS `meta` FROM JSON_TABLE"));
+        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("SELECT NULLIF(`p`.`meta`, 'null') FROM (SELECT `reylo.j`.`meta` AS `meta` FROM JSON_TABLE"));
+        // A binary member is decoded in the list the insert writes, so ON DUPLICATE KEY UPDATE sees
+        // its text, as it always has.
+        let sql = "insert into t :p::rows(id int not null, b varbinary(8)) on duplicate key update b = unhex(p.b)";
+        let binary = expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
+        assert!(binary.contains("SELECT `p`.`id`, UNHEX(`p`.`b`) FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`b` AS `b` FROM"), "{binary}");
     }
 
     #[test]
