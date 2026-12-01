@@ -821,6 +821,7 @@ await migrate({ url: process.env.PRODUCTION_URL });
 Pass your app's own client, and the migrations run on it, without the command line in your install:
 
 ```ts tab="postgres.js"
+// postgres.js 4 or later
 const sql = postgres(process.env.DATABASE_URL!);
 await migrate(sql);
 ```
