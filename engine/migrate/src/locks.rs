@@ -1079,6 +1079,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         // refuses the copy, it copies the table for, where the copy has no check the table has lost.
         let copies_rows = steady && engines.get(&key).is_some_and(|e| holds_rows(e));
         let copies = copies_rows && !unchecked.contains(&key);
+        // A table whose engine isn't known only since another table's statement, which keeps its rows.
+        let guessable = is_itself(&key) && !changed.contains(&key) && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key);
         // A table the file makes or renames.
         let known = is_itself(&key) && there.contains(&key);
         let indexed = !any_unknown_indexes && !unknown_indexes.contains(&key);
@@ -1098,7 +1100,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                             Some(in_place) => {
                                 let before = table_id(db, &copy).await;
                                 match db.script(in_place).await {
-                                    Err(e) if online_refused(&e) => (copies || t.guessed).then_some(true),
+                                    Err(e) if online_refused(&e) => (copies || t.guessed && guessable).then_some(true),
                                     Ok(()) => match t.beside {
                                         None => None,
                                         Some(true) => Some(true),
@@ -1216,9 +1218,10 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
     }
     let name = &tokens.get(at + 1)?.text;
     let mut k = at + 2;
-    // An index type written before the table, which `alter table` writes before the key parts.
+    // An index type written before the table (`using btree`, or `type btree`), which `alter table` writes
+    // before the key parts.
     let mut kind = String::new();
-    if made.is_some() && word(k) == Some("USING") {
+    if made.is_some() && matches!(word(k), Some("USING" | "TYPE")) {
         kind = format!(" {} {}", tokens[k].text, tokens.get(k + 1)?.text);
         k += 2;
     }
@@ -1226,7 +1229,9 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
         return None;
     }
     let table = &tokens.get(k + 1)?.text;
-    let (mut body, mut clauses, mut depth, mut k) = (Vec::new(), Vec::new(), 0, k + 2);
+    // The rest as written, but for the algorithm and lock, which `alter table` takes as clauses: a
+    // space only where the text has one, which keeps `->>` and `x'41'` whole.
+    let (mut body, mut clauses, mut depth, mut k, mut end) = (String::new(), Vec::new(), 0, k + 2, None);
     while let Some(t) = tokens.get(k) {
         match (depth, word(k)) {
             (0, Some(option @ ("ALGORITHM" | "LOCK"))) => {
@@ -1241,13 +1246,17 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
                     ")" => -1,
                     _ => 0,
                 };
-                body.push(t.text.as_str());
+                if end.is_some_and(|end| end < t.start) {
+                    body.push(' ');
+                }
+                body.push_str(&t.text);
+                end = Some(t.end);
             }
         }
         k += 1;
     }
     let change = match made {
-        Some(unique) => format!("add {unique}index {name}{kind} {}", body.join(" ")),
+        Some(unique) => format!("add {unique}index {name}{kind} {body}"),
         None if body.is_empty() => format!("drop index {name}"),
         None => return None,
     };
@@ -2315,9 +2324,11 @@ mod tests {
         // An index made or dropped on its own, as `alter table` says it.
         let as_alter = |sql: &str| index_as_alter(&crate::sql::tokenize(sql, Dialect::Mysql)).map(|s| s.text);
         for (sql, alter) in [
-            ("create index i on t (v)", Some("alter table t add index i ( v )")),
-            ("create unique index i using btree on `t` (a(10), b desc) comment 'x' algorithm = inplace lock=none", Some("alter table `t` add unique index i using btree ( a ( 10 ) , b desc ) comment 'x', algorithm=inplace, lock=none")),
-            ("CREATE FULLTEXT INDEX f ON t (s)", Some("alter table t add FULLTEXT index f ( s )")),
+            ("create index i on t (v)", Some("alter table t add index i (v)")),
+            ("create index i type btree on t (v)", Some("alter table t add index i type btree (v)")),
+            ("create index j on t ((cast(d->>'$.a' as char(9)))) invisible", Some("alter table t add index j ((cast(d->>'$.a' as char(9)))) invisible")),
+            ("create unique index i using btree on `t` (a(10), b desc) comment 'x' algorithm = inplace lock=none", Some("alter table `t` add unique index i using btree (a(10), b desc) comment 'x', algorithm=inplace, lock=none")),
+            ("CREATE FULLTEXT INDEX f ON t (s)", Some("alter table t add FULLTEXT index f (s)")),
             ("drop index i on t lock=none", Some("alter table t drop index i, lock=none")),
             ("drop index `i` on t", Some("alter table t drop index `i`")),
             ("drop index i on db.t", None),
@@ -2530,6 +2541,8 @@ mod tests {
         for merge in ["merged", "gathered"] {
             db.exec(&format!("create table {merge} (id int not null, v int) engine=merge union=(part)")).await.unwrap();
         }
+        db.exec("create table part_keyed (id int not null, v int, key a (v)) engine=myisam").await.unwrap();
+        db.exec("create table merged_keyed (id int not null, v int, key a (v)) engine=merge union=(part_keyed)").await.unwrap();
         db.exec("alter table keyed disable keys").await.unwrap();
         db.exec("create table ck (id int not null, v int, primary key (id), constraint ck_v check (v < 100))").await.unwrap();
         // A table InnoDB keeps has an id, which a table of another engine hasn't, nor one a user can't read.
@@ -2552,6 +2565,7 @@ mod tests {
             ("lock tables spare write, other write; drop table spare; alter table other add column n int invisible, rename to spare; alter table spare modify column v bigint; unlock tables", "may block reads and writes to other while it reads every row: it couldn't be tried as written on an empty copy / may block reads and writes to spare while it reads every row: it couldn't be tried as written on an empty copy"),
             ("alter table \"merged\" add key kv (v)", "may block writes to merged while it reads every row: its engine may keep no rows of its own"),
             ("lock tables gathered write; alter table gathered comment 'x', algorithm=copy; unlock tables", "may block reads and writes to gathered while it reads every row: it couldn't be tried as written on an empty copy"),
+            ("lock tables merged_keyed write; set @n = 1; drop index a on merged_keyed; unlock tables", "may block reads and writes to merged_keyed while it reads every row: it couldn't be tried as written on an empty copy"),
             ("alter table \"t\"\"t\" modify column v int, lock=shared", "may block writes to t\"t while it reads every row: it names its own lock"),
             ("alter table \"t\"\"t\" modify column v bigint, lock=exclusive", "may block reads and writes to t\"t while it reads every row: it names its own lock"),
             ("lock tables \"t\"\"t\" write; alter table \"t\"\"t\" modify column s bigint; unlock tables", "rewrites t\"t, copying every row while it blocks reads and writes to it"),
