@@ -188,6 +188,8 @@ test("a column list that does not read is the type check's error at its place, a
     ["insert into t :p::rows(a? text)", "a?", /may be left out already/],
     ["select * from :p::rows(a? text not null)", "a?", /only where the rows are inserted/],
     ["insert into t :p::row(a text, posts rows(title text))", "rows(title text)", /nested row or rows member is not built yet/],
+    ["select r.b from :p::rows(\"a\"\"b\" text, b text) r", '"a""b"', /holds a double quote, which SQLite/],
+    ["insert into t :p::rows(\"a\\b\" text)", '"a\\b"', /holds a backslash, which SQLite/],
   ];
   try {
     for (const [sql, at, message] of cases) {

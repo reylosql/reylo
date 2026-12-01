@@ -541,12 +541,14 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
         }
         let (content, close) = descriptor_text(sql, paren)?;
         let members = members(&content, (paren, close + 1))?;
-        // A MySQL member is read at the JSON path its name makes, written as a string, where a
-        // backslash or a double quote reads by the session's sql_mode, as an escape or as the end of
-        // the key: the member would then be read, and stored, from another key, as null.
-        if let Some(m) = members.iter().find(|m| dialect == Dialect::Mysql && m.name.contains(['\\', '"'])) {
+        // A member is read at the JSON path its name makes. MySQL writes the path as a string, where
+        // a backslash or a double quote reads by the session's sql_mode, as an escape or as the end
+        // of the key, and SQLite before 3.47 (libSQL's 3.45) ends the key at a double quote however
+        // it is escaped: the member would then be read, and stored, from another key, as null.
+        if let Some(m) = members.iter().find(|m| matches!(dialect, Dialect::Mysql | Dialect::Sqlite) && m.name.contains(['\\', '"'])) {
             let held = if m.name.contains('\\') { "a backslash" } else { "a double quote" };
-            return error(format!("`{}` holds {held}, which MySQL reads in the JSON path the member is read at, so its value could be read from another key, as null: rename the member, and for an insert its column.", m.name), m.name_span.0, m.name_span.1);
+            let database = if dialect == Dialect::Mysql { "MySQL" } else { "SQLite" };
+            return error(format!("`{}` holds {held}, which {database} can read in the JSON path the member is read at as part of another key, so its value would be read as null: rename the member, and for an insert its column.", m.name), m.name_span.0, m.name_span.1);
         }
         let mut region = (p.start, close + 1);
         // `INTO <table>`, or on Postgres and SQLite `INTO <table> AS <alias>`.
@@ -2480,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mysql_member_whose_name_holds_a_backslash_or_a_double_quote_is_refused_at_its_name() {
+    fn a_member_whose_name_holds_a_backslash_or_a_double_quote_is_refused_at_its_name_where_a_json_path_reads_it() {
         for sql in [r"select * from :p::rows(`a\b` text) as r", r"insert into t :p::rows(id int, `a\` text)", r"insert into t :p::row(`\\` text)", r#"select * from t join :q::rows(id int, `a"."b` text) as r"#, r#"select * from :p::rows("a\b" text) as r"#, r#"insert into t :p::rows(id int, `a"b` text)"#] {
             let e = find(sql, Dialect::Mysql, &Server::default()).expect_err(sql);
             assert!(e.message.contains("rename the member"), "{sql}: {}", e.message);
@@ -2491,10 +2493,11 @@ mod tests {
         for sql in ["select * from :p::rows(`it's` text) as r", "select * from :p::rows(`a.b` text) as r", "select * from :p::rows(`a b` text) as r", r#"select * from :p::rows(doc json('{"pattern": "\\d"}')) as r"#] {
             assert!(find(sql, Dialect::Mysql, &Server::default()).is_ok(), "{sql}");
         }
-        // SQLite's paths and Postgres's column names take both.
-        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
-            assert!(find(r#"select * from :p::rows("a\b" text, "a""b" text) as r"#, dialect, &Server::default()).is_ok());
+        // SQLite's paths are refused the same; Postgres's column names take both.
+        for sql in [r#"select * from :p::rows("a""b" text) as r"#, r#"insert into t :p::rows("a\b" text)"#] {
+            assert!(find(sql, Dialect::Sqlite, &Server::default()).expect_err(sql).message.contains("SQLite"), "{sql}");
         }
+        assert!(find(r#"select * from :p::rows("a\b" text, "a""b" text) as r"#, Dialect::Postgres, &Server::default()).is_ok());
     }
 
     #[test]
