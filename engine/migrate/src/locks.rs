@@ -1277,12 +1277,14 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 }
 
 /// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
-/// that drop or rename them (`changes`, each statement's clauses together) left them, where those are
-/// `known`. Whether the copy took them all: where it didn't, it keeps only its primary key and the
-/// indexes MySQL won't drop, as an AUTO_INCREMENT column's, since an index only adds to what MySQL
-/// copies a table for, and the table may no longer have one the copy has.
+/// that add, drop or rename them (`changes`, each statement's clauses together) left them, where those
+/// are `known`. Whether the copy took them all: one it couldn't add is left off; and where it couldn't
+/// drop or rename one, the copy keeps only its primary key and the indexes MySQL won't drop, as an
+/// AUTO_INCREMENT column's, since an index only adds to what MySQL copies a table for, and the table
+/// may no longer have one the copy has.
 async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
+    let mut faithful = known;
     for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses = Vec::new();
         for (clause, index) in change {
@@ -1295,13 +1297,19 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
             }
         }
         if !clauses.is_empty() && db.exec(&format!("alter table {copy} {}", clauses.join(", "))).await.is_err() {
-            return strip(db, copy).await;
+            // An index added on what the copy lacks, as a column the statement adds, is left off it: a
+            // copy with fewer of the table's indexes is copied for no change the table isn't.
+            let kept: Vec<&str> = clauses.iter().copied().filter(|c| !c.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("add "))).collect();
+            if kept.len() == clauses.len() || !kept.is_empty() && db.exec(&format!("alter table {copy} {}", kept.join(", "))).await.is_err() {
+                return strip(db, copy).await;
+            }
+            faithful = false;
         }
     }
     if !known {
         return strip(db, copy).await;
     }
-    Ok(true)
+    Ok(faithful)
 }
 
 /// Drops each index of `copy` but its primary key that MySQL lets it.
