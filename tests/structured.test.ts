@@ -188,8 +188,8 @@ test("a column list that does not read is the type check's error at its place, a
     ["insert into t :p::rows(a? text)", "a?", /may be left out already/],
     ["select * from :p::rows(a? text not null)", "a?", /only where the rows are inserted/],
     ["insert into t :p::row(a text, posts rows(title text))", "rows(title text)", /nested row or rows member is not built yet/],
-    ["select r.b from :p::rows(\"a\"\"b\" text, b text) r", '"a""b"', /holds a double quote, which SQLite/],
-    ["insert into t :p::rows(\"a\\b\" text)", '"a\\b"', /holds a backslash, which SQLite/],
+    ["select r.b from :p::rows(\"a\"\"b\" text, b text) r", '"a""b"', /no backslash and no double quote, since SQLite/],
+    ["insert into t :p::rows(\"a\\b\" text)", '"a\\b"', /no backslash and no double quote, since SQLite/],
   ];
   try {
     for (const [sql, at, message] of cases) {
@@ -559,7 +559,7 @@ test("MySQL: a member whose name holds a backslash or a double quote is an error
         const id = "`" + name + "`";
         for (const sql of [`select r.${id} as v from :p::rows(${id} text) as r`, `insert into w :p::rows(n varchar(20), ${id} varchar(20))`, `select r.n from :p::rows(n int, ${id} text) as r`]) {
           const a = await analyzedOn(conn, sql);
-          assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /rename the member/.test(d.message)]), [[20, id, true]], `${mode}: ${sql}`);
+          assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /Rename the member/.test(d.message)]), [[20, id, true]], `${mode}: ${sql}`);
         }
       }
       // Any other name is taken and read.
