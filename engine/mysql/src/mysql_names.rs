@@ -171,7 +171,7 @@ impl Current {
 }
 
 /// A database's name written before a table's: in a table's name (`app.users`, in FROM, an
-/// INSERT, an UPDATE or a DELETE), a column reference (`app.users.id`) or a wildcard
+/// INSERT, an UPDATE or a DELETE, its targets included), a column reference (`app.users.id`) or a wildcard
 /// (`app.users.*`). The database and the table as they read, and the span of the database's name
 /// and the period after it.
 #[derive(Debug, Clone, PartialEq)]
@@ -220,7 +220,7 @@ pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> P
         let c = tree.children(id);
         let shape: Vec<&str> = c.iter().map(|&k| kind(k)).collect();
         let column = match (kind(id), shape.as_slice()) {
-            ("TableName", ["Identifier", "'.'", "Identifier"]) => false,
+            ("TableName", ["Identifier", "'.'", "Identifier"]) | ("TableNameOptWild", ["Identifier", "'.'", "Identifier", "OptWild"]) => false,
             ("SimpleIdent" | "ColumnName", ["Identifier", "'.'", "Identifier", "'.'", "Identifier"]) | ("Field", ["Identifier", "'.'", "Identifier", "'.'", "'*'"]) => true,
             ("TableAsName" | "TableAsNameOptDelete", _) => {
                 out.aliases.extend(c.last().filter(|&&a| kind(a) == "Identifier").map(|&a| unquote(tree.slice(a))));
@@ -248,23 +248,37 @@ pub(crate) fn database_prefixes(sql: &str, options: syntax::mysql::Options) -> P
 /// its length, so every offset into it points where it did. A prefix stays where the statement
 /// also names a table of that name in another database, which it alone tells apart; and in a
 /// column reference or a wildcard, where anything in the statement has an alias named like the
-/// table, which `t.c` would reach where `app.t.c` reaches only the session's table. Where the text
-/// would then not read, as where the table is named by a reserved word (`app.order`), it is read
-/// as written. The statement the server prepares and the app runs keeps its prefixes: the app may
-/// connect with another database as its own.
+/// table, which `t.c` would reach where `app.t.c` reaches only the session's table; and where the
+/// prefix holds a character past ASCII or a line break, whose spaces would move the line and
+/// column the parameters are placed by. Where the text would then not read as the same tokens but
+/// the prefixes', it is read as written: a reserved word does not read as a table's name alone
+/// (`app.order`), and a prefix after `-` would start a line comment (`1--app.t.c`). The statement
+/// the server prepares and the app runs keeps its prefixes: the app may connect with another
+/// database as its own.
 pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Current, options: syntax::mysql::Options) -> String {
     let all = || prefixes.tables.iter().chain(&prefixes.columns);
     let elsewhere = |table: &str| all().any(|q| !current.is(&q.database) && may_match(&q.table, table));
     let aliased = |table: &str| prefixes.aliases.iter().any(|a| may_match(a, table));
-    let mut out = sql.to_string();
+    let plain = |p: &Prefix| sql[p.start..p.end].bytes().all(|b| b.is_ascii() && b != b'\n' && b != b'\r');
     let read = prefixes.tables.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table));
     let referred = prefixes.columns.iter().filter(|p| current.is(&p.database) && !elsewhere(&p.table) && !aliased(&p.table));
-    for p in read.chain(referred) {
+    let blanked: Vec<&Prefix> = read.chain(referred).filter(|p| plain(p)).collect();
+    if blanked.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = sql.to_string();
+    for p in &blanked {
         out.replace_range(p.start..p.end, &" ".repeat(p.end - p.start));
     }
-    match syntax::mysql::parse_tree_with(&out, options).errors.is_empty() {
-        true => out,
-        false => sql.to_string(),
+    // The text of each token a text reads as, but those that start in a blanked prefix.
+    let tokens = |text: &str, skipped: &[&Prefix]| -> Option<Vec<String>> {
+        let tree = syntax::mysql::parse_tree_with(text, options);
+        let starts_in = |at: usize| skipped.iter().any(|p| (p.start..p.end).contains(&at));
+        tree.errors.is_empty().then(|| tree.leaves().map(|id| tree.node(id)).filter(|n| n.start < n.end && !starts_in(n.start as usize)).map(|n| text[n.start as usize..n.end as usize].to_string()).collect())
+    };
+    match (tokens(sql, &blanked), tokens(&out, &[])) {
+        (Some(written), Some(read)) if written == read => out,
+        _ => sql.to_string(),
     }
 }
 
@@ -282,6 +296,7 @@ mod tests {
         assert_eq!(read("update app.users set name = ? where app.users.id = ?", &app), "update     users set name = ? where     users.id = ?");
         assert_eq!(read("insert into app.users (id) values (?)", &app), "insert into     users (id) values (?)");
         assert_eq!(read("delete from app.users where id = ?", &app), "delete from     users where id = ?");
+        assert_eq!(read("delete from app.posts using app.posts where app.posts.id = ?", &app), "delete from     posts using     posts where     posts.id = ?");
         // Another database's table, and a stored function of the session's, keep their names.
         assert_eq!(read("select app.count(id) from other.users", &app), "select app.count(id) from other.users");
         // A table of that name in another database: the prefix is what tells the two apart.
@@ -293,6 +308,11 @@ mod tests {
         // `dual` alone is no table, and a reserved word alone does not read as one.
         assert_eq!(read("select 1 as x from app.dual", &app), "select 1 as x from app.dual");
         assert_eq!(read("select app.order.v from app.order", &app), "select app.order.v from app.order");
+        // A prefix after `-`, as spaces, would start a line comment.
+        assert_eq!(read("select 1--app.users.id as x from app.users", &app), "select 1--app.users.id as x from app.users");
+        // A prefix past ASCII or across a line keeps its place, which the parameters are placed by.
+        assert_eq!(read("insert into 库.t(a, b) values (?, ?)", &Current { name: "库".into(), folds: false }), "insert into 库.t(a, b) values (?, ?)");
+        assert_eq!(read("select id from app\n.users", &app), "select id from app\n.users");
         // A WITH query named like the table: the prefix is what reads the table.
         assert_eq!(read("with users as (select 1 as id) select u.id from app.users u", &app), "with users as (select 1 as id) select u.id from app.users u");
         // Case: kept where the server compares names by case, folded where it does not.

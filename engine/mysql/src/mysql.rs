@@ -87,10 +87,6 @@ const VIEW_DEFINITIONS_QUERY: &str = "select v.table_name, v.view_definition, v.
 const TABLE_COLUMNS_QUERY: &str = "select c.table_name, c.column_name from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
-/// One row per column of a table of a database the statement names (`other.t`), with the database
-/// and the table as the catalog writes them. The `?`s are the database and the table.
-const OTHER_TABLE_COLUMNS_QUERY: &str = "select c.table_schema, c.table_name, c.column_name from information_schema.columns c \
-    where c.table_schema = ? and c.table_name = ? order by c.ordinal_position";
 
 /// One row per enforced CHECK of a table of the current database: the table, named as a column's
 /// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), and the CHECK as
@@ -3039,22 +3035,45 @@ pub(crate) fn answered_by_table(host: &Host, sql: &str, tables: &[String]) -> La
 fn table_columns(host: &Host, tables: &[String]) -> Lazy<crate::mysql_shape::Columns> {
     let (named, own): (Vec<String>, Vec<String>) = tables.iter().cloned().partition(|t| t.contains('\0'));
     let rows = by_table(host, TABLE_COLUMNS_QUERY, &own);
-    let others = host.query_each(OTHER_TABLE_COLUMNS_QUERY, named.iter().filter_map(|key| key.split_once('\0')).map(|(database, table)| vec![json!(database), json!(table)]), Scope::Statement);
-    let (rows, others) = (rows?, others?);
+    let others: Vec<(String, Lazy<Option<Vec<String>>>)> = named.into_iter().filter_map(|key| key.split_once('\0').map(|(database, table)| (database.to_string(), table.to_string()))).map(|(database, table)| (crate::mysql_names::of_database(&database, &table), other_columns(&database, &table, host))).collect();
+    let rows = rows?;
     let mut columns = crate::mysql_shape::Columns::new();
     for row in rows.unwrap_or_default() {
         if let (Some(table), Some(column)) = (row.first().and_then(as_str), row.get(1).and_then(as_str)) {
             columns.entry(table.to_string()).or_default().insert(column.to_ascii_lowercase());
         }
     }
-    // Another database's table, by the names the catalog writes: one written otherwise, as a
-    // server that folds names takes it, is not found, and its columns stay unknown.
-    for row in others.unwrap_or_default() {
-        if let (Some(database), Some(table), Some(column)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) {
-            columns.entry(crate::mysql_names::of_database(database, table)).or_default().insert(column.to_ascii_lowercase());
+    let mut pending = false;
+    for (key, found) in others {
+        match found {
+            Some(Some(names)) => {
+                columns.entry(key).or_default().extend(names.into_iter().map(|c| c.to_ascii_lowercase()));
+            }
+            Some(None) => {}
+            None => pending = true,
         }
     }
-    Some(columns)
+    (!pending).then_some(columns)
+}
+
+/// The columns of a table of a database the statement names (`other.t`), as the session reads
+/// the name: `SHOW COLUMNS` finds a TEMPORARY table that hides the catalog's, and a name in another
+/// case where the server folds names. `None` inside where the server will not show it, which
+/// leaves its columns unknown.
+fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<String>>> {
+    // A host writes a value at each `?` of a catalog query, so a name holding one cannot be asked about.
+    if database.contains('?') || table.contains('?') {
+        return Some(None);
+    }
+    let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
+    let sql = format!("SHOW COLUMNS FROM {} FROM {}", quoted(table), quoted(database));
+    // A host stops the analysis on a catalog query the server refuses, and answers a prepare with
+    // the error.
+    if host.describe(&sql)?.is_err() {
+        return Some(None);
+    }
+    let Ok(rows) = host.query(&sql, Vec::new(), Scope::Statement)? else { return Some(None) };
+    Some((!rows.is_empty()).then(|| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_string).collect()))
 }
 
 /// Per result column, the canonical schema of the values a CHECK's `json_schema_valid` lets into
