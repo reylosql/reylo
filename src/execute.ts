@@ -166,24 +166,30 @@ export type KnexClient = {
   raw(...args: any[]): unknown;
   transaction(...args: any[]): unknown;
 };
+// Each dialect's drivers' own clients, once: a Drizzle database takes any of them as its `$client`,
+// so a driver added to the list is taken under Drizzle too.
+type PostgresDriverClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient;
+type MysqlDriverClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient;
+type SyncSqliteDriverClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql;
+type SqliteDriverClient = SyncSqliteDriverClient | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient;
 /** Every Postgres client `run` takes, or a transaction, savepoint or connection taken from one. */
-export type PostgresClient = PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient | SlonikClient | DrizzleDatabase<PgQueryClient | NeonHttpClient | UnsafeClient | CallableClient> | DrizzlePgTransaction | KnexClient;
+export type PostgresClient = PostgresDriverClient | DrizzleDatabase<PostgresDriverClient> | DrizzlePgTransaction | KnexClient;
 /** Every MySQL client `run` takes, or a transaction or connection taken from one. */
-export type MysqlClient = MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | MariadbCallbackClient | BunSqlClient | DrizzleDatabase<MysqlExecuteClient | Mysql2CallbackClient | MariadbClient | BunSqlClient> | DrizzleMysqlTransaction | KnexClient;
+export type MysqlClient = MysqlDriverClient | DrizzleDatabase<MysqlDriverClient> | DrizzleMysqlTransaction | KnexClient;
 /**
  * `@clickhouse/client`'s and `@clickhouse/client-web`'s client: exec() runs a statement and hands
  * back the response's bytes, which Reylo reads itself.
  */
 export type ClickhouseClient = { exec(params: any): PromiseLike<unknown>; query(params: any): PromiseLike<unknown>; insert(params: any): PromiseLike<unknown>; command(params: any): PromiseLike<unknown> };
 /** Every SQLite client `run` takes, or a transaction taken from one. */
-export type SqliteClient = SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | D1Client | LibsqlClient | TursoClient | Sqlite3Client | SqlitePromiseClient | BunSqlClient | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage | D1Client | LibsqlClient | BunSqlClient> | DrizzleSqliteTransaction | KnexClient;
+export type SqliteClient = SqliteDriverClient | DrizzleDatabase<SqliteDriverClient | DurableObjectStorage> | DrizzleSqliteTransaction | KnexClient;
 
 // Each dialect's clients are one named union, so a hover over `run` reads
 // `run(client: PostgresClient, …)` rather than listing every client's shape.
 export type ClientFor<D extends Dialect> = D extends "postgres" ? PostgresClient : D extends "mysql" ? MysqlClient : D extends "clickhouse" ? ClickhouseClient : SqliteClient;
 
 /** The clients `runSync` takes: the synchronous SQLite drivers, and none for Postgres or MySQL. */
-export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteClient | SqliteWasmDatabase | SqlJsDatabase | DurableObjectSql | DrizzleDatabase<SyncSqliteClient | SqlJsDatabase | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
+export type SyncClientFor<D extends Dialect> = D extends "sqlite" ? SyncSqliteDriverClient | DrizzleDatabase<SyncSqliteDriverClient | DurableObjectStorage> | DrizzleSyncSqliteTransaction : never;
 
 export type QueryModule<D extends Dialect = Dialect> = {
   readonly dialect: D;
