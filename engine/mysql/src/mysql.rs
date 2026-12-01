@@ -87,6 +87,11 @@ const VIEW_DEFINITIONS_QUERY: &str = "select v.table_name, v.view_definition, v.
 const TABLE_COLUMNS_QUERY: &str = "select c.table_name, c.column_name from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
+/// One row per column of a table of a database the statement names (`other.t`), with the database
+/// and the table as the catalog writes them. The `?`s are the database and the table.
+const OTHER_TABLE_COLUMNS_QUERY: &str = "select c.table_schema, c.table_name, c.column_name from information_schema.columns c \
+    where c.table_schema = ? and c.table_name = ? order by c.ordinal_position";
+
 /// One row per enforced CHECK of a table of the current database: the table, named as a column's
 /// origin in the prepare names it ([`crate::mysql_params::TYPES_QUERY`]), and the CHECK as
 /// `information_schema` prints it ([`check_clause`]). `?` is the table's name. A server before
@@ -209,6 +214,19 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
     // the tables a parameter is written to.
     let raw = host.describe(&rewritten.sql);
+    // The text the engine reads the statement by: a table it names with the session's own
+    // database reads as its bare name ([`crate::mysql_names::within_own_database`]). The session's
+    // database is asked once a session, and only where the statement names a database; until it is
+    // answered, the first round reads the text as written.
+    let prefixes = crate::mysql_names::database_prefixes(&rewritten.sql, dialect.options());
+    let current = match prefixes.is_empty() {
+        true => Some(None),
+        false => host.query(crate::mysql_names::CURRENT_DATABASE_QUERY, Vec::new(), Scope::Session).map(|rows| rows.ok().and_then(|rows| crate::mysql_names::Current::of(&rows))),
+    };
+    let reading = match &current {
+        Some(Some(current)) => crate::mysql_names::within_own_database(&rewritten.sql, &prefixes, current),
+        _ => rewritten.sql.clone(),
+    };
     let misread = match text {
         Some(_) => misread(sql, lexed, host),
         None => Some((Some("the server did not say its sql_mode, which decides how it reads this statement's strings and double quotes, so nothing bounds its rows".into()), false)),
@@ -224,7 +242,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // keeps its types and rows from being inferred.
     // Beside the tree, whether one that does not read nests deeper than the parse reads.
     let read_as = |dialect: &SessionDialect| {
-        let one = |d: &SessionDialect| parse(d, &rewritten.sql).map(|mut v| if v.len() == 1 { v.pop() } else { None });
+        let one = |d: &SessionDialect| parse(d, &reading).map(|mut v| if v.len() == 1 { v.pop() } else { None });
         match one(dialect) {
             Ok(Some(statement)) => (Some(statement), false),
             first => match one(&SessionDialect(dialect.0, dialect.1, true)) {
@@ -237,10 +255,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let names = crate::mysql_params::names(&rewritten);
     if let Some(statement) = &read {
         crate::mysql_params::prefetch(statement, &names, host);
-        let cascades = crate::does::read(&rewritten.sql, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
+        let cascades = crate::does::read(&reading, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
         crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
-    let (raw, (misread, ignore_space), pipes, server) = (raw?, misread?, pipes?, server?);
+    let (raw, (misread, ignore_space), pipes, server, _) = (raw?, misread?, pipes?, server?, current?);
     let misread = misread.or_else(|| pipes.clone().err());
     // The tree again where the session reads `||` or a spaced built-in otherwise than the default.
     let session = SessionDialect(dialect.0, !matches!(pipes, Ok(false)), ignore_space);
@@ -593,7 +611,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // What it does beside its rows, off the tree as the session reads it, where the engine reads
     // the statement as the server does: its errors, whether it writes nothing and its capabilities
     // read it.
-    let does = parsed.as_ref().and_then(|_| crate::does::read(&rewritten.sql, dialect.options())).map(|read| read.does(kind));
+    let does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options())).map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -1387,6 +1405,17 @@ impl Owners<'_> {
                                 }
                             },
                         },
+                        // A table of a database the statement names, which no WITH query hides.
+                        [ast::ObjectNamePart::Identifier(d), ast::ObjectNamePart::Identifier(t)] if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+                            let key = crate::mysql_names::of_database(&d.value, &t.value);
+                            match self.columns.get(&key) {
+                                Some(columns) => Some(columns.clone()),
+                                None => {
+                                    self.wanted.push(key);
+                                    None
+                                }
+                            }
+                        }
                         _ => None,
                     };
                     if let Some(qualifier) = alias.as_ref().map(|a| a.name.value.clone()).or(table) {
@@ -3008,11 +3037,21 @@ pub(crate) fn answered_by_table(host: &Host, sql: &str, tables: &[String]) -> La
 /// The columns of `tables`, each table by its name as given: a table the server has under
 /// another case answers to none of them.
 fn table_columns(host: &Host, tables: &[String]) -> Lazy<crate::mysql_shape::Columns> {
-    let rows = by_table(host, TABLE_COLUMNS_QUERY, tables)?;
+    let (named, own): (Vec<String>, Vec<String>) = tables.iter().cloned().partition(|t| t.contains('\0'));
+    let rows = by_table(host, TABLE_COLUMNS_QUERY, &own);
+    let others = host.query_each(OTHER_TABLE_COLUMNS_QUERY, named.iter().filter_map(|key| key.split_once('\0')).map(|(database, table)| vec![json!(database), json!(table)]), Scope::Statement);
+    let (rows, others) = (rows?, others?);
     let mut columns = crate::mysql_shape::Columns::new();
     for row in rows.unwrap_or_default() {
         if let (Some(table), Some(column)) = (row.first().and_then(as_str), row.get(1).and_then(as_str)) {
             columns.entry(table.to_string()).or_default().insert(column.to_ascii_lowercase());
+        }
+    }
+    // Another database's table, by the names the catalog writes: one written otherwise, as a
+    // server that folds names takes it, is not found, and its columns stay unknown.
+    for row in others.unwrap_or_default() {
+        if let (Some(database), Some(table), Some(column)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) {
+            columns.entry(crate::mysql_names::of_database(database, table)).or_default().insert(column.to_ascii_lowercase());
         }
     }
     Some(columns)
