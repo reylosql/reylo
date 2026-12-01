@@ -550,6 +550,10 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
             let database = if dialect == Dialect::Mysql { "MySQL" } else { "SQLite" };
             return error(format!("`{}` holds {held}, which {database} can read in the JSON path the member is read at as part of another key, so its value would be read as null: rename the member, and for an insert its column.", m.name), m.name_span.0, m.name_span.1);
         }
+        // Postgres cuts a name to 63 bytes and then reads the JSON key the cut name spells.
+        if let Some(m) = members.iter().find(|m| dialect == Dialect::Postgres && m.name.len() > 63) {
+            return error(format!("`{}` is {} bytes long, and Postgres cuts a name to 63, so the member would be read from another key, as null: rename the member, and for an insert its column.", m.name, m.name.len()), m.name_span.0, m.name_span.1);
+        }
         let mut region = (p.start, close + 1);
         // `INTO <table>`, or on Postgres and SQLite `INTO <table> AS <alias>`.
         let table = after_into(sql, p.start, &lexed.opaque).or_else(|| if dialect == Dialect::Mysql { None } else { after_into_aliased(sql, p.start, &lexed.opaque) });
@@ -2498,6 +2502,14 @@ mod tests {
             assert!(find(sql, Dialect::Sqlite, &Server::default()).expect_err(sql).message.contains("SQLite"), "{sql}");
         }
         assert!(find(r#"select * from :p::rows("a\b" text, "a""b" text) as r"#, Dialect::Postgres, &Server::default()).is_ok());
+        // Postgres takes a name of 63 bytes, and refuses a longer one, as it would cut it.
+        let named = |name: &str| format!("select * from :p::rows(\"{name}\" text) as r");
+        assert!(find(&named(&"k".repeat(63)), Dialect::Postgres, &Server::default()).is_ok());
+        for name in ["k".repeat(64), "é".repeat(32)] {
+            let sql = named(&name);
+            let e = find(&sql, Dialect::Postgres, &Server::default()).expect_err(&sql);
+            assert!(e.message.contains("cuts a name to 63") && sql[e.start..e.end].contains(&name), "{}", e.message);
+        }
     }
 
     #[test]

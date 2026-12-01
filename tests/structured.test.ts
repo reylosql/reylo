@@ -530,6 +530,24 @@ async function analyzedOn(conn: any, sql: string) {
   return await engine.analyze(sql, "mysql", io);
 }
 
+test("Postgres: a member whose name is longer than the 63 bytes Postgres keeps is an error at its name, as Postgres would read it from another key", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_structured_long_names");
+  const root = project();
+  try {
+    for (const name of ["k".repeat(64), "é".repeat(32)]) {
+      const sql = `select r."${name}" as v from :p::rows("${name}" text) r`;
+      const a = await analysis(root, own.url, sql);
+      assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /cuts a name to 63/.test(d.message)]), [[20, `"${name}"`, true]], sql);
+    }
+    // A name of 63 bytes is taken and read.
+    const q = await built(root, own.url, "long_name_63", `select r."${"k".repeat(63)}" as v from :p::rows("${"k".repeat(63)}" text) r`);
+    assert.deepEqual(plain(await q.run(own.sql, { p: [{ ["k".repeat(63)]: "VALUE" }] })), [{ v: "VALUE" }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a member whose name holds a backslash or a double quote is an error at its name in every sql_mode, as MySQL would read its value from another key", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_structured_member_names", "create table w (`a\\b` varchar(20), `a\".\"b` varchar(20), `it's` varchar(20), n varchar(20))");
   const u = new URL(own.url);
