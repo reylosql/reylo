@@ -558,6 +558,7 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     }
                 };
                 tally.ran += 1;
+                tally.ran_empty += usize::from(state == 1);
                 if writes {
                     // A statement typed as returning nothing returns no column and no row.
                     if !returned.is_empty() || !rows.is_empty() {

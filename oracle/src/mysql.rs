@@ -1116,6 +1116,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         _ if killed => tally.timed_out += 1,
                         Ok((returned, rows)) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, rows) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {rows} rows with ({shown})"));
                             }

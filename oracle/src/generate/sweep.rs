@@ -3,7 +3,8 @@
 //!
 //! The functions come from the server's own catalog, so none is left out by hand: Postgres's
 //! `pg_proc` and `pg_operator` (those that are immutable or stable, take one to three arguments of
-//! a type below and return one value), SQLite's `PRAGMA function_list`, ClickHouse's
+//! a type below and return one value), SQLite's `PRAGMA function_list` (libSQL's own, with the
+//! extensions it loads, for `--sweep libsql`), ClickHouse's
 //! `system.functions`, and for MySQL, which has no such catalog, the names of its help tables,
 //! each tried with each number of arguments the server prepares it with.
 //!
@@ -15,7 +16,9 @@
 //! every combination for up to two arguments; for three, the NOT NULL tables alone, each one
 //! nullable in turn, and all three nullable. Every statement is then checked as a generated
 //! statement is, and where one returns a NULL its column was typed against, the first row of its
-//! arguments that gives the NULL is found and shown.
+//! arguments that gives the NULL is found and shown. One value that makes a call fail fails the
+//! whole statement, as a zero divisor does on Postgres, so a statement whose every run on the
+//! seeded tables failed runs again with its nullable arguments reading only their NULL.
 //!
 //! A catalog may hold more calls than a run has minutes for (MySQL's does). With `--minutes`, a run
 //! starts at the case its seed picks and goes round, so that runs on other seeds sweep the rest.
@@ -190,8 +193,10 @@ fn nullabilities(n: usize) -> Vec<Vec<bool>> {
 }
 
 /// A call over its tables: the statement, and the query that finds the first row of its
-/// arguments that gives a NULL.
-fn statement(call: &Call, nullable: &[bool]) -> (String, String) {
+/// arguments that gives a NULL. With `nulls`, each argument read from a nullable table reads only
+/// its NULL: a value of another row that makes the call fail fails the whole statement, as a zero
+/// divisor does on Postgres, and would leave what the call gives for a NULL unchecked.
+fn statement(call: &Call, nullable: &[bool], nulls: bool) -> (String, String) {
     let args: Vec<String> = (0..call.args.len()).map(|i| format!("a{i}.v")).collect();
     let mut expr = call.template.clone();
     for (i, a) in args.iter().enumerate() {
@@ -200,7 +205,10 @@ fn statement(call: &Call, nullable: &[bool]) -> (String, String) {
     let from: Vec<String> = call.args.iter().zip(nullable).enumerate().map(|(i, (t, z))| format!("{}{t} AS a{i}", if *z { "z" } else { "n" })).collect();
     let from = if from.is_empty() { String::new() } else { format!(" FROM {}", from.join(" CROSS JOIN ")) };
     let shown = if args.is_empty() { "1".to_string() } else { args.join(", ") };
-    (format!("SELECT {expr} AS r{from}"), format!("SELECT {shown}{from} WHERE ({expr}) IS NULL LIMIT 1"))
+    let only: Vec<String> = if nulls { args.iter().zip(nullable).filter(|(_, z)| **z).map(|(a, _)| format!("{a} IS NULL")).collect() } else { Vec::new() };
+    let filter = only.iter().map(|c| format!("{c} AND ")).collect::<String>();
+    let statement = if only.is_empty() { format!("SELECT {expr} AS r{from}") } else { format!("SELECT {expr} AS r{from} WHERE {}", only.join(" AND ")) };
+    (statement, format!("SELECT {shown}{from} WHERE {filter}({expr}) IS NULL LIMIT 1"))
 }
 
 /// The calls of the dialect's catalog.
@@ -303,9 +311,29 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
             Ok(out)
         }
         Dialect::Sqlite => {
-            let db = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
-            let mut statement = db.prepare("SELECT name, narg FROM pragma_function_list WHERE builtin AND type = 's' AND narg BETWEEN -1 AND 3 ORDER BY 1, 2").map_err(|e| e.to_string())?;
-            let rows: Vec<(String, i64)> = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+            // The catalog of the engine the statements run on: libSQL's lists its vectors and the
+            // sqlean extensions it loads into every connection, which are not built in.
+            use crate::seed::SqliteDb;
+            use rusqlite::types::Value as V;
+            let query = if target.libsql { "SELECT name, narg FROM pragma_function_list WHERE type = 's' AND narg BETWEEN -1 AND 3 ORDER BY 1, 2" } else { "SELECT name, narg FROM pragma_function_list WHERE builtin AND type = 's' AND narg BETWEEN -1 AND 3 ORDER BY 1, 2" };
+            let mut rows: Vec<(String, i64)> = Vec::new();
+            let mut each = |r: &[V]| {
+                if let [V::Text(name), V::Integer(narg)] = r {
+                    rows.push((name.clone(), *narg));
+                }
+            };
+            if target.libsql {
+                let file = std::env::temp_dir().join(format!("reylo-oracle-sweep-catalog-{}.db", std::process::id()));
+                let db = crate::libsql::Connection::open(&file).map_err(|e| e.to_string())?;
+                let listed = db.each_row(query, &[], &mut each).map_err(|e| e.to_string());
+                drop(db);
+                let _ = std::fs::remove_file(&file);
+                listed?;
+            } else {
+                let db = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
+                db.each_row(query, &[], &mut each).map_err(|e| e.to_string())?;
+            }
+            rows.dedup();
             let refused = ["load_extension", "fts3_tokenizer"];
             let mut out = Vec::new();
             let typed: Vec<usize> = (0..types.len()).collect();
@@ -432,16 +460,16 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
         }
     };
     let setup = setup(target.dialect, types);
-    // Each call with each choice of nullable tables: the statement, its witness query, and what it shows.
-    let mut statements: Vec<(String, String, String)> = Vec::new();
+    // Each call with each choice of nullable tables.
+    let mut statements: Vec<Swept> = Vec::new();
     for call in &calls {
         for nullable in nullabilities(call.args.len()) {
-            let (sql, witness) = statement(call, &nullable);
+            let (sql, witness) = statement(call, &nullable, false);
             let shown = format!("{} reading {}", call.label, if nullable.is_empty() { "nothing".to_string() } else { nullable.iter().map(|z| if *z { "nullable" } else { "not null" }).collect::<Vec<_>>().join(", ") });
-            statements.push((sql, witness, shown));
+            statements.push(Swept { sql, witness, shown, call: call.clone(), nullable });
         }
     }
-    let batches: Vec<&[(String, String, String)]> = statements.chunks(BATCH).collect();
+    let batches: Vec<&[Swept]> = statements.chunks(BATCH).collect();
     println!("sweeping {} call(s) of {} in {} statement(s), {} case(s) of {BATCH}", calls.len(), target.name(), statements.len(), batches.len());
     // A run that has too few minutes for every case starts where its seed says and goes round, so
     // that runs on other seeds cover the rest.
@@ -453,111 +481,174 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
     if o.only.is_none() && o.minutes.is_some() {
         println!("from case {start}, for {} minute(s)", o.minutes.unwrap_or(0));
     }
-    let (mut ran, mut refused, mut failed_analyses) = (0usize, 0usize, 0usize);
-    // Failures no statement's: a case whose run failed, a problem of no one statement.
-    let mut broken = 0usize;
-    let mut failures: Vec<(String, String, String, Option<String>)> = Vec::new();
-    let mut engine_errors: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut sums = Sums::default();
+    let mut failures: Vec<Failure> = Vec::new();
     for k in chosen {
         if o.minutes.is_some_and(|m| started.elapsed().as_secs() >= m * 60) {
             println!("stopped after {} minute(s), before case {k}", o.minutes.unwrap_or(0));
             break;
         }
         let Some(batch) = batches.get(k) else { continue };
-        let files: Vec<(String, String)> = batch.iter().enumerate().map(|(i, (sql, _, _))| (format!("s{i:03}.sql"), sql.clone())).collect();
-        let dir = o.work.join(format!("sweep_{}_{k}", target.name()));
-        if let Err(e) = write_case(&dir, target, &setup, &files) {
-            eprintln!("{e}");
-            return ExitCode::from(2);
+        let before = failures.len();
+        let Some(empty_only) = sweep_batch(servers, o, &setup, k, false, batch, &mut sums, &mut failures).await else { return ExitCode::from(2) };
+        // A statement whose every run on the seeded tables failed was checked on empty tables
+        // alone: it is run again with each argument read from a nullable table reading only its
+        // NULL, which a value that fails the call on another row no longer stops.
+        let again: Vec<Swept> = empty_only
+            .iter()
+            .filter(|&&i| batch[i].nullable.contains(&true))
+            .map(|&i| {
+                let s = &batch[i];
+                let (sql, witness) = statement(&s.call, &s.nullable, true);
+                Swept { sql, witness, shown: format!("{}, the nullable ones NULL", s.shown), call: s.call.clone(), nullable: s.nullable.clone() }
+            })
+            .collect();
+        sums.empty_only += empty_only.len() - again.len();
+        if !again.is_empty() {
+            let Some(still) = sweep_batch(servers, o, &setup, k, true, &again, &mut sums, &mut failures).await else { return ExitCode::from(2) };
+            sums.empty_only += still.len();
         }
-        let checked = match servers.check(target, &dir, &files, o.timeout_ms).await {
-            Ok(c) => c,
-            Err(e) => {
-                // A failure, and the run goes on to the next case.
-                println!("FAILED {} --sweep --case {k}: the run failed before its checks: {e}", target.name());
-                broken += 1;
-                continue;
-            }
-        };
-        ran += checked.analyzed.len() - checked.unchecked.len().min(checked.analyzed.len());
-        refused += checked.refused.len();
-        failed_analyses += checked.failed.len();
-        for (_, sql, e) in &checked.failed {
-            engine_errors.entry(super::error_kind(e)).or_insert((0, sql.clone())).0 += 1;
+        // Every failure so far in one case, written as it is found, so that a run stopped before
+        // its end keeps it.
+        if failures.len() > before {
+            save(o, target, &setup, &failures);
         }
-        // Each failing statement once, with the first of its problems; a NULL the engine typed
-        // against gets its witness.
-        let mut failing: Vec<(usize, String)> = Vec::new();
-        for (i, (file, _)) in files.iter().enumerate() {
-            if let Some(p) = checked.problems.iter().find(|p| p.starts_with(&format!("{file}: "))) {
-                failing.push((i, p.clone()));
-            }
-        }
-        for p in checked.problems.iter().filter(|p| !files.iter().any(|(f, _)| p.starts_with(&format!("{f}: ")))) {
-            println!("FAILED {} --sweep --case {k}: {p}", target.name());
-            broken += 1;
-        }
-        // A NULL in a column typed non-null, as each dialect's checks say it.
-        let null = |p: &str| p.contains(" typed non-null is NULL") || p.contains(" holds NULL, typed non-null");
-        let witnesses: Vec<String> = failing.iter().filter(|(_, p)| null(p)).map(|(i, _)| batch[*i].1.clone()).collect();
-        let found = if witnesses.is_empty() {
-            Ok(Vec::new())
-        } else {
-            match target.dialect {
-                Dialect::Postgres => {
-                    let (client, config, _) = servers.postgres.as_ref().expect("connected by the check");
-                    crate::first_rows_postgres(&dir, client, config, &witnesses).await
-                }
-                Dialect::Sqlite => crate::first_rows_sqlite(&dir, &witnesses),
-                Dialect::Mysql => crate::mysql::first_rows(&dir, servers.mysql.as_mut().expect("connected by the check"), &witnesses).await,
-                Dialect::Clickhouse => crate::clickhouse::first_rows(&dir, servers.clickhouse.as_mut().expect("connected by the check"), &witnesses),
-            }
-        };
-        let mut found = found.unwrap_or_else(|e| vec![Err(e); witnesses.len()]).into_iter();
-        for (i, problem) in failing {
-            let (sql, _, shown) = &batch[i];
-            let witness = if null(&problem) {
-                match found.next() {
-                    Some(Ok(Some(row))) => Some(format!("({})", row.join(", "))),
-                    Some(Ok(None)) | None => None,
-                    Some(Err(e)) => Some(format!("(the witness query failed: {e})")),
-                }
-            } else {
-                None
-            };
-            let problem = problem.split_once(": ").map(|(_, p)| p.to_string()).unwrap_or(problem);
-            println!("FAILED {} --sweep, case {k}: {shown}: {problem}", target.name());
-            println!("    {sql}");
-            if let Some(w) = &witness {
-                println!("    NULL from {w}");
-            }
-            failures.push((shown.clone(), sql.clone(), problem, witness));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        println!("case {k}: {} statement(s) checked, {} failure(s) so far", files.len(), failures.len());
+        println!("case {k}: {} statement(s) checked, {} again on their NULL rows alone, {} failure(s) so far", batch.len(), again.len(), failures.len());
     }
-    println!("{ran} statement(s) ran, {refused} the database refused, {failed_analyses} the engine could not analyze, in {:.0?}", started.elapsed());
-    if !engine_errors.is_empty() {
+    println!("{} statement(s) ran ({} only on empty tables, every run on seeded ones failing), {} the database refused, {} the engine could not analyze, in {:.0?}", sums.ran, sums.empty_only, sums.refused, sums.failed_analyses, started.elapsed());
+    if !sums.engine_errors.is_empty() {
         println!("the engine's errors on statements the database took:");
-        for (e, (n, sql)) in &engine_errors {
+        for (e, (n, sql)) in &sums.engine_errors {
             println!("  {n} × {e}\n      e.g. {sql}");
         }
     }
-    // Every failure in one case, ready for the fix's pull request.
-    if !failures.is_empty() {
-        let out = o.out.join(format!("sweep_{}", target.name()));
-        let files: Vec<(String, String)> = failures.iter().enumerate().map(|(i, (_, sql, _, _))| (format!("f{i:03}.sql"), sql.clone())).collect();
-        let header = format!("-- Statements the NULL sweep (reylo-oracle --sweep {}) found failing:\n{}", target.name(), failures.iter().enumerate().map(|(i, (shown, _, problem, w))| format!("-- f{i:03}.sql: {shown}: {problem}{}\n", w.as_ref().map(|w| format!(", NULL from {w}")).unwrap_or_default())).collect::<String>());
-        if let Err(e) = write_case(&out, target, &format!("{header}{setup}"), &files) {
-            eprintln!("{e}");
-        } else {
-            println!("the failing statements are in {}", out.display());
-        }
-    }
-    println!("{} failure(s)", failures.len() + broken);
-    if failures.is_empty() && broken == 0 {
+    println!("{} failure(s)", failures.len() + sums.broken);
+    if failures.is_empty() && sums.broken == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// A statement of the sweep: its text, the query that finds the arguments of a NULL it gives, what
+/// it shows, and the call and nullable tables it was made from.
+struct Swept {
+    sql: String,
+    witness: String,
+    shown: String,
+    call: Call,
+    nullable: Vec<bool>,
+}
+
+/// A statement that failed: what it shows, its text, its problem, and the arguments of the NULL.
+struct Failure {
+    shown: String,
+    sql: String,
+    problem: String,
+    witness: Option<String>,
+}
+
+/// What a sweep counted, for its last lines.
+#[derive(Default)]
+struct Sums {
+    /// The statements that ran on a seeded table.
+    ran: usize,
+    /// The statements that ran only on empty tables, every run on a seeded one failing.
+    empty_only: usize,
+    refused: usize,
+    failed_analyses: usize,
+    /// Failures no statement's: a case whose run failed, a problem of no one statement.
+    broken: usize,
+    engine_errors: BTreeMap<String, (usize, String)>,
+}
+
+/// One case of the sweep checked: its failures added to `failures`, and the indexes of its
+/// statements that ran only on empty tables returned. None where its case cannot be written.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_batch(servers: &mut Servers, o: &Options, setup: &str, k: usize, nulls: bool, batch: &[Swept], sums: &mut Sums, failures: &mut Vec<Failure>) -> Option<Vec<usize>> {
+    let target = o.target;
+    let files: Vec<(String, String)> = batch.iter().enumerate().map(|(i, s)| (format!("s{i:03}.sql"), s.sql.clone())).collect();
+    let dir = o.work.join(format!("sweep_{}_{k}{}", target.name(), if nulls { "_nulls" } else { "" }));
+    if let Err(e) = write_case(&dir, target, setup, &files) {
+        eprintln!("{e}");
+        return None;
+    }
+    let checked = match servers.check(target, &dir, &files, o.timeout_ms).await {
+        Ok(c) => c,
+        Err(e) => {
+            // A failure, and the run goes on to the next case.
+            println!("FAILED {} --sweep --case {k}: the run failed before its checks: {e}", target.name());
+            sums.broken += 1;
+            return Some(Vec::new());
+        }
+    };
+    let ran = checked.analyzed.len() - checked.unchecked.len().min(checked.analyzed.len());
+    sums.ran += ran - checked.empty_only.len().min(ran);
+    sums.refused += checked.refused.len();
+    sums.failed_analyses += checked.failed.len();
+    for (_, sql, e) in &checked.failed {
+        sums.engine_errors.entry(super::error_kind(e)).or_insert((0, sql.clone())).0 += 1;
+    }
+    let empty_only: Vec<usize> = files.iter().enumerate().filter(|(_, (file, _))| checked.empty_only.iter().any(|(f, _)| f == file)).map(|(i, _)| i).collect();
+    // Each failing statement once, with the first of its problems; a NULL the engine typed
+    // against gets its witness.
+    let mut failing: Vec<(usize, String)> = Vec::new();
+    for (i, (file, _)) in files.iter().enumerate() {
+        if let Some(p) = checked.problems.iter().find(|p| p.starts_with(&format!("{file}: "))) {
+            failing.push((i, p.clone()));
+        }
+    }
+    for p in checked.problems.iter().filter(|p| !files.iter().any(|(f, _)| p.starts_with(&format!("{f}: ")))) {
+        println!("FAILED {} --sweep --case {k}: {p}", target.name());
+        sums.broken += 1;
+    }
+    // A NULL in a column typed non-null, as each dialect's checks say it.
+    let null = |p: &str| p.contains(" typed non-null is NULL") || p.contains(" holds NULL, typed non-null");
+    let witnesses: Vec<String> = failing.iter().filter(|(_, p)| null(p)).map(|(i, _)| batch[*i].witness.clone()).collect();
+    let found = if witnesses.is_empty() {
+        Ok(Vec::new())
+    } else {
+        match target.dialect {
+            Dialect::Postgres => {
+                let (client, config, _) = servers.postgres.as_ref().expect("connected by the check");
+                crate::first_rows_postgres(&dir, client, config, &witnesses).await
+            }
+            Dialect::Sqlite => crate::first_rows_sqlite(&dir, &witnesses),
+            Dialect::Mysql => crate::mysql::first_rows(&dir, servers.mysql.as_mut().expect("connected by the check"), &witnesses).await,
+            Dialect::Clickhouse => crate::clickhouse::first_rows(&dir, servers.clickhouse.as_mut().expect("connected by the check"), &witnesses),
+        }
+    };
+    let mut found = found.unwrap_or_else(|e| vec![Err(e); witnesses.len()]).into_iter();
+    for (i, problem) in failing {
+        let Swept { sql, shown, .. } = &batch[i];
+        let witness = if null(&problem) {
+            match found.next() {
+                Some(Ok(Some(row))) => Some(format!("({})", row.join(", "))),
+                Some(Ok(None)) | None => None,
+                Some(Err(e)) => Some(format!("(the witness query failed: {e})")),
+            }
+        } else {
+            None
+        };
+        let problem = problem.split_once(": ").map(|(_, p)| p.to_string()).unwrap_or(problem);
+        println!("FAILED {} --sweep, case {k}: {shown}: {problem}", target.name());
+        println!("    {sql}");
+        if let Some(w) = &witness {
+            println!("    NULL from {w}");
+        }
+        failures.push(Failure { shown: shown.clone(), sql: sql.clone(), problem, witness });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(empty_only)
+}
+
+/// Every failure in one case, ready for the fix's pull request, written over the last.
+fn save(o: &Options, target: Target, setup: &str, failures: &[Failure]) {
+    let out = o.out.join(format!("sweep_{}", target.name()));
+    let files: Vec<(String, String)> = failures.iter().enumerate().map(|(i, f)| (format!("f{i:03}.sql"), f.sql.clone())).collect();
+    let header = format!("-- Statements the NULL sweep (reylo-oracle --sweep {}) found failing:\n{}", target.name(), failures.iter().enumerate().map(|(i, f)| format!("-- f{i:03}.sql: {}: {}{}\n", f.shown, f.problem, f.witness.as_ref().map(|w| format!(", NULL from {w}")).unwrap_or_default())).collect::<String>());
+    match write_case(&out, target, &format!("{header}{setup}"), &files) {
+        Ok(()) => println!("the failing statements are in {}", out.display()),
+        Err(e) => eprintln!("{e}"),
     }
 }

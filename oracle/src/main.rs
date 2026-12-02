@@ -707,20 +707,42 @@ pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config
 
 /// A generated case on SQLite, or libSQL: as [`run_sqlite`], with what [`generated_postgres`] sets aside.
 pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
-    let (file, db) = sqlite_case(case)?;
+    let (file, mut db) = sqlite_case(case)?;
     let mut checked = generate::Checked::default();
+    let mut uncoded: Vec<(&String, String)> = Vec::new();
     for (name, sql) in statements {
         let analysis = analyze_sqlite(&db, sql);
         // SQLite's errors carry no code of the server's: one the analysis reports is SQLite's
-        // refusal where SQLite does not prepare the statement either, and else the engine's own.
+        // refusal where the engine the statements run on does not prepare it either, and else
+        // the engine's own.
         if let Some(why) = analysis.as_ref().ok().and_then(generate::uncoded_error) {
-            match db.prepare(sql) {
-                Err(_) => checked.refused.push((name.clone(), why)),
-                Ok(_) => checked.problems.push(format!("{name}: the engine refuses a statement SQLite prepares: {why}")),
-            }
+            uncoded.push((name, why));
             continue;
         }
         checked.add(name, sql, analysis);
+    }
+    if !uncoded.is_empty() {
+        let sql_of = |name: &String| statements.iter().find(|(n, _)| n == name).map(|(_, s)| s.as_str()).unwrap_or("");
+        // libSQL prepares the calls of its own functions, which rusqlite's SQLite does not know.
+        // Each connection is closed before the next is opened, as [`sqlite_case`] says.
+        let prepared: Vec<bool> = if case.join("libsql").exists() {
+            drop(db);
+            let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
+            let prepared = uncoded.iter().map(|(name, _)| seed::SqliteDb::column_names(&lib, sql_of(name)).is_some()).collect();
+            drop(lib);
+            db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
+            prepared
+        } else {
+            uncoded.iter().map(|(name, _)| db.prepare(sql_of(name)).is_ok()).collect()
+        };
+        let engine = if case.join("libsql").exists() { "libSQL" } else { "SQLite" };
+        for ((name, why), prepared) in uncoded.into_iter().zip(prepared) {
+            if prepared {
+                checked.problems.push(format!("{name}: the engine refuses a statement {engine} prepares: {why}"));
+            } else {
+                checked.refused.push((name.clone(), why));
+            }
+        }
     }
     let report = check_sqlite_case(case, &file, db, &checked.analyzed, timeout_ms);
     let _ = fs::remove_file(&file);

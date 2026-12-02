@@ -59,6 +59,9 @@ pub struct Report {
     pub notes: Vec<String>,
     /// The statements with no run that succeeded, each with why: nothing about them was checked.
     pub unchecked: Vec<(String, String)>,
+    /// The statements whose every run on a seeded state failed, each with its first error: only
+    /// the empty state, which reads no row, checked them.
+    pub empty_only: Vec<(String, String)>,
 }
 
 /// A seeded state: the edge state holds every pool whole, the plain state leaves out the values of
@@ -105,6 +108,8 @@ const SEEDING_TIMEOUT_MS: u64 = 5000;
 #[derive(Default)]
 pub(crate) struct Tally {
     pub(crate) ran: usize,
+    /// Of the runs that succeeded, those on the empty state, which read no row.
+    pub(crate) ran_empty: usize,
     pub(crate) timed_out: usize,
     pub(crate) failed: usize,
     /// The error of the first run that failed.
@@ -124,12 +129,16 @@ impl Tally {
 /// error, and a run the timeout stopped is named wherever other runs went on.
 pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], timeout_ms: u64, mut problems: Vec<String>, mut notes: Vec<String>) -> Report {
     let mut unchecked = Vec::new();
+    let mut empty_only = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
         let runs = tally.ran + tally.timed_out + tally.failed;
+        let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
         if let Some(why) = &tally.refused {
             unchecked.push((file.clone(), why.clone()));
         } else if tally.ran == 0 {
-            unchecked.push((file.clone(), tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))));
+            unchecked.push((file.clone(), why()));
+        } else if tally.ran == tally.ran_empty {
+            empty_only.push((file.clone(), why()));
         }
         if tally.timed_out > 0 && (tally.ran > 0 || tally.failed > 0) {
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
@@ -137,7 +146,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked }
+    Report { problems, notes, unchecked, empty_only }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -837,6 +846,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
                             tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
@@ -1885,6 +1895,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
                             }
@@ -2622,6 +2633,14 @@ mod tests {
         assert_eq!(report.problems, ["a", "b"]);
         // A run the timeout stopped is named beside the runs that went on, and is never a run.
         assert_eq!(report.notes, ["failed.sql: 1 of 3 run(s) timed out (250 ms) and count for nothing; 0 ran", "mixed.sql: 2 of 3 run(s) timed out (250 ms) and count for nothing; 1 ran"]);
+        assert!(report.empty_only.is_empty());
+        // A statement whose only runs that succeeded read empty tables is named apart, by the
+        // first error of a run on a seeded one.
+        let mut empty = Tally { ran: 1, ran_empty: 1, ..Tally::default() };
+        empty.fail("division by zero".into());
+        let report = super::report(&statements[..1], &[empty], 250, Vec::new(), Vec::new());
+        assert!(report.unchecked.is_empty());
+        assert_eq!(report.empty_only, [("ran.sql".to_string(), "division by zero".to_string())]);
     }
 
     #[test]
