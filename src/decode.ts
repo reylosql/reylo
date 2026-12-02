@@ -277,9 +277,12 @@ const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
  */
 function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): Retyped[] {
   const matched = matchedColumn(fields, columns, rename);
+  // A name the module has twice says nothing of which of its columns a field is.
+  const twice = new Set((columns ?? []).map(([name]) => name).filter((name, i, names) => names.indexOf(name) !== i));
   const out: Retyped[] = [];
   fields.forEach((f, i) => {
     const c = matched(f, i);
+    if (c !== undefined && twice.has(c[0])) return;
     // Matched by position, a field of another name is no retype of the column but another column in
     // its place (one a migration dropped, another it added), which is not named.
     if (c === undefined || f.name !== (rename ? rename(c[0]) : c[0])) return;
@@ -542,6 +545,7 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
   // Created types, which the table kept as text, an oid the table did not name, which went through
   // the instance's parser, and a row value, whose oid says nothing of its fields.
   const byColumn = columns && columns.length === fields.length ? columns : undefined;
+  const changed = retypedColumns(fields, columns);
   // A row holds the last column of each name, which only that column's kind decodes.
   const last = new Map(fields.map((f, i) => [f.name, i]));
   const after = fields.map((f, i) => [f, i] as const).filter(([f, i]) => last.get(f.name) === i && (f.oid >= FIRST_USER_OID || !(f.oid in parsers) || (byColumn !== undefined && isRowKind(byColumn[i]![1]))));
@@ -549,19 +553,21 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
     const load: Load = async (sql) => (await db.query(sql, [], { rowMode: "array", parsers: { 25: keepText } })).rows;
     const decoders = await fieldDecoders(fields, columns, db, load);
     const kinds = fields.map((f, i) => byColumn?.[i]![1] ?? builtin(f.oid)?.kind ?? learnedOf(db).get(f.oid)?.kind ?? "text");
-    for (const [f, i] of after) {
-      const decode = decoders[i]!;
-      for (const row of rows) {
-        const v = row[f.name];
-        if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined);
+    readingRetyped(changed, () => {
+      for (const [f, i] of after) {
+        const decode = decoders[i]!;
+        for (const row of rows) {
+          const v = row[f.name];
+          if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined);
+        }
       }
-    }
+    });
   }
   if (!named || fields.some((f) => !named!.has(f.oid))) {
     if (pgliteOids.size >= PGLITE_STATEMENTS) pgliteOids.clear();
     pgliteOids.set(text, (named = new Set([...(named ?? []), ...fields.map((f) => f.oid)])));
   }
-  return markRetyped(rows, retypedColumns(fields, columns));
+  return markRetyped(rows, changed);
 }
 
 // ---------------------------------------------------------------------------------------------

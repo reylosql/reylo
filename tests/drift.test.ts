@@ -13,10 +13,21 @@ import { sqlModule } from "../src/loader.ts";
 import type { QueryTrace } from "../src/index.ts";
 import { closeSessions, driver, MODULE, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
 
-// Each test here runs a module on a schema a migration changed under it.
+// Each test here runs a module on a schema a migration changed under it, and checks the warnings it emits itself.
 retypedWarnings.expected = true;
 
+/** The REYLO_COLUMN_RETYPED warnings the process emits until `stop`. */
+function retypedWarningsSeen(): { messages: string[]; stop(): void } {
+  const messages: string[] = [];
+  const on = (w: Error & { code?: string }) => {
+    if (w.code === "REYLO_COLUMN_RETYPED") messages.push(w.message);
+  };
+  process.on("warning", on);
+  return { messages, stop: () => process.off("warning", on) };
+}
+
 test("postgres: after a migration adds a column under select *, a created type the module declares is still read by its kind on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
+  const seen = retypedWarningsSeen();
   const own = await postgresDatabase("reylo_drift", "create type mood as enum ('happy', 'sad'); create table items (id int primary key, tags mood[] not null); insert into items values (1, '{happy,sad}')");
   const root = mkdtempSync(join(tmpdir(), "reylo-drift-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -180,7 +191,15 @@ test("postgres: after a migration adds a column under select *, a created type t
     } finally {
       await renamed.end();
     }
+    // Only the two columns a migration replaced under their own names with another type are named:
+    // no column added under `select *`, renamed, or of a type the database created.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+      seen.messages.map((m) => m.slice(0, m.indexOf(":"))),
+      ["retyped.sql", "payloads.sql"],
+    );
   } finally {
+    seen.stop();
     await client.end();
     await js.end();
     await admin.end();
@@ -225,11 +244,8 @@ test("postgres: a column a migration retyped since the build is read by its type
   const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
   // asyncEnd follows error on a rejected call, so each call is pushed once.
   channel.subscribe(handlers);
-  const warnings: string[] = [];
-  const onWarning = (w: Error & { code?: string }) => {
-    if (w.code === "REYLO_COLUMN_RETYPED") warnings.push(w.message);
-  };
-  process.on("warning", onWarning);
+  const seen = retypedWarningsSeen();
+  const warnings = seen.messages;
   const client = new pg.Client({ connectionString: own.url });
   await client.connect();
   const promise = pgPromise()(own.url);
@@ -259,7 +275,7 @@ test("postgres: a column a migration retyped since the build is read by its type
       `times.sql: "at" came back as int, but the query was built when it was timestamp. Until the next build, its values may not match the query's types.`,
     ]);
   } finally {
-    process.off("warning", onWarning);
+    seen.stop();
     channel.unsubscribe(handlers);
     await client.end();
     await promise.$pool.end();
