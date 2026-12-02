@@ -1772,16 +1772,21 @@ impl<'d> Gen<'d> {
             body.push(text);
             columns.push(Column { name: col_name, ty: ct.sql.to_string(), sort, not_null, generated, defaulted });
         }
-        // A foreign key to an earlier table's one-column key, as a column of the key's type.
+        // A foreign key to an earlier table's one-column key, as a column of the key's type. The
+        // key is the table's constraint, not the column's: MySQL reads a column's REFERENCES and
+        // makes no key of it. Only InnoDB keeps a foreign key, so on MySQL neither table is MEMORY.
+        let mut referencing = false;
         if dialect != Dialect::Clickhouse && t > 0 && self.d.chance(25) {
-            let parents: Vec<&Table> = schema.tables.iter().filter(|p| p.key.len() == 1).collect();
+            let parents: Vec<&Table> = schema.tables.iter().filter(|p| p.key.len() == 1 && !p.options.contains("MEMORY")).collect();
             if !parents.is_empty() {
                 let p = *self.d.pick(&parents);
                 let k = &p.columns[p.key[0]];
                 let not_null = self.d.chance(50);
                 let col_name = format!("r{t}");
-                body.push(format!("{col_name} {}{} REFERENCES {} ({})", k.ty, if not_null { " NOT NULL" } else { "" }, p.name, k.name));
+                body.push(format!("{col_name} {}{}", k.ty, if not_null { " NOT NULL" } else { "" }));
+                body.push(format!("FOREIGN KEY ({col_name}) REFERENCES {} ({})", p.name, k.name));
                 columns.push(Column { name: col_name, ty: k.ty.clone(), sort: k.sort, not_null, generated: false, defaulted: false });
+                referencing = true;
             }
         }
         let keyable: Vec<usize> = columns.iter().enumerate().filter(|(_, c)| !c.generated && menu.iter().chain(types(dialect)).any(|t| t.sql == c.ty && t.keyable)).map(|(i, _)| i).collect();
@@ -1859,7 +1864,7 @@ impl<'d> Gen<'d> {
             Dialect::Sqlite if strict => {
                 options = if !key.is_empty() && self.d.chance(15) { " STRICT, WITHOUT ROWID".into() } else { " STRICT".into() };
             }
-            Dialect::Mysql if self.d.chance(10) && columns.iter().all(|c| !matches!(c.sort, Json) && c.ty != "text") => options = " ENGINE = MEMORY".into(),
+            Dialect::Mysql if !referencing && self.d.chance(10) && columns.iter().all(|c| !matches!(c.sort, Json) && c.ty != "text") => options = " ENGINE = MEMORY".into(),
             _ => {}
         }
         Table { name, columns, key, body, options, after }
