@@ -1173,6 +1173,18 @@ async fn a_build_ahead_of_the_files_holds_its_shadow_to_the_database(mut p: P) {
     // The deploy itself still runs nothing, and says so.
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    // Rolled forward past one that fails without the rows the database holds: on a rollback, its
+    // replay fails on the empty shadow, and nothing is built.
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.file("20261201120000_needs_rows.sql", "do $$ begin if not exists (select from users) then raise exception 'users is empty'; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_needs_rows.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_needs_rows.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    p.output();
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"20261201120000_needs_rows\.sql failed on the shadow database[^\n]*users is empty");
+    assert!(!ran.exists(), "the command ran on a shadow whose replay failed");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {

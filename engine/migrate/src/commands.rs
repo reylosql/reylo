@@ -5551,31 +5551,29 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
     let lane = shadows.lane();
     shadows.push(lane, steps.into_iter().map(Step::of));
     shadows.mark(lane);
-    // A migration can make another schema on the shadow than it made on the database, as one does
-    // that takes another branch on the rows the database held: nothing is built on that shadow. A
-    // step that fails is said as the shadow is opened, below.
-    if let Some(live) = live {
-        if let Ok(lines) = shadows.lines(lane).await? {
-            if !crate::catalog::same_schema(live, &lines) {
-                let changed = changed_lines(&lines, live, shadows.server.dialect());
-                shadows.finish().await;
-                let problem = Problem::new("ahead-replay-differs", "This database's migrations make another schema on a shadow database").lines(changed).note("So no shadow has the schema this deploy leaves, and the command didn't run.");
-                print_problems(&[ahead_note(problem, &plan.ahead)], log);
-                return Ok(1);
-            }
-        }
-    }
     // A SQLite shadow is in memory, and the command reads a copy: a file this run makes, by a name no other run takes.
     let file = std::env::temp_dir().join(format!("{}.db", crate::db::random_name()));
     let mut made_file = false;
-    let opened: Result<Result<String, String>, Error> = async {
+    let opened: Result<Result<String, Unbuilt>, Error> = async {
         if let Err((name, e)) = shadows.open(lane).await? {
-            return Ok(Err(format!("{name} failed on the shadow database: {e}")));
+            return Ok(Err(Unbuilt::Said(format!("{name} failed on the shadow database: {e}"))));
         }
         if let Some(target) = version {
             let shadow = server_version(shadows.db(lane)).await?;
             if shadow != target {
-                return Ok(Err(format!("The shadow server is {shadow}, and this database's is {target}: set shadow_url in .reylo.yaml to a server of {target}, so the build is typed as this database types it")));
+                return Ok(Err(Unbuilt::Said(format!("The shadow server is {shadow}, and this database's is {target}: set shadow_url in .reylo.yaml to a server of {target}, so the build is typed as this database types it"))));
+            }
+        }
+        // A migration can make another schema on the shadow than it made on the database, as one
+        // does that takes another branch on the rows the database held: nothing is built on that
+        // shadow. Read from the shadow the command would read, never from a cache of one like it.
+        if let Some(live) = live {
+            let lines = catalog(shadows.db(lane)).await?;
+            if !crate::catalog::same_schema(live, &lines) {
+                let problem = Problem::new("ahead-replay-differs", "This database's migrations make another schema on a shadow database")
+                    .lines(changed_lines(&lines, live, shadows.server.dialect()))
+                    .note("So no shadow has the schema this deploy leaves, and the command didn't run.");
+                return Ok(Err(Unbuilt::Refused(ahead_note(problem, &plan.ahead))));
             }
         }
         if shadows.server.dialect() == Dialect::Sqlite {
@@ -5613,8 +5611,12 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
                 Err(e) => Err(Error::new(format!("cannot run {}: {e}", command[0]))),
             }
         }
-        Ok(Err(why)) => {
+        Ok(Err(Unbuilt::Said(why))) => {
             log(&format!("{} {why}", paint("red", "✗")));
+            Ok(1)
+        }
+        Ok(Err(Unbuilt::Refused(problem))) => {
+            print_problems(&[problem], log);
             Ok(1)
         }
         Err(e) => Err(e),
@@ -5626,6 +5628,13 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
         }
     }
     code
+}
+
+/// Why a build's shadow wasn't handed to its command: a line, or a refusal.
+#[cfg(feature = "cli")]
+enum Unbuilt {
+    Said(String),
+    Refused(Problem),
 }
 
 /// The signals this run passes on to the command it runs, listened for from before the command
