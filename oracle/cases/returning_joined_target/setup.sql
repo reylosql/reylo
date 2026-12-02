@@ -15,3 +15,5 @@ create trigger keep before insert or update or delete on tenant for each row exe
 create table ruled (id int primary key, name text not null);
 create table sink (id int, name text);
 create rule gone as on delete to ruled do instead delete from sink where sink.id = old.id returning sink.id, sink.name;
+-- A bare name reads the one item of a FROM that is one table; beside a join whose alias hides its
+-- items, it may read the join's nullable side.

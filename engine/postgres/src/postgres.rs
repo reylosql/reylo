@@ -4873,8 +4873,12 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
                 Some(NodeEnum::String(alias)) => readings.get(&alias.sval).cloned().flatten(),
                 _ => None,
             },
-            // A bare name reads the one item there is, as an INSERT's RETURNING reads its target.
-            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 && readings.len() == 1 && matches!(c.fields[0].node, Some(NodeEnum::String(_))) => readings.values().next().cloned().flatten(),
+            // A bare name reads the FROM's one table where the FROM is one table and nothing else,
+            // as an INSERT's RETURNING reads its target.
+            Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1 && matches!(c.fields[0].node, Some(NodeEnum::String(_))) => match from.as_slice() {
+                [Node { node: Some(NodeEnum::RangeVar(rv)) }] => readings.get(rv.alias.as_ref().map_or(&rv.relname, |a| &a.aliasname)).cloned().flatten(),
+                _ => None,
+            },
             _ => None,
         };
         out.push(reading.map(|(table, nulled)| (table, nulled || missing)));
