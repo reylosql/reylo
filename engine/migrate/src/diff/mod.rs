@@ -235,6 +235,17 @@ pub trait Alterer: Send {
         let _ = (from, to);
         None
     }
+    /// The columns whose values a change of another object converts so that they can be lost (a
+    /// domain whose base type changes), each the column's id and what it loses, as `narrows` says it.
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The schemas a plan goes between, given before it asks anything else: the types a column's
+    /// values convert by (an enum, a domain's base type) are theirs.
+    fn know(&self, from: &Schema, to: &Schema) {
+        let _ = (from, to);
+    }
     /// What a change of `from` to `to` in place drops with its rows, beside the objects the plan
     /// drops: a MySQL partition taken out of its table, `partition measurements.p2026`.
     fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
@@ -949,6 +960,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
         return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
     }
+    alterer.know(from, to);
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -2209,6 +2221,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         if a.def != b.def && !(drops.contains(id) && creates.contains(id)) {
             if let Some(why) = alterer.narrows(a, b) {
                 plan.narrowings.push((id.clone(), why));
+            }
+        }
+    }
+    // And one whose values another object's change converts, the column itself kept as it is.
+    for (id, a) in from.objects.iter().filter(|(id, o)| o.kind != Some(Kind::Column) && alters.contains_key(*id)) {
+        let Some(b) = to.objects.get(id) else { continue };
+        for (column, why) in alterer.narrows_columns(a, b) {
+            if !plan.narrowings.iter().any(|(c, _)| *c == column) {
+                plan.narrowings.push((column, why));
             }
         }
     }
