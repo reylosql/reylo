@@ -8210,9 +8210,70 @@ mod adversarial {
             std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
         }
 
-        // 5. Opt-out via `--no-strict-checks` omits `do $$` and emits the backfill note; `--strict-checks`
+        // 5. Column named `found` (collides with PL/pgSQL's implicit `FOUND` variable): emits
+        // `#variable_conflict use_column`, keeps the 2-file split, and catches bad rows on File 1.
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean);",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_items", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into items values (1, true), (2, false)").await;
+        p.output();
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "check_found", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("Backfill existing rows"), "{out}");
+        let found_files = written(&p, "check_found");
+        assert_eq!(found_files.len(), 2, "{found_files:?}");
+        assert!(found_files[0].contains("#variable_conflict use_column"), "{}", found_files[0]);
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows that break items_found_ok") && dep.contains("select * from items where not (found);"), "{dep}");
+        p.exec("update items set found = true where id = 2").await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+
+        // 6. Table with `force row level security` skips the pre-check and retains the backfill note.
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int);
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_secrets", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int constraint secrets_n_pos check (n > 0));
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "check_secrets", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid:");
+        let rls_files = written(&p, "check_secrets");
+        assert_eq!(rls_files.len(), 2, "{rls_files:?}");
+        assert!(!rls_files[0].contains("do $$"), "force RLS table should skip pre-check:\n{}", rls_files[0]);
+        for f in p.files().into_iter().filter(|f| f.contains("_check_secrets")) {
+            std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+        }
+
+        // 7. Opt-out via `--no-strict-checks` omits `do $$` and emits the backfill note; `--strict-checks`
         // overrides `migrate.strict_checks: false`.
-        p.schema("create table events (id int primary key, note text not null constraint events_note_nonempty check (note <> ''), score int constraint events_score_pos check (score >= 10));");
+        p.schema(
+            "create table events (id int primary key, note text not null constraint events_note_nonempty check (note <> ''), score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int);
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
         let no_strict = reylo_migrate::Choices { strict_checks: Some(false), ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "opt_out", &no_strict, log).await).await, 0, "{}", p.peek());
         let out = p.output();

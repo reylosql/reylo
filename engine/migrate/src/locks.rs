@@ -34,6 +34,12 @@ pub struct Existing {
     pub relations: BTreeMap<String, String>,
     /// Each foreign key, by its table's qualified name and its own.
     pub foreign_keys: BTreeMap<(String, String), ForeignKey>,
+    /// Qualified names of tables that have `force row level security` (or an inheriting child that
+    /// does): a pre-check `select` as a non-`bypassrls` owner would silently skip hidden rows.
+    pub force_rls: BTreeSet<String>,
+    /// Unqualified stored names of user/extension functions marked `volatile` (`provolatile = 'v'`):
+    /// a `check` calling one is skipped so the pre-check never executes side effects twice.
+    pub volatile_functions: BTreeSet<String>,
 }
 
 /// A foreign key of a table that has rows.
@@ -124,7 +130,29 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
             where co.contype = 'f' and co.conparentid = 0 and {OWN}"
         ))
         .await?;
-    let mut out = Existing { names: names.iter().map(|r| r.text("stored").to_string()).collect(), ..Existing::default() };
+    let force_rls = db
+        .rows(&format!(
+            "with recursive tree(root, rel) as (
+               select c.oid, c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
+               where c.relkind in ('r', 'm') and {OWN}
+               union all
+               select t.root, i.inhrelid from tree t join pg_inherits i on i.inhparent = t.rel
+             )
+             select distinct format('%I.%I', n.nspname, c.relname) as qualified
+             from tree t join pg_class c on c.oid = t.root join pg_namespace n on n.oid = c.relnamespace
+               join pg_class r on r.oid = t.rel
+             where r.relrowsecurity and r.relforcerowsecurity"
+        ))
+        .await?;
+    let volatile_functions = db
+        .rows("select distinct p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.provolatile = 'v' and n.nspname not in ('pg_catalog', 'information_schema')")
+        .await?;
+    let mut out = Existing {
+        names: names.iter().map(|r| r.text("stored").to_string()).collect(),
+        force_rls: force_rls.iter().map(|r| r.text("qualified").to_string()).collect(),
+        volatile_functions: volatile_functions.iter().map(|r| r.text("name").to_string()).collect(),
+        ..Existing::default()
+    };
     for r in names.iter().filter(|r| r.flag("table")) {
         for name in [r.text("shown"), r.text("qualified")] {
             out.relations.insert(name.to_string(), r.text("qualified").to_string());
@@ -320,8 +348,11 @@ impl Precheck {
                 (format!("{} is null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
             }
         };
+        // PL/pgSQL declares an implicit `FOUND` variable in every `do` block; when the check
+        // references a column named `found`, resolve ambiguous names to the table column.
+        let conflict = if self.columns.contains("found") { "\n#variable_conflict use_column" } else { "" };
         let body = format!(
-            "\nbegin\n  if exists (select 1 from {} where {condition}) then\n    raise exception {}\n      using {};\n  end if;\nend ",
+            "{conflict}\nbegin\n  if exists (select 1 from {} where {condition}) then\n    raise exception {}\n      using {};\n  end if;\nend ",
             self.from,
             raise_message(&message),
             using.join(", ")
@@ -329,6 +360,16 @@ impl Precheck {
         let tag = dollar_tag(&body);
         format!("do {tag}{body}{tag}")
     }
+}
+
+/// Stored names of functions called (`<ident>(`) in `expr`.
+fn expr_called_functions(expr: &str) -> BTreeSet<String> {
+    use crate::sql::{tokenize, TokenKind};
+    let t = tokenize(expr, Dialect::Postgres);
+    (0..t.len())
+        .filter(|&k| matches!(t[k].kind, TokenKind::Word | TokenKind::Quoted) && t.get(k + 1).is_some_and(|n| n.kind == TokenKind::Symbol && n.text == "("))
+        .map(|k| stored(&t[k].text))
+        .collect()
 }
 
 /// A dollar-quote tag absent from `body`: `$$`, else `$reylo$`, `$reylo_1$`, ….
@@ -901,7 +942,7 @@ fn record_precheck_taint(
                             tainted_tables.insert(p.clone());
                         }
                     }
-                } else if is(cmd.subtype, At::AtAddOf) || is(cmd.subtype, At::AtDropOf) {
+                } else if is(cmd.subtype, At::AtAddOf) || is(cmd.subtype, At::AtDropOf) || is(cmd.subtype, At::AtEnableRowSecurity) || is(cmd.subtype, At::AtForceRowSecurity) {
                     if let Some(t) = &table {
                         tainted_tables.insert(t.clone());
                     }
@@ -1204,7 +1245,16 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
                 if strict_checks {
                     if let Some(p) = precheck {
                         let env_ok = !tainted_resolution && (matches!(p.kind, PrecheckKind::NotNull { .. }) || !tainted_env);
-                        if env_ok && !tainted_tables.contains(&p.table) && !p.columns.iter().any(|c| tainted_columns.contains(c)) {
+                        let volatile = match &p.kind {
+                            PrecheckKind::Check { expr, .. } => expr_called_functions(expr).iter().any(|f| existing.volatile_functions.contains(f)),
+                            PrecheckKind::NotNull { .. } => false,
+                        };
+                        if env_ok
+                            && !volatile
+                            && !existing.force_rls.contains(&p.table)
+                            && !tainted_tables.contains(&p.table)
+                            && !p.columns.iter().any(|c| tainted_columns.contains(c))
+                        {
                             file_prechecks.push(p.sql());
                         }
                     }
@@ -3629,6 +3679,22 @@ mod tests {
         let files = lock_safe(&plan(&["alter table users add constraint n_pos check (\n  n > 0 -- positive\n)"]), &at).unwrap();
         assert!(files[0][0].contains("where not (n > 0 -- positive\n)"), "{files:?}");
         assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        // Column named `found` emits `#variable_conflict use_column` to avoid PL/pgSQL's implicit `FOUND`.
+        let files = lock_safe(&plan(&["alter table users add constraint found_ok check (found)"]), &at).unwrap();
+        assert!(files[0][0].contains("#variable_conflict use_column\nbegin"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        let files = lock_safe(&plan(&["alter table users alter column found set not null"]), &at).unwrap();
+        assert!(files[0][0].contains("#variable_conflict use_column\nbegin"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        // Tables with `force row level security` and checks calling volatile user functions skip pre-checks.
+        let mut rls = existing(&["users"]);
+        rls.force_rls.insert("users".into());
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (n > 0)"]), &rls).unwrap();
+        assert!(!files[0].iter().any(|s| s.starts_with("do ")), "{files:?}");
+        let mut vol = existing(&["users"]);
+        vol.volatile_functions.insert("audit_row".into());
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (audit_row(n))"]), &vol).unwrap();
+        assert!(!files[0].iter().any(|s| s.starts_with("do ")), "{files:?}");
         // Skips pre-check when the same file adds/retypes/renames a column, changes inheritance on parent,
         // renames a composite attribute, changes search_path/schema, or creates a function/sequence.
         for tainted in [

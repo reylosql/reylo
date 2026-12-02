@@ -906,12 +906,15 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
     let word = |i: usize, w: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
     let sym = |i: usize, s: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == s);
     let is_ident = |i: usize| t.get(i).is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
-    if !(word(0, "BEGIN") && word(1, "IF") && word(2, "EXISTS") && sym(3, "(")) {
+    // Allow an optional `#variable_conflict use_column` directive emitted when a check references a
+    // column named `found` (which otherwise collides with PL/pgSQL's implicit `FOUND` variable).
+    let start = if sym(0, "#") && word(1, "VARIABLE_CONFLICT") && word(2, "USE_COLUMN") { 3 } else { 0 };
+    if !(word(start, "BEGIN") && word(start + 1, "IF") && word(start + 2, "EXISTS") && sym(start + 3, "(")) {
         return None;
     }
     let mut depth = 0i32;
     let mut close = None;
-    for k in 3..t.len() {
+    for k in start + 3..t.len() {
         if sym(k, "(") {
             depth += 1;
         } else if sym(k, ")") {
@@ -923,10 +926,10 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
         }
     }
     let close = close?;
-    if !(word(4, "SELECT") && t.get(5).is_some_and(|x| x.text == "1") && word(6, "FROM")) {
+    if !(word(start + 4, "SELECT") && t.get(start + 5).is_some_and(|x| x.text == "1") && word(start + 6, "FROM")) {
         return None;
     }
-    let mut k = 7;
+    let mut k = start + 7;
     let only = if word(k, "ONLY") {
         k += 1;
         true
@@ -994,7 +997,7 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
     #[cfg(feature = "cli")]
     {
         use syntax::postgres::protobuf::{node::Node as N, SetOperation};
-        let select_sql = &body[t[4].start..t[close - 1].end];
+        let select_sql = &body[t[start + 4].start..t[close - 1].end];
         let valid = syntax::postgres::on_deep_stack(|| {
             let Ok(parsed) = syntax::postgres::parse(select_sql, 0) else { return false };
             let [raw] = parsed.protobuf.stmts.as_slice() else { return false };
@@ -1417,6 +1420,11 @@ mod tests {
         let unreserved_col = "do $$\nbegin\n  if exists (select 1 from jobs where lock is null) then\n    raise exception 'existing rows in jobs have null values in column \"lock\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'jobs', column = 'lock';\n  end if;\nend $$";
         assert_eq!(parse_check_precheck(unreserved_col).and_then(|c| c.column).as_deref(), Some("lock"));
         assert!(!changes_data(&split_statements(unreserved_col, p)[0], p));
+
+        // `#variable_conflict use_column` directive for columns named `found`.
+        let found_col = "do $$\n#variable_conflict use_column\nbegin\n  if exists (select 1 from items where not (found)) then\n    raise exception 'existing rows in items violate check constraint \"items_found\"'\n      using errcode = 'check_violation', schema = 'public', table = 'items', constraint = 'items_found';\n  end if;\nend $$";
+        assert_eq!(parse_check_precheck(found_col).and_then(|c| c.expr).as_deref(), Some("found"));
+        assert!(!changes_data(&split_statements(found_col, p)[0], p));
 
         let not_null = "do $$\nbegin\n  if exists (select 1 from users where phone is null) then\n    raise exception 'existing rows in users have null values in column \"phone\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'users', column = 'phone';\n  end if;\nend $$";
         let parsed_nn = parse_check_precheck(not_null).expect("parses not null precheck");
