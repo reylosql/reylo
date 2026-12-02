@@ -128,6 +128,7 @@ impl Project {
             root: self.dir.clone(),
             embedded: None,
             exclude: Default::default(),
+            strict_checks: true,
         }
     }
 
