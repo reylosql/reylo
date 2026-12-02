@@ -1640,11 +1640,11 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         // Whether the copy has the indexes as the earlier statements left them.
         let mut faithful = true;
         let answer = match &read.asks {
+            _ if old_alter && read.old_copies && known => copies_rows.then_some(true),
             Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
-            Some(Asks::Try(_)) if old_alter && !read.algorithm => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
                     faithful = copied.faithful;
@@ -1666,7 +1666,6 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             None => match read_text(&s.text, &copy, options) {
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
-                Some(Text::Try(..)) if old_alter && !read.algorithm => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                     Ok(copied) => {
                         faithful = copied.faithful;
@@ -2118,8 +2117,9 @@ struct Read {
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
     neutral: bool,
-    /// Whether it names an algorithm of its own.
-    algorithm: bool,
+    /// Whether MySQL copies the table for it where `old_alter_table` is on: it names no algorithm of its
+    /// own but `default`, and does more than rename the table or switch its keys.
+    old_copies: bool,
     asks: Option<Asks>,
 }
 
@@ -2242,7 +2242,7 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let words = words_of(&crate::sql::tokenize(statement, Dialect::Mysql));
         // A name the server's version may not read is the tree's, and else the text's.
         let table = table.filter(|_| !crate::sql::gates(statement, Dialect::Mysql).is_empty());
-        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, algorithm: words.iter().any(|w| w == "ALGORITHM"), asks: None };
+        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, old_copies: !words.iter().any(|w| w == "ALGORITHM"), asks: None };
     }
     let string = |leaf: &str| !leaf.starts_with('`') && (leaf.contains('\'') || leaf.contains('"') && !options.ansi_quotes);
     let plain = written(tree.root, &|leaf| if string(tree.slice(leaf)) { "''".into() } else { tree.slice(leaf).to_string() });
@@ -2329,8 +2329,10 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     if let Some(id) = single.filter(|&id| matches!(words(id)[0].as_str(), "PARTITION" | "REMOVE")) {
         indexes.push(Replay { partition: true, ..plain_replay(text(id)) });
     }
-    let algorithm_named = !of("AlgorithmClause").is_empty();
-    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, algorithm: algorithm_named, asks: Some(asks) };
+    let named_algorithm = of("AlgorithmClause").last().and_then(|&id| words(id).pop()).is_some_and(|a| a != "DEFAULT");
+    let only_renames = clauses.iter().all(|&id| options_of(id) || renames(id) || begins(id, "ENABLE", &["KEYS"]) || begins(id, "DISABLE", &["KEYS"])) && single.is_none();
+    let old_copies = !named_algorithm && !only_renames;
+    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, old_copies, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
     if clauses.is_empty() && single.is_none() || clauses.iter().copied().chain(single).any(|id| of_partition(id, PARTITION_ADMIN)) {
         return read(Asks::Unknown, false);
@@ -3420,7 +3422,7 @@ mod tests {
         // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm.
         db.exec("create table aged (id int not null, v int, primary key (id))").await.unwrap();
         db.exec("set session old_alter_table = on").await.unwrap();
-        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", "")] {
+        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", ""), ("lock tables aged write; alter table aged add column o int, algorithm=default; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged comment 'x'; unlock tables", "blocks reads and writes to aged while it reads every row")] {
             let file = Migration { name: "aged".into(), time: String::new(), path: Default::default(), sql: sql.into() };
             let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
