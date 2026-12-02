@@ -36,6 +36,10 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Keyed on every lockfile this job installs from, so the cache it restores holds all of them.
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            site/pnpm-lock.yaml
       # The page imports the run time's code from src/, which resolves the root's packages.
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile

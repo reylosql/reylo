@@ -32,6 +32,11 @@ jobs:
         with:
           nub-version: "0.9.6"
           node-version: "24"
+          # Keyed on every lockfile this job installs from, so the cache it restores holds all of them.
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            site/pnpm-lock.yaml
+            lab/drivers/package-lock.json
       # The binary, built here as the release builds it (release.yml), which every test that analyzes
       # a statement starts.
       - name: Build the reylo binary
