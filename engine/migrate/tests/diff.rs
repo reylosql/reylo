@@ -508,7 +508,14 @@ async fn postgres_oracle_schemas() {
         cases.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&only)));
     }
     let total = cases.len();
-    let outcomes = side_by_side(cases, |n, case| oracle_schema(n, case, base.clone(), alterer.clone())).await;
+    let mut outcomes = side_by_side(cases.clone(), |n, case| oracle_schema(n, case, base.clone(), alterer.clone())).await;
+    // A schema that could not be set up beside the others is set up again alone before it counts as one
+    // that can't be set up here, which fails nothing: so that running side by side can't drop one.
+    for (n, case) in cases.into_iter().enumerate() {
+        if outcomes[n].skipped.is_some() {
+            outcomes[n] = oracle_schema(n, case, base.clone(), alterer.clone()).await;
+        }
+    }
     let (mut failures, mut skipped, mut unmade) = (Vec::new(), Vec::new(), Vec::new());
     for o in outcomes {
         failures.extend(o.failure);
