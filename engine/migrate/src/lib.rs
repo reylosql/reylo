@@ -85,11 +85,11 @@ impl Error {
         matches!(self.code.as_deref(), Some("55P03" | "1205" | "SQLITE_BUSY"))
     }
 
-    /// Whether the database stopped a statement at a limit on its time: a lock waited for
-    /// ([`Error::waited_for_a_lock`]), Postgres's `statement_timeout` (`query_canceled`, 57014) or
-    /// MySQL's `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024).
+    /// Whether the database stopped a statement at a limit on its time: a lock waited for past its
+    /// limit (55P03, 1205), Postgres's `statement_timeout` (`query_canceled`, 57014) or MySQL's
+    /// `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024). SQLite's busy waits for no limit of time.
     pub fn timed_out(&self) -> bool {
-        self.waited_for_a_lock() || matches!(self.code.as_deref(), Some("57014" | "3024"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "57014" | "3024"))
     }
 }
 

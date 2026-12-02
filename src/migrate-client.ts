@@ -132,6 +132,19 @@ function sqliteFailure(e: unknown): HostFailure {
 /** The rows of one SQLite statement, each value as text, read as arrays so that no two columns of one name merge. */
 async function sqliteRows(db: Any, sql: string, params: readonly string[] = []): Promise<RowSet> {
   const statement: Any = await db.prepare(sql);
+  try {
+    return await readRows(statement, params);
+  } finally {
+    // Closed once read: on the compat Database of Turso's engine, a statement left open that read a
+    // pragma's table function (`pragma_table_info`) inside a transaction loses the transaction's
+    // writes at its commit.
+    await Promise.resolve()
+      .then(() => (statement.close ?? statement.finalize)?.call(statement))
+      .catch(() => {});
+  }
+}
+
+async function readRows(statement: Any, params: readonly string[]): Promise<RowSet> {
   // A statement that returns no rows is run: better-sqlite3 and Turso's engine refuse to read one.
   if (statement.reader === false) {
     await statement.run(...params);
@@ -174,6 +187,8 @@ async function sqliteTaken(db: Any): Promise<Taken> {
       throw e;
     },
   );
+  // The app's own setting, which the deploy sets back as it ends; a run that stopped partway is set back here.
+  const keys = (await sqliteRows(db, "pragma foreign_keys").catch((e: unknown) => Promise.reject(sqliteFailure(e)))).values[0]?.[0];
   // The file it opened, where the driver says, for messages.
   const file = typeof db.name === "string" ? db.name : typeof db.filename === "string" ? db.filename : typeof db.location === "function" ? db.location() : undefined;
   return {
@@ -185,7 +200,9 @@ async function sqliteTaken(db: Any): Promise<Taken> {
       exec: async (sql) => void (await Promise.resolve().then(() => db.exec(sql)).catch((e: unknown) => Promise.reject(sqliteFailure(e)))),
       execWith: async (sql, params) => void (await sqliteRows(db, sql, params).catch((e: unknown) => Promise.reject(sqliteFailure(e)))),
     },
-    done: async () => {},
+    done: async () => {
+      if (keys === "0" || keys === "1") await Promise.resolve().then(() => db.exec(`pragma foreign_keys = ${keys === "1" ? "on" : "off"}`)).catch(() => {});
+    },
   };
 }
 

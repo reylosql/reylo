@@ -157,6 +157,9 @@ const SCRIPT: &str = r#"
         if (s.safeIntegers) s.safeIntegers(true);
         const columns = s.columns().map((c) => c.name);
         const rows = (await s.raw(true).all()).map((row) => row.map(text));
+        // Closed once read: a statement left open that read a pragma's table function inside a
+        // transaction can lose the transaction's writes at its commit (seen on the compat Database).
+        await s.close?.();
         send({ id: r.id, columns, rows });
       }
     } catch (e) {

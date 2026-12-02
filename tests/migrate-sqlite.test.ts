@@ -170,22 +170,25 @@ test("migrate(db) turns foreign keys off while a migration runs, so a rebuilt ta
   }
 });
 
-test("migrate(db) on two connections to one file at once runs each migration once, the second waiting for the first", async () => {
+test("migrate(db) on two connections to one file at once runs each migration once, whenever the second starts", async () => {
   const root = project(USERS, BIO, AGE);
-  const path = join(root, "app.db");
-  // Two starts of the app, each with its own connection; node:sqlite answers busy at once, which the deploy waits on.
-  const a = new DatabaseSync(path);
-  const b = new DatabaseSync(path);
-  try {
-    const [ranA, ranB] = await inProject(root, () => Promise.all([migrate(a), migrate(b)]));
-    assert.deepEqual([...ranA!, ...ranB!].sort(), [USERS.name, BIO.name, AGE.name]);
-    assert.deepEqual(await history(a), [USERS.name, BIO.name, AGE.name]);
-  } finally {
-    a.close();
-    b.close();
+  // Two starts of the app, each with its own connection, the second at a moment of the first's run;
+  // node:sqlite answers busy at once, which the deploy waits on.
+  for (const delay of [0, 1, 3, 10, 30]) {
+    const path = join(root, `app-${delay}.db`);
+    const a = new DatabaseSync(path);
+    const b = new DatabaseSync(path);
+    try {
+      const [ranA, ranB] = await inProject(root, () => Promise.all([migrate(a), new Promise((r) => setTimeout(r, delay)).then(() => migrate(b))]));
+      assert.deepEqual([...ranA!, ...ranB!].sort(), [USERS.name, BIO.name, AGE.name], `second after ${delay} ms`);
+      assert.deepEqual(await history(a), [USERS.name, BIO.name, AGE.name], `second after ${delay} ms`);
+    } finally {
+      a.close();
+      b.close();
+    }
+    const s = status(root, path);
+    assert.equal(s.code, 0, `second after ${delay} ms: ${s.out}`);
   }
-  const s = status(root, path);
-  assert.equal(s.code, 0, s.out);
 });
 
 test("migrate(db) refuses, running nothing, a migration edited since the database ran it", async () => {
@@ -263,5 +266,20 @@ test("migrate(db) on Turso's engine runs its own SQL, a full-text index included
     assert.deepEqual((await rows(db, "select name from users where fts_match(name, 'kiwi')")).map((r) => r.name), ["kiwi venture"]);
   } finally {
     await db.close();
+  }
+});
+
+test("migrate(db) on Turso's engine runs SQLite's own recipe for a rebuild, which turns foreign keys on after its last change, and cascades to no row", async () => {
+  const RECIPE = { ...REBUILD, sql: `pragma foreign_keys = off;\n${REBUILD.sql}pragma foreign_keys = on;\n` };
+  const root = project(USERS, POSTS);
+  const turso = await open("turso", join(root, "turso.db"));
+  try {
+    await inProject(root, () => migrate(turso));
+    await turso.exec("insert into users (name) values ('ada'); insert into posts (user_id) values (1);");
+    add(root, RECIPE);
+    assert.deepEqual(await inProject(root, () => migrate(turso)), [RECIPE.name]);
+    assert.equal(await count(turso, "select count(*) from posts"), 1);
+  } finally {
+    await turso.close();
   }
 });
