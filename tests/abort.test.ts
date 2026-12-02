@@ -224,8 +224,14 @@ test("ClickHouse: a running statement that writes nothing is killed on the serve
     }
     assert.equal(await once.run(client), 1);
     assert.deepEqual(await runsToItsEnd((signal) => mayWrite.run(client, {}, { signal })), [0, 0, 0]);
-    const left = await client.query({ query: "select count() as n from system.processes where query like '%sleepEachRow(0.5)%' and query not like '%system.processes%'", format: "JSONEachRow" });
-    assert.deepEqual(((await left.json()) as { n: string | number }[]).map(({ n }) => Number(n)), [0]);
+    // The KILL is asynchronous: each killed query leaves the server's list of processes once it stops, within a few of its blocks.
+    const running = async () => {
+      const left = await client.query({ query: "select count() as n from system.processes where query like '%sleepEachRow(0.5)%' and query not like '%system.processes%'", format: "JSONEachRow" });
+      return Number(((await left.json()) as { n: string | number }[])[0]?.n);
+    };
+    const until = performance.now() + 3000;
+    while ((await running()) > 0 && performance.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await running(), 0);
   } finally {
     await client.close();
   }
