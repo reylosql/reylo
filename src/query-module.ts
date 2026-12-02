@@ -101,12 +101,6 @@ export function queryModule(m: QueryModule): string {
           `export declare const sql: ${m.texts.sql === undefined ? "string" : JSON.stringify(m.texts.sql)};`,
           `export declare const raw: ${JSON.stringify(m.texts.raw)};`,
           `export declare const params: readonly [${m.texts.names.map((n) => JSON.stringify(n)).join(", ")}];`,
-          // Each output column's name and decoder, which a driver that decodes each value once as it
-          // reads it calls: typed column by column, so it knows what each gives. A total order is the
-          // literal `true`, which a driver's signature can require of a query it compares results of
-          // by position. They go in an interface of their own, which a hover over the query names
-          // in a line, since only a driver reads them.
-          ...(standard.length ? [`interface StandardQuery { readonly query: { ${standard.join("; ")} } }`] : []),
           // The two texts go in by `typeof`, so a hover over the query names them and one over its
           // `sql` shows the statement.
           `${query} & {`,
@@ -116,7 +110,11 @@ export function queryModule(m: QueryModule): string {
           // missing. Its text is not given: the build reads the root from the file's own project,
           // which may not be the project the type check opened.
           `  readonly source: string;`,
-          ...(standard.length ? [`  readonly "~standard": StandardQuery;`] : []),
+          // Each output column's name and decoder, which a driver that decodes each value once as it
+          // reads it calls: typed column by column, so it knows what each gives. A total order is the
+          // literal `true`, which a driver's signature can require of a query it compares results of
+          // by position.
+          ...(standard.length ? [`  readonly "~standard": { readonly query: { ${standard.join("; ")} } };`] : []),
           `};`,
         ]),
     `export default ${name};`,
