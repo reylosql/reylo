@@ -2118,8 +2118,9 @@ struct Read {
     /// drops or renames what reads no row.
     neutral: bool,
     /// Whether MySQL copies the table for it where `old_alter_table` is on: it names no algorithm of its
-    /// own but `default`, and does more than rename the table or switch its keys; a partition's or a
-    /// tablespace's own statement is made apart from the algorithm.
+    /// own but `default`, and does more than rename the table or switch its keys; a partition or a
+    /// tablespace truncated, exchanged, discarded, imported, analyzed, checked or repaired is made apart
+    /// from the algorithm.
     old_copies: bool,
     asks: Option<Asks>,
 }
@@ -2166,6 +2167,10 @@ struct Try {
     /// that, MySQL is taken to copy the table, as its instant try refused says.
     assumed: bool,
 }
+
+/// The statements on a partition or a tablespace that MySQL makes apart from the algorithm it would take
+/// for the rest, `old_alter_table`'s included.
+const APART: &[&str] = &["TRUNCATE", "EXCHANGE", "DISCARD", "IMPORT", "ANALYZE", "CHECK", "REPAIR"];
 
 /// The statements on a partition that run apart from the algorithm they name, and read its rows or
 /// another table's.
@@ -2243,7 +2248,7 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let words = words_of(&crate::sql::tokenize(statement, Dialect::Mysql));
         // A name the server's version may not read is the tree's, and else the text's.
         let table = table.filter(|_| !crate::sql::gates(statement, Dialect::Mysql).is_empty());
-        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, old_copies: !words.iter().any(|w| matches!(w.as_str(), "ALGORITHM" | "PARTITION" | "TABLESPACE")), asks: None };
+        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, old_copies: !words.iter().any(|w| w == "ALGORITHM") && !words.windows(2).any(|w| APART.contains(&w[0].as_str()) && matches!(w[1].as_str(), "PARTITION" | "TABLESPACE")), asks: None };
     }
     let string = |leaf: &str| !leaf.starts_with('`') && (leaf.contains('\'') || leaf.contains('"') && !options.ansi_quotes);
     let plain = written(tree.root, &|leaf| if string(tree.slice(leaf)) { "''".into() } else { tree.slice(leaf).to_string() });
@@ -2332,7 +2337,7 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     }
     let named_algorithm = of("AlgorithmClause").last().and_then(|&id| words(id).pop()).is_some_and(|a| a != "DEFAULT");
     let only_renames = clauses.iter().all(|&id| options_of(id) || renames(id) || begins(id, "ENABLE", &["KEYS"]) || begins(id, "DISABLE", &["KEYS"])) && single.is_none();
-    let apart = clauses.iter().copied().chain(single).any(|id| words(id).get(1).is_some_and(|w| w == "PARTITION" || w == "TABLESPACE"));
+    let apart = clauses.iter().copied().chain(single).any(|id| !column(id) && APART.contains(&words(id)[0].as_str()) && words(id).get(1).is_some_and(|w| w == "PARTITION" || w == "TABLESPACE"));
     let old_copies = !named_algorithm && !only_renames && !apart;
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, old_copies, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
@@ -3425,7 +3430,7 @@ mod tests {
         db.exec("create table aged (id int not null, v int, primary key (id))").await.unwrap();
         db.exec("create table split (id int not null, v int, primary key (id)) partition by range (id) (partition p0 values less than (10))").await.unwrap();
         db.exec("set session old_alter_table = on").await.unwrap();
-        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", ""), ("lock tables aged write; alter table aged add column o int, algorithm=default; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged comment 'x'; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split truncate partition p0; unlock tables", "")] {
+        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", ""), ("lock tables aged write; alter table aged add column o int, algorithm=default; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged comment 'x'; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split truncate partition p0; unlock tables", ""), ("lock tables aged write; alter table aged add tablespace int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split optimize partition p0; unlock tables", "blocks reads and writes to split while it reads every row")] {
             let file = Migration { name: "aged".into(), time: String::new(), path: Default::default(), sql: sql.into() };
             let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
