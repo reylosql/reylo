@@ -4,7 +4,7 @@
 // typed as the content mapper declares it (src/mapper-server.ts), so code that imports the file
 // runs with no build step of Reylo's and type-checks on any TypeScript, with no content mapper.
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, extname, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
@@ -272,6 +272,8 @@ export function sqlFiles(path: string, base: string): Found | string {
       // A wildcard passes over what a directory's search leaves out, as `**` would otherwise reach
       // into `target/`, and over `.` and `..`.
       if (relative(root, match).split(sep).some((part) => SKIPPED.has(part) || part === "." || part === "..")) continue;
+      // A link to a directory is passed over, as a directory's search passes over one, so that a directory reached by a link too is read once.
+      if (linked(root, match)) continue;
       if (isDirectory(match)) search(match, found);
       else if (!directories && extname(match).toLowerCase() === ".sql") found.files.push(match);
     }
@@ -292,6 +294,16 @@ const statOf = (path: string) => {
 
 const isDirectory = (path: string) => statOf(path)?.isDirectory() ?? false;
 
+/** Whether `path`, or a directory it is in below `root`, is a link to a directory. */
+function linked(root: string, path: string): boolean {
+  for (let at = path; at.length > root.length && at.startsWith(root); at = dirname(at)) {
+    try {
+      if (lstatSync(at).isSymbolicLink() && isDirectory(at)) return true;
+    } catch {}
+  }
+  return false;
+}
+
 /**
  * What the glob of path components `parts` matches under `dir`, as the glob crate `reylo generate
  * rust-sqlx` reads one with matches it: a component with no wildcard is joined as it is, a wildcard
@@ -303,7 +315,11 @@ function expand(dir: string, parts: string[]): string[] {
   const children = (at: string) => {
     try {
       // What a directory's search leaves out is passed over here too, as every match under it is left out below.
-      return readdirSync(at).filter((name) => !name.startsWith(".") && !SKIPPED.has(name)).map((name) => resolve(at, name));
+      // A link to a directory is never followed, as every match through one is left out, and a link that loops would never end.
+      return readdirSync(at)
+        .filter((name) => !name.startsWith(".") && !SKIPPED.has(name))
+        .map((name) => resolve(at, name))
+        .filter((path) => !(lstatSync(path).isSymbolicLink() && isDirectory(path)));
     } catch {
       return [];
     }

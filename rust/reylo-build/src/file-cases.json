@@ -1,5 +1,6 @@
 {
-  "tree": ["src/a.sql", "src/users/get.sql", "src/users/notes.md", "src/posts/list.SQL", "src/target/skip.sql", "src/.hidden/skip.sql", "src/.server/kept.sql", "src/gen/made.sql", "other/x.sql", "😀/q/a.sql", "gen/a.sql", "gen/b.sql", "scratch/q/get_user.sql", "scratch/q/list_users.sql", "many/1.sql", "many/2.sql", "many/3.sql", "many/4.sql", "many/5.sql", "many/6.sql", "many/7.sql", "kept/.gitkeep", "kept/q.sql", "outer/a.sql", "outer/sub/kept.sql", "outer/sub/skip.sql", "withmod/a.sql", "withmod/x.sql", "withmod/mod/m.sql", "app/[slug]/page.sql", "sorted/q/x.sql", "sorted/q-old/y.sql"],
+  "tree": ["src/a.sql", "src/users/get.sql", "src/users/notes.md", "src/posts/list.SQL", "src/target/skip.sql", "src/.hidden/skip.sql", "src/.server/kept.sql", "src/gen/made.sql", "other/x.sql", "😀/q/a.sql", "gen/a.sql", "gen/b.sql", "scratch/q/get_user.sql", "scratch/q/list_users.sql", "many/1.sql", "many/2.sql", "many/3.sql", "many/4.sql", "many/5.sql", "many/6.sql", "many/7.sql", "kept/.gitkeep", "kept/q.sql", "outer/a.sql", "outer/sub/kept.sql", "outer/sub/skip.sql", "withmod/a.sql", "withmod/x.sql", "withmod/mod/m.sql", "app/[slug]/page.sql", "sorted/q/x.sql", "sorted/q-old/y.sql", "links/real/r.sql"],
+  "links": {"links/alias": "real"},
   "gitignore": {"": "src/gen/\ngen/*.sql\nscratch/\nmany/*.sql\nkept/\nwithmod/x.sql\n", "outer/sub": "skip.sql\n"},
   "repositories": ["outer/sub", "withmod/mod"],
   "submodules": ["withmod/mod"],
@@ -34,6 +35,9 @@
     {"case": "a range written backwards matches nothing", "paths": ["src/[z-a]*.sql"], "error": ["no .sql file under src/[z-a]*.sql"]},
     {"case": "a glob's root is read by its characters, a wide one included", "paths": ["😀/q/*.sql"], "files": ["😀/q/a.sql"]},
     {"case": "a match reached through .. below a wildcard is left out", "paths": ["src/*/../*.sql"], "error": ["no .sql file under src/*/../*.sql"]},
+    {"case": "a glob passes over a link to a directory, so a directory it reaches is read once", "paths": ["links/**/*.sql"], "files": ["links/real/r.sql"]},
+    {"case": "a glob matches no link to a directory", "paths": ["links/*"], "files": ["links/real/r.sql"]},
+    {"case": "a directory's search passes over a link to a directory", "paths": ["links"], "files": ["links/real/r.sql"]},
     {"case": "braces are themselves", "paths": ["src/{a}*.sql"], "error": ["no .sql file under src/{a}*.sql"]},
     {"case": "parentheses are themselves", "paths": ["src/@(a)*.sql"], "error": ["no .sql file under src/@(a)*.sql"]},
     {"case": "a glob's wildcard matches no hidden directory", "paths": ["src/*/kept.sql"], "error": ["no .sql file under src/*/kept.sql"]},

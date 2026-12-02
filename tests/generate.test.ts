@@ -63,7 +63,7 @@ test("an export is named after its file in camelCase", () => {
 });
 
 test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
-  type Table = { tree: string[]; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
+  type Table = { tree: string[]; links: Record<string, string>; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
   const table: Table = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
   // A `[` in the directory the paths are read from is a character, never a glob's.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-file-cases-[x]-")));
@@ -77,6 +77,8 @@ test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as
     git(join(root, repository), "init", "-q");
     git(join(root, repository), "config", "core.excludesFile", join(root, "no-excludes"));
   }
+  // A junction on Windows, which needs no privilege and reads as a link.
+  for (const [link, target] of Object.entries(table.links)) symlinkSync(target, join(root, link), process.platform === "win32" ? "junction" : "dir");
   for (const [at, text] of Object.entries(table.gitignore)) writeFileSync(join(root, at, ".gitignore"), text);
   for (const file of table.tracked) git(root, "add", "-f", file);
   for (const submodule of table.submodules) git(root, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${submodule}`);

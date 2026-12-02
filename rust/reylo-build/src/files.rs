@@ -43,9 +43,12 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
         // matches.
         // Read as text, since a path's components drop a `.` that ends it.
         let root_text = root.to_string_lossy().into_owned();
+        // A link to a directory is passed over, as a directory's search passes over one, so that a
+        // directory reached by a link too is read once.
+        let linked = |entry: &Path| entry.ancestors().take_while(|at| at.starts_with(&root) && *at != *root).any(|at| at.is_symlink() && at.is_dir());
         let left_out = |entry: &Path| {
             let text = entry.to_string_lossy();
-            text.strip_prefix(root_text.as_str()).is_some_and(|rest| rest.split(std::path::is_separator).any(|part| part == "." || part == ".." || SKIPPED.contains(&part)))
+            text.strip_prefix(root_text.as_str()).is_some_and(|rest| rest.split(std::path::is_separator).any(|part| part == "." || part == ".." || SKIPPED.contains(&part))) || linked(entry)
         };
         for entry in matches.flatten().filter(|entry| !left_out(entry)) {
             if entry.is_dir() {
@@ -316,6 +319,12 @@ mod tests {
             let at = dir.join(&repository);
             git(&at, &["init", "-q"]);
             git(&at, &["config", "core.excludesFile", &dir.join("no-excludes").to_string_lossy()]);
+        }
+        for (link, target) in table["links"].as_object().unwrap() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target.as_str().unwrap(), dir.join(link)).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(target.as_str().unwrap(), dir.join(link)).unwrap();
         }
         for (at, text) in table["gitignore"].as_object().unwrap() {
             std::fs::write(dir.join(at).join(".gitignore"), text.as_str().unwrap()).unwrap();
