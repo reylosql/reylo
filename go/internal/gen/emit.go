@@ -64,6 +64,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		f.names[rowName] = true
 		seenCol := map[string]string{}
 		for _, c := range cols {
+			if c.Type != nil && c.Type.Kind == "opaque" && c.Type.Label == "void" {
+				// A void function's column holds nothing to read.
+				scanTargets = append(scanTargets, "nil")
+				continue
+			}
 			field := exported(c.Name)
 			if other, ok := seenCol[field]; ok {
 				return nil, fmt.Errorf("the columns %q and %q are both the Go field %s: alias one", other, c.Name, field)
@@ -82,8 +87,12 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 	}
 
+	f.imports["github.com/jackc/pgx/v5"] = true
 	if card == "many" {
 		f.imports["iter"] = true
+	}
+	if card == "none" {
+		f.imports["github.com/jackc/pgx/v5/pgconn"] = true
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s from %s. DO NOT EDIT.\n\npackage %s\n\n", header, q.source, p.name)
@@ -121,7 +130,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	case "none":
 		fmt.Fprintf(&b, "// Run runs the statement and returns the number of rows it changed.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (int64, error) {\n", q.name)
-		fmt.Fprintf(&b, "\ttag, err := db.Exec(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn tag.RowsAffected(), nil\n}\n", sqlConst, argList)
+		fmt.Fprintf(&b, "\ttag, err := db.Exec(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn tag.RowsAffected(), nil\n}\n\n", sqlConst, argList)
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", q.name, rowName)
@@ -140,6 +149,20 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
+	result := map[string]string{"none": "int64", "one": rowName, "at_most_one": "*" + rowName, "many": "[]" + rowName}[card]
+	fmt.Fprintf(&b, "// Queue adds the statement to a batch. Its result is there once the batch's results are closed.\n")
+	fmt.Fprintf(&b, "func (q %s) Queue(b *pgx.Batch) *Queued[%s] {\n\tr := new(Queued[%s])\n", q.name, result, result)
+	switch card {
+	case "none":
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Exec(func(tag pgconn.CommandTag) error {\n\t\tr.value, r.done = tag.RowsAffected(), true\n\t\treturn nil\n\t})\n", sqlConst, argList)
+	case "one":
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = pgx.CollectExactlyOneRow(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
+	case "at_most_one":
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = atMostOne(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
+	case "many":
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = pgx.CollectRows(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
+	}
+	b.WriteString("\treturn r\n}\n\n")
 	if card != "none" {
 		fmt.Fprintf(&b, "func %s(row pgx.CollectableRow) (r %s, err error) {\n\terr = row.Scan(%s)\n\treturn\n}\n", scan, rowName, strings.Join(scanTargets, ", "))
 	}
@@ -153,6 +176,7 @@ func emitPackage(p *pkg) ([]byte, error) {
 	fmt.Fprintf(&b, "%s. DO NOT EDIT.\n\npackage %s\n\n", header, p.name)
 	b.WriteString(`import (
 	"context"
+	"errors"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -164,6 +188,26 @@ func emitPackage(p *pkg) ([]byte, error) {
 type DBTX interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// Queued is a statement's result in a pgx.Batch, there once the batch's results are closed.
+type Queued[T any] struct {
+	value T
+	err   error
+	done  bool
+}
+
+// ErrNotRun is the result of a queued statement whose batch has not been sent and closed, or
+// stopped at an earlier statement's error, which closing the batch's results returns.
+var ErrNotRun = errors.New("the statement's batch has not run it")
+
+// Result returns the statement's result, or its error.
+func (q *Queued[T]) Result() (T, error) {
+	if !q.done {
+		var zero T
+		return zero, ErrNotRun
+	}
+	return q.value, q.err
 }
 
 // atMostOne reads the row of a statement that returns at most one: nil when there is none.

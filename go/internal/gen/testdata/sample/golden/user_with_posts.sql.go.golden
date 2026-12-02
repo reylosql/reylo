@@ -50,6 +50,17 @@ func (q UserWithPosts) Run(ctx context.Context, db DBTX) (*UserWithPostsRow, err
 	return atMostOne(rows, scanUserWithPostsRow)
 }
 
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+func (q UserWithPosts) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
+	r := new(Queued[*UserWithPostsRow])
+	b.Queue(userWithPostsSQL, q.Email).Query(func(rows pgx.Rows) error {
+		r.value, r.err = atMostOne(rows, scanUserWithPostsRow)
+		r.done = true
+		return r.err
+	})
+	return r
+}
+
 func scanUserWithPostsRow(row pgx.CollectableRow) (r UserWithPostsRow, err error) {
 	err = row.Scan(&r.ID, &r.Profile, &r.Posts)
 	return

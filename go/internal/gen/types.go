@@ -51,6 +51,11 @@ func (m *mapper) goType(t *Type, name, where string, param bool) (string, error)
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", where)
 	}
+	if t.Label == "inet" || t.Label == "cidr" {
+		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
+		m.file.imports["net/netip"] = true
+		return "netip.Prefix", nil
+	}
 	switch t.Kind {
 	case "boolean":
 		return "bool", nil
@@ -109,6 +114,14 @@ func (m *mapper) goType(t *Type, name, where string, param bool) (string, error)
 			return "json.RawMessage", nil
 		}
 		return m.slotType(*t.Content, name, where, param)
+	case "decimal":
+		// Exact, with infinity and NaN; which decimal package to offer instead is still open.
+		m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
+		return "pgtype.Numeric", nil
+	case "duration":
+		// Exact: months, days and microseconds apart, since a month has no fixed length.
+		m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
+		return "pgtype.Interval", nil
 	}
 	label := t.Label
 	if label == "" {

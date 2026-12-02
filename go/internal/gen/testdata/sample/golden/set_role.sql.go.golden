@@ -4,6 +4,9 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const setRoleSQL = `update users set role = $1 where id = $2`
@@ -21,4 +24,14 @@ func (q SetRole) Run(ctx context.Context, db DBTX) (int64, error) {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+func (q SetRole) Queue(b *pgx.Batch) *Queued[int64] {
+	r := new(Queued[int64])
+	b.Queue(setRoleSQL, q.Role, q.ID).Exec(func(tag pgconn.CommandTag) error {
+		r.value, r.done = tag.RowsAffected(), true
+		return nil
+	})
+	return r
 }

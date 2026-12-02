@@ -82,7 +82,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "reylo generate go: wrote nothing, since a statement has an error")
 		return 1
 	}
-	written := 0
+	written, failedDirs := 0, 0
 	for _, d := range dirs {
 		var ds []Descriptor
 		for _, f := range d.files {
@@ -90,8 +90,11 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		}
 		outs, err := Generate(d.name, d.files, ds)
 		if err != nil {
-			fmt.Fprintln(stderr, "reylo generate go:", err)
-			return 1
+			for _, line := range strings.Split(err.Error(), "\n") {
+				fmt.Fprintln(stderr, "reylo generate go:", line)
+			}
+			failedDirs++
+			continue
 		}
 		n, err := write(d.path, outs)
 		if err != nil {
@@ -99,6 +102,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		written += n
+	}
+	if failedDirs > 0 {
+		fmt.Fprintf(stderr, "reylo generate go: %d of %d packages not written\n", failedDirs, len(dirs))
+		return 1
 	}
 	fmt.Fprintf(stdout, "reylo generate go: %d statements in %d packages, %d files changed\n", len(files), len(dirs), written)
 	return 0
@@ -109,22 +116,29 @@ func Generate(pkgName string, files []string, descs []Descriptor) (map[string][]
 	p := &pkg{name: pkgName, enums: map[string]*enum{}}
 	outs := map[string][]byte{}
 	names := map[string]string{}
+	var errs []error
 	for i, path := range files {
 		d := descs[i]
 		if d.Dialect.Name != "" && d.Dialect.Name != "postgres" {
-			return nil, fmt.Errorf("%s: only Postgres is written for Go so far, not %s", path, d.Dialect.Name)
+			errs = append(errs, fmt.Errorf("%s: only Postgres is written for Go so far, not %s", path, d.Dialect.Name))
+			continue
 		}
 		base := filepath.Base(path)
 		name := exported(strings.TrimSuffix(base, ".sql"))
 		if other, ok := names[name]; ok {
-			return nil, fmt.Errorf("%s and %s are both the Go type %s: rename one", other, path, name)
+			errs = append(errs, fmt.Errorf("%s and %s are both the Go type %s: rename one", other, path, name))
+			continue
 		}
 		names[name] = path
 		src, err := emitQuery(p, query{source: base, name: name, desc: d})
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
 		}
 		outs[base+".go"] = src
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	shared, err := emitPackage(p)
 	if err != nil {

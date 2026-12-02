@@ -27,6 +27,17 @@ func (q CountUsers) Run(ctx context.Context, db DBTX) (CountUsersRow, error) {
 	return pgx.CollectExactlyOneRow(rows, scanCountUsersRow)
 }
 
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+func (q CountUsers) Queue(b *pgx.Batch) *Queued[CountUsersRow] {
+	r := new(Queued[CountUsersRow])
+	b.Queue(countUsersSQL).Query(func(rows pgx.Rows) error {
+		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanCountUsersRow)
+		r.done = true
+		return r.err
+	})
+	return r
+}
+
 func scanCountUsersRow(row pgx.CollectableRow) (r CountUsersRow, err error) {
 	err = row.Scan(&r.Total)
 	return

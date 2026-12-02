@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,26 @@ import (
 type DBTX interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// Queued is a statement's result in a pgx.Batch, there once the batch's results are closed.
+type Queued[T any] struct {
+	value T
+	err   error
+	done  bool
+}
+
+// ErrNotRun is the result of a queued statement whose batch has not been sent and closed, or
+// stopped at an earlier statement's error, which closing the batch's results returns.
+var ErrNotRun = errors.New("the statement's batch has not run it")
+
+// Result returns the statement's result, or its error.
+func (q *Queued[T]) Result() (T, error) {
+	if !q.done {
+		var zero T
+		return zero, ErrNotRun
+	}
+	return q.value, q.err
 }
 
 // atMostOne reads the row of a statement that returns at most one: nil when there is none.

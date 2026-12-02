@@ -52,6 +52,17 @@ func (q ListPosts) All(ctx context.Context, db DBTX) iter.Seq2[ListPostsRow, err
 	return each(ctx, db, listPostsSQL, []any{q.UserID}, scanListPostsRow)
 }
 
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+func (q ListPosts) Queue(b *pgx.Batch) *Queued[[]ListPostsRow] {
+	r := new(Queued[[]ListPostsRow])
+	b.Queue(listPostsSQL, q.UserID).Query(func(rows pgx.Rows) error {
+		r.value, r.err = pgx.CollectRows(rows, scanListPostsRow)
+		r.done = true
+		return r.err
+	})
+	return r
+}
+
 func scanListPostsRow(row pgx.CollectableRow) (r ListPostsRow, err error) {
 	err = row.Scan(&r.ID, &r.Title, &r.Status, &r.Tags, &r.Score, &r.Author)
 	return
