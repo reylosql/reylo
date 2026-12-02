@@ -93,9 +93,10 @@ fn distinct(scans: Vec<Scan>) -> Vec<Scan> {
     out
 }
 
-/// What a Postgres plan's tables are, from the catalog: each relation's partitioned table, the
-/// first column of each index on it, and the first column of each index by its name. A key is a
-/// schema and a name; an index on an expression has no first column.
+/// What a Postgres plan's tables are, from the catalog: each relation's partitioned table; the
+/// first column of each index on it that serves a filter on that column, a valid btree index over
+/// every row (not a partial one, a hash or a GIN index); and the first column of every index by its
+/// name. A key is a schema and a name; an index on an expression has no first column.
 #[derive(Clone, Debug, Default)]
 pub struct PgCatalog {
     pub roots: HashMap<(String, String), (String, String)>,
@@ -137,9 +138,13 @@ pub fn postgres(plan: &Value, placeholders: &HashMap<String, String>, catalog: &
 
 fn postgres_node(node: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog, out: &mut Vec<Scan>) {
     let children = node["Plans"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if let (true, Some(filter)) = (whole(node, catalog), node["Filter"].as_str()) {
-        if let Some(scan) = postgres_scan(node, filter, None, placeholders, catalog) {
-            out.push(scan);
+    // A table read whole to filter it, or through an index whose first column its condition
+    // leaves out, which reads the whole index.
+    if whole(node, catalog) {
+        if let Some(condition) = ["Filter", "Index Cond", "Recheck Cond"].iter().find_map(|k| node[*k].as_str()) {
+            if let Some(scan) = postgres_scan(node, condition, None, placeholders, catalog) {
+                out.push(scan);
+            }
         }
     }
     let kind = node["Node Type"].as_str().unwrap_or_default();
@@ -168,21 +173,34 @@ fn postgres_node(node: &Value, placeholders: &HashMap<String, String>, catalog: 
 fn postgres_scan(node: &Value, condition: &str, join: Option<bool>, placeholders: &HashMap<String, String>, catalog: &PgCatalog) -> Option<Scan> {
     let relation = node["Relation Name"].as_str()?;
     let schema = node["Schema"].as_str().unwrap_or_default();
+    // A system catalog takes no index of the user's.
+    if schema == "pg_catalog" || schema == "information_schema" {
+        return None;
+    }
     let alias = node["Alias"].as_str().unwrap_or(relation);
     let tokens = pg_tokens(condition);
-    let compared: Vec<Compared> = compared(&tokens).into_iter().filter(|c| c.alias.as_deref().is_none_or(|a| a == alias)).collect();
-    if compared.is_empty() {
+    let mine = |c: &Compared| c.alias.as_deref().is_none_or(|a| a == alias);
+    if !compared(&tokens).iter().any(mine) {
         return None;
     }
     let key = (schema.to_string(), relation.to_string());
     let leading = catalog.leading.get(&key).map(Vec::as_slice).unwrap_or_default();
-    if compared.iter().any(|c| c.bare && leading.contains(&c.column)) {
+    // Served where every branch of an OR that reads the table compares a column an index starts
+    // with, as a bitmap scan of each would; a branch that reads no column of it (`$1 IS NULL`, an
+    // optional filter) is the generic plan's, and a known value drops it.
+    let branches = or_branches(&tokens);
+    let reading: Vec<&[Tok]> = branches.iter().copied().filter(|b| column_refs(b).iter().any(|(a, _)| a.as_deref().is_none_or(|a| a == alias))).collect();
+    if !reading.is_empty() && reading.iter().all(|b| compared(b).iter().any(|c| mine(c) && c.bare && leading.contains(&c.column))) {
         return None;
     }
     let join = join.unwrap_or_else(|| column_refs(&tokens).iter().any(|(a, _)| a.as_deref().is_some_and(|a| a != alias)));
-    // A partition is reported as its partitioned table, under the name the statement gave that.
-    let (_, root) = catalog.roots.get(&key).cloned().unwrap_or(key.clone());
-    let named = if root != relation { alias.rsplit_once('_').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())).map_or(alias, |(a, _)| a) } else { alias };
+    // A partition read through its partitioned table is reported as that table, under the name the
+    // statement gave it, which Postgres numbers for each partition (`ev_1`); one the statement
+    // names itself keeps its own.
+    let (root, named) = match catalog.roots.get(&key).map(|(_, root)| root.clone()).filter(|root| root != relation && alias != relation) {
+        Some(root) => (root, alias.rsplit_once('_').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())).map_or(alias, |(a, _)| a)),
+        None => (relation.to_string(), alias),
+    };
     let mut text = condition.to_string();
     // A filter reads its own table's columns, which need no name before them.
     if !join {
@@ -232,14 +250,23 @@ fn narrows_index(node: &Value, catalog: &PgCatalog) -> bool {
     let schema = node["Schema"].as_str().unwrap_or_default().to_string();
     let index = node["Index Name"].as_str().unwrap_or_default().to_string();
     match catalog.index_leading.get(&(schema, index)) {
-        Some(first) => compared(&pg_tokens(condition)).iter().any(|c| c.column == *first),
+        Some(first) => column_refs(&pg_tokens(condition)).iter().any(|(_, c)| c == first),
         None => true,
     }
 }
 
-/// Whether a bitmap scan reads an index whole: some bitmap index scan under it doesn't narrow it.
+/// Whether a bitmap scan reads an index whole: its bitmap index scan doesn't narrow it, any branch
+/// of an OR of them doesn't, or every branch of an AND doesn't.
 fn whole_bitmap(node: &Value, catalog: &PgCatalog) -> bool {
-    node["Plans"].as_array().is_some_and(|plans| plans.iter().any(|p| if p["Node Type"] == "Bitmap Index Scan" { !narrows_index(&Value::Object(with_schema(p, node)), catalog) } else { whole_bitmap(p, catalog) }))
+    fn whole_index(p: &Value, heap: &Value, catalog: &PgCatalog) -> bool {
+        let children = p["Plans"].as_array().map(Vec::as_slice).unwrap_or_default();
+        match p["Node Type"].as_str().unwrap_or_default() {
+            "Bitmap Index Scan" => !narrows_index(&Value::Object(with_schema(p, heap)), catalog),
+            "BitmapAnd" => children.iter().all(|c| whole_index(c, heap, catalog)),
+            _ => children.iter().any(|c| whole_index(c, heap, catalog)),
+        }
+    }
+    node["Plans"].as_array().is_some_and(|plans| plans.iter().any(|p| whole_index(p, node, catalog)))
 }
 
 /// A bitmap index scan node, which names no schema, with its heap scan's.
@@ -376,9 +403,48 @@ fn pg_tokens(text: &str) -> Vec<Tok> {
 /// The words Postgres writes in a condition that are no column.
 const KEYWORDS: [&str; 18] = ["AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "ANY", "ALL", "ARRAY", "CASE", "WHEN", "THEN", "ELSE", "END", "IN", "DISTINCT", "FROM"];
 
-/// The comparisons an index can serve: equality and order, a pattern's prefix, a null test, and the
-/// containment and overlap operators of GIN and GiST indexes. Not `<>`, which no index serves.
-const INDEXABLE: [&str; 11] = ["=", "<", ">", "<=", ">=", "~~", "@>", "<@", "&&", "@@", "IS"];
+/// The comparisons a btree index serves, and the null test `IS NULL`. Not `<>`, `IS DISTINCT FROM`,
+/// `NOT IN` or a pattern, which a btree serves only for a prefix the plan can't show, nor another
+/// kind of index's operators, which [`PgCatalog::leading`] doesn't hold.
+const INDEXABLE: [&str; 6] = ["=", "<", ">", "<=", ">=", "IS"];
+
+/// The types a column may be cast to in a plan and still read through its index: a `varchar` or
+/// `char` column compared as `text`.
+const SAME_INDEX: [&str; 6] = ["text", "character", "varchar", "bpchar", "name", "citext"];
+
+/// A condition's branches at its top level: its OR's, or the condition itself.
+fn or_branches(tokens: &[Tok]) -> Vec<&[Tok]> {
+    let mut tokens = tokens;
+    // Parentheses around the whole condition.
+    while tokens.first() == Some(&Tok::Open) && tokens.last() == Some(&Tok::Close) && {
+        let mut depth = 0;
+        tokens.iter().enumerate().all(|(i, t)| {
+            match t {
+                Tok::Open => depth += 1,
+                Tok::Close => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || i == tokens.len() - 1
+        })
+    } {
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    let mut out = Vec::new();
+    let (mut depth, mut from) = (0, 0);
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            Tok::Name(w) if depth == 0 && w == "OR" => {
+                out.push(&tokens[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&tokens[from..]);
+    out
+}
 
 /// A column a condition compares with an operator an index serves: bare, as an index on the column
 /// serves it (`status = $1`, or a cast of it, `(status)::text = $1`), or inside an expression, as
@@ -424,18 +490,40 @@ fn column_at(tokens: &[Tok], i: usize) -> Option<(Option<String>, String, usize)
 
 /// Each column the condition compares as an index could serve ([`Compared`]).
 fn compared(tokens: &[Tok]) -> Vec<Compared> {
+    // Whether each token is inside a group a NOT negates, as `NOT (ANY (…))` writes `NOT IN`.
+    let mut negated = Vec::with_capacity(tokens.len());
+    let mut groups: Vec<bool> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let inside = groups.last().copied().unwrap_or(false);
+        match t {
+            Tok::Open => groups.push(inside || (i > 0 && tokens[i - 1] == Tok::Name("NOT".into()))),
+            Tok::Close => {
+                groups.pop();
+            }
+            _ => {}
+        }
+        negated.push(inside);
+    }
     let mut out = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         let op = match t {
             Tok::Op(op) => op.as_str(),
-            Tok::Name(word) if word == "IS" => "IS",
+            // `IS NULL`, not `IS NOT NULL` or `IS DISTINCT FROM`.
+            Tok::Name(word) if word == "IS" && tokens.get(i + 1) == Some(&Tok::Name("NULL".into())) => "IS",
             _ => continue,
         };
-        if !INDEXABLE.contains(&op) {
+        if !INDEXABLE.contains(&op) || negated[i] {
             continue;
         }
-        out.extend(operand(tokens, i, false));
-        out.extend(operand(tokens, i, true));
+        let (left, right) = (operand(tokens, i, false), operand(tokens, i, true));
+        // Two columns of one row, compared with each other, which no index on either narrows.
+        if let ([l], [r]) = (left.as_slice(), right.as_slice()) {
+            if l.alias == r.alias {
+                continue;
+            }
+        }
+        out.extend(left);
+        out.extend(right);
     }
     out
 }
@@ -485,7 +573,7 @@ fn operand(tokens: &[Tok], at: usize, right: bool) -> Vec<Compared> {
             while k < side.len() {
                 match (&side[k], side.get(k + 1)) {
                     (Tok::Close, _) => k += 1,
-                    (Tok::Cast, Some(Tok::Name(_))) => {
+                    (Tok::Cast, Some(Tok::Name(name))) if SAME_INDEX.contains(&name.as_str()) => {
                         k += 2;
                         // A type of more than one word, or an array of it.
                         while matches!(side.get(k), Some(Tok::Name(_)) | Some(Tok::Op(_))) && !matches!(side.get(k), Some(Tok::Op(o)) if o != "[" && o != "]") {
@@ -586,18 +674,23 @@ pub struct SqliteCatalog {
     pub leading: HashMap<String, Vec<String>>,
 }
 
-/// The tests that skip a row on a comparison of its values. Not a null test, which a join's lookup
-/// makes before it looks a row up, nor a lookup in a temporary table, as `distinct` makes.
-const TESTS: [&str; 9] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "If", "IfNot", "IsTrue"];
+/// The tests that skip a row unless a comparison an index serves holds: `Ne` skips the rows not
+/// equal, as `=` compiles, and the order tests a range. Not `Eq`, which skips the equal rows, as
+/// `<>` compiles; nor a null test, which a join's lookup makes before it looks a row up; nor a
+/// truth test of an expression (`like`, a function's result); nor a lookup in a temporary table,
+/// as `distinct` makes.
+const TESTS: [&str; 5] = ["Ne", "Lt", "Le", "Gt", "Ge"];
 
 /// The scans of a SQLite program, `explain`'s answer. SQLite's `explain query plan` writes `SCAN
 /// calls` for a table it reads whole whether it filters the rows or not, so the program is read
 /// instead: a loop that starts at a table's (or an index's) first row and goes to its next, and
-/// that skips a row on a test, reads the table whole to filter it, unless an index on the table
-/// starts with a column the test reads (held to the catalog, as the module's comment says). A test
-/// that reads another table's column is a join. A table SQLite builds an automatic index of, for a
-/// join, is a join no index serves, on the columns `explain query plan` names for it (`automatic`,
-/// one list per automatic index, in the program's order).
+/// that skips a row on a test ([`TESTS`]), reads the table whole to filter it. Each test is traced
+/// back through its registers to the column it compares, read bare or through a function. The loop
+/// is held to the catalog, as the module's comment says: it is reported unless an index starts
+/// with a column one of its tests compares bare. A test that compares another table's column is a
+/// join. A table SQLite builds an automatic index of, for a join, is a join no index serves, on the
+/// columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
+/// program's order).
 pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) -> Vec<Scan> {
     let mut opened: HashMap<i64, &Btree> = HashMap::new();
     for op in ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite") {
@@ -608,41 +701,63 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
     let autoindexes: Vec<i64> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").map(|o| o.p1).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
+    // The last instruction before `at` that writes register `reg`.
+    let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && matches!(o.opcode.as_str(), "Column" | "Function" | "PureFunc" | "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null") && writes(o) == Some(reg)).last();
     let mut out = Vec::new();
     let mut built = 0;
     for &(cursor, from, to) in &loops {
-        let Some(read) = opened.get(&cursor) else { continue };
         let nested: Vec<(i64, i64)> = loops.iter().filter(|&&(_, a, b)| a > from && b < to).map(|&(_, a, b)| (a, b)).collect();
         let own = |o: &&Op| o.addr > from && o.addr < to && !nested.iter().any(|&(a, b)| o.addr > a && o.addr < b);
-        // The loop that fills an automatic index, in its own body rather than a loop inside it.
+        // The loop that fills an automatic index, in its own body rather than a loop inside it,
+        // counted whatever it reads, so that each takes its own list of columns.
         if ops.iter().filter(own).any(|o| o.opcode == "IdxInsert" && autoindexes.contains(&o.p1)) {
             let columns = automatic.get(built).cloned().unwrap_or_default();
             built += 1;
-            out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
+            if let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) {
+                out.push(Scan { table: read.table.clone(), alias: None, join: true, condition: None, columns });
+            }
             continue;
         }
-        let Some(last) = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).map(|o| o.addr).max() else { continue };
-        // The columns read up to the last test. A read of the same table through another cursor
-        // (its row, behind an index read whole) is the table's own column; one of another table's
-        // makes the test a join.
-        let (mut columns, mut join) = (Vec::new(), false);
-        for o in ops.iter().filter(own).filter(|o| o.opcode == "Column" && o.addr < last) {
-            let Some(b) = opened.get(&o.p1) else { continue };
-            let Some(name) = usize::try_from(o.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
-            if b.table == read.table {
-                columns.push(name.clone());
-            } else {
-                join = true;
+        let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) else { continue };
+        let (mut columns, mut bare, mut join) = (Vec::new(), Vec::new(), false);
+        for test in ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to) {
+            for reg in [test.p1, test.p3] {
+                // The column a register holds, read bare or as a function's first argument.
+                let (column, is_bare) = match writer(reg, test.addr) {
+                    Some(w) if w.opcode == "Column" => (Some(w), true),
+                    Some(w) if w.opcode == "Function" || w.opcode == "PureFunc" => (writer(w.p2, w.addr).filter(|c| c.opcode == "Column"), false),
+                    _ => (None, false),
+                };
+                let Some(c) = column else { continue };
+                let Some(b) = opened.get(&c.p1) else { continue };
+                let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
+                if b.table == read.table {
+                    columns.push(name.clone());
+                    if is_bare {
+                        bare.push(name.clone());
+                    }
+                } else {
+                    join = true;
+                }
             }
         }
         let columns = unique(columns);
         let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        if columns.is_empty() || columns.iter().any(|c| leading.contains(c)) {
+        if columns.is_empty() || bare.iter().any(|c| leading.contains(c)) {
             continue;
         }
         out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
     }
     distinct(out)
+}
+
+/// The register an instruction writes.
+fn writes(op: &Op) -> Option<i64> {
+    match op.opcode.as_str() {
+        "Column" | "Function" | "PureFunc" => Some(op.p3),
+        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" => Some(op.p2),
+        _ => None,
+    }
 }
 
 fn unique(names: Vec<String>) -> Vec<String> {
@@ -693,15 +808,20 @@ fn mysql_node(node: &Value, tables: &HashMap<String, String>, leading: &HashMap<
                 }
             }
             if let (Some(name), Some(access), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
-                if access == "ALL" || access == "index" {
+                let table = tables.get(name).cloned().unwrap_or_else(|| name.to_string());
+                if (access == "ALL" || access == "index") && !node["materialized_from_subquery"].is_object() {
+                    let firsts: Vec<&String> = leading.get(&table).map(|keys| keys.values().collect()).unwrap_or_default();
                     let refs = mysql_columns(condition);
-                    let columns: Vec<String> = unique(refs.iter().filter(|(t, _)| t == name).map(|(_, c)| c.clone()).collect());
-                    let table = tables.get(name).cloned().unwrap_or_else(|| name.to_string());
-                    let keys = leading.get(&table);
-                    let served = keys.is_some_and(|keys| keys.values().any(|first| columns.contains(first)));
-                    if !columns.is_empty() && !served {
+                    let mine: Vec<&(String, String, bool)> = refs.iter().filter(|(t, _, indexable)| t == name && *indexable).collect();
+                    // Served where every branch of an OR that compares a column of the table
+                    // compares one an index starts with.
+                    let branches: Vec<Vec<(String, String, bool)>> = or_split(condition).iter().map(|b| mysql_columns(b)).collect();
+                    let reading: Vec<&Vec<(String, String, bool)>> = branches.iter().filter(|b| b.iter().any(|(t, _, i)| t == name && *i)).collect();
+                    let served = reading.iter().all(|b| b.iter().any(|(t, c, i)| t == name && *i && firsts.contains(&c)));
+                    if !mine.is_empty() && !served {
+                        let columns = unique(mine.iter().map(|(_, c, _)| c.clone()).collect());
                         let alias = Some(name.to_string()).filter(|n| *n != table);
-                        out.push(Scan { table, alias, join: refs.iter().any(|(t, _)| t != name), condition: None, columns });
+                        out.push(Scan { table, alias, join: refs.iter().any(|(t, _, _)| t != name), condition: None, columns });
                     }
                 }
             }
@@ -711,15 +831,55 @@ fn mysql_node(node: &Value, tables: &HashMap<String, String>, leading: &HashMap<
     }
 }
 
-/// The columns a MySQL condition compares, each with the name of its table: `` `db`.`t`.`c` ``, or
-/// `` `t`.`c` `` in a condition MySQL writes without the database. A column MySQL tests only `is
-/// not null`, which it adds itself to a join's columns, is none of the statement's conditions.
-fn mysql_columns(condition: &str) -> Vec<(String, String)> {
+/// A MySQL condition's branches at its top level, its parentheses dropped: its `or`'s, or itself.
+fn or_split(condition: &str) -> Vec<&str> {
+    let mut text = condition.trim();
+    while text.starts_with('(') && text.ends_with(')') && balanced(&text[1..text.len() - 1]) {
+        text = &text[1..text.len() - 1];
+    }
+    let (mut out, mut depth, mut from, mut quoted) = (Vec::new(), 0i32, 0, None::<char>);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        match quoted {
+            Some(q) if c == q => quoted = None,
+            Some(_) => {}
+            None if c == '\'' || c == '`' => quoted = Some(c),
+            None if c == '(' => depth += 1,
+            None if c == ')' => depth -= 1,
+            None if depth == 0 && text[i..].starts_with(" or ") => {
+                out.push(&text[from..i]);
+                from = i + 4;
+                i += 3;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    out.push(&text[from..]);
+    out
+}
+
+/// The comparisons beside a column that an index serves: equality, order, a range and a list, the
+/// column on either side. Not `<>`, `like` or a function of the column.
+const MYSQL_AFTER: [&str; 8] = [" = ", " < ", " > ", " <= ", " >= ", " <=> ", " between ", " in ("];
+const MYSQL_BEFORE: [&str; 6] = [" = ", " < ", " > ", " <= ", " >= ", " <=> "];
+
+/// The columns a MySQL condition reads, each with the name of its table and whether it is compared
+/// bare as an index serves ([`MYSQL_AFTER`]): `` `db`.`t`.`c` ``, or `` `t`.`c` `` in a condition
+/// MySQL writes without the database. A column MySQL tests only `is not null`, which it adds itself
+/// to a join's columns, is none of the statement's conditions.
+fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     let mut names: Vec<String> = Vec::new();
+    let mut began = 0;
     let mut chars = condition.char_indices().peekable();
-    while let Some((_, c)) = chars.next() {
+    while let Some((at, c)) = chars.next() {
         if c == '`' {
+            if names.is_empty() {
+                began = at;
+            }
             let mut name = String::new();
             let mut end = condition.len();
             while let Some((i, c)) = chars.next() {
@@ -739,8 +899,11 @@ fn mysql_columns(condition: &str) -> Vec<(String, String)> {
                 chars.next();
                 continue;
             }
-            if names.len() >= 2 && !condition[end..].trim_start_matches(')').starts_with(" is not null") {
-                out.push((names[names.len() - 2].clone(), names[names.len() - 1].clone()));
+            let after = condition[end..].trim_start_matches(')');
+            if names.len() >= 2 && !after.starts_with(" is not null") {
+                let before = &condition[..began];
+                let indexable = MYSQL_AFTER.iter().any(|op| condition[end..].starts_with(op)) || MYSQL_BEFORE.iter().any(|op| before.ends_with(op));
+                out.push((names[names.len() - 2].clone(), names[names.len() - 1].clone(), indexable));
             }
             names.clear();
         } else if c == '\'' {
@@ -876,7 +1039,7 @@ mod tests {
     #[test]
     fn an_index_whose_first_column_the_condition_leaves_out_is_read_whole() {
         // `select id from calls where at > $1`, on the index of (workspace_id, at).
-        let plan = json!([{"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Recheck Cond": "(calls.at > $1)", "Filter": "(calls.at > $1)", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": "calls_workspace_id_at_idx", "Index Cond": "(calls.at > $1)"}]}}]);
+        let plan = json!([{"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Recheck Cond": "(calls.at > $1)", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": "calls_workspace_id_at_idx", "Index Cond": "(calls.at > $1)"}]}}]);
         assert_eq!(found(&plan, &["before"]), ["Postgres reads every row of calls: no index serves its filter at > :before"]);
     }
 
@@ -884,12 +1047,43 @@ mod tests {
     fn a_partition_is_reported_once_as_its_partitioned_table() {
         let mut catalog = catalog();
         for n in 1..=3 {
-            catalog.roots.insert(("public".into(), format!("ev_{n}")), ("public".into(), "ev".into()));
+            catalog.roots.insert(("public".into(), format!("ev_p{n}")), ("public".into(), "ev".into()));
         }
-        let scan = |n: u32| json!({"Node Type": "Seq Scan", "Relation Name": format!("ev_{n}"), "Schema": "public", "Alias": format!("ev_{n}"), "Filter": format!("(ev_{n}.kind = $1)")});
+        let scan = |n: u32| json!({"Node Type": "Seq Scan", "Relation Name": format!("ev_p{n}"), "Schema": "public", "Alias": format!("ev_{n}"), "Filter": format!("(ev_{n}.kind = $1)")});
         let plan = json!([{"Plan": {"Node Type": "Append", "Plans": [scan(1), scan(2), scan(3)]}}]);
         let scans = postgres(&plan, &placeholders(&["kind"]), &catalog);
         assert_eq!(scans.iter().map(|s| (s.message("Postgres"), s.named().to_string())).collect::<Vec<_>>(), [("Postgres reads every row of ev: no index serves its filter kind = :kind".to_string(), "ev".to_string())]);
+        // A partition the statement names itself is reported as itself.
+        let plan = json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "ev_p2", "Schema": "public", "Alias": "ev_p2", "Filter": "(ev_p2.kind = $1)"}}]);
+        assert_eq!(postgres(&plan, &placeholders(&["kind"]), &catalog)[0].table, "ev_p2");
+    }
+
+    #[test]
+    fn every_branch_of_an_or_that_reads_the_table_needs_an_index() {
+        let seq = |filter: &str| json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Filter": filter}}]);
+        assert_eq!(found(&seq("((calls.workspace_id = $1) OR (calls.status = $2))"), &["w", "s"]), ["Postgres reads every row of calls: no index serves its filter (workspace_id = :w) OR (status = :s)"]);
+        assert_eq!(found(&seq("((calls.workspace_id = $1) OR (calls.id = $2))"), &["w", "i"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_condition_no_btree_index_serves_is_no_finding_and_a_cast_to_another_type_is_one() {
+        let seq = |filter: &str| json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Filter": filter}}]);
+        for filter in ["(calls.status IS DISTINCT FROM $1)", "(NOT (calls.status IS DISTINCT FROM $1))", "(NOT (ANY (calls.status = (hashed SubPlan 1).col1)))", "(calls.status ~~ $1)", "(calls.status IS NOT NULL)", "(calls.at > calls.created)"] {
+            assert_eq!(found(&seq(filter), &["x"]), Vec::<String>::new(), "{filter}");
+        }
+        // A day of a timestamp, which an index of the timestamp doesn't serve.
+        let mut catalog = catalog();
+        catalog.leading.get_mut(&("public".to_string(), "calls".to_string())).unwrap().push("at".into());
+        assert_eq!(postgres(&seq("((calls.at)::date = $1)"), &placeholders(&["day"]), &catalog).len(), 1);
+        assert_eq!(postgres(&seq("((calls.at)::text = $1)"), &placeholders(&["day"]), &catalog), []);
+    }
+
+    #[test]
+    fn an_index_condition_on_the_first_column_narrows_whatever_its_operator() {
+        let mut catalog = catalog();
+        catalog.index_leading.insert(("public".into(), "calls_body_gin".into()), "body".into());
+        let plan = json!([{"Plan": {"Node Type": "Bitmap Heap Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Recheck Cond": "(calls.body ? $1)", "Filter": "(calls.deleted_at > $2)", "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": "calls_body_gin", "Index Cond": "(calls.body ? $1)"}]}}]);
+        assert_eq!(postgres(&plan, &placeholders(&["k", "t"]), &catalog), []);
     }
 
     #[test]
@@ -897,7 +1091,7 @@ mod tests {
         let c = |text: &str| compared(&pg_tokens(text)).into_iter().map(|c| (c.alias.unwrap_or_default(), c.column, c.bare)).collect::<Vec<_>>();
         assert_eq!(c("((calls.status)::text = $1)"), [("calls".into(), "status".into(), true)]);
         assert_eq!(c("(lower(m.name) = $1)"), [("m".into(), "name".into(), false)]);
-        assert_eq!(c("((c.a = $1) OR (\"Odd\".\"B\" ~~ 'x%'::text))"), [("c".into(), "a".into(), true), ("Odd".into(), "B".into(), true)]);
+        assert_eq!(c("((c.a = $1) OR (\"Odd\".\"B\" = 'x'::text))"), [("c".into(), "a".into(), true), ("Odd".into(), "B".into(), true)]);
         assert_eq!(c("(c.id = ANY ($1))"), [("c".into(), "id".into(), true)]);
         assert_eq!(c("(c.status <> $1)"), []);
         assert_eq!(c("(c.model = m.name)"), [("c".into(), "model".into(), true), ("m".into(), "name".into(), true)]);
@@ -946,6 +1140,9 @@ mod tests {
         // `select c.id, m.provider from calls c join models m on m.name = c.model`: a null test before the lookup.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 4, 0), op(4, "Rewind", 0, 13, 0), op(5, "Column", 0, 2, 1), op(6, "IsNull", 1, 12, 0), op(7, "SeekGE", 1, 12, 1), op(10, "ResultRow", 2, 2, 0), op(12, "Next", 0, 5, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[("models", &["name"])])), []);
+        // `select id from calls where model <> ?1`: an Eq that skips the equal rows, which no index serves.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 2, 1), op(4, "Eq", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
     }
 
     #[test]
@@ -971,6 +1168,13 @@ mod tests {
         assert_eq!(mysql(&implied, &tables, &leading), Planned::default());
         let quoted = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`sample`.`calls`.`status` = '`x`.`y`')"}}});
         assert_eq!(mysql(&quoted, &tables, &leading).scans[0].columns, ["status"]);
+        // An OR one of whose branches no index serves, and a comparison no index serves.
+        let or = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "((`sample`.`calls`.`workspace_id` = 1) or (`sample`.`calls`.`status` = 'a'))"}}});
+        assert_eq!(mysql(&or, &tables, &leading).scans[0].columns, ["workspace_id", "status"]);
+        for condition in ["(`sample`.`calls`.`status` <> 'a')", "(lower(`sample`.`calls`.`status`) like 'a%')"] {
+            let plan = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": condition}}});
+            assert_eq!(mysql(&plan, &tables, &leading), Planned::default(), "{condition}");
+        }
         let cut = json!({"query_block": {"select_id": 1, "message": "no matching row in const table"}});
         assert!(mysql(&cut, &tables, &leading).unchecked.is_some());
     }

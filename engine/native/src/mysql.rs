@@ -59,7 +59,9 @@ impl Connection {
     /// none of the tables joined after it.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         let conn = &mut self.conn;
-        let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().map(|name| analysis.params.iter().find(|p| p.name == *name).map_or(mysql_async::Value::from("0"), |p| example(&p.ty.kind))).collect();
+        // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
+        // of its own: two bound to one value would make a range empty and end the plan there.
+        let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().enumerate().map(|(i, name)| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), i)).collect();
         let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
         let plan = match explained {
             Ok(Some(text)) => text,
@@ -67,7 +69,7 @@ impl Connection {
             // Only a connection lost is a failure: a statement the server or the driver won't
             // explain (one whose text the driver reads a `:name` in) has no plan to read.
             Err(e @ mysql_async::Error::Io(_)) => return Err(Failure::Unreachable(e.to_string())),
-            Err(_) => return Ok(Default::default()),
+            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
         };
         let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
         let lost = |e: mysql_async::Error| Failure::Unreachable(e.to_string());
@@ -76,9 +78,11 @@ impl Connection {
         let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
         // None where the URL names no database, and the statement names each table's.
         let database: Option<Option<String>> = conn.query_first("select database()").await.map_err(lost)?;
-        let tables = crate::scans::mysql_aliases(rewritten, database.flatten().as_deref().unwrap_or_default());
+        // The indexes read are the database's the URL names; with none, nothing is confirmed.
+        let Some(database) = database.flatten() else { return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some("with no database in the URL to read its indexes from".to_string()) }) };
+        let tables = crate::scans::mysql_aliases(rewritten, &database);
         let mut leading: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let first: Vec<(String, String, String)> = conn.query("select table_name, index_name, column_name from information_schema.statistics where table_schema = database() and seq_in_index = 1 and column_name is not null").await.map_err(lost)?;
+        let first: Vec<(String, String, String)> = conn.query("select table_name, index_name, column_name from information_schema.statistics where table_schema = database() and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'").await.map_err(lost)?;
         for (table, index, column) in first {
             leading.entry(table).or_default().insert(index, column);
         }
@@ -178,17 +182,18 @@ impl Session {
     }
 }
 
-/// A value of a parameter's type for MySQL to plan with: one no comparison it plans for is sure to
-/// rule out, as a null would.
-fn example(kind: &reylo_engine_core::types::Kind) -> mysql_async::Value {
+/// A value of a parameter's type for MySQL to plan with, the `n`th of its kind: one no comparison
+/// it plans for is sure to rule out, as a null would.
+fn example(kind: Option<&reylo_engine_core::types::Kind>, n: usize) -> mysql_async::Value {
     use reylo_engine_core::types::Kind;
+    let day = n % 28 + 1;
     match kind {
-        Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) => mysql_async::Value::Int(1),
-        Kind::Date(_) => mysql_async::Value::from("2000-01-01"),
-        Kind::Time(_) | Kind::Duration(_) => mysql_async::Value::from("00:00:01"),
-        Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) => mysql_async::Value::from("2000-01-01 00:00:00"),
-        Kind::Json(_) => mysql_async::Value::from("1"),
-        _ => mysql_async::Value::from("a"),
+        Some(Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_)) => mysql_async::Value::Int(n as i64 + 1),
+        Some(Kind::Date(_)) => mysql_async::Value::from(format!("2000-01-{day:02}")),
+        Some(Kind::Time(_) | Kind::Duration(_)) => mysql_async::Value::from(format!("00:00:{day:02}")),
+        Some(Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_)) => mysql_async::Value::from(format!("2000-01-{day:02} 00:00:00")),
+        Some(Kind::Json(_)) => mysql_async::Value::from((n + 1).to_string()),
+        _ => mysql_async::Value::from(format!("a{n}")),
     }
 }
 

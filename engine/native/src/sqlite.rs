@@ -105,7 +105,9 @@ fn scan_catalog(db: &Db) -> rusqlite::Result<crate::scans::SqliteCatalog> {
         for (kind, object, table, root) in objects {
             let columns: Vec<String> = if kind == "index" {
                 let columns = index_columns(&object, &schema)?;
-                if let Some(first) = columns.first().filter(|c| !c.is_empty()) {
+                // A partial index serves only the rows its WHERE keeps.
+                let partial: bool = db.prepare("select coalesce((select partial from pragma_index_list(?1, ?2) where name = ?3), 0)")?.query_row([&table, &schema, &object], |r| r.get(0))?;
+                if let Some(first) = columns.first().filter(|c| !c.is_empty() && !partial) {
                     catalog.leading.entry(table.clone()).or_default().push(first.clone());
                 }
                 columns
