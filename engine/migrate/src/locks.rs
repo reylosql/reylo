@@ -1316,14 +1316,15 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
         }
         let alter = |kept: &[&Replay]| format!("alter table {copy} {}", kept.iter().map(|r| r.clause.as_str()).collect::<Vec<_>>().join(", "));
         // What is kept of an index's columns follows the index as the copy drops or renames it, drops
-        // first, as MySQL makes them.
+        // first and each rename from the names before any, as MySQL makes them.
         let follow = |gone: &mut BTreeMap<String, BTreeSet<String>>, applied: &[&Replay]| {
             for (name, _) in applied.iter().filter_map(|r| r.index.as_ref()).filter(|(_, to)| to.is_none()) {
                 gone.remove(&name.to_lowercase());
             }
-            for (name, to) in applied.iter().filter_map(|r| r.index.as_ref()).filter_map(|(name, to)| Some((name, to.as_ref()?))) {
-                if let Some(parts) = gone.remove(&name.to_lowercase()) {
-                    gone.insert(to.to_lowercase(), parts);
+            let moved: Vec<(String, Option<BTreeSet<String>>)> = applied.iter().filter_map(|r| r.index.as_ref()).filter_map(|(name, to)| Some((to.as_ref()?.to_lowercase(), gone.remove(&name.to_lowercase())))).collect();
+            for (to, parts) in moved {
+                if let Some(parts) = parts {
+                    gone.insert(to, parts);
                 }
             }
         };
