@@ -144,7 +144,7 @@ impl Generator {
             let out = out_dir.join(out);
             let written = write(&out, &one_file(&modules, &inputs, &base, &out, true)?)?;
             for input in &inputs {
-                let dir = if files::is_glob(input) { files::glob_root(input) } else { input.as_str() };
+                let dir = if files::is_glob(input) && !base.join(input).exists() { files::glob_root(input) } else { input.as_str() };
                 println!("cargo:rerun-if-changed={}", base.join(dir).display());
             }
             for module in &modules {

@@ -63,9 +63,23 @@ test("an export is named after its file in camelCase", () => {
 });
 
 test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
-  const table: { tree: string[]; gitignore: string; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] } = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
-  const root = project({ ...Object.fromEntries(table.tree.map((file) => [file, "select 1"])), ".gitignore": table.gitignore });
-  assert.equal(spawnSync("git", ["-C", root, "init", "-q"]).status, 0, "git init");
+  type Table = { tree: string[]; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
+  const table: Table = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
+  // A `[` in the directory the paths are read from is a character, never a glob's.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-file-cases-[x]-")));
+  for (const file of table.tree) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), "select 1");
+  }
+  const git = (at: string, ...args: string[]) => assert.equal(spawnSync("git", ["-C", at, ...args]).status, 0, `git ${args.join(" ")}`);
+  // Each repository with no excludes but its own, whatever the machine's git configuration says.
+  for (const repository of ["", ...table.repositories]) {
+    git(join(root, repository), "init", "-q");
+    git(join(root, repository), "config", "core.excludesFile", join(root, "no-excludes"));
+  }
+  for (const [at, text] of Object.entries(table.gitignore)) writeFileSync(join(root, at, ".gitignore"), text);
+  for (const file of table.tracked) git(root, "add", "-f", file);
+  for (const submodule of table.submodules) git(root, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${submodule}`);
   for (const { case: name, paths, ...want } of table.cases) {
     const found = gather(paths, root);
     const got = Array.isArray(found) ? { files: found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")) } : { error: found.errors };

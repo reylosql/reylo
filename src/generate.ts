@@ -252,42 +252,45 @@ function noneFound(inputs: string[], ignored: string[], base: string): string {
  * The `.sql` files `path` names, from `base`: the file itself, every `.sql` file under a directory
  * (leaving out dependencies, build output, hidden directories and what git ignores below it), or
  * what a glob in quotes matches, as a shell expands it but without regard to case and passing over
- * build output, each directory it matches searched the same way; or why there are none.
+ * build output, each directory it matches searched the same way; or why there are none. A path that
+ * exists is itself, whatever characters it holds, as a directory named `[slug]` is.
  */
 export function sqlFiles(path: string, base: string): Found | string {
   const found: Found = { files: [], ignored: [] };
-  if (/[*?[]/.test(path)) {
+  const full = resolve(base, path);
+  const stat = statOf(full);
+  if (stat?.isDirectory()) search(full, found);
+  else if (stat) found.files.push(full);
+  else if (/[*?[]/.test(path)) {
     const problem = globProblem(path);
     if (problem) return `${path} is not a glob Reylo reads: ${problem}`;
     const root = resolve(base, globRoot(path));
-    const parts = path.slice(globRoot(path).length).split(/[/\\]/).filter(Boolean);
+    const parts = path.slice(globRoot(path).length).split(SEPARATOR).filter(Boolean);
+    // A glob that ends in a separator matches directories alone, as a shell's does.
+    const directories = SEPARATOR.test(path.at(-1)!);
     for (const match of expand(root, parts)) {
-      // A wildcard passes over what a directory's search leaves out, as `**` would otherwise reach into `target/`.
-      if (relative(root, match).split(sep).some((part) => SKIPPED.has(part))) continue;
+      // A wildcard passes over what a directory's search leaves out, as `**` would otherwise reach
+      // into `target/`, and over `.` and `..`.
+      if (relative(root, match).split(sep).some((part) => SKIPPED.has(part) || part === "." || part === "..")) continue;
       if (isDirectory(match)) search(match, found);
-      else if (extname(match).toLowerCase() === ".sql") found.files.push(match);
+      else if (!directories && extname(match).toLowerCase() === ".sql") found.files.push(match);
     }
-  } else {
-    const full = resolve(base, path);
-    let stat;
-    try {
-      stat = statSync(full);
-    } catch {
-      return `${path} does not exist`;
-    }
-    if (stat.isDirectory()) search(full, found);
-    else found.files.push(full);
-  }
+  } else return `${path} does not exist`;
   return { files: [...new Set(found.files)].sort(), ignored: [...new Set(found.ignored)].sort() };
 }
 
-const isDirectory = (path: string) => {
+/** What separates a path's components: `/`, and on Windows `\` too, as the glob crate reads them. */
+const SEPARATOR = sep === "\\" ? /[/\\]/ : /\//;
+
+const statOf = (path: string) => {
   try {
-    return statSync(path).isDirectory();
+    return statSync(path);
   } catch {
-    return false;
+    return undefined;
   }
 };
+
+const isDirectory = (path: string) => statOf(path)?.isDirectory() ?? false;
 
 /**
  * What the glob of path components `parts` matches under `dir`, as the glob crate `reylo generate
@@ -309,6 +312,8 @@ function expand(dir: string, parts: string[]): string[] {
   const fill = (path: string, at: number) => {
     const part = parts[at]!;
     if (!/[*?[]/.test(part)) {
+      // A match reached through `.` or `..` is left out, as the glob crate's path keeps them.
+      if (part === "." || part === "..") return;
       const next = resolve(path, part);
       if (existsSync(next)) (at + 1 === parts.length ? out.push(next) : fill(next, at + 1));
     } else for (const child of children(path)) visit(child, at);
@@ -323,12 +328,65 @@ function expand(dir: string, parts: string[]): string[] {
       } else if (last === parts.length - 1) return;
       at = last + 1;
     }
-    if (!matchesGlob(basename(path).toLowerCase(), parts[at]!.toLowerCase())) return;
+    if (!componentMatches(basename(path), parts[at]!)) return;
     if (at === parts.length - 1) out.push(path);
     else fill(path, at + 1);
   };
   if (parts.length) fill(dir, 0);
   return out;
+}
+
+/**
+ * Whether the name `name` matches the glob component `part`, as the glob crate matches one without
+ * regard to ASCII case: `*` is any run of characters, `?` one, `[…]` one of a set and `[!…]` one
+ * outside it, a `]` first in the set being itself, and every other character itself, `{`, `(` and
+ * `^` included. A range's ends are compared as code points, and without regard to case only where
+ * both are ASCII letters, so that a range written backwards matches nothing.
+ */
+function componentMatches(name: string, part: string): boolean {
+  type Token = { any: true } | { one: true } | { set: [string, string][]; negated: boolean } | { char: string };
+  const p = [...part];
+  const tokens: Token[] = [];
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === "*") tokens.push({ any: true });
+    else if (p[i] === "?") tokens.push({ one: true });
+    else if (p[i] === "[") {
+      let j = i + 1;
+      const negated = p[j] === "!";
+      if (negated) j++;
+      const set: [string, string][] = [];
+      for (let first = true; j < p.length && (first || p[j] !== "]"); first = false) {
+        if (p[j + 1] === "-" && j + 2 < p.length && p[j + 2] !== "]") (set.push([p[j]!, p[j + 2]!]), (j += 3));
+        else (set.push([p[j]!, p[j]!]), j++);
+      }
+      tokens.push({ set, negated });
+      i = j;
+    } else tokens.push({ char: p[i]! });
+  }
+  const ascii = (c: string) => c.length === 1 && c.charCodeAt(0) < 128;
+  const lower = (c: string) => (ascii(c) ? c.toLowerCase() : c);
+  const same = (a: string, b: string) => a === b || (ascii(a) && ascii(b) && lower(a) === lower(b));
+  const code = (c: string) => c.codePointAt(0)!;
+  const inSet = (c: string, set: [string, string][]) =>
+    set.some(([start, end]) => {
+      if (start === end) return same(c, start);
+      if (ascii(c) && /^[A-Za-z]$/.test(start) && /^[A-Za-z]$/.test(end) && code(lower(c)) >= code(lower(start)) && code(lower(c)) <= code(lower(end))) return true;
+      return code(c) >= code(start) && code(c) <= code(end);
+    });
+  const n = [...name];
+  const from = (t: number, at: number): boolean => {
+    if (t === tokens.length) return at === n.length;
+    const token = tokens[t]!;
+    if ("any" in token) {
+      for (let k = at; k <= n.length; k++) if (from(t + 1, k)) return true;
+      return false;
+    }
+    if (at === n.length) return false;
+    const c = n[at]!;
+    const ok = "one" in token || ("set" in token ? inSet(c, token.set) !== token.negated : same(c, token.char));
+    return ok && from(t + 1, at + 1);
+  };
+  return from(0, 0);
 }
 
 /**
@@ -338,7 +396,7 @@ function expand(dir: string, parts: string[]): string[] {
  * character (two for `[!`).
  */
 export function globProblem(path: string): string | undefined {
-  const separator = (c: string | undefined) => c === undefined || c === "/" || c === "\\";
+  const separator = (c: string | undefined) => c === undefined || SEPARATOR.test(c);
   for (let i = 0; i < path.length; i++) {
     if (path[i] === "*") {
       let stars = 1;
@@ -349,7 +407,7 @@ export function globProblem(path: string): string | undefined {
     } else if (path[i] === "[") {
       const from = path[i + 1] === "!" ? i + 3 : i + 2;
       const close = from <= path.length ? path.indexOf("]", from) : -1;
-      const end = path.slice(i).search(/[/\\]/);
+      const end = path.slice(i).search(SEPARATOR);
       if (close < 0 || (end >= 0 && close > i + end)) return "invalid range pattern";
       i = close;
     }
@@ -357,29 +415,49 @@ export function globProblem(path: string): string | undefined {
   return undefined;
 }
 
-/** The directory a glob's matches are all under: its path up to the first wildcard. */
+/** The directory a glob's matches are all under: its path up to the first wildcard, with the separator that ends it where that is a root, as `/` and `C:\` are. */
 function globRoot(path: string): string {
-  const wildcard = path.search(/[*?[]/);
-  const before = path.slice(0, wildcard);
-  const slash = Math.max(before.lastIndexOf("/"), before.lastIndexOf("\\"));
-  return slash < 0 ? "" : before.slice(0, slash);
+  const before = path.slice(0, path.search(/[*?[]/));
+  const slash = Math.max(before.lastIndexOf("/"), sep === "\\" ? before.lastIndexOf("\\") : -1);
+  if (slash < 0) return "";
+  const root = before.slice(0, slash);
+  return root === "" || (sep === "\\" && /^[A-Za-z]:$/.test(root)) ? path.slice(0, slash + 1) : root;
 }
 
 /**
  * Every `.sql` file under `dir` that git does not ignore, into `found`, and those it does into
  * `found.ignored`. Where git ignores `dir` itself it ignores everything under it, so a directory a
- * command names is read whole, as a file it names is.
+ * command names is read whole, as a file it names is. A repository inside it, a submodule or a
+ * clone, is searched by its own rules, since git answers for no path inside a submodule.
  */
 function search(dir: string, found: Found): void {
   const files: string[] = [];
-  walk(dir, files);
-  const ignored = gitIgnored(dir, files);
-  if (!ignored.size || gitIgnored(dir, [dir]).size) return void found.files.push(...files);
+  const nested: string[] = [];
+  walk(dir, files, nested);
+  let ignored = gitIgnored(dir, [...files, ...nested]);
+  // Git ignores a directory that holds a tracked file only without its index.
+  if (ignored.size && gitIgnored(dir, [dir], true).size) ignored = new Set();
   for (const file of files) (ignored.has(file) ? found.ignored : found.files).push(file);
+  for (const repository of nested) {
+    if (ignored.has(repository)) found.ignored.push(...everyFile(repository));
+    else search(repository, found);
+  }
 }
 
-/** Every `.sql` file under `dir`, leaving out the directories `SKIPPED` names and hidden ones but `.server`, whose queries a framework keeps there. */
-function walk(dir: string, out: string[]): void {
+/** Every `.sql` file under `dir`, the repositories inside it included, as `walk` reads one. */
+function everyFile(dir: string): string[] {
+  const files: string[] = [];
+  const nested: string[] = [];
+  walk(dir, files, nested);
+  return [...files, ...nested.flatMap(everyFile)];
+}
+
+/**
+ * Every `.sql` file under `dir` into `out`, leaving out the directories `SKIPPED` names and hidden
+ * ones but `.server`, whose queries a framework keeps there; and each directory below it that is a
+ * repository of its own into `nested`, unread.
+ */
+function walk(dir: string, out: string[], nested: string[]): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -389,16 +467,18 @@ function walk(dir: string, out: string[]): void {
   for (const entry of entries) {
     const path = resolve(dir, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIPPED.has(entry.name) && (!entry.name.startsWith(".") || entry.name === ".server")) walk(path, out);
+      if (SKIPPED.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".server")) continue;
+      if (existsSync(resolve(path, ".git"))) nested.push(path);
+      else walk(path, out, nested);
     } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".sql") out.push(path);
   }
 }
 
-/** The files among `files` that git ignores: none where git is missing or `dir` is in no repository. */
-function gitIgnored(dir: string, files: string[]): Set<string> {
-  if (!files.length) return new Set();
-  const r = spawnSync("git", ["-C", dir, "check-ignore", "--stdin", "-z"], { input: files.join("\0"), encoding: "utf8" });
-  // 0: some are ignored; 1: none is; 128 or no status: not a repository, or no git.
+/** The paths among `paths` that git ignores, by its index too unless `noIndex`: none where git is missing, `dir` is in no repository, or git fails. */
+function gitIgnored(dir: string, paths: string[], noIndex = false): Set<string> {
+  if (!paths.length) return new Set();
+  const r = spawnSync("git", ["-C", dir, "check-ignore", "--stdin", "-z", ...(noIndex ? ["--no-index"] : [])], { input: paths.join("\0"), encoding: "utf8", maxBuffer: 1 << 30 });
+  // 0: some are ignored; 1: none is; anything else: what it wrote before it failed is no answer.
   // Git writes each path as it was given, but with `/` for `\` on Windows, which `resolve` turns back.
   return r.status === 0 ? new Set(r.stdout.split("\0").filter(Boolean).map((f) => resolve(dir, f))) : new Set();
 }
