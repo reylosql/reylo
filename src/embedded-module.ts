@@ -266,7 +266,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
 }
 
 /** The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what the build watches. */
-export async function embeddedModule(root: string): Promise<{ code: string; watched: string[] }> {
+export async function embeddedModule(root: string): Promise<{ code: string; watched: string[]; warning?: string }> {
   try {
     const { list, error, watched } = await projectMigrations(root);
     const raw = await projectFiles(root);
@@ -278,7 +278,9 @@ export async function embeddedModule(root: string): Promise<{ code: string; watc
   } catch (e) {
     // A project whose files can't be read at all, as a `reylo/migrations` that is a file, gives
     // `migrate` the error to throw, and fails no build that never calls it.
-    const error = JSON.stringify({ error: `Reylo can't read the project's migrations: ${(e as Error).message}` });
-    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [] };
+    // The build says so too, and rebuilds once the project changes.
+    const warning = `Reylo can't read the project's migrations: ${(e as Error).message}`;
+    const error = JSON.stringify({ error: warning });
+    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml"), join(root, "reylo")], warning };
   }
 }

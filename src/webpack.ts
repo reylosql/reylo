@@ -17,6 +17,8 @@ type LoaderContext = {
   addDependency(file: string): void;
   /** A directory whose files, added or removed, rebuild the module; absent on a host that has none. */
   addContextDependency?(dir: string): void;
+  /** A warning the build prints; absent on a host that has none. */
+  emitWarning?(warning: Error): void;
   /** Absent on a host that keeps no result of a loader. */
   cacheable?(flag: boolean): void;
   async(): (error: Error | null, code?: string, map?: unknown) => void;
@@ -45,7 +47,8 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
   // reylo's placeholder takes the project's migrations, for `migrate`.
   if (placeholder) {
     tooling(root).then((t) => t.embeddedModule(root)).then(
-      ({ code, watched }) => {
+      ({ code, watched, warning }) => {
+        if (warning) this.emitWarning?.(new Error(warning));
         // A migration added or removed rebuilds it, as an edit to one does.
         for (const file of watched) {
           if (this.addContextDependency && existsSync(file) && statSync(file).isDirectory()) this.addContextDependency(file);

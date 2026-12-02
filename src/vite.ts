@@ -52,11 +52,12 @@ export default function reylo() {
     },
     load: {
       filter: { id: /\.sql$|embedded-migrations\.[jt]s(?:\?.*)?$/ },
-      async handler(this: { addWatchFile(id: string): void }, id: string) {
+      async handler(this: { addWatchFile(id: string): void; warn(message: string): void }, id: string) {
         // reylo's placeholder takes the project's migrations, for `migrate`.
         // A Vite id may carry a query (`?v=…`), which no file's path holds.
         if (isPlaceholder(id.replace(/\?.*$/, ""))) {
-          const { code, watched } = await (await tooling(root)).embeddedModule(root);
+          const { code, watched, warning } = await (await tooling(root)).embeddedModule(root);
+          if (warning) this.warn(warning);
           for (const file of watched) this.addWatchFile(file);
           return { code, map: null };
         }

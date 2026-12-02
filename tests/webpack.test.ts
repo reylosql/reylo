@@ -69,14 +69,16 @@ test("reylo/webpack fills reylo's placeholder with the project's migrations, whi
   const load = (resourcePath: string, source: string) => {
     const files: string[] = [];
     const dirs: string[] = [];
-    return new Promise<{ code: string; files: string[]; dirs: string[] }>((done, fail) =>
+    const warnings: string[] = [];
+    return new Promise<{ code: string; files: string[]; dirs: string[]; warnings: string[] }>((done, fail) =>
       loader.call(
         {
           resourcePath,
           rootContext: root,
           addDependency: (file: string) => void files.push(file),
           addContextDependency: (dir: string) => void dirs.push(dir),
-          async: () => (error, code) => (error ? fail(error) : done({ code: code!, files, dirs })),
+          emitWarning: (warning: Error) => void warnings.push(warning.message),
+          async: () => (error, code) => (error ? fail(error) : done({ code: code!, files, dirs, warnings })),
         },
         source,
       ),
@@ -86,9 +88,16 @@ test("reylo/webpack fills reylo's placeholder with the project's migrations, whi
   // Another copy of reylo, as pnpm makes one for each set of its optional peers, is filled too.
   const copy = join(root, "node_modules", "reylo");
   mkdirSync(join(copy, "src"), { recursive: true });
-  writeFileSync(join(copy, "package.json"), '{ "name": "reylo" }');
+  const version = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
+  writeFileSync(join(copy, "package.json"), JSON.stringify({ name: "reylo", version }));
   writeFileSync(join(copy, "src", "embedded-migrations.js"), "export const embedded = undefined;\n");
   assert.match((await load(join(copy, "src", "embedded-migrations.js"), "export const embedded = undefined;\n")).code, /20261105120000_users\.sql/);
+  // A copy at another version reads its migrations at run time, as its module's shape may differ.
+  const other = join(root, "node_modules", "other", "node_modules", "reylo");
+  mkdirSync(join(other, "src"), { recursive: true });
+  writeFileSync(join(other, "package.json"), JSON.stringify({ name: "reylo", version: "0.0.1" }));
+  writeFileSync(join(other, "src", "embedded-migrations.js"), "export const embedded = undefined;\n");
+  assert.equal((await load(join(other, "src", "embedded-migrations.js"), "export const embedded = undefined;\n")).code, "export const embedded = undefined;\n");
   const filled = await load(placeholder, readFileSync(placeholder, "utf8"));
   assert.match(filled.code, /20261105120000_users\.sql/);
   assert.match(filled.code, /create table users \(id integer primary key\);/);
@@ -101,7 +110,11 @@ test("reylo/webpack fills reylo's placeholder with the project's migrations, whi
   // A project whose migrations can't be read builds, and gives migrate the error to throw.
   rmSync(join(root, "reylo", "migrations"), { recursive: true });
   writeFileSync(join(root, "reylo", "migrations"), "");
-  assert.match((await load(placeholder, readFileSync(placeholder, "utf8"))).code, /^export const embedded = \{"error":"Reylo can't read the project's migrations: /);
+  const unreadable = await load(placeholder, readFileSync(placeholder, "utf8"));
+  assert.match(unreadable.code, /^export const embedded = \{"error":"Reylo can't read the project's migrations: /);
+  // The build says so, and rebuilds once the project changes.
+  assert.match(unreadable.warnings.join("\n"), /^Reylo can't read the project's migrations: /);
+  assert.ok(unreadable.dirs.includes(join(root, "reylo")) || unreadable.files.includes(join(root, "reylo")));
 });
 
 test("rule() sends .sql files and reylo's placeholder, in the package and in a checkout, through the loader, and nothing else", () => {
