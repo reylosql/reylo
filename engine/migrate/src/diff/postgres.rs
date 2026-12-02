@@ -5544,10 +5544,9 @@ impl Alterer for PostgresAlterer {
                     let conversion = self.conversion(&old_base, &new_base);
                     let moving = |m: &Moved| match conversion {
                         Conversion::Assigned => format!("alter table {} alter column {} type {}", m.table, m.column, m.ty),
-                        Conversion::Cast => {
-                            let base = if m.ty.ends_with("[]") && !new_base.ends_with("[]") { format!("{new_base}[]") } else { new_base.clone() };
-                            format!("alter table {} alter column {} type {} using {}::{base}::{}", m.table, m.column, m.ty, m.column, m.ty)
-                        }
+                        // The server casts the old domain's values to the new one through their base
+                        // types, whatever arrays and domains over it the column's type wraps them in.
+                        Conversion::Cast => format!("alter table {} alter column {} type {} using {}::{}", m.table, m.column, m.ty, m.column, m.ty),
                         Conversion::Text => m.through_text(),
                     };
                     let (schema, bare) = split_last(name);
