@@ -1,0 +1,225 @@
+// Package engine finds the reylo engine binary of this module's version and runs it: the binary
+// REYLO_ENGINE_PATH names, else the release archive for this platform, downloaded once into the
+// user's cache and checked against the SHA-256 sums compiled into this package, so go.sum vouches
+// for the binary as it does for this source.
+package engine
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// Version is the reylo release this module runs. Each release of the module sets it, with SHA256SUMS.
+const Version = "0.9.0"
+
+//go:embed SHA256SUMS
+var sums string
+
+// Path returns the engine binary to run, downloading it on first use.
+func Path() (string, error) {
+	if p := os.Getenv("REYLO_ENGINE_PATH"); p != "" {
+		return p, nil
+	}
+	asset, err := assetName()
+	if err != nil {
+		return "", err
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("no cache directory for the engine: %w (set REYLO_ENGINE_PATH)", err)
+	}
+	dir := filepath.Join(cache, "reylo", Version, strings.TrimSuffix(asset, ".tar.gz"))
+	bin := filepath.Join(dir, exeName())
+	if _, err := os.Stat(bin); err == nil {
+		return bin, nil
+	}
+	want, ok := sum(asset)
+	if !ok {
+		return "", fmt.Errorf("reylo %s has no release archive %s", Version, asset)
+	}
+	url := fmt.Sprintf("https://github.com/reylosql/reylo/releases/download/v%s/%s", Version, asset)
+	fmt.Fprintf(os.Stderr, "reylo: downloading the engine %s (%s)\n", Version, asset)
+	archive, err := download(url)
+	if err != nil {
+		return "", err
+	}
+	got := sha256.Sum256(archive)
+	if hex.EncodeToString(got[:]) != want {
+		return "", fmt.Errorf("%s does not match its SHA-256 in this module: refusing to run it", url)
+	}
+	if err := unpack(archive, dir); err != nil {
+		return "", err
+	}
+	return bin, nil
+}
+
+// Run runs the engine with args, wired to this process's standard streams, and returns its exit code.
+func Run(args []string) (int, error) {
+	bin, err := Path()
+	if err != nil {
+		return 0, err
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode(), nil
+		}
+		return 0, err
+	}
+	return 0, nil
+}
+
+// Analyze runs `reylo analyze --format json` on files and returns its standard output, one
+// statement's descriptor per line. The engine writes each diagnostic to stderr itself; its exit code
+// is returned beside the output, 1 when a statement has a diagnostic.
+func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) {
+	bin, err := Path()
+	if err != nil {
+		return nil, 0, err
+	}
+	args := []string{"analyze", "--format", "json"}
+	if url != "" {
+		args = append(args, "--url", url)
+	}
+	args = append(args, files...)
+	var out bytes.Buffer
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout, cmd.Stderr = &out, stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return out.Bytes(), exit.ExitCode(), nil
+		}
+		return nil, 0, err
+	}
+	return out.Bytes(), 0, nil
+}
+
+func sum(asset string) (string, bool) {
+	sc := bufio.NewScanner(strings.NewReader(sums))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 2 && f[1] == asset {
+			return f[0], true
+		}
+	}
+	return "", false
+}
+
+// assetName is the release archive for this platform, named as the npm platform packages are.
+func assetName() (string, error) {
+	osName := map[string]string{"darwin": "darwin", "linux": "linux", "windows": "win32"}[runtime.GOOS]
+	arch := map[string]string{"amd64": "x64", "arm64": "arm64"}[runtime.GOARCH]
+	if osName == "" || arch == "" {
+		return "", fmt.Errorf("reylo has no engine for %s/%s (set REYLO_ENGINE_PATH)", runtime.GOOS, runtime.GOARCH)
+	}
+	name := "reylo-" + osName + "-" + arch
+	if runtime.GOOS == "linux" && musl() {
+		name += "-musl"
+	}
+	return name + ".tar.gz", nil
+}
+
+// musl reports a Linux whose C library is musl, as Alpine's: Go's build tags can't tell.
+func musl() bool {
+	matches, _ := filepath.Glob("/lib/ld-musl-*.so.1")
+	return len(matches) > 0
+}
+
+func exeName() string {
+	if runtime.GOOS == "windows" {
+		return "reylo.exe"
+	}
+	return "reylo"
+}
+
+func download(url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("downloading the engine: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("downloading %s: %s", url, res.Status)
+	}
+	return io.ReadAll(res.Body)
+}
+
+// unpack writes the archive's binary into dir through a temporary directory beside it, so a
+// half-written binary is never found by the next run.
+func unpack(archive []byte, dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".unpack-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	zr, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(zr)
+	found := false
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.Base(h.Name) != exeName() || h.Typeflag != tar.TypeReg {
+			continue
+		}
+		f, err := os.OpenFile(filepath.Join(tmp, exeName()), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(f, tr); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("the release archive holds no reylo binary")
+	}
+	if err := os.Rename(tmp, dir); err != nil && !exists(dir) {
+		return err
+	}
+	return nil
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}

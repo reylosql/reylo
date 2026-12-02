@@ -1,0 +1,55 @@
+package gen
+
+import "encoding/json"
+
+// Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
+// (https://reylo.dev/docs/typedefs). Only what the generator reads is declared.
+type Descriptor struct {
+	File        string            `json:"file"`
+	Dialect     Dialect           `json:"dialect"`
+	SQL         string            `json:"sql"`
+	Kind        string            `json:"kind"`
+	Comment     string            `json:"comment"`
+	Params      []Slot            `json:"params"`
+	Result      *Table            `json:"result"`
+	Diagnostics []json.RawMessage `json:"diagnostics"`
+}
+
+type Dialect struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Table is what a statement returns: its columns, and how many rows.
+type Table struct {
+	Cardinality string `json:"cardinality"` // one, at_most_one, many or none
+	Columns     []Slot `json:"columns"`
+}
+
+// Slot is a parameter, a column, a struct's field or an array's element.
+type Slot struct {
+	Name     string `json:"name"`
+	Type     *Type  `json:"type"`
+	Nullable bool   `json:"nullable"`
+	Optional bool   `json:"optional"`
+	Comment  string `json:"comment"`
+}
+
+// Type is a type of the descriptor; Kind says which fields mean anything.
+type Type struct {
+	Kind         string      `json:"kind"`
+	Label        string      `json:"label"`
+	Bits         int         `json:"bits"`
+	Unsigned     bool        `json:"unsigned"`
+	MantissaBits int         `json:"mantissa_bits"`
+	Infinity     bool        `json:"infinity"`
+	Element      *Slot       `json:"element"`
+	Fields       []Slot      `json:"fields"`
+	Values       []EnumValue `json:"values"`
+	Content      *Slot       `json:"content"`
+}
+
+type EnumValue struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
+}
