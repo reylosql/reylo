@@ -390,7 +390,14 @@ function componentMatches(name: string, part: string): boolean {
       return code(c) >= code(start) && code(c) <= code(end);
     });
   const n = [...name];
+  // Each token's match from each place is worked out once, so that a run of `*` takes no longer than its name's length squared.
+  const seen = new Map<number, boolean>();
   const from = (t: number, at: number): boolean => {
+    const key = t * (n.length + 1) + at;
+    if (!seen.has(key)) seen.set(key, step(t, at));
+    return seen.get(key)!;
+  };
+  const step = (t: number, at: number): boolean => {
     if (t === tokens.length) return at === n.length;
     const token = tokens[t]!;
     if ("any" in token) {

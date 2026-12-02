@@ -45,7 +45,7 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
         let root_text = root.to_string_lossy().into_owned();
         // A link to a directory is passed over, as a directory's search passes over one, so that a
         // directory reached by a link too is read once.
-        let linked = |entry: &Path| entry.ancestors().take_while(|at| at.starts_with(&root) && *at != *root).any(|at| at.is_symlink() && at.is_dir());
+        let linked = |entry: &Path| entry.ancestors().take_while(|at| at.starts_with(&root) && *at != root.as_path()).any(|at| at.is_symlink() && at.is_dir());
         let left_out = |entry: &Path| {
             let text = entry.to_string_lossy();
             text.strip_prefix(root_text.as_str()).is_some_and(|rest| rest.split(std::path::is_separator).any(|part| part == "." || part == ".." || SKIPPED.contains(&part))) || linked(entry)
@@ -253,8 +253,8 @@ fn git_ignored(dir: &Path, paths: &[PathBuf], no_index: bool) -> Vec<PathBuf> {
     if out.status.code() != Some(0) {
         return Vec::new();
     }
-    // Git writes each path as it was given, but with `/` for `\` on Windows.
-    let slashed = |s: &str| s.replace('\\', "/");
+    // Git writes each path as it was given, but with `/` for `\` on Windows, where it is a separator.
+    let slashed = |s: &str| if cfg!(windows) { s.replace('\\', "/") } else { s.to_string() };
     let answered: std::collections::HashSet<String> = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| slashed(&String::from_utf8_lossy(s))).collect();
     paths.iter().filter(|f| answered.contains(&slashed(&f.to_string_lossy()))).cloned().collect()
 }
