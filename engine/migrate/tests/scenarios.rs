@@ -509,6 +509,7 @@ for_each_dialect!(
     a_change_by_hand_before_dev_without_schema_sql_is_refused,
     applies_pending_migrations_once,
     a_database_ahead_of_its_migrations_runs_nothing_and_says_so,
+    a_build_ahead_of_the_files_holds_its_shadow_to_the_database,
     refuses_migrations_that_do_not_add_up,
     column_order_is_not_compared,
     refuses_drift,
@@ -1143,6 +1144,35 @@ async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), r"This database applied 20261201110000_display_name\.sql, which isn't in");
+}
+
+/// A database ahead of its files is held to its fingerprint, which can't say that a replay of its
+/// history makes its schema: a migration that took another branch on the rows it held makes another
+/// on an empty shadow. A build before the deploy holds its shadow to the database, and runs nothing
+/// where the two differ.
+async fn a_build_ahead_of_the_files_holds_its_shadow_to_the_database(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    p.linear();
+    p.file("20261201100000_users.sql", "create table users (id int primary key, name text);");
+    p.lock(&["20261201100000_users.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users values (1, 'Ada')").await;
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    let ran = p.dir.join("ran.txt");
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This database's migrations make another schema on a shadow database[\s\S]*display_name[\s\S]*This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert!(!ran.exists(), "the command ran on a shadow without the database's schema");
+    // The deploy itself still runs nothing, and says so.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {

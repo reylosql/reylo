@@ -5273,6 +5273,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         Some(_) if opts.shadow_url.is_some() => server_version(&mut db).await.ok(),
         _ => None,
     };
+    // A database ahead of the files was held to its fingerprint alone, never to a replay of its
+    // history, so the build's shadow is held to its schema.
+    let live = match (command, &result) {
+        (Some(_), Ok(plan)) if !plan.ahead.is_empty() => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
+        _ => None,
+    };
     db.close().await;
     let plan = match (result, unmodeled) {
         (Ok(plan), Ok(unmodeled)) => {
@@ -5348,7 +5354,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for path in made.drain(..) {
                 let _ = std::fs::remove_file(path);
             }
-            build_on_shadow(&mut server, opts, &plan, version.as_deref(), command, log).await
+            build_on_shadow(&mut server, opts, &plan, live.as_deref(), version.as_deref(), command, log).await
         }
     };
     server.close().await;
@@ -5358,9 +5364,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
 /// `command` run with a shadow of what the deploy leaves as the database its analysis reads, and the
 /// shadow dropped after, whatever the command's exit. The shadow starts from the replay cache where
 /// it holds a prefix, and its end is kept there for the next build, before the command can touch it.
-/// `version` is the target's server version, where the shadows are on another server.
+/// `version` is the target's server version, where the shadows are on another server. `live` is
+/// the target's schema, where no check has held it to a replay of its history.
 #[cfg(feature = "cli")]
-async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, version: Option<&str>, command: &[String], log: Log<'_>) -> Result<i32, Error> {
+async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live: Option<&[String]>, version: Option<&str>, command: &[String], log: Log<'_>) -> Result<i32, Error> {
     // A cut-off run whose change landed is in the shadow as run. A deploy with no fingerprint to
     // hold it to runs it again, over what it left: so does the shadow, which fails where that would.
     // It runs it in its place among the pending ones, as the deploy runs them, from the texts the check read.
@@ -5377,6 +5384,20 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
     let lane = shadows.lane();
     shadows.push(lane, steps.into_iter().map(Step::of));
     shadows.mark(lane);
+    // A migration can make another schema on the shadow than it made on the database, as one does
+    // that takes another branch on the rows the database held: nothing is built on that shadow. A
+    // step that fails is said as the shadow is opened, below.
+    if let Some(live) = live {
+        if let Ok(lines) = shadows.lines(lane).await? {
+            if !crate::catalog::same_schema(live, &lines) {
+                let changed = changed_lines(&lines, live, shadows.server.dialect());
+                shadows.finish().await;
+                let problem = Problem::new("ahead-replay-differs", "This database's migrations make another schema on a shadow database").lines(changed).note("So no shadow has the schema this deploy leaves, and the command didn't run.");
+                print_problems(&[ahead_note(problem, &plan.ahead)], log);
+                return Ok(1);
+            }
+        }
+    }
     // A SQLite shadow is in memory, and the command reads a copy: a file this run makes, by a name no other run takes.
     let file = std::env::temp_dir().join(format!("{}.db", crate::db::random_name()));
     let mut made_file = false;
