@@ -2875,8 +2875,8 @@ mod tests {
 
     /// A Postgres catalog waits on the network twice whatever the schema holds, where a read at a
     /// time waits once for each of its dozens of reads: through a proxy that reads the protocol's
-    /// messages and holds each answer back, a round trip is a query the client sends while it waits
-    /// on no answer, on the server
+    /// messages and passes each answer on late, a round trip is a query the client sends while it
+    /// waits on no answer, on the server
     /// `REYLO_TEST_PG` names, and skipped without it. The session's settings are as they were after
     /// it, and the lines are a direct connection's.
     #[cfg(feature = "cli")]
@@ -2918,26 +2918,37 @@ mod tests {
         let (credentials, upstream) = authority.rsplit_once('@').map(|(c, h)| (format!("{c}@"), h.to_string())).unwrap_or((String::new(), authority.to_string()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        // How many queries wait on an answer, and how many were sent while none did.
-        let (waiting, trips) = (Arc::new(AtomicIsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // How many answers the client waits on, and how many queries it sent while it waited on
+        // none: the first is the server's at startup, its first ReadyForQuery.
+        let (waiting, trips) = (Arc::new(AtomicIsize::new(1)), Arc::new(AtomicUsize::new(0)));
         let (w, t) = (waiting.clone(), trips.clone());
         tokio::spawn(async move {
             let (client, _) = listener.accept().await.unwrap();
             let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
             let ((mut client_in, mut client_out), (mut server_in, mut server_out)) = (client.into_split(), server.into_split());
+            // The server's answers are read as they come, so that it never waits on the proxy, and
+            // each is passed on 20 ms later, as one from across the internet is: a client that
+            // sends its reads at once has sent them all before the first comes back.
+            let (late, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = server_in.read(&mut buf).await {
+                    if late.send((tokio::time::Instant::now() + std::time::Duration::from_millis(20), buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
             let w2 = w.clone();
             tokio::spawn(async move {
-                let (mut buf, mut pending, mut typed) = (vec![0; 1 << 16], Vec::new(), true);
-                while let Ok(n @ 1..) = server_in.read(&mut buf).await {
-                    // An answer is late, as one from across the internet is, so that a client that
-                    // sends its reads at once has sent them all before the first comes back.
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    for kind in messages(&mut pending, &buf[..n], &mut typed) {
+                let (mut pending, mut typed) = (Vec::new(), true);
+                while let Some((at, bytes)) = due.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    for kind in messages(&mut pending, &bytes, &mut typed) {
                         if kind == b'Z' {
                             w2.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
-                    if client_out.write_all(&buf[..n]).await.is_err() {
+                    if client_out.write_all(&bytes).await.is_err() {
                         break;
                     }
                 }
