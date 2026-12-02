@@ -1913,11 +1913,16 @@ fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
         const OPENING: [&str; 7] = ["create", "or", "replace", "function", "procedure", "trigger", "constraint"];
         let name = rest.split_whitespace().find(|w| !OPENING.contains(&w.to_ascii_lowercase().as_str()))?;
         let mut name = name.split('(').next().unwrap_or(name).to_ascii_lowercase();
-        // A trigger's name is its table's: two tables may each have one of a name.
-        if *kind == "trigger" {
-            let words: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(on) = words.iter().position(|w| w.eq_ignore_ascii_case("on")).and_then(|k| words.get(k + 1)) {
-                name = format!("{} on {}", name, on.to_ascii_lowercase());
+        // On Postgres a trigger's name is its table's, two tables each having one of a name: the table
+        // is the name after the first ON outside quotes, which a column's quoted name may hold. A
+        // MySQL trigger's name is the schema's own.
+        if *kind == "trigger" && d == Dialect::Postgres {
+            let def = rest.trim_start().strip_prefix("CREATE ").unwrap_or(rest);
+            let def = def.strip_prefix("CONSTRAINT ").unwrap_or(def);
+            if let Some((trigger, after)) = def.strip_prefix("TRIGGER ").map(first_name) {
+                if let Some((_, on)) = outside_quotes(after.trim_start(), " ON ") {
+                    name = format!("{} on {}", trigger, first_name(on).0);
+                }
             }
         }
         Some((kind.to_string(), name))
@@ -12908,6 +12913,11 @@ mod tests {
         assert!(excludable(&lines(&["table options strict"]), &[], Dialect::Sqlite));
         // A trigger on another table, of a name one has, is new.
         assert!(excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), Dialect::Postgres));
+        // A quoted table's name and a quoted column's that holds ON are read as Postgres reads them.
+        assert!(excludable(&lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Lines" FOR EACH ROW EXECUTE FUNCTION f()"#]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Items" FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        assert!(!excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE OF "available on date" ON public.users FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        // A MySQL trigger moved to another table is the one the migrations make.
+        assert!(!excludable(&lines(&["trigger touch after update on orders order=1 set @x = 1"]), &lines(&["trigger touch after update on users order=1 set @x = 1"]), Dialect::Mysql));
         // A view the migrations make, defined anew, is theirs.
         assert!(!excludable(&lines(&["view v select 2"]), &lines(&["view v select 1"]), Dialect::Sqlite));
         assert!(!excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 2"]), &lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 1"]), Dialect::Postgres));
