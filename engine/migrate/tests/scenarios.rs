@@ -8079,7 +8079,9 @@ mod adversarial {
             create index users_code_idx on users (code);",
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        let out = p.output();
+        assert_has!(&out, r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update \(even unrelated columns\), and it stays applied if validation fails");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_tighten")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
         let all = made.join("-- next\n");
         let statements = |f: &str| f.lines().filter(|l| !l.starts_with("--") && !l.trim().is_empty()).count();
@@ -8095,6 +8097,15 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert!(!p.output().contains(" It "), "nothing pending holds a lock");
+        // A new table with a check and an index on an existing table don't emit the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique);
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "fresh_and_index", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert!(!p.output().contains("Backfill existing rows"));
     }
 
     /// The files `reylo migrate new <name>` wrote, in order, each as its text.
