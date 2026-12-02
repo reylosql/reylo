@@ -294,12 +294,18 @@ const statOf = (path: string) => {
 
 const isDirectory = (path: string) => statOf(path)?.isDirectory() ?? false;
 
+const lstatOf = (path: string) => {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+};
+
 /** Whether `path`, or a directory it is in below `root`, is a link to a directory. */
 function linked(root: string, path: string): boolean {
   for (let at = path; at.length > root.length && at.startsWith(root); at = dirname(at)) {
-    try {
-      if (lstatSync(at).isSymbolicLink() && isDirectory(at)) return true;
-    } catch {}
+    if (lstatOf(at)?.isSymbolicLink() && isDirectory(at)) return true;
   }
   return false;
 }
@@ -319,7 +325,7 @@ function expand(dir: string, parts: string[]): string[] {
       return readdirSync(at)
         .filter((name) => !name.startsWith(".") && !SKIPPED.has(name))
         .map((name) => resolve(at, name))
-        .filter((path) => !(lstatSync(path).isSymbolicLink() && isDirectory(path)));
+        .filter((path) => !(lstatOf(path)?.isSymbolicLink() && isDirectory(path)));
     } catch {
       return [];
     }

@@ -323,8 +323,9 @@ mod tests {
         for (link, target) in table["links"].as_object().unwrap() {
             #[cfg(unix)]
             std::os::unix::fs::symlink(target.as_str().unwrap(), dir.join(link)).unwrap();
+            // A junction on Windows, which needs no privilege and reads as a link.
             #[cfg(windows)]
-            std::os::windows::fs::symlink_dir(target.as_str().unwrap(), dir.join(link)).unwrap();
+            assert!(std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(dir.join(link)).arg(dir.join(link).parent().unwrap().join(target.as_str().unwrap())).status().unwrap().success());
         }
         for (at, text) in table["gitignore"].as_object().unwrap() {
             std::fs::write(dir.join(at).join(".gitignore"), text.as_str().unwrap()).unwrap();
