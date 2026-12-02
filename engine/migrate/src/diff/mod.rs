@@ -384,6 +384,12 @@ pub const GENERATED: &str = "generated";
 /// full-text index, which holds only an index of its content table's rows, made again from them.
 pub const ROWS_ELSEWHERE: &str = "its rows are another table's";
 
+/// Why a change of a column's type through its values' text is refused: the database has no cast
+/// between the types, so what the text means to the new type need not be what it meant (an integer
+/// of milliseconds read as seconds of an interval). A conversion the migration writes itself is
+/// its own, so a check of a written migration leaves this out.
+pub const NO_CAST: &str = "which Postgres has no cast for";
+
 /// What a change of a column's values from one type to another loses without failing, written
 /// after "which": None where every value is kept or the change fails on one it can't hold.
 pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
