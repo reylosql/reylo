@@ -81,9 +81,19 @@ $ reylo migrate deploy
 $ reylo migrate status
 ```
 
-Run the deploy before your new code goes live. On Postgres and MySQL, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. An older release then won't start on a database a newer one migrated.
+Run the deploy before your new code goes live. On Postgres and MySQL, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs, and after one that fails. So drop a column only once no running code reads it.
+
+### Undoing a deployed migration
+
+Never drop, edit or reorder a migration that has been deployed. Revert the change in `reylo/schema.sql` and write a new migration that undoes it:
+
+```terminal
+# revert the change in reylo/schema.sql, then write and lock the undo migration
+$ reylo migrate new undo_add_bio
+$ reylo migrate dev
+```
 
 ### Starting over
 
@@ -260,6 +270,25 @@ create policy docs_read on docs for select to reader, writer using (owner_name =
 ```
 
 Text search configurations, security labels and a few other kinds are compared by name only, or not at all. Write their changes by hand. On MySQL, so is a routine, trigger or event made under another `sql_mode` than the server's.
+
+## Schema from a command
+
+Set [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml` to read your desired schema from a command instead of `reylo/schema.sql`:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written SQL with generated files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Reylo reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
 
 ## Disambiguation
 
@@ -532,13 +561,18 @@ $ reylo migrate new check_order_total
     reylo/migrations/20261201003839_check_order_total.sql
     reylo/migrations/20261201003840_check_order_total_2.sql
   + constraint orders_total_check on orders: check ((total >= (0)::numeric))
-
-» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails
 ```
 
-The first adds the check without reading a row, and the second reads every row without blocking writes:
+The first checks existing rows without blocking writes before adding the check, and the second validates it:
 
 ```sql title="20261201003839_check_order_total.sql" tab="Add"
+do $$
+begin
+  if exists (select 1 from orders where not (total >= 0)) then
+    raise exception 'existing rows in orders violate check constraint "orders_total_check"'
+      using errcode = 'check_violation', schema = 'public', table = 'orders', constraint = 'orders_total_check';
+  end if;
+end $$;
 alter table orders add constraint orders_total_check check (total >= 0) not valid;
 ```
 
@@ -546,7 +580,7 @@ alter table orders add constraint orders_total_check check (total >= 0) not vali
 alter table orders validate constraint orders_total_check;
 ```
 
-Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. Backfill existing rows before `ADD CONSTRAINT … NOT VALID`, not between the two files. If the column is new, add it in an earlier migration and backfill it before adding the check. To change a JSON Schema or union check live, widen it first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later.
+The pre-check runs first under a read lock, rolling back bad rows before a `NOT VALID` check blocks unrelated updates. Reylo skips it when the same file adds, renames or retypes the column, or under `--no-strict-checks` and `migrate.strict_checks: false`. For live JSON Schema or union changes, widen the check first and deploy readers accepting both shapes. Switch writers to the new shape, backfill old rows and tighten the check in a later migration.
 
 On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row.
 
@@ -632,6 +666,8 @@ $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 ```
 
 A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
+
+Changing between Postgres types with no cast (like `integer` to `interval`) is refused too. Without a cast, values convert through text. One enum to another still converts by label.
 
 ### Partitioned tables
 
