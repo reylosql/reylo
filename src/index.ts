@@ -13,7 +13,7 @@ import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJso
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
-import type { RunOptions } from "./execute.ts";
+import type { AbortSignal, RunOptions } from "./execute.ts";
 import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";

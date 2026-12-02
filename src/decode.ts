@@ -30,7 +30,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
@@ -631,16 +631,17 @@ function onPgClient(client: AnyClient, config: PgConfig, signal: AbortSignal, ca
  * takes past five seconds leaves the statement to finish.
  */
 function cancelPg(client: AnyClient, canceller: AnyClient): Promise<void> | undefined {
+  const clock = globalThis as unknown as { setTimeout(f: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
   const { processID, secretKey } = client;
   const con = canceller.connection;
   if (processID == null || secretKey == null || typeof con?.cancel !== "function") return undefined;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       con.stream?.destroy?.();
       resolve();
     }, 5000);
     const done = () => {
-      clearTimeout(timer);
+      clock.clearTimeout(timer);
       resolve();
     };
     con.on("error", done);

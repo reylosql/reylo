@@ -345,6 +345,17 @@ export type Marks = readonly (readonly [number, number])[];
 /** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on (`whileRunning`). */
 export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined };
 
+/**
+ * An AbortSignal, as Reylo reads one: typed here rather than by the DOM's or Node's lib, which a
+ * project that type-checks Reylo's sources may leave out. Every runtime Reylo runs on has the class.
+ */
+export type AbortSignal = {
+  readonly aborted: boolean;
+  readonly reason: any;
+  addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+};
+
 /** What `.run()` and `.try()` take after the parameters. */
 export type RunOptions = {
   /**

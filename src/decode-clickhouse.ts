@@ -770,7 +770,7 @@ async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound:
   let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
   // A signal kills the statement by its id on the server, which fails its response, and has
   // nothing to kill once the statement finished.
-  const id = bound.signal !== undefined ? globalThis.crypto?.randomUUID?.() : undefined;
+  const id = bound.signal !== undefined ? (globalThis as { crypto?: { randomUUID?(): string } }).crypto?.randomUUID?.() : undefined;
   try {
     const running = c.exec({ query: text, clickhouse_settings: settings, ...(id !== undefined ? { query_id: id } : {}) });
     response = await whileRunning(Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => ({ ...r, read: await bytesOf(r?.stream) })), id === undefined ? undefined : bound.signal, () => c.command({ query: "KILL QUERY WHERE query_id = {id:String} SYNC", query_params: { id } }));
