@@ -203,9 +203,9 @@ test("a ClickHouse type's name reads into its parts and writes back on one line"
   assert.notEqual(canonical("Tuple(a.2 UInt8)"), canonical("Tuple(`a.1` UInt8)"));
   assert.equal(parseType("Array(String"), undefined);
   assert.equal(parseType("UInt64 extra"), undefined);
-  // A column the type check read as nullable may come back without the Nullable, and nothing else changes.
-  assert.ok(sameColumnType("Nullable(String)", "String") && sameColumnType("LowCardinality(Nullable(String))", "LowCardinality(String)") && sameColumnType("Decimal(18,4)", "Decimal(18, 4)"));
-  assert.ok(!sameColumnType("String", "Nullable(String)") && !sameColumnType("Nullable(String)", "LowCardinality(String)") && !sameColumnType("Array(Nullable(String))", "Array(String)"));
+  // A column a scalar subquery's answer made nullable may come back without the Nullable; any other comes back as the type check read it.
+  assert.ok(sameColumnType("Nullable(String)", "String", true) && sameColumnType("LowCardinality(Nullable(String))", "LowCardinality(String)", true) && sameColumnType("Decimal(18,4)", "Decimal(18, 4)"));
+  assert.ok(!sameColumnType("Nullable(String)", "String") && !sameColumnType("String", "Nullable(String)", true) && !sameColumnType("Nullable(String)", "LowCardinality(String)", true) && !sameColumnType("Array(Nullable(String))", "Array(String)", true));
 });
 
 test("ClickHouse: every type comes back as its one representation, on the Node client and the web client", { skip: clickhouseLive, timeout: 120_000 }, async () => {

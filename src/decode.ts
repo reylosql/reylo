@@ -1047,7 +1047,7 @@ export async function slonik(c: AnyClient, text: string, marks: Marks | undefine
 /** Slonik's rows in Reylo's representation, by each column's kind, or for a query defined by hand by its type's oid. */
 function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined): unknown[] {
   if (!rows.length) return rows;
-  const work: readonly (readonly [string, Kind, string?])[] =
+  const work: Columns =
     columns ??
     fields.map((f) => {
       const b = builtin(f.dataTypeId);

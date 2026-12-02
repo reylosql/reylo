@@ -254,11 +254,11 @@ export function canonical(name: string): string {
 
 /**
  * Whether a result's column that came back as `came` is one the type check read as `described`:
- * the same type, or the same without the `Nullable` it read, inside a `LowCardinality` or not,
- * where what it read as NULL is a value, as a scalar subquery's answer is where it finds a row
- * (engine/clickhouse/src/tree.rs, `folded`).
+ * the same type, or, where the column is `folded`, the same without the `Nullable` it read, inside
+ * a `LowCardinality` or not, since a scalar subquery's answer gave it the `Nullable` and the
+ * subquery may find a row (engine/clickhouse/src/tree.rs, `folded`).
  */
-export function sameColumnType(described: string, came: string): boolean {
+export function sameColumnType(described: string, came: string, folded = false): boolean {
   const read = parseType(described);
   const without = (t: Named): Named | undefined => {
     const inner = t.args.length === 1 && "type" in t.args[0]! ? t.args[0].type : undefined;
@@ -267,7 +267,7 @@ export function sameColumnType(described: string, came: string): boolean {
     const bare = t.name === "LowCardinality" ? without(inner) : undefined;
     return bare === undefined ? undefined : { name: "LowCardinality", args: [{ type: bare }] };
   };
-  const loose = read === undefined ? undefined : without(read);
+  const loose = read === undefined || !folded ? undefined : without(read);
   return canonical(described) === canonical(came) || (loose !== undefined && typeName(loose) === canonical(came));
 }
 

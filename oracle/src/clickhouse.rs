@@ -584,9 +584,9 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     if column["name"].as_str() != Some(name.as_str()) && analysis["value"].as_bool() != Some(true) {
                         problems.push(format!("{file}: column {name} is typed as {} (with {})", column["name"], shown()));
                     }
-                    // A column typed nullable comes back without the `Nullable` where what the
-                    // analysis read as NULL is a value, as a scalar subquery's answer is.
-                    let loose = types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string());
+                    // A column computed from a scalar subquery comes back without the `Nullable`
+                    // where the subquery finds a row, and the analysis marks it so.
+                    let loose = (column["folded"].as_bool() == Some(true)).then(|| types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string())).flatten();
                     match &came {
                         Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {}
                         _ => problems.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown())),
