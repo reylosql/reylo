@@ -213,7 +213,7 @@ test("postgres: a table whose columns are in another order than the build's is r
   const kinds = `create type account_type as enum ('user', 'organization')`;
   // Row values, whose text names no field: a table's two text columns, a type's fields, and a type a field was added to.
   const rowsBuilt = `create table people (id int primary key, email text, name text); insert into people values (1, 'ada@example.com', 'Ada'); create type pair as (n bigint, label text); create table boxes (id int primary key, p pair); insert into boxes values (1, row(42, 'x')); create type wide as (a int); create table wides (id int primary key, w wide); insert into wides values (1, row(1))`;
-  const rowsRunning = `create table people (id int primary key, name text, email text); insert into people values (1, 'Ada', 'ada@example.com'); create type pair as (label text, n bigint); create table boxes (id int primary key, p pair); insert into boxes values (1, row('x', 42)); create type wide as (a int, b text); create table wides (id int primary key, w wide); insert into wides values (1, row(1, 'y'))`;
+  const rowsRunning = `create table people (id int primary key, name text, email text); insert into people values (1, 'Ada', 'ada@example.com'); create type pair as (label text, n bigint); create table boxes (id int primary key, p pair); insert into boxes values (1, row('x', 42)); create type wide as (a int, b account_type[]); create table wides (id int primary key, w wide); insert into wides values (1, row(1, '{user}'))`;
   const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization'); create table tagged (id int primary key, tags account_type[]); insert into tagged values (1, '{user}'); ${rowsBuilt}`;
   // The same table, its two last columns made in the other order, as a database built otherwise than the migrations can be;
   // and beside a declared enum array, an added column of the same type, which no declaration speaks for.
@@ -237,6 +237,7 @@ test("postgres: a table whose columns are in another order than the build's is r
   const boxes = await build("boxes", "select * from boxes");
   const box = await build("box", "select b from boxes b");
   const wides = await build("wides", "select w from wides");
+  const nested = await build("nested", "select s from (select p from people p) s");
   const pg = driver("pg");
   const postgres = driver("postgres");
   const { PGlite } = driver("@electric-sql/pglite");
@@ -264,7 +265,10 @@ test("postgres: a table whose columns are in another order than the build's is r
         assert.deepEqual(await everyone.run(db), { everyone: [{ id: 1, email: "ada@example.com", name: "Ada" }] });
         assert.deepEqual(await boxes.run(db), [{ id: 1, p: { n: 42n, label: "x" } }]);
         assert.deepEqual(await box.run(db), [{ b: { id: 1, p: { n: 42n, label: "x" } } }]);
-        assert.deepEqual(await wides.run(db), [{ w: { a: 1, b: "y" } }]);
+        assert.deepEqual(await nested.run(db), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+        // The field a migration added is read by its type, and what the catalog said of it teaches no other query a kind.
+        assert.deepEqual(await wides.run(db), [{ w: { a: 1, b: ["user"] } }]);
+        assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
       }
     }
     // A transaction of postgres.js 3, which keeps no options and so no renaming, names its columns all the same.
