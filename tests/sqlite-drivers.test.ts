@@ -127,7 +127,14 @@ test("a package that carries a driver as its own dependency has that driver aske
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@prisma/adapter-better-sqlite3": "*" } }));
   assert.deepEqual(projectDrivers(root), ["better-sqlite3"]);
   assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^better-sqlite3 runs SQLite 3\.\d+\.\d+, which refuses this statement: no such function: left$/);
-  // Any package that depends on a driver brings it, as Effect's libSQL client brings @libsql/client.
+  // A package that keeps its own data in a driver says nothing of the app's: Keyv's SQLite store depends on better-sqlite3.
+  const store = join(root, "node_modules", "@keyv", "sqlite");
+  mkdirSync(join(store, "node_modules"), { recursive: true });
+  writeFileSync(join(store, "package.json"), JSON.stringify({ name: "@keyv/sqlite", version: "0.0.0", dependencies: { "better-sqlite3": "*" } }));
+  symlinkSync(join(DRIVERS, "better-sqlite3"), join(store, "node_modules", "better-sqlite3"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@keyv/sqlite": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  // A package known to run the app's queries on a driver brings it, as Effect's libSQL client brings @libsql/client.
   const client = join(root, "node_modules", "@effect", "sql-libsql");
   mkdirSync(join(client, "node_modules", "@libsql"), { recursive: true });
   writeFileSync(join(client, "package.json"), JSON.stringify({ name: "@effect/sql-libsql", version: "0.0.0", dependencies: { "@libsql/client": "*" } }));

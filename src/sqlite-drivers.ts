@@ -6,8 +6,9 @@
 // with that SQLite's own message. Preparing compiles the statement without running it.
 //
 // A driver is the project's when its package.json depends on a package that brings it: its own
-// package, or one that depends on it, as Prisma's adapter depends on better-sqlite3 and Effect's
-// libSQL client on @libsql/client. An app that depends on none runs on node:sqlite, unless it runs
+// package, or one known to run the app's queries on it, as Prisma's adapter runs them on
+// better-sqlite3 and Effect's libSQL client on @libsql/client. Any package that depends on a driver
+// is not one of these: Nuxt Content and Keyv's SQLite store keep their own data in theirs. An app that depends on none runs on node:sqlite, unless it runs
 // on Bun, whose drivers run in another runtime and are not asked, or is a workspace's root, which
 // runs none of its own. One this Node cannot load (a native
 // module built for another Node) or that cannot open the database (Turso's engine refuses a
@@ -376,7 +377,7 @@ function load(dir: string, name: string): unknown {
 interface Driver {
   /** The name a message gives it: its package's. */
   readonly name: string;
-  /** The packages that bring it: its own first, then those that carry it as a dependency of their own. None for a runtime's own. */
+  /** The packages that bring it: its own first, then those that run the app's queries on it, which bring it where it resolves from them. None for a runtime's own. */
   readonly from: readonly string[];
   /** How the type check opens it, or why it can't. */
   readonly check: Open | { readonly unchecked: string };
@@ -389,7 +390,7 @@ interface Driver {
 export const DRIVERS: readonly Driver[] = [
   {
     name: "better-sqlite3",
-    from: ["better-sqlite3", "@prisma/adapter-better-sqlite3"],
+    from: ["better-sqlite3", "@prisma/adapter-better-sqlite3", "@effect/sql-sqlite-node"],
     check: async (_require, path, dir) => {
       const Database = load(dir!, "better-sqlite3") as new (path: string, options: object) => SyncDatabase;
       return sync("better-sqlite3", new Database(path, { readonly: true, fileMustExist: true }));
@@ -398,7 +399,7 @@ export const DRIVERS: readonly Driver[] = [
   {
     // `@libsql/client` opens a file through the `libsql` package, its own dependency.
     name: "@libsql/client",
-    from: ["@libsql/client", "@prisma/adapter-libsql", "@astrojs/db", "@payloadcms/db-sqlite"],
+    from: ["@libsql/client", "@prisma/adapter-libsql", "@astrojs/db", "@payloadcms/db-sqlite", "@effect/sql-libsql", "@libsql/kysely-libsql"],
     check: async (_require, path, dir) => {
       const Database = createRequire(entry(dir!, "@libsql/client"))("libsql") as new (path: string, options: object) => SyncDatabase;
       return sync("@libsql/client", new Database(path, { readonly: true }), true);
@@ -426,9 +427,9 @@ export const DRIVERS: readonly Driver[] = [
   { name: "sql.js-fts5", from: ["sql.js-fts5"], check: openSqlJs("sql.js-fts5") },
   { name: "@sqlite.org/sqlite-wasm", from: ["@sqlite.org/sqlite-wasm"], check: openSqliteWasm },
   // Cloudflare D1 and a Durable Object's SQL storage, which the project's wrangler runs locally.
-  { name: "wrangler", from: ["wrangler"], check: openD1 },
+  { name: "wrangler", from: ["wrangler", "@cloudflare/vite-plugin"], check: openD1 },
   { name: "node:sqlite", from: [], check: async (_require, path) => sync("node:sqlite", new DatabaseSync(path, { readOnly: true, timeout: LOCK_WAIT }) as unknown as SyncDatabase) },
-  { name: "bun:sqlite", from: [], check: { unchecked: "Bun's drivers run in Bun, which this Node cannot load" } },
+  { name: "bun:sqlite", from: ["@effect/sql-sqlite-bun"], check: { unchecked: "Bun's drivers run in Bun, which this Node cannot load" } },
   { name: "sqlite", from: ["sqlite"], check: { unchecked: "it runs on the driver it is given, which is asked as itself" } },
   { name: "@libsql/client-wasm", from: ["@libsql/client-wasm"], check: { unchecked: "a build for the browser, which this Node does not load" } },
   { name: "@tursodatabase/database-wasm", from: ["@tursodatabase/database-wasm"], check: { unchecked: "a build for the browser, which this Node does not load" } },
@@ -659,77 +660,61 @@ interface Check {
   readonly dir: string | undefined;
 }
 
-/** What was read for each project's package.json, kept while that file is unchanged. */
-const checks = new Map<string, { stamp: string; checks: Check[] }>();
+/** What each project's package.json says, kept while that file is unchanged: every package it depends on, of any kind, whether the app runs on Bun, and whether it is a workspace's root. */
+const manifests = new Map<string, { stamp: string; read: { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined }>();
 
-/**
- * The drivers each statement is prepared on: each that a package the project's package.json
- * depends on brings, as its own package or as one that package depends on, and this Node can open;
- * else node:sqlite, unless the app runs on Bun or the package is a workspace's root.
- */
-function projectChecks(root: string): Check[] {
-  const file = join(packageDir(root), "package.json");
+function readManifest(file: string): { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined {
   let stamp: string;
   try {
     const { size, mtimeMs } = statSync(file);
     stamp = `${size} ${mtimeMs}`;
   } catch {
-    return [];
+    return undefined;
   }
-  const hit = checks.get(file);
-  if (hit?.stamp === stamp) return hit.checks;
-  const read = readChecks(file);
-  checks.set(file, { stamp, checks: read });
+  const hit = manifests.get(file);
+  if (hit?.stamp === stamp) return hit.read;
+  let read: { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined;
+  try {
+    const pkg = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, string> | undefined> & { workspaces?: unknown; engines?: Record<string, string> };
+    const declared = new Set(["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].flatMap((key) => Object.keys(pkg[key] ?? {})));
+    // Bun's types, or an engine of Bun's, say the app runs on Bun; Bun's lockfile says only that it installs with Bun.
+    const bun = declared.has("@types/bun") || declared.has("bun-types") || pkg.engines?.bun !== undefined;
+    const workspace = pkg.workspaces !== undefined || /^packages\s*:/m.test(readOr(join(dirname(file), "pnpm-workspace.yaml")));
+    read = { declared, bun, workspace };
+  } catch {}
+  manifests.set(file, { stamp, read });
   return read;
 }
 
-type Manifest = Record<string, Record<string, string> | undefined> & { workspaces?: unknown; engines?: Record<string, string>; peerDependenciesMeta?: Record<string, { optional?: boolean }> };
-
-function readChecks(file: string): Check[] {
-  let pkg: Manifest;
-  try {
-    pkg = JSON.parse(readFileSync(file, "utf8")) as Manifest;
-  } catch {
-    return [];
-  }
-  const kinds = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
-  const declared = new Set(kinds.flatMap((key) => Object.keys(pkg[key] ?? {})));
+/**
+ * The drivers each statement is prepared on, with where each is installed, resolved afresh each
+ * time: each a package the project's package.json depends on brings and this Node can open; else
+ * node:sqlite, unless the app runs on Bun or the package is a workspace's root.
+ */
+function projectChecks(root: string): Check[] {
+  const file = join(packageDir(root), "package.json");
+  const manifest = readManifest(file);
+  if (!manifest) return [];
+  const { declared } = manifest;
   const require = createRequire(file);
-  // What each declared package itself depends on: its dependencies, and the peers it needs.
-  const installedDirs = new Map<string, string | undefined>();
-  const at = (name: string) => (installedDirs.has(name) ? installedDirs.get(name) : installedDirs.set(name, find(require, name)).get(name));
-  const needs = (name: string): Set<string> => {
-    const dir = at(name);
-    if (dir === undefined) return new Set();
-    try {
-      const m = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Manifest;
-      const peers = Object.keys(m.peerDependencies ?? {}).filter((p) => !m.peerDependenciesMeta?.[p]?.optional);
-      return new Set([...Object.keys(m.dependencies ?? {}), ...Object.keys(m.optionalDependencies ?? {}), ...peers]);
-    } catch {
-      return new Set();
-    }
-  };
-  // A driver that depends on another driver's package brings only itself: @libsql/client opens files through libsql.
-  const owns = new Set(DRIVERS.flatMap((d) => d.from.slice(0, 1)));
-  const carried = new Map([...declared].map((name) => [name, owns.has(name) ? new Set<string>() : needs(name)] as const));
   const brought: Check[] = [];
   for (const driver of DRIVERS) {
-    const own = driver.from[0];
+    const [own, ...carriers] = driver.from;
     if (own === undefined) continue;
     if (declared.has(own)) {
-      brought.push({ driver, dir: at(own) });
+      brought.push({ driver, dir: typeof driver.check === "function" ? find(require, own) : undefined });
       continue;
     }
-    const carrier = [...declared].find((name) => driver.from.includes(name) || carried.get(name)!.has(own));
-    if (carrier === undefined) continue;
-    const carrierDir = at(carrier);
-    brought.push({ driver, dir: carrierDir === undefined ? undefined : find(createRequire(join(carrierDir, "package.json")), own) });
+    for (const carrier of carriers.filter((c) => declared.has(c))) {
+      const at = find(require, carrier);
+      const dir = at === undefined ? undefined : find(createRequire(join(at, "package.json")), own);
+      if (dir === undefined) continue;
+      brought.push({ driver, dir });
+      break;
+    }
   }
   if (brought.length) return brought.filter((c) => typeof c.driver.check === "function" && c.dir !== undefined);
-  // Bun's types, or an engine of Bun's, say the app runs on Bun; Bun's lockfile says only that it installs with Bun.
-  const bun = declared.has("@types/bun") || declared.has("bun-types") || pkg.engines?.bun !== undefined;
-  const workspace = pkg.workspaces !== undefined || /^packages\s*:/m.test(readOr(join(dirname(file), "pnpm-workspace.yaml")));
-  return bun || workspace ? [] : [{ driver: NODE_SQLITE, dir: undefined }];
+  return manifest.bun || manifest.workspace ? [] : [{ driver: NODE_SQLITE, dir: undefined }];
 }
 
 function readOr(file: string): string {
