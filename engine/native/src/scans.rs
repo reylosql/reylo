@@ -757,6 +757,9 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
             continue;
         }
         let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) else { continue };
+        // The cursors on this loop's row: its own, and the table's behind an index the loop reads
+        // (`DeferredSeek`); another cursor on the same table, as a self-join opens, is another row.
+        let rows: Vec<i64> = std::iter::once(cursor).chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3)).collect();
         // The tests that skip a row, and, where the condition is an OR, the earlier branches'
         // tests, which jump forward into the body when they hold.
         let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
@@ -777,7 +780,7 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
                 let Some(c) = column else { continue };
                 let Some(b) = opened.get(&c.p1) else { continue };
                 let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
-                if b.table == read.table {
+                if rows.contains(&c.p1) {
                     mine.push((name.clone(), is_bare));
                 } else {
                     other = true;
@@ -792,15 +795,25 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
         let served = |cols: &[(String, bool)]| cols.iter().any(|(c, bare)| *bare && leading.contains(c));
         let (mut columns, mut join) = (Vec::new(), false);
-        let tested: Vec<(Vec<(String, bool)>, bool)> = skips.iter().chain(&branches).map(|t| read_test(t)).collect();
-        for (cols, other) in &tested {
-            columns.extend(cols.iter().map(|(c, _)| c.clone()));
-            join |= *other;
+        for (cols, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
+            columns.extend(cols.into_iter().map(|(c, _)| c));
+            join |= other;
         }
         let columns = unique(columns);
-        let reading: Vec<&Vec<(String, bool)>> = tested.iter().map(|(cols, _)| cols).filter(|cols| !cols.is_empty()).collect();
-        // An AND is served by an index on any of its columns; an OR only by one on each branch.
-        let is_served = if branches.is_empty() { reading.iter().any(|cols| served(cols)) } else { reading.iter().all(|cols| served(cols)) };
+        // An AND is served by an index on any of its terms. An OR's branches run from its first
+        // test to where they meet, the furthest a branch jumps to, and the OR is served only by an
+        // index on each; a test outside them is a term of the AND around it.
+        let reading = |tests: &[&Op]| -> Vec<Vec<(String, bool)>> { tests.iter().map(|t| read_test(t).0).filter(|cols| !cols.is_empty()).collect() };
+        let is_served = match (branches.iter().map(|o| o.addr).min(), branches.iter().map(|o| o.p2).max()) {
+            (Some(first), Some(meet)) => {
+                let (arms, terms): (Vec<&Op>, Vec<&Op>) = skips.iter().chain(&branches).copied().partition(|t| t.addr >= first && t.addr < meet);
+                reading(&terms).iter().any(|cols| served(cols)) || {
+                    let arms = reading(&arms);
+                    !arms.is_empty() && arms.iter().all(|cols| served(cols))
+                }
+            }
+            _ => reading(&skips).iter().any(|cols| served(cols)),
+        };
         if columns.is_empty() || is_served {
             continue;
         }
@@ -1020,7 +1033,8 @@ fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
 
 /// The tables a MySQL statement names, each by the name the plan gives it, with its database, read
 /// off the statement as MySQL rewrote it (the note `explain` leaves), where each table follows
-/// `from`, `join`, `update`, `into` or a comma as `` `database`.`table` ``, and then its alias
+/// `from`, `join`, `update`, `into` or a comma (or one of those and the parenthesis that opens a
+/// join group) as `` `database`.`table` ``, and then its alias
 /// where it has one.
 pub fn mysql_aliases(rewritten: &str) -> HashMap<String, (String, String)> {
     // The text as names between backquotes and what comes between them.
@@ -1052,7 +1066,8 @@ pub fn mysql_aliases(rewritten: &str) -> HashMap<String, (String, String)> {
     for i in 1..pieces.len() {
         let at = |k: usize| pieces.get(i + k);
         let (Some((true, db)), Some((false, dot)), Some((true, table))) = (at(0), at(1), at(2)) else { continue };
-        let before = pieces[i - 1].1.trim_end().to_ascii_lowercase();
+        // A parenthesized join group opens with its first table, `join (`.
+        let before = pieces[i - 1].1.trim_end().trim_end_matches('(').trim_end().to_ascii_lowercase();
         let after_table = ["from", "join", "update", "into", ","].iter().any(|w| before.ends_with(w));
         if dot != "." || !after_table || at(3).is_some_and(|(_, t)| t.starts_with('.')) {
             continue;
@@ -1271,6 +1286,13 @@ mod tests {
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Eq", 2, 8, 1), op(5, "Column", 0, 3, 3), op(6, "Ne", 4, 10, 3), op(8, "Rowid", 0, 5, 0), op(9, "ResultRow", 5, 1, 0), op(10, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id"])]))[0].columns, ["status", "workspace_id"]);
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id", "status"])])), []);
+        // `select id from calls where (workspace_id = ?1 or model = ?2) and status = ?3`, an index on status.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 13, 0), op(3, "Column", 0, 1, 1), op(4, "Eq", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 12, 3), op(7, "Column", 0, 3, 5), op(8, "Ne", 6, 12, 5), op(9, "Rowid", 0, 7, 0), op(10, "ResultRow", 7, 1, 0), op(12, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status"])])), []);
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id"])])).len(), 1);
+        // `select c.id from calls p cross join calls c on c.at > p.at where p.id = ?1`: a self-join is two rows.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 5, 0), op(3, "SeekRowid", 0, 12, 1), op(4, "Rewind", 1, 12, 0), op(5, "Column", 1, 4, 2), op(6, "Column", 0, 4, 3), op(7, "Le", 3, 11, 2), op(8, "Rowid", 1, 4, 0), op(9, "ResultRow", 4, 1, 0), op(11, "Next", 1, 5, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on at");
         // `select id from calls where status is null`.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 7, 0), op(3, "Column", 0, 3, 1), op(4, "NotNull", 1, 6, 0), op(5, "ResultRow", 1, 1, 0), op(6, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on status");
@@ -1326,6 +1348,8 @@ mod tests {
         let aliases = mysql_aliases("/* select#1 */ select `m`.`provider` AS `provider`,count(0) AS `count(*)` from `sample`.`models` `m` join `archive`.`calls` `c` where ((`c`.`model` = `m`.`name`) and (`m`.`provider` = '0')) group by `m`.`provider`");
         assert_eq!(aliases.get("m"), Some(&("sample".to_string(), "models".to_string())));
         assert_eq!(aliases.get("c"), Some(&("archive".to_string(), "calls".to_string())));
+        let group = mysql_aliases("/* select#1 */ select `c`.`id` AS `id` from `sample`.`calls` `c` left join (`sample`.`peers` `p` join `sample`.`tailtab` `t`) on(((`t`.`id` = `p`.`id`) and (`p`.`label` = 'active'))) where true");
+        assert_eq!(group.get("p"), Some(&("sample".to_string(), "peers".to_string())));
         let bare = mysql_aliases("/* select#1 */ select `sample`.`calls`.`id` AS `id` from `sample`.`calls` where (`sample`.`calls`.`status` = '0')");
         assert_eq!(bare.len(), 1);
         assert_eq!(bare.get("calls"), Some(&("sample".to_string(), "calls".to_string())));
