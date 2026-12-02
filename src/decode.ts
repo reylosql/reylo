@@ -668,7 +668,7 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
   // changed, has the server's, so that no value goes under another column's name. Where the fields'
   // names went through a renaming Reylo can't reach (`named` false), the count alone says.
   const byColumns = columns !== undefined && columns.length === fields.length && (!named || fields.every((f, i) => f.name === (rename ? rename(columns[i]![0]) : columns[i]![0])));
-  const build = byColumns && row ? row : rowOf(byColumns ? columns.map(([name]) => name) : fields.map((f) => f.name));
+  const build = byColumns && row ? row : rowOf(byColumns ? columns.map(([name]) => name) : keysOf(fields, columns, rename));
   const n = fields.length;
   // Each row's values, decoded into one array the builder copies from.
   const decoded = new Array<unknown>(n);
@@ -684,6 +684,21 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
     }
   });
   return markRetyped(out, changed);
+}
+
+/**
+ * The keys of a result that is not the module's columns in their places: each field the module's
+ * column of its name goes under the module's name, which a renaming does not touch, where the result
+ * and the module each have one of that name; any other field, as one a migration added, under its own.
+ */
+function keysOf(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): string[] {
+  if (!columns?.length || !rename) return fields.map((f) => f.name);
+  const count = (names: readonly string[]) => names.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map<string, number>());
+  const inFields = count(fields.map((f) => f.name));
+  const renamed = columns.map(([name]) => [rename(name), name] as const);
+  const inColumns = count(renamed.map(([to]) => to));
+  const declared = new Map(renamed);
+  return fields.map((f) => (inFields.get(f.name) === 1 && inColumns.get(f.name) === 1 ? declared.get(f.name)! : f.name));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -79,7 +79,8 @@ test("postgres: after a migration adds a column under select *, a created type t
     }
     const upper3 = upper(driver("postgres-3"));
     try {
-      assert.deepEqual(await items.run(upper3), [{ ID: 1, TAGS: ["happy", "sad"], NOTE: "x", EXTRA: null }]);
+      // The columns the module declares keep its names; a column a migration added has the renamed one.
+      assert.deepEqual(await items.run(upper3), [{ id: 1, tags: ["happy", "sad"], NOTE: "x", EXTRA: null }]);
     } finally {
       await upper3.end();
     }
@@ -214,7 +215,7 @@ test("postgres: a column a migration retyped since the build is read by its type
   const pgPromise = driver("pg-promise");
   const postgres3 = driver("postgres-3");
   const { PGlite } = driver("@electric-sql/pglite");
-  const setup = `create table moved (id int primary key, retired text, value text); insert into moved values (1, 'x', '42'); create table pair_a (id int primary key); create table pair_b (id text); insert into pair_a values (1); insert into pair_b values ('7'); create table users_times (id int primary key, at timestamp not null); insert into users_times values (1, '2026-01-01'); create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
+  const setup = `create table people (id int primary key, retired text, display_name text); insert into people values (1, 'x', '42'); create table moved (id int primary key, retired text, value text); insert into moved values (1, 'x', '42'); create table pair_a (id int primary key); create table pair_b (id text); insert into pair_a values (1); insert into pair_b values ('7'); create table users_times (id int primary key, at timestamp not null); insert into users_times values (1, '2026-01-01'); create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
   const own = await postgresDatabase("reylo_retyped", setup);
   const root = mkdtempSync(join(tmpdir(), "reylo-retyped-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -237,10 +238,12 @@ test("postgres: a column a migration retyped since the build is read by its type
   const moved = await built("moved", "select * from moved order by id");
   // A name the statement repeats: the column the row keeps, the last, is the one compared.
   const pair = await built("pair", "select a.id, b.id from pair_a a cross join pair_b b");
+  // The same on postgres.js 3 with a column transform: a field the module declares keeps its name.
+  const people = await built("people", "select * from people order by id");
   // A module imports the readers of its own columns' kinds alone: another query of the app reads a
   // float and a timestamp, so a value retyped to one is read as the app's other queries read it.
   await built("readers", "select 1.5::float8 as f, localtimestamp as t");
-  const migration = `alter table moved drop column retired, add column replacement int, alter column value type int using value::int; alter table pair_b alter column id type int using id::int; alter table users_times alter column at type int using 1; alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
+  const migration = `alter table people drop column retired, add column replacement int, alter column display_name type int using display_name::int; alter table moved drop column retired, add column replacement int, alter column value type int using value::int; alter table pair_b alter column id type int using id::int; alter table users_times alter column at type int using 1; alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
   const admin = postgres(own.url, { max: 1, onnotice: () => {} });
   await admin.unsafe(migration);
   const changed: (readonly string[] | undefined)[] = [];
@@ -274,6 +277,14 @@ test("postgres: a column a migration retyped since the build is read by its type
       assert.deepEqual(await pair.run(db), [{ id: 7 }]);
       assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined, ["at"], ...(db === promise ? [] : [["value"]]), ["id"]]);
     }
+    const camel = postgres3(own.url, { max: 1, transform: postgres3.camel });
+    try {
+      changed.length = 0;
+      assert.deepEqual(await people.run(camel), [{ id: 1, display_name: 42, replacement: null }]);
+      assert.deepEqual(changed, [["display_name"]]);
+    } finally {
+      await camel.end();
+    }
     // One warning per query in a process, whichever client runs it, and none for a query whose columns kept their types.
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(warnings, [
@@ -282,6 +293,7 @@ test("postgres: a column a migration retyped since the build is read by its type
       `times.sql: "at" came back as int, but the query was built when it was timestamp. Until the next build, its values may not match the query's types.`,
       `moved.sql: "value" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
       `pair.sql: "id" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
+      `people.sql: "display_name" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
     ]);
   } finally {
     seen.stop();
