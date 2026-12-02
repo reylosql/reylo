@@ -32,7 +32,7 @@ import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
-import { markRetyped, type Retyped } from "./trace.ts";
+import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
 type AnyClient = Record<string, any>;
 type Field = { name: string; oid: number };
@@ -280,7 +280,10 @@ function retypedColumns(fields: readonly Field[], columns: Columns | undefined, 
   const out: Retyped[] = [];
   fields.forEach((f, i) => {
     const c = matched(f, i);
-    if (c !== undefined && !fits(f, c) && !out.some(([name]) => name === c[0])) out.push([c[0], c[1], builtin(f.oid)!.kind]);
+    // Matched by position, a field of another name is no retype of the column but another column in
+    // its place (one a migration dropped, another it added), which is not named.
+    if (c === undefined || f.name !== (rename ? rename(c[0]) : c[0])) return;
+    if (!fits(f, c) && !out.some(([name]) => name === c[0])) out.push([c[0], c[1], builtin(f.oid)!.kind]);
   });
   return out;
 }
@@ -650,14 +653,16 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
   // Each row's values, decoded into one array the builder copies from.
   const decoded = new Array<unknown>(n);
   const out = new Array(raw.length);
-  for (let r = 0; r < raw.length; r++) {
-    const values = raw[r] as (BufferLike | string | null)[];
-    for (let i = 0; i < n; i++) {
-      const v = values[i];
-      decoded[i] = v === null || v === undefined ? null : read[i]!(v as never);
+  readingRetyped(changed, () => {
+    for (let r = 0; r < raw.length; r++) {
+      const values = raw[r] as (BufferLike | string | null)[];
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        decoded[i] = v === null || v === undefined ? null : read[i]!(v as never);
+      }
+      out[r] = build(decoded);
     }
-    out[r] = build(decoded);
-  }
+  });
   return markRetyped(out, changed);
 }
 
@@ -888,17 +893,20 @@ export const BUN_POSTGRES: BunDatabase = { value: (kind, v, name, delim) => coer
 export function bunRows(rows: unknown[], columns: Columns | undefined, db: BunDatabase): unknown[] {
   // Only Postgres's columns name a type the module's kinds are compared with, by oid.
   const fields = db.oid && Array.isArray(rows) ? described(rows) : undefined;
-  if (fields) markRetyped(rows, retypedColumns(fields.map((f) => ({ name: f.name, oid: f.type })), columns));
+  const changed = fields && retypedColumns(fields.map((f) => ({ name: f.name, oid: f.type })), columns);
+  markRetyped(rows, changed);
   if (!Array.isArray(rows) || !rows.length) return Array.isArray(rows) ? rows : [];
   const work = columns ? declaredWork(rows, columns, db) : describedWork(rows, db);
   if (!work.length) return rows;
-  for (const row of rows as Record<string, unknown>[]) {
-    for (const [name, kind, delim, type, digits] of work) {
-      const v = row[name];
-      if (v === null || v === undefined) continue;
-      row[name] = kind === "unknown" ? byType(v, name) : bunValue(db, kind, v, name, delim, type, digits);
+  readingRetyped(changed, () => {
+    for (const row of rows as Record<string, unknown>[]) {
+      for (const [name, kind, delim, type, digits] of work) {
+        const v = row[name];
+        if (v === null || v === undefined) continue;
+        row[name] = kind === "unknown" ? byType(v, name) : bunValue(db, kind, v, name, delim, type, digits);
+      }
     }
-  }
+  });
   return rows;
 }
 
@@ -1083,7 +1091,8 @@ export async function slonik(c: AnyClient, text: string, marks: Marks | undefine
 
 /** Slonik's rows in Reylo's representation, by each column's kind, or for a query defined by hand by its type's oid. */
 function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined): unknown[] {
-  markRetyped(rows, retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns));
+  const changed = retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns);
+  markRetyped(rows, changed);
   if (!rows.length) return rows;
   const work: readonly (readonly [string, Kind, string?])[] =
     columns ??
@@ -1093,9 +1102,11 @@ function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dat
     });
   // The last column of each name, whose value the row holds: decoded once, by that column's kind.
   const kept = lastOfEach(work);
-  for (const row of rows) {
-    for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim);
-  }
+  readingRetyped(changed, () => {
+    for (const row of rows) {
+      for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim);
+    }
+  });
   return rows;
 }
 

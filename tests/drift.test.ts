@@ -11,7 +11,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import type { QueryTrace } from "../src/index.ts";
-import { closeSessions, driver, MODULE, pgLive, postgresDatabase } from "./helpers.ts";
+import { closeSessions, driver, MODULE, pgLive, postgresDatabase, retypedWarnings } from "./helpers.ts";
+
+// Each test here runs a module on a schema a migration changed under it.
+retypedWarnings.expected = true;
 
 test("postgres: after a migration adds a column under select *, a created type the module declares is still read by its kind on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const own = await postgresDatabase("reylo_drift", "create type mood as enum ('happy', 'sad'); create table items (id int primary key, tags mood[] not null); insert into items values (1, '{happy,sad}')");
@@ -192,11 +195,12 @@ test("postgres: a column a migration retyped since the build is read by its type
   const pgPromise = driver("pg-promise");
   const postgres3 = driver("postgres-3");
   const { PGlite } = driver("@electric-sql/pglite");
-  const setup = `create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
+  const setup = `create table users_times (id int primary key, at timestamp not null); insert into users_times values (1, '2026-01-01'); create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
   const own = await postgresDatabase("reylo_retyped", setup);
   const root = mkdtempSync(join(tmpdir(), "reylo-retyped-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  writeFileSync(join(root, ".reylo.yaml"), "js:\n  codecs:\n    datetime: Temporal.PlainDateTime\n");
   const built = async (name: string, sql: string) => {
     writeFileSync(join(root, `${name}.sql`), sql);
     const { code } = await sqlModule(join(root, `${name}.sql`), sql);
@@ -207,15 +211,19 @@ test("postgres: a column a migration retyped since the build is read by its type
   const all = await built("all_users", "select * from users where id = :id");
   const some = await built("some_users", "select id, cm_id, full_name from users where id = :id");
   const kept = await built("kept_users", "select id, full_name from users where id = :id");
+  // A column whose new type the project's codec refuses (a timestamp read as a Temporal.PlainDateTime,
+  // now an int): the call fails, and the failure still names the column.
+  const times = await built("times", "select id, at from users_times order by id");
   // A module imports the readers of its own columns' kinds alone: another query of the app reads a
   // float and a timestamp, so a value retyped to one is read as the app's other queries read it.
   await built("readers", "select 1.5::float8 as f, localtimestamp as t");
-  const migration = `alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
+  const migration = `alter table users_times alter column at type int using 1; alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
   const admin = postgres(own.url, { max: 1, onnotice: () => {} });
   await admin.unsafe(migration);
   const changed: (readonly string[] | undefined)[] = [];
   const channel = tracingChannel<any>("reylo:query");
   const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
+  // asyncEnd follows error on a rejected call, so each call is pushed once.
   channel.subscribe(handlers);
   const warnings: string[] = [];
   const onWarning = (w: Error & { code?: string }) => {
@@ -240,13 +248,15 @@ test("postgres: a column a migration retyped since the build is read by its type
       assert.deepEqual(await some.run(db, { id: 1 }), { id: 1, cm_id: 42, full_name: "Ada" });
       assert.deepEqual(await kept.run(db, { id: 1 }), { id: 1, full_name: "Ada" });
       // A column added under `select *` and a dropped NOT NULL keep the type: neither is named.
-      assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined]);
+      await assert.rejects(times.run(db), /no Temporal\.PlainDateTime holds/);
+      assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined, ["at"]]);
     }
     // One warning per query in a process, whichever client runs it, and none for a query whose columns kept their types.
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(warnings, [
-      `all_users.sql: "cm_id" came back as int, "created_at" as timestamp and "fee" as float, but the query was built when they were text, timestamptz and decimal. Their values follow the database until the next build.`,
-      `some_users.sql: "cm_id" came back as int, but the query was built when it was text. Its values follow the database until the next build.`,
+      `all_users.sql: "cm_id" came back as int, "created_at" as timestamp and "fee" as float, but the query was built when they were text, timestamptz and decimal. Until the next build, their values may not match the query's types.`,
+      `some_users.sql: "cm_id" came back as int, but the query was built when it was text. Until the next build, its values may not match the query's types.`,
+      `times.sql: "at" came back as int, but the query was built when it was timestamp. Until the next build, its values may not match the query's types.`,
     ]);
   } finally {
     process.off("warning", onWarning);

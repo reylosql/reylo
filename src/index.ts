@@ -383,7 +383,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
             (rows) => materialize(retyped(rows, context) as Row[]),
-            (error) => Promise.reject(named(error)),
+            (error) => Promise.reject(named(retyped(error, context))),
           );
     } catch (error) {
       return Promise.reject(named(error));
@@ -392,7 +392,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   // The columns the decoder found retyped since the build (src/trace.ts, `markRetyped`): on the
   // call's trace, and in one warning per query in a process.
   let warned = false;
-  function retyped(rows: unknown[], context: QueryTrace | undefined): unknown[] {
+  function retyped<T>(rows: T, context: QueryTrace | undefined): T {
     const changed = retypedOf(rows);
     if (changed === undefined) return rows;
     if (context) context.changed = changed.map(([column]) => column);

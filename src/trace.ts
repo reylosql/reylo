@@ -27,8 +27,9 @@ export type QueryTrace = {
   error?: unknown;
   /**
    * The result's columns whose type is not the one the query was built against (a column a
-   * migration retyped since the build), set before `end` or `asyncEnd`. Absent where every column
-   * matches, or where the driver's result doesn't name its columns' types.
+   * migration retyped since the build), set before `asyncEnd`, and before `error` where reading the
+   * result threw. Absent where every column matches, or where the driver's result doesn't name its
+   * columns' types.
    */
   changed?: readonly string[];
 };
@@ -36,18 +37,27 @@ export type QueryTrace = {
 /** A column a result has under another type than the query was built with: its name, the kind it was built as, and the kind it came back as. */
 export type Retyped = readonly [column: string, built: string, returned: string];
 
-/** The columns of each result a decoder found retyped since the build, by the rows it returned. */
+/** The columns of each result a decoder found retyped since the build, by the rows it returned, or by what reading them threw. */
 const retyped = new WeakMap<object, readonly Retyped[]>();
 
-/** Records the columns of `rows` whose type is not the one the query was built against: none records nothing. */
-export function markRetyped<T extends object>(rows: T, columns: readonly Retyped[]): T {
-  if (columns.length) retyped.set(rows, columns);
+/** Records the columns of `rows` (or of the error reading them threw) whose type is not the one the query was built against: none records nothing. */
+export function markRetyped<T>(rows: T, columns: readonly Retyped[] | undefined): T {
+  if (columns?.length && typeof rows === "object" && rows !== null) retyped.set(rows, columns);
   return rows;
 }
 
 /** The columns `markRetyped` recorded for `rows`. */
 export function retypedOf(rows: unknown): readonly Retyped[] | undefined {
   return typeof rows === "object" && rows !== null ? retyped.get(rows) : undefined;
+}
+
+/** What `read` returns; what it throws carries `columns`, so a value a retyped column broke still names it. */
+export function readingRetyped<T>(columns: readonly Retyped[] | undefined, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    throw markRetyped(error, columns);
+  }
 }
 
 /**
@@ -57,14 +67,19 @@ export function retypedOf(rows: unknown): readonly Retyped[] | undefined {
  */
 export function warnRetyped(source: string | undefined, columns: readonly Retyped[]): void {
   const quoted = (c: Retyped) => JSON.stringify(c[0]);
-  const returned = columns.map((c, i) => (i === 0 ? `${quoted(c)} came back as ${c[2]}` : `${quoted(c)} as ${c[2]}`));
-  const built = columns.map((c) => c[1]);
+  // A row type's kind lists its fields, which say nothing a reader needs here.
+  const named = (kind: string) => (kind.startsWith("(") ? "a row type" : kind);
+  const returned = columns.map((c, i) => (i === 0 ? `${quoted(c)} came back as ${named(c[2])}` : `${quoted(c)} as ${named(c[2])}`));
+  const built = columns.map((c) => named(c[1]));
   const list = (items: string[]) => (items.length < 3 ? items.join(" and ") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
   const one = columns.length === 1;
-  const message = `${source ?? "A query"}: ${list(returned)}, but the query was built when ${one ? "it was" : "they were"} ${list(built)}. ${one ? "Its" : "Their"} values follow the database until the next build.`;
-  const g = globalThis as { process?: { emitWarning?(message: string, options: { code: string }): void }; console?: { warn?(message: string): void } };
-  if (typeof g.process?.emitWarning === "function") g.process.emitWarning(message, { code: "REYLO_COLUMN_RETYPED" });
-  else g.console?.warn?.(`Warning: ${message}`);
+  const message = `${source ?? "A query"}: ${list(returned)}, but the query was built when ${one ? "it was" : "they were"} ${list(built)}. Until the next build, ${one ? "its" : "their"} values may not match the query's types.`;
+  const g = globalThis as { process?: { emitWarning?(message: string, type: string, code: string): void }; console?: { warn?(message: string): void } };
+  // A warning never fails the call it is about, whatever a runtime's stand-in for Node's does.
+  try {
+    if (typeof g.process?.emitWarning === "function") g.process.emitWarning(message, "Warning", "REYLO_COLUMN_RETYPED");
+    else g.console?.warn?.(`Warning: ${message}`);
+  } catch {}
 }
 
 type Channel = { readonly hasSubscribers: boolean };
