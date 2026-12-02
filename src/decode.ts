@@ -364,57 +364,63 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
   // Where the result names its fields, each is the module's column only as `declaredColumn` matches it
   // (a column a migration retyped is read by its type).
   const resultFields = !Array.isArray(result) && result.fields ? result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID })) : undefined;
-  if (resultFields) markRetyped(rows, retypedColumns(resultFields, columns));
-  const declared = resultFields && declaredColumn(resultFields, columns);
-  const moduleColumns = resultFields && declared
-    ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
-        const c = declared(resultFields[i]!, i);
-        return c && byModule(c[1]) ? [[resultFields[i]!.name, c[1], c[2]] as const] : [];
-      })
-    : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
-  if (moduleColumns?.length) {
-    const decoders = moduleColumns.map(([name, kind, delim]) => [name, textDecoder(kind, delim)] as const);
-    for (const row of rows) {
-      for (const [name, decode] of decoders) {
-        const v = row[name];
-        if (typeof v === "string") row[name] = decode(v);
+  const changed = resultFields && retypedColumns(resultFields, columns);
+  markRetyped(rows, changed);
+  // What decoding the rows throws carries the columns a migration retyped, which are often why.
+  try {
+    const declared = resultFields && declaredColumn(resultFields, columns);
+    const moduleColumns = resultFields && declared
+      ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
+          const c = declared(resultFields[i]!, i);
+          return c && byModule(c[1]) ? [[resultFields[i]!.name, c[1], c[2]] as const] : [];
+        })
+      : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
+    if (moduleColumns?.length) {
+      const decoders = moduleColumns.map(([name, kind, delim]) => [name, textDecoder(kind, delim)] as const);
+      for (const row of rows) {
+        for (const [name, decode] of decoders) {
+          const v = row[name];
+          if (typeof v === "string") row[name] = decode(v);
+        }
       }
     }
-  }
-  if (!types.sawPending()) return rows;
-  // Each field's decoder, by the module's columns (`fieldDecoders`), for the last field of each name,
-  // the one a row holds. A result with no fields (a pg-promise object's query() hands back the rows
-  // alone) reads each value by the module's column of its name, for this result alone.
-  const byField = new Map<string, Decoder>();
-  if (result.fields && !Array.isArray(result)) {
-    const fields = result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID }));
-    const decoders = await fieldDecoders(fields, columns, key, load);
-    fields.forEach((f, i) => byField.set(f.name, decoders[i]!));
-  } else {
+    if (!types.sawPending()) return rows;
+    // Each field's decoder, by the module's columns (`fieldDecoders`), for the last field of each name,
+    // the one a row holds. A result with no fields (a pg-promise object's query() hands back the rows
+    // alone) reads each value by the module's column of its name, for this result alone.
+    const byField = new Map<string, Decoder>();
+    if (result.fields && !Array.isArray(result)) {
+      const fields = result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID }));
+      const decoders = await fieldDecoders(fields, columns, key, load);
+      fields.forEach((f, i) => byField.set(f.name, decoders[i]!));
+    } else {
+      const known = learnedOf(key);
+      const byName = new Map(lastOfEach(columns ?? []).map((c) => [c[0], c] as const));
+      const unmet = new Set<number>();
+      for (const row of rows) for (const name in row) if (row[name] instanceof Pending && !known.has((row[name] as Pending).oid) && !byName.has(name)) unmet.add((row[name] as Pending).oid);
+      if (unmet.size) await catalog?.(key, unmet, load);
+      for (const row of rows) {
+        for (const name in row) {
+          const v = row[name];
+          if (!(v instanceof Pending) || byField.has(name)) continue;
+          const k = known.get(v.oid);
+          const column = byName.get(name);
+          byField.set(name, k ? textDecoder(k.kind, k.delim) : column ? textDecoder(column[1], column[2]) : textDecoder("text"));
+        }
+      }
+    }
+    // A key no field has (a pg-promise `receive` that renamed the row, refused after): by its type, or as its text.
     const known = learnedOf(key);
-    const byName = new Map(lastOfEach(columns ?? []).map((c) => [c[0], c] as const));
-    const unmet = new Set<number>();
-    for (const row of rows) for (const name in row) if (row[name] instanceof Pending && !known.has((row[name] as Pending).oid) && !byName.has(name)) unmet.add((row[name] as Pending).oid);
-    if (unmet.size) await catalog?.(key, unmet, load);
     for (const row of rows) {
       for (const name in row) {
         const v = row[name];
-        if (!(v instanceof Pending) || byField.has(name)) continue;
-        const k = known.get(v.oid);
-        const column = byName.get(name);
-        byField.set(name, k ? textDecoder(k.kind, k.delim) : column ? textDecoder(column[1], column[2]) : textDecoder("text"));
+        if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim))(v.text);
       }
     }
+    return rows;
+  } catch (error) {
+    throw markRetyped(error, changed);
   }
-  // A key no field has (a pg-promise `receive` that renamed the row, refused after): by its type, or as its text.
-  const known = learnedOf(key);
-  for (const row of rows) {
-    for (const name in row) {
-      const v = row[name];
-      if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim))(v.text);
-    }
-  }
-  return rows;
 }
 
 /**
