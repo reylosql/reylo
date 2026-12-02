@@ -127,7 +127,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>) -> rusq
                     None => table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect(),
                 }
             };
-            catalog.roots.insert((seq, root), crate::scans::Btree { table, columns });
+            catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
         }
     }
     Ok(catalog)

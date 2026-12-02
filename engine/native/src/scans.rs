@@ -698,6 +698,8 @@ pub struct Op {
 pub struct Btree {
     pub table: String,
     pub columns: Vec<String>,
+    /// Whether it is an index of the table, rather than the table itself.
+    pub index: bool,
 }
 
 /// What a SQLite program's cursors read, by database and root page, and the first column of each
@@ -740,7 +742,7 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
     // The last instruction before `at` that writes register `reg`.
-    let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && matches!(o.opcode.as_str(), "Column" | "Function" | "PureFunc" | "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null") && writes(o) == Some(reg)).last();
+    let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && writes(o) == Some(reg)).last();
     let mut out = Vec::new();
     let mut built = 0;
     for &(cursor, from, to) in &loops {
@@ -759,11 +761,17 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) else { continue };
         // The cursors on this loop's row: its own, and the table's behind an index the loop reads
         // (`DeferredSeek`); another cursor on the same table, as a self-join opens, is another row.
-        // A table `WITHOUT ROWID` read through another index is looked up by its key (`NotFound`).
+        // A table read through an index is looked up by the row's own key: by its rowid from the
+        // index (`IdxRowid`), or, `WITHOUT ROWID`, by the key the index holds (`NotFound`). A seek
+        // by another value, as a self-join's lookup of the other row, is another row.
         let same_table = |c: i64| opened.get(&c).is_some_and(|b| b.table == read.table);
+        let own_key = |seek: &Op| match seek.opcode.as_str() {
+            "NotFound" | "Found" => read.index,
+            _ => writer(seek.p3, seek.addr).is_some_and(|w| w.opcode == "IdxRowid" && w.p1 == cursor),
+        };
         let rows: Vec<i64> = std::iter::once(cursor)
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
-            .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1)).map(|o| o.p1))
+            .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1) && own_key(o)).map(|o| o.p1))
             .collect();
         // The tests that skip a row, and, where the condition is an OR, the earlier branches'
         // tests, which jump forward into the body when they hold.
@@ -812,11 +820,15 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         let is_served = if branches.is_empty() {
             reading(&skips).iter().any(|cols| served(cols))
         } else {
-            // A test a branch can jump over, from the branch to where it lands, is an arm of an OR.
+            // A test a branch can jump over, from the branch to where it lands, is an arm of an OR. A
+            // branch jumps where its comparison holds, so `Ne` and `NotNull` there are `<>` and `is
+            // not null`, which no index serves: an OR with such an arm is one no index serves, and
+            // no finding of its own.
             let (arms, terms): (Vec<&Op>, Vec<&Op>) = skips.iter().chain(&branches).copied().partition(|t| branches.iter().any(|b| t.addr >= b.addr && t.addr < b.p2));
-            reading(&terms).iter().any(|cols| served(cols)) || {
+            let unservable = branches.iter().any(|b| b.opcode == "Ne" || b.opcode == "NotNull");
+            reading(&terms).iter().any(|cols| served(cols)) || (unservable && reading(&terms).is_empty()) || {
                 let arms = reading(&arms);
-                !arms.is_empty() && arms.iter().all(|cols| served(cols))
+                !unservable && !arms.is_empty() && arms.iter().all(|cols| served(cols))
             }
         };
         if columns.is_empty() || is_served {
@@ -831,7 +843,7 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
 fn writes(op: &Op) -> Option<i64> {
     match op.opcode.as_str() {
         "Column" | "Function" | "PureFunc" => Some(op.p3),
-        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" => Some(op.p2),
+        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" | "IdxRowid" | "Rowid" => Some(op.p2),
         _ => None,
     }
 }
@@ -1250,7 +1262,7 @@ mod tests {
     fn sample(leading: &[(&str, &[&str])]) -> SqliteCatalog {
         let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect();
         SqliteCatalog {
-            roots: [((0, 2), Btree { table: "workspaces".into(), columns: cols(&["id", "name"]) }), ((0, 4), Btree { table: "models".into(), columns: cols(&["name", "provider"]) }), ((0, 5), Btree { table: "calls".into(), columns: cols(&["id", "workspace_id", "model", "status", "at"]) })].into_iter().collect(),
+            roots: [((0, 2), Btree { table: "workspaces".into(), columns: cols(&["id", "name"]), index: false }), ((0, 4), Btree { table: "models".into(), columns: cols(&["name", "provider"]), index: false }), ((0, 5), Btree { table: "calls".into(), columns: cols(&["id", "workspace_id", "model", "status", "at"]), index: false })].into_iter().collect(),
             leading: leading.iter().map(|(t, c)| (t.to_string(), cols(c))).collect(),
         }
     }
@@ -1298,6 +1310,9 @@ mod tests {
         // `… where (workspace_id <> ?1 or model = ?2) and status = ?3`, an index on model alone: its arm is optional.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 13, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 12, 3), op(7, "Column", 0, 3, 5), op(8, "Ne", 6, 12, 5), op(9, "Rowid", 0, 7, 0), op(10, "ResultRow", 7, 1, 0), op(12, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
+        // Without the AND's term, `… where workspace_id <> ?1 or model = ?2`: an OR no index serves.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 10, 3), op(7, "Rowid", 0, 7, 0), op(8, "ResultRow", 7, 1, 0), op(10, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
         // `select c.id from calls p cross join calls c on c.at > p.at where p.id = ?1`: a self-join is two rows.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "OpenRead", 1, 5, 0), op(3, "SeekRowid", 0, 12, 1), op(4, "Rewind", 1, 12, 0), op(5, "Column", 1, 4, 2), op(6, "Column", 0, 4, 3), op(7, "Le", 3, 11, 2), op(8, "Rowid", 1, 4, 0), op(9, "ResultRow", 4, 1, 0), op(11, "Next", 1, 5, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its join on at");
