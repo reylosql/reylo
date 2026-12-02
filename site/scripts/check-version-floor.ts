@@ -128,7 +128,7 @@ for (const dialect of ['postgres', 'mysql'] as const) {
       }
       const min = minVersion(block);
       // A version means nothing across dialects, so a fence shared by several takes none.
-      if (min && block.from === 'meta' && block.group) {
+      if (min && block.group === block.node) {
         failures.push(`${where}: min_version on a fence shared by several dialects; put the statement that needs it on a fence of its own dialect`);
         continue;
       }
