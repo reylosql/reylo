@@ -264,6 +264,12 @@ pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
 }
 
+/// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
+/// place of `schema.sql`.
+pub fn declares_schema(dir: &Path) -> Result<bool, String> {
+    Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
+}
+
 fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
@@ -277,9 +283,9 @@ pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
         return None;
     }
     Some(if home.join("reylo.lock").is_file() {
-        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock are here: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml")
+        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock are here: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml, or rm {shown}/reylo-lock.yaml in jj")
     } else {
-        format!("The lock's old name is {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock")
+        format!("The lock's old name is {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock, or mv {shown}/reylo-lock.yaml {shown}/reylo.lock in jj")
     })
 }
 
@@ -970,9 +976,9 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::rename(home.join("reylo.lock"), home.join("reylo-lock.yaml")).unwrap();
-        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock"));
+        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj"));
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
-        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock are here: ") && e.ends_with("with git rm reylo/reylo-lock.yaml")));
+        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock are here: ") && e.ends_with("with git rm reylo/reylo-lock.yaml, or rm reylo/reylo-lock.yaml in jj")));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
