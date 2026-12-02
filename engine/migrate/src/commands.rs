@@ -5608,7 +5608,13 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut out = Vec::new();
     for m in pending {
         let pg_cron = shadows.before(lane, &m.sql).await?;
-        let watched = crate::locks::run_watched(shadows.db(lane), m).await;
+        let watched = match crate::held::written(&m.sql, d) {
+            Ok(()) => match crate::held::readable(shadows.db(lane)).await {
+                Ok(()) => crate::locks::run_watched(shadows.db(lane), m).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
         let watched = match watched {
             Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
             Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
@@ -9987,6 +9993,9 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             notes.push(format!("      {}", paint("cyan", &create_command(&asked, choices, &names, &[]))));
         }
         if failed.is_none() && reached == wanted {
+            if d == Dialect::Postgres && !dsql && crate::locks::has_unvalidated_check(&texts, &existing) {
+                notes.push(note("Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails"));
+            }
             let steps = Steps { dialect: d, before: &before, moved: moved.as_deref(), renamed: renamed.as_deref(), columns: after_columns.as_deref(), after: &reached };
             return Ok(Ok(Drafted { lock_safe: split_files.is_some(), commits, changes: summary_lines(&steps, &tables, &plan.renamed), ..drafted(texts, 0, notes, false) }));
         }

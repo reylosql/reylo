@@ -8079,7 +8079,9 @@ mod adversarial {
             create index users_code_idx on users (code);",
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        let out = p.output();
+        assert_has!(&out, r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update \(even unrelated columns\), and it stays applied if validation fails");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_tighten")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
         let all = made.join("-- next\n");
         let statements = |f: &str| f.lines().filter(|l| !l.starts_with("--") && !l.trim().is_empty()).count();
@@ -8095,6 +8097,30 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert!(!p.output().contains(" It "), "nothing pending holds a lock");
+        // A new table with a check and an index on an existing table don't emit the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique);
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "fresh_and_index", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert!(!p.output().contains("Backfill existing rows"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A new column added alongside its check on an existing table also emits the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique, score int default 0 constraint users_score_pos check (score > 0));
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_score", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"» Backfill existing rows before add constraint … not valid:");
+        let score_files = written(&p, "add_score");
+        assert_eq!(score_files.len(), 2, "{score_files:?}");
+        assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
+        assert!(score_files[1].contains("validate constraint users_score_pos"), "{}", score_files[1]);
     }
 
     /// The files `reylo migrate new <name>` wrote, in order, each as its text.
@@ -11186,6 +11212,79 @@ async fn a_dry_run_builds_on_a_shadow_of_what_deploy_leaves(mut p: P) {
     assert_eq!(p.history().await, ["20990101000000_users.sql", "20990101010000_nick.sql"]);
 }
 
+/// A MySQL shadow is a database on the target's own server: a dry run changes nothing outside it,
+/// whether a migration names another database or a procedure's body once hid what follows it.
+async fn a_dry_run_changes_nothing_outside_its_shadow(mut p: P) {
+    if p.d != Dialect::Mysql {
+        return;
+    }
+    let other = format!("{}_other", p.name);
+    p.exec(&format!("drop database if exists {other}; create database {other}; create table {other}.b (id int primary key); insert into {other}.b values (1);")).await;
+    p.file("20990101000000_a.sql", "create table a (id int primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let hidden = format!("create procedure p(x int)\nbegin\n  case x\n    when 1 then select 1;\n    else select 2;\n  end case;\nend;\ndrop database {other};");
+    for pending in [format!("drop table if exists a2, {other}.b;"), format!("update a, {other}.b set {other}.b.id = 2;"), format!("alter table a rename as {other}.c;"), hidden] {
+        p.file("20990101010000_x.sql", &pending);
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{pending}: {}", p.peek());
+        let left = p.rows(&format!("select group_concat(table_name order by table_name) as t from information_schema.tables where table_schema = '{other}'")).await;
+        assert_eq!(left[0].text("t"), "b", "{pending}: {}", p.peek());
+        assert_eq!(p.rows(&format!("select id from {other}.b")).await[0].text("id"), "1", "{pending}");
+    }
+    p.exec(&format!("drop database {other}")).await;
+}
+
+/// What a MySQL migration reads of its session is what the deploy reads: `row_count()` after the
+/// statement before it, and a statement it prepared under a name of its own.
+async fn a_dry_run_reads_the_session_as_the_deploy_does(mut p: P) {
+    if p.d != Dialect::Mysql {
+        return;
+    }
+    p.file("20990101000000_t.sql", "create table t (id int primary key auto_increment);");
+    p.file("20990101000001_audit.sql", "create table audit (n bigint, s varchar(10), check (n = 1));");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // A deploy runs every file on one session, so a statement prepared in one file is there in the next.
+    p.file("20990101010000_count.sql", "insert into t values (null);\ninsert into audit values (row_count(), ';');");
+    p.file("20990101010001_prepare.sql", "prepare reylo_statement from 'insert into t values (null)';");
+    p.file("20990101010002_count.sql", "insert into t values (null);\ninsert into audit values (row_count(), 'a;b');");
+    p.file("20990101010003_execute.sql", "execute reylo_statement;");
+    p.file("20990101010004_deallocate.sql", "deallocate prepare reylo_statement;");
+    // A routine that prepares under the name of one prepared before: what it runs is read again.
+    p.file("20990101010005_q.sql", "prepare q from 'select 1';");
+    p.file("20990101010006_routine.sql", "create procedure swap() begin prepare q from 'set names gbk'; end;");
+    p.file("20990101010007_call.sql", "call swap();");
+    p.file("20990101010008_execute.sql", "execute q;");
+    p.file("20990101010009_after.sql", "insert into t values (null);");
+    p.output();
+    // The session reads text as gbk once the routine's statement runs, which the shadow refuses.
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"20990101010008_execute\.sql[\s\S]*gbk");
+    std::fs::remove_file(p.dir.join("migrations/20990101010009_after.sql")).unwrap();
+    for f in ["20990101010008_execute.sql", "20990101010007_call.sql", "20990101010006_routine.sql", "20990101010005_q.sql"] {
+        std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+    }
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select count(*) as n from audit where n = 1").await[0].text("n"), "2");
+    assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "3");
+}
+
+/// A Postgres migration that changes how its session reads text, which the next migration's text then
+/// reads by in the deploy: the shadow keeps the setting, and refuses what it can't read as the deploy does.
+async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    p.file("20990101000000_a.sql", "create table a (id int);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.file("20990101010000_off.sql", "set standard_conforming_strings = off;");
+    p.file("20990101020000_d.sql", "create table d (s text default 'x\\ny');");
+    p.output();
+    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
+    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings off|20990101010000_off\.sql\n  non-standard string literals are not supported");
+}
+
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
     p.file("20990101000000_users.sql", &format!("create table users (id {id}, email {text});"));
@@ -11299,6 +11398,9 @@ for_each_dialect!(
     a_landed_run_the_deploy_retries_cleanly_lets_the_build_run,
     a_dry_run_builds_on_a_shadow_of_what_deploy_leaves,
     a_dry_run_that_refuses_runs_no_command,
+    a_dry_run_changes_nothing_outside_its_shadow,
+    a_dry_run_reads_the_session_as_the_deploy_does,
+    a_dry_run_keeps_a_session_setting_the_deploy_keeps,
     a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses,
     a_first_deploys_sqlite_file_is_left_to_the_command,
 );
