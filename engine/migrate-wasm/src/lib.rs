@@ -203,6 +203,7 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
         shadow_url: None,
         dir: home.join("migrations"),
         schema: home.join("schema.sql"),
+        declared: None,
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: PathBuf::new(),
