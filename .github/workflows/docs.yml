@@ -13,6 +13,10 @@ on:
     paths:
       - site/content/**
       - site/lib/sql-modules.json
+      - site/lib/remark-mapper.ts
+      - site/lib/page-files.ts
+      - site/package.json
+      - site/pnpm-lock.yaml
       - site/scripts/check-version-floor.ts
       - .github/workflows/docs.yml
   push:
@@ -21,6 +25,10 @@ on:
     paths:
       - site/content/**
       - site/lib/sql-modules.json
+      - site/lib/remark-mapper.ts
+      - site/lib/page-files.ts
+      - site/package.json
+      - site/pnpm-lock.yaml
       - site/scripts/check-version-floor.ts
       - .github/workflows/docs.yml
 

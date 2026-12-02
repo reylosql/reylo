@@ -7,17 +7,17 @@
 //
 // Each URL names a throwaway server: for each page (and each inference card with a schema of its own) it makes a
 // database `reylo_floor_<n>`, builds the schema there, and prepares each statement as lib/sql-modules.json holds it,
-// compiled as the engine reads it. A dialect whose URL is unset is skipped. A block marked `min_version="18"` shows a
-// feature of that version and is skipped on an older server. A statement with no captured module is one the capture
-// itself could not analyze, which it already reports, and is listed here without failing.
+// compiled as the engine reads it, then drops the databases. A dialect whose URL is unset is skipped. A block marked
+// `min_version="18"` (or `"8.4"`) shows a feature of that version and is skipped on an older server. A statement a block
+// imports or an inference card shows must have a captured module; one nothing reads may have none, and is listed.
 import path from 'node:path';
 import postgres from 'postgres';
 import mysql from 'mysql2/promise';
-import { collectFiles, isStatement, readModules, DIALECT_NAME, SCHEMA_FILE, type Block } from '../lib/remark-mapper.ts';
+import { collectFiles, isStatement, plan, readModules, DIALECT_NAME, SCHEMA_FILE, type Block } from '../lib/remark-mapper.ts';
 import { sitePages } from '../lib/page-files.ts';
 
 type Dialect = 'postgres' | 'mysql';
-type Server = { version: string; major: number; build(db: string, schema: string): Promise<{ prepare(sql: string): Promise<void>; end(): Promise<void> }> };
+type Server = { version: string; build(db: string, schema: string): Promise<{ prepare(sql: string): Promise<void>; end(): Promise<void> }>; drop(dbs: string[]): Promise<void> };
 
 const site = path.resolve(import.meta.dirname, '..');
 const modules = readModules(site);
@@ -29,15 +29,20 @@ const compiled = (dialect: Dialect, block: Block): string | undefined => {
   return m ? (JSON.parse(m[1]!) as string) : undefined;
 };
 
-const minVersion = (block: Block) => Number(/(?:^|\s)min_version="(\d+)"/.exec(block.node.meta ?? '')?.[1] ?? 0);
+/** The version a block marked `min_version="18"` or `min_version="8.4"` needs, as numbers. */
+const minVersion = (block: Block) => /(?:^|\s)min_version=(?:"([\d.]+)"|'([\d.]+)'|([\d.]+))/.exec(block.node.meta ?? '')?.slice(1).find(Boolean);
+const older = (version: string, than: string) => {
+  const a = version.split('.').map(Number);
+  const b = than.split('.').map(Number);
+  for (let i = 0; i < b.length; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) < b[i]!;
+  return false;
+};
 
 async function postgresServer(url: string): Promise<Server> {
   const admin = postgres(url, { max: 1, onnotice: () => {} });
-  const [{ server_version_num }] = await admin`show server_version_num`;
   const [{ server_version }] = await admin`show server_version`;
   return {
     version: String(server_version).split(' ')[0]!,
-    major: Math.floor(Number(server_version_num) / 10000),
     async build(db, schema) {
       await admin.unsafe(`drop database if exists ${db} with (force)`);
       await admin.unsafe(`create database ${db}`);
@@ -46,11 +51,15 @@ async function postgresServer(url: string): Promise<Server> {
       const sql = postgres(u.href, { max: 1, onnotice: () => {} });
       await sql.unsafe(schema).simple();
       return {
-        // PREPARE over the simple protocol: the server parses and analyzes the statement, inferring each
-        // parameter's type, as it does for the engine's describe, and runs nothing.
-        prepare: async (text) => void (await sql.unsafe(`prepare floor_statement as ${text}; deallocate floor_statement`).simple()),
+        // Parse and describe, as the engine's own describe does: the server analyzes the statement and
+        // infers each parameter's type, and runs nothing.
+        prepare: async (text) => void (await sql.unsafe(text).describe()),
         end: () => sql.end(),
       };
+    },
+    async drop(dbs) {
+      for (const db of dbs) await admin.unsafe(`drop database if exists ${db} with (force)`);
+      await admin.end();
     },
   };
 }
@@ -60,7 +69,6 @@ async function mysqlServer(url: string): Promise<Server> {
   const [[row]] = (await admin.query('select version() as v')) as unknown as [[{ v: string }]];
   return {
     version: row.v.split('-')[0]!,
-    major: Number(row.v.split('.')[0]),
     async build(db, schema) {
       await admin.query(`drop database if exists ${db}; create database ${db}`);
       const conn = await mysql.createConnection({ uri: url, database: db, multipleStatements: true });
@@ -70,13 +78,17 @@ async function mysqlServer(url: string): Promise<Server> {
         end: () => conn.end(),
       };
     },
+    async drop(dbs) {
+      for (const db of dbs) await admin.query(`drop database if exists ${db}`);
+      await admin.end();
+    },
   };
 }
 
 const urls: Record<Dialect, string | undefined> = { postgres: process.env.REYLO_FLOOR_POSTGRES, mysql: process.env.REYLO_FLOOR_MYSQL };
 const failures: string[] = [];
-let uncaptured = 0;
-let databases = 0;
+const uncaptured: string[] = [];
+const databases: string[] = [];
 
 for (const dialect of ['postgres', 'mysql'] as const) {
   const url = urls[dialect];
@@ -89,6 +101,9 @@ for (const dialect of ['postgres', 'mysql'] as const) {
   let newer = 0;
   for (const page of sitePages(site)) {
     const blocks = collectFiles(page, site);
+    // A statement a block imports, or an inference card shows, has a captured module whenever the site builds.
+    const needed = new Set(plan(blocks).flatMap((p) => p.variants.flatMap((v) => v.needs.map((n) => n.block))));
+    for (const block of blocks) if (block.inferenceCard) needed.add(block);
     const statements = blocks.filter((b) => isStatement(b) && b.dialect === dialect);
     if (!statements.length) continue;
     const pageSchema = blocks.filter((b) => b.name === SCHEMA_FILE && b.dialect === dialect).map((b) => b.node.value).join('\n\n');
@@ -96,17 +111,23 @@ for (const dialect of ['postgres', 'mysql'] as const) {
     // One database per schema: the page's, then each card's own.
     const sessions = new Map<string, Awaited<ReturnType<Server['build']>> | Error>();
     const session = async (schema: string) => {
-      if (!sessions.has(schema)) sessions.set(schema, await server.build(`reylo_floor_${databases++}`, schema).catch((e: Error) => e));
+      if (!sessions.has(schema)) {
+        const db = `reylo_floor_${databases.length}`;
+        databases.push(db);
+        sessions.set(schema, await server.build(db, schema).catch((e: Error) => e));
+      }
       return sessions.get(schema)!;
     };
     for (const block of statements) {
       const where = `${block.file ?? shown}:${block.line} ${DIALECT_NAME[dialect]} ${block.name}`;
       const text = compiled(dialect, block);
       if (text === undefined) {
-        uncaptured++;
+        if (needed.has(block)) failures.push(`${where}: has no captured module; run nub run capture`);
+        else uncaptured.push(where);
         continue;
       }
-      if (minVersion(block) > server.major) {
+      const min = minVersion(block);
+      if (min && older(server.version, min)) {
         newer++;
         continue;
       }
@@ -124,12 +145,13 @@ for (const dialect of ['postgres', 'mysql'] as const) {
     }
     for (const s of sessions.values()) if (!(s instanceof Error)) await s.end();
   }
+  await server.drop(databases.splice(0));
   console.log(`${DIALECT_NAME[dialect]} ${server.version}: ${checked} statements prepared${newer ? `, ${newer} marked for a newer version skipped` : ''}`);
 }
 
-if (uncaptured) console.log(`${uncaptured} statements the capture could not analyze, and reports itself, not checked`);
+if (uncaptured.length) console.log(`Not checked, since nothing imports them and so the capture keeps no module:\n${uncaptured.map((u) => `  ${u}`).join('\n')}`);
 if (failures.length) {
-  console.error(`\n${failures.length === 1 ? '1 statement fails' : `${failures.length} statements fail`} on the oldest supported version. Rewrite each to run there, or mark a block that shows a newer version's feature min_version="<major>":\n${failures.map((f) => `  ${f}`).join('\n')}`);
+  console.error(`\n${failures.length === 1 ? '1 statement fails' : `${failures.length} statements fail`} on the oldest supported version. Rewrite each to run there, or mark a block that shows a newer version's feature min_version="<version>":\n${failures.map((f) => `  ${f}`).join('\n')}`);
   process.exit(1);
 }
 process.exit(0);
