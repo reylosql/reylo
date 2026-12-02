@@ -167,16 +167,26 @@ test("a package that carries a driver as its own dependency has that driver aske
   assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^@libsql\/client runs SQLite 3\.45\.1, which refuses this statement: no such function: json_pretty$/);
 });
 
-test("sql.js reads a table its SQLite can't make as written by its columns, and still checks the rest of the statement", { skip: wasm, timeout: 60_000 }, async () => {
+test("sql.js and SQLite Wasm make a table whose CHECK calls a function the app registers as written, and check the rest of the statement", { skip: wasm, timeout: 60_000 }, async () => {
+  for (const driver of ["sql.js", "@sqlite.org/sqlite-wasm"]) {
+    const { root, env } = project([driver]);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.function("shout", (s: unknown) => String(s).toUpperCase());
+    db.exec("create table people (id integer primary key, name text unique check (shout(name) <> ''), initial text generated always as (substr(name, 1, 1)))");
+    db.close();
+    for (const sql of ["select name from people", "insert into people (name) values ('Ada') on conflict (name) do nothing", "insert into people values (1, 'Ada') on conflict (id) do update set name = excluded.name returning name"]) {
+      assert.deepEqual((await analyze(root, env, sql)).analysis.diagnostics, [], `${driver}: ${sql}`);
+    }
+    assert.match((await analyze(root, env, "select left(name, 1) as first from people")).analysis.diagnostics[0]?.message ?? "", /refuses this statement: no such function: left$/, driver);
+  }
+});
+
+test("sql.js refuses a statement on a virtual table of a module it lacks as it refuses it, and reads D1's own table names", { skip: wasm, timeout: 60_000 }, async () => {
   const { root, env } = project(["sql.js"]);
   const db = new DatabaseSync(join(root, "app.db"));
-  db.function("shout", (s: unknown) => String(s).toUpperCase());
-  db.exec("create table people (name text check (shout(name) <> ''))");
   db.exec("create table _cf_notes (body text)");
   db.exec("create virtual table search using fts5 (body)");
   db.close();
-  assert.deepEqual((await analyze(root, env, "select name from people")).analysis.diagnostics, []);
-  assert.match((await analyze(root, env, "select left(name, 1) as initial from people")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such function: left$/);
   // A virtual table of a module sql.js lacks is refused as sql.js refuses it.
   assert.match((await analyze(root, env, "select body from search where search match 'kiwi'")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such module: fts5$/);
   // Only D1 refuses its own `_cf_` tables.

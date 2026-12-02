@@ -229,6 +229,8 @@ function sync(name: string, db: SyncDatabase, server = false): SqliteDriver {
 interface MemoryDatabase {
   exec(sql: string): void;
   prepare(sql: string): void;
+  /** Defines a function `name` of any number of arguments, whose result is never read. */
+  stub(name: string): void;
   close(): void;
 }
 
@@ -236,16 +238,16 @@ interface MemoryDatabase {
  * A driver that holds its database in memory, asked on a database of its own (`create`) that holds
  * the schema of the file at `path`, read for each statement as D1's is and made again when it
  * changes, so the driver compiles a statement against the tables the analysis read, after a
- * migration too. A table its SQLite cannot make as written, as one whose CHECK calls a function the
- * app registers, is made with its columns alone, so the rest of a statement that reads it is still
- * checked; a virtual table of a module it lacks is left out, as the driver can't read one either.
+ * migration too. A function the schema calls that the driver lacks, as one a CHECK calls, is one the
+ * app registers, so it is defined as a stand-in and the table made as written. A table it still
+ * can't make, as a virtual table of a module it lacks, is left out, and a statement that reads it is
+ * refused with what the driver said of it, as "no such module: fts5".
  */
 function inMemory(name: string, version: string, path: string, create: () => MemoryDatabase, message: (e: unknown) => string): SqliteDriver {
   const schema = new DatabaseSync(path, { readOnly: true, timeout: LOCK_WAIT });
   let db: MemoryDatabase | undefined;
   let made: string | undefined;
-  // What the driver said of each virtual table it could not make, as "no such module: fts5", which
-  // it says again of a statement that reads one.
+  // What the driver said of each table it could not make, which it says again of a statement that reads one.
   let unmade = new Map<string, unknown>();
   return {
     name,
@@ -268,18 +270,19 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
         }
         unmade = new Map();
         for (const row of rows) {
-          try {
-            db.exec(row.sql);
-          } catch (e) {
-            if (row.type !== "table") continue;
-            if (/^\s*create\s+virtual\b/i.test(row.sql)) {
-              unmade.set(row.name.toLowerCase(), e);
-              continue;
-            }
-            const columns = (schema.prepare("select name from pragma_table_xinfo(?)").all(row.name) as { name: string }[]).map((c) => quoted(c.name));
+          for (let stubbed = 0; ; stubbed++) {
             try {
-              db.exec(`create table ${quoted(row.name)} (${columns.join(", ")})`);
-            } catch {}
+              db.exec(row.sql);
+              break;
+            } catch (e) {
+              const fn = /^no such function: ([\w$]+)$/.exec(message(e))?.[1];
+              if (fn !== undefined && stubbed < 32) {
+                db.stub(fn);
+                continue;
+              }
+              if (row.type === "table") unmade.set(row.name.toLowerCase(), e);
+              break;
+            }
           }
         }
         made = text;
@@ -303,7 +306,7 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
 /** sql.js, or its build with FTS5, `sql.js-fts5`, whose `Database` takes the same calls. */
 function openSqlJs(name: string): Open {
   return async (_require, path, dir) => {
-    type Database = { run(sql: string): void; exec(sql: string): { values: unknown[][] }[]; prepare(sql: string): { free(): void }; close(): void };
+    type Database = { run(sql: string): void; exec(sql: string): { values: unknown[][] }[]; prepare(sql: string): { free(): void }; create_function(name: string, fn: (...args: unknown[]) => unknown): void; close(): void };
     const init = load(dir!, name) as (options?: object) => Promise<{ Database: new () => Database }>;
     const SQL = await init();
     const first = new SQL.Database();
@@ -311,7 +314,15 @@ function openSqlJs(name: string): Open {
     first.close();
     const create = (): MemoryDatabase => {
       const db = new SQL.Database();
-      return { exec: (sql) => db.run(sql), prepare: (sql) => db.prepare(sql).free(), close: () => db.close() };
+      return {
+        exec: (sql) => db.run(sql),
+        prepare: (sql) => db.prepare(sql).free(),
+        // sql.js takes a function's argument count from its `length`, so one is defined for each count.
+        stub: (fn) => {
+          for (let n = 0; n <= 16; n++) db.create_function(fn, Object.defineProperty(() => null, "length", { value: n }));
+        },
+        close: () => db.close(),
+      };
     };
     return inMemory(name, version, path, create, (e) => (e as Error).message);
   };
@@ -319,12 +330,12 @@ function openSqlJs(name: string): Open {
 
 /** The official build of SQLite to WebAssembly, whose `oo1` database runs in Node too. */
 const openSqliteWasm: Open = async (_require, path, dir) => {
-  type Database = { exec(sql: string): void; prepare(sql: string): { finalize(): void }; close(): void };
+  type Database = { exec(sql: string): void; prepare(sql: string): { finalize(): void }; createFunction(options: { name: string; xFunc: () => null; arity: number }): void; close(): void };
   const { default: init } = (await import(pathToFileURL(entry(dir!, "@sqlite.org/sqlite-wasm")).href)) as { default: () => Promise<{ oo1: { DB: new (name: string) => Database }; version: { libVersion: string } }> };
   const sqlite3 = await init();
   const create = (): MemoryDatabase => {
     const db = new sqlite3.oo1.DB(":memory:");
-    return { exec: (sql) => db.exec(sql), prepare: (sql) => db.prepare(sql).finalize(), close: () => db.close() };
+    return { exec: (sql) => db.exec(sql), prepare: (sql) => db.prepare(sql).finalize(), stub: (fn) => db.createFunction({ name: fn, xFunc: () => null, arity: -1 }), close: () => db.close() };
   };
   // Its message carries the result code first: "SQLITE_ERROR: sqlite3 result code 1: no such function: x".
   return inMemory("@sqlite.org/sqlite-wasm", sqlite3.version.libVersion, path, create, (e) => (e as Error).message.replace(/^SQLITE_\w+: sqlite3 result code \d+: /, ""));
@@ -553,10 +564,7 @@ function schemaRows(db: DatabaseSync): { type: string; name: string; sql: string
     .all() as { type: string; name: string; sql: string }[];
 }
 
-/** A name in double quotes, as SQLite reads one. */
-function quoted(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
-}
+
 
 /** Starts the D1 child of the project in `dir`; `ended` is called when it ends or fails after it started, before what waits on it is settled. */
 async function startD1(entry: string, dir: string, ended: () => void): Promise<D1Process> {
