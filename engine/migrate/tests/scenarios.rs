@@ -896,7 +896,9 @@ async fn status_shows_what_ran_what_is_pending_and_what_changed(mut p: P) {
     // A change by hand shows; status changes nothing, and exits 1.
     p.exec(&format!("alter table a add column note {text}")).await;
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n  \+ column a\.note");
+    let out = p.output();
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ column a\.note");
+    assert!(!has(&out, "migrate.exclude"), "{out}");
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027110000_b.sql"]);
 }
 
@@ -1140,6 +1142,8 @@ async fn refuses_drift(mut p: P) {
     let out = p.output();
     assert_has!(&out, r"✗ This database was changed outside its migrations\n    alter table users add column hotfix [^\n]+;\n");
     assert_has!(&out, r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here, running nothing:\n    reylo migrate history push");
+    // A column is its table's, which no list leaves out alone.
+    assert!(!has(&out, "migrate.exclude"), "{out}");
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
 }
 
@@ -3002,9 +3006,18 @@ async fn db_push_rewinds_what_no_longer_agrees(mut p: P) {
     assert_eq!(p.dev().await, 1, "{}", p.peek());
     let out = p.output();
     assert_has!(&out, r"✗ This database was changed outside \S*schema\.sql and its migrations\n    alter table users add column hotfix");
+    assert!(!has(&out, "migrate.exclude"), "{out}");
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     assert!(p.try_rows("select hotfix from users").await.is_err());
+    // A table, which another tool may keep there, points at the list that leaves it out.
+    p.exec(&format!("create table sync_state (id {int})")).await;
+    p.output();
+    assert_eq!(p.dev().await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n  To rebuild this database");
+    p.exec(&undo_in(&out)).await;
+    assert_eq!(p.dev_then_push().await, 0, "{}", p.peek());
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
 }
 
@@ -3930,7 +3943,7 @@ async fn deploy_builds_no_shadow_database_and_trusts_the_fingerprint(mut p: P) {
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here, running nothing:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  To see which migrations it matches:\n    reylo migrate deploy --dry-run\n\nNothing was changed\.");
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here, running nothing:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  To see which migrations it matches:\n    reylo migrate deploy --dry-run\n  If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.");
     p.schema(&format!("create table users (id {id}); create table tags (id {int});"));
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), "This database was changed outside its migrations");
@@ -4824,7 +4837,10 @@ async fn a_view_mysqldump_wrote_in_executable_comments_runs() {
     p.output();
     p.exec("drop view v").await;
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n[\s\S]*\n  - view v as select `t`\.`id` AS `id` from `t`");
+    let out = p.output();
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n[\s\S]*\n  - view v as select `t`\.`id` AS `id` from `t`");
+    // A change that only takes something away is no other tool's.
+    assert!(!has(&out, "migrate.exclude"), "{out}");
 }
 
 /// A COMMIT behind a comment gated above the server's version runs on that server, which skips the
@@ -5623,7 +5639,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
     let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, v int, primary key (id), key pv (v)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
     let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
-    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string(), "create table shared (id int not null, v int, w int, primary key (id), key shared (v), constraint shared check (id > 0));\n".to_string(), "create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));\n".to_string(), "create table ai (id int not null auto_increment, v int, key ai (id), key kv (v));\n".to_string()]].concat();
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string(), "create table shared (id int not null, v int, w int, primary key (id), key shared (v), constraint shared check (id > 0));\n".to_string(), "create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));\n".to_string(), "create table ai (id int not null auto_increment, v int, key ai (id), key kv (v));\n".to_string(), "create table uq (id int not null, v int, unique key u (id));\n".to_string(), "create table pk3 (id int not null, v int not null, w int not null, primary key (id));\n".to_string(), "create table pp (id int not null, primary key (id));\n".to_string(), "create table cc (id int not null, p int, primary key (id), key cp (p), constraint cf foreign key (p) references pp (id));\n".to_string(), "create table ck2 (id int not null, v int, w int, primary key (id), key iw (w), constraint cv check (v < w));\n".to_string(), "create table fx (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w varchar(20), primary key (id), fulltext key ft (v), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx_cv check (v <> w));\n".to_string(), "create table fx2 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, primary key (id), fulltext key ft2 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx2_cv check (v <> w));\n".to_string(), "create table fx3 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft3 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx3_cv check (v <> cast(z as char)), constraint fx3_cw check (w <> cast(z as char)));\n".to_string(), "create table fx4 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx4_cv check (v <> cast(z as char)), constraint fx4_cw check (w <> cast(z as char)));\n".to_string(), "create table fx5 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft5 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx5_cv check (v <> cast(z as char)), constraint fx5_cw check (w <> cast(z as char)));\n".to_string(), "create table fx6 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft6 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx6_cv check (v <> cast(z as char)), constraint fx6_cw check (w <> cast(z as char)));\n".to_string(), "create table fx7 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key a (v, w), key b (z), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx7_cv check (v <> cast(z as char)), constraint fx7_cw check (w <> cast(z as char)));\n".to_string()]].concat();
     p.schema(&base.concat());
     for (n, table) in base.iter().enumerate() {
         p.file(&format!("202601010000{n:02}_base.sql"), table);
@@ -5666,8 +5682,8 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), None),
         ("add column n int, lock=default", plain("users", "v int, n int"), None),
         ("add column n int", plain("users", "v int, n int"), None),
-        // One that needs what an earlier statement of the file made, which the copy lacks.
-        ("add column n int;\nalter table users modify column n bigint", plain("users", "v int, n bigint"), Some(untried)),
+        // One that changes what an earlier statement of the file made, which the copy takes first.
+        ("add column n int;\nalter table users modify column n bigint", plain("users", "v int, n bigint"), Some(rewrites)),
         ("rename to people;\nalter table people modify column v bigint", plain("people", "v bigint"), Some("may block reads and writes to people while it reads every row: it couldn't be tried as written on an empty copy")),
     ];
     let mut tries: Vec<(String, String, String, Option<String>)> = cases.iter().map(|(change, users, says)| ("users".to_string(), change.to_string(), format!("{users}{}", base[1..].concat()), says.map(String::from))).collect();
@@ -5692,7 +5708,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     made_again.push(("users", "row_format=compressed;\nalter table users add column n int", plain("users", "v int, n int").replace("));", ")) row_format=compressed;") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
     made_again.push(("counts", "engine=innodb;\nalter table counts add column n int, lock=none", counts_as(innodb("v int, n int")), [blocks("counts"), untried.replace("users", "counts")]));
     made_again.push(("kept", "engine=myisam;\nalter table kept drop check kept_v", base.concat().replace("constraint kept_v check (v < 100)) engine=innodb", "key_) engine=myisam").replace(", key_)", ")"), [blocks("kept"), untried.replace("users", "kept")]));
-    made_again.push(("users", "add column n varchar(9), add fulltext index ft (n);\nalter table users add column m int", plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
+    made_again.push(("users", "add column n varchar(9), add fulltext index ft (n);\nalter table users add column m int", plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), [blocks("users"), blocks("users")]));
     tries.push(("users".into(), "lock tables users write;\nrename table users to people;\nalter table people modify column v bigint;\nunlock tables;".into(), plain("people", "v bigint") + &base[1..].concat(), Some(untried.replace("users", "people"))));
     made_again.push(("counts", "add column n int;\nalter table counts add column m int", counts_as(keyed("counts").replace("v int,", "v int, n int, m int,")), [blocks("counts"), blocks("counts")]));
     tries.push(("users".into(), "modify column v bigint;\nalter table users rename to people".into(), plain("people", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
@@ -5723,34 +5739,72 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     // the grammar doesn't read, which leaves the copy without the full-text index the table has lost.
     tries.push(("shared".into(), "drop constraint shared;\nalter table shared drop index shared, add index replacement (w)".into(), base.concat().replace("create table shared (id int not null, v int, w int, primary key (id), key shared (v), constraint shared check (id > 0));", "create table shared (id int not null, v int, w int, primary key (id), key replacement (w));"), Some(format!("blocks reads and writes to shared while it reads every row"))));
     let fts = |columns: &str, keys: &str| base.concat().replace("create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));", &format!("create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, {columns}primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID){keys});"));
-    tries.push(("fts".into(), "rename index b to c;\ndrop index a on fts;\nalter table fts rename index c to a;\nalter table fts add column n int".into(), fts("n int, ", ", key a (v)"), Some(untried.replace("users", "fts"))));
-    tries.push(("fts".into(), "lock tables fts write;\ndrop index a on fts;\nalter table fts add column n int;\nunlock tables;".into(), fts("n int, ", ", key b (v)"), Some(untried.replace("users", "fts"))));
-    tries.push(("fts".into(), "lock tables fts write;\ndrop index a on fts /*!80000 algorithm=inplace */;\nalter table fts add column n int;\nunlock tables;".into(), fts("n int, ", ", key b (v)"), Some(untried.replace("users", "fts"))));
+    tries.push(("fts".into(), "rename index b to c;\ndrop index a on fts;\nalter table fts rename index c to a;\nalter table fts add column n int".into(), fts("n int, ", ", key a (v)"), None));
+    tries.push(("fts".into(), "lock tables fts write;\ndrop index a on fts;\nalter table fts add column n int;\nunlock tables;".into(), fts("n int, ", ", key b (v)"), None));
+    tries.push(("fts".into(), "lock tables fts write;\ndrop index a on fts /*!80000 algorithm=inplace */;\nalter table fts add column n int;\nunlock tables;".into(), fts("n int, ", ", key b (v)"), None));
     // An index dropped on its own with an option only a version reads, or with a name that reads as one,
     // beside another table's change; and one no server reads.
     tries.push(("swapping".into(), "lock tables fts write, swapping write;\ndrop index b on fts /*!80000 algorithm=inplace */;\nalter table swapping drop index b, add index c (w);\nunlock tables;".into(), base.concat().replace("create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));", "create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body));").replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key c (w));"), Some(format!("blocks reads and writes to swapping while it reads every row"))));
     tries.push(("swapping".into(), "lock tables fts write, swapping write;\nalter table fts rename index b to `b/*!x`;\ndrop index `b/*!x` on fts;\nalter table swapping drop index b, add index c (w);\nunlock tables;".into(), base.concat().replace("create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body), key b (v));", "create table fts (id int not null, FTS_DOC_ID bigint unsigned not null, body text, v int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key a (body));").replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key c (w));"), Some(format!("blocks reads and writes to swapping while it reads every row"))));
     tries.push(("swapping".into(), "lock tables swapping write;\n/*!99999 drop index b on swapping */;\nalter table swapping drop index b, add index c (w);\nunlock tables;".into(), base.concat().replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", "create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key c (w));"), Some(format!("blocks reads and writes to swapping while it reads every row"))));
+    // An index made or dropped on its own, as `alter table` makes or drops it.
+    tries.push(("users".into(), "lock tables users write;\ncreate index nv on users (v);\nunlock tables;".into(), plain("users", "v int, key nv (v)") + &base[1..].concat(), Some(format!("blocks reads and writes to users while it reads every row"))));
+    tries.push(("users".into(), "lock tables users write;\ncreate unique index nv using btree on users (v) algorithm=inplace;\nunlock tables;".into(), plain("users", "v int, unique key nv (v)") + &base[1..].concat(), Some(untried.into())));
+    tries.push(("indexed".into(), "lock tables indexed write;\ndrop index iv on indexed;\nunlock tables;".into(), indexed("v int, w int"), None));
+    tries.push(("indexed".into(), "lock tables indexed write;\ndrop index iv on indexed;\ncreate index iv on indexed (v, w);\nunlock tables;".into(), indexed("v int, w int, key iv (v, w)"), Some(rebuilt.to_string())));
+    tries.push(("calm".into(), "lock tables calm write, users write;\nrename table users to people;\nalter table calm drop index v, add index w (v, id);\nunlock tables;".into(), (plain("people", "v int") + &base[1..].concat()).replace(&keyed("calm"), &keyed("calm").replace("key (v)", "key w (v, id)")), Some(format!("blocks reads and writes to calm while it reads every row"))));
+    // An index's change on a table whose engine isn't known since an earlier statement changed it,
+    // which isn't taken to copy it.
+    tries.push(("uq".into(), "lock tables uq write;\nalter table uq add primary key (id);\ndrop index u on uq;\nunlock tables;".into(), base.concat().replace("create table uq (id int not null, v int, unique key u (id));", "create table uq (id int not null, v int, primary key (id));"), Some(["blocks reads and writes to uq while it reads every row".to_string(), untried.replace("users", "uq")].join(" / "))));
+    // A statement no server reads, and a primary key dropped, on its own or not, before another is added.
+    tries.push(("indexed".into(), "lock tables indexed write;\n/*!99999 drop index iv on indexed */;\ndrop index iv on indexed;\nunlock tables;".into(), indexed("v int, w int"), None));
+    tries.push(("indexed".into(), "lock tables indexed write;\ndrop index `PRIMARY` on indexed;\nalter table indexed add primary key (v);\nunlock tables;".into(), base.concat().replace("create table indexed (id int not null, v int, w int, primary key (id), key iv (v));", "create table indexed (id int not null, v int not null, w int, primary key (v), key iv (v));"), Some([rebuilt, rebuilt].join(" / "))));
+    tries.push(("indexed".into(), "drop primary key;\nalter table indexed add primary key (v)".into(), base.concat().replace("create table indexed (id int not null, v int, w int, primary key (id), key iv (v));", "create table indexed (id int not null, v int not null, w int, primary key (v), key iv (v));"), Some([rebuilt, rebuilt].join(" / "))));
+    // A primary key replaced twice, which the copy takes as the first statement left it, and beside an
+    // index the copy can't take.
+    tries.push(("pk3".into(), "drop primary key, add primary key (v);\nalter table pk3 drop primary key, add primary key (w)".into(), base.concat().replace("create table pk3 (id int not null, v int not null, w int not null, primary key (id));", "create table pk3 (id int not null, v int not null, w int not null, primary key (w));"), Some("blocks reads and writes to pk3 while it reads every row / blocks reads and writes to pk3 while it reads every row".into())));
+    tries.push(("pk3".into(), "add column x int, add index ix (x), drop primary key, add primary key (v);\nalter table pk3 drop primary key, add primary key (w)".into(), base.concat().replace("create table pk3 (id int not null, v int not null, w int not null, primary key (id));", "create table pk3 (id int not null, v int not null, w int not null, x int, primary key (w), key ix (x));"), Some("blocks reads and writes to pk3 while it reads every row / blocks reads and writes to pk3 while it reads every row".into())));
+    // An index added on a column the same statement adds, which the copy can't take, beside the index a
+    // later statement replaces.
+    tries.push(("indexed".into(), "add column x int, add index ix (x);\nalter table indexed drop index iv, add index replacement (v)".into(), indexed("v int, w int, x int, key ix (x), key replacement (v)"), Some([rebuilt, rebuilt].join(" / "))));
+    tries.push(("indexed".into(), "add column x int, add index `a PRIMARY marker` (x);\nalter table indexed drop index iv, add index replacement (v)".into(), indexed("v int, w int, x int, key `a PRIMARY marker` (x), key replacement (v)"), Some([rebuilt, rebuilt].join(" / "))));
+    tries.push(("indexed".into(), "drop column v, add column x bigint not null auto_increment, drop primary key, add primary key (x);\ncreate index iv on indexed (w)".into(), base.concat().replace("create table indexed (id int not null, v int, w int, primary key (id), key iv (v));", "create table indexed (id int not null, w int, x bigint not null auto_increment, primary key (x), key iv (w));"), Some([rebuilt, rebuilt, "drops indexed.v, which holds no value on this database", "holds rows to PRIMARY, which can't be checked here: a pending migration adds a column it reads"].join(" / "))));
+    tries.push(("indexed".into(), "add column x bigint not null auto_increment, drop primary key, add primary key (x);\nalter table indexed drop index iv, add index replacement (v)".into(), base.concat().replace("create table indexed (id int not null, v int, w int, primary key (id), key iv (v));", "create table indexed (id int not null, v int, w int, x bigint not null auto_increment, primary key (x), key replacement (v));"), Some([rebuilt, rebuilt, "holds rows to PRIMARY, which can't be checked here: a pending migration adds a column it reads"].join(" / "))));
+    // A foreign key added back to a column whose type both tables change, which the copy that took the
+    // column's change can't take before the other table has its own.
+    tries.push(("cc".into(), "lock tables cc write, pp write;\nalter table cc drop foreign key cf;\nalter table pp modify column id bigint not null;\nalter table cc modify column p bigint;\nalter table cc add constraint cf foreign key (p) references pp (id);\nunlock tables;".into(), base.concat().replace("create table pp (id int not null, primary key (id));", "create table pp (id bigint not null, primary key (id));").replace("create table cc (id int not null, p int, primary key (id), key cp (p), constraint cf foreign key (p) references pp (id));", "create table cc (id int not null, p bigint, primary key (id), key cp (p), constraint cf foreign key (p) references pp (id));"), Some("rewrites pp, copying every row while it blocks reads and writes to it / rewrites cc, copying every row while it blocks reads and writes to it / blocks reads and writes to cc while it reads every row / holds rows to the NOT NULL on pp.id, which can't be checked here: it converts their values / holds rows to PRIMARY, which can't be checked here: it converts their values / holds rows to cf, which can't be checked here: it converts their values".into())));
+    // A column dropped that a check the copy keeps under a name of its own names, beside an index renamed,
+    // and beside nothing, whose full-text index the copy loses with it, or keeps where it is on another
+    // column too, until a later statement drops that one as well; and one on a column added again, beside
+    // one on the column of that name before it, or renamed between, alone or beside another rename.
+    tries.push(("ck2".into(), "drop check cv, drop column v, rename index iw to ir;\nalter table ck2 drop index ir, add index ix (w)".into(), base.concat().replace("create table ck2 (id int not null, v int, w int, primary key (id), key iw (w), constraint cv check (v < w));", "create table ck2 (id int not null, w int, primary key (id), key ix (w));"), Some(["blocks reads and writes to ck2 while it reads every row".to_string(), untried.replace("users", "ck2"), "drops ck2.v, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx".into(), "drop check fx_cv, drop column v;\nalter table fx add column n int".into(), base.concat().replace("create table fx (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w varchar(20), primary key (id), fulltext key ft (v), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx_cv check (v <> w));", "create table fx (id int not null, FTS_DOC_ID bigint unsigned not null, w varchar(20), n int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some([untried.replace("users", "fx"), "drops fx.v, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx2".into(), "drop check fx2_cv, drop column v;\nalter table fx2 add column n int".into(), base.concat().replace("create table fx2 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, primary key (id), fulltext key ft2 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx2_cv check (v <> w));", "create table fx2 (id int not null, FTS_DOC_ID bigint unsigned not null, w text, n int, primary key (id), fulltext key ft2 (w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some(["blocks reads and writes to fx2 while it reads every row".to_string(), untried.replace("users", "fx2"), "drops fx2.v, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx3".into(), "drop check fx3_cv, drop column v;\nalter table fx3 drop check fx3_cw, drop column w;\nalter table fx3 add column n int".into(), base.concat().replace("create table fx3 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft3 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx3_cv check (v <> cast(z as char)), constraint fx3_cw check (w <> cast(z as char)));", "create table fx3 (id int not null, FTS_DOC_ID bigint unsigned not null, z int, n int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some([untried.replace("users", "fx3"), "drops fx3.v, which holds no value on this database".to_string(), "drops fx3.w, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx4".into(), "drop check fx4_cv, drop column v;\nalter table fx4 add column v text;\ncreate fulltext index ft4 on fx4 (v);\nalter table fx4 drop check fx4_cw, drop column w;\nalter table fx4 add column n int".into(), base.concat().replace("create table fx4 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx4_cv check (v <> cast(z as char)), constraint fx4_cw check (w <> cast(z as char)));", "create table fx4 (id int not null, FTS_DOC_ID bigint unsigned not null, z int, v text, n int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), fulltext key ft4 (v));"), Some("blocks reads and writes to fx4 while it reads every row / blocks reads and writes to fx4 while it reads every row / may block reads and writes to fx4 while it reads every row: it couldn't be tried as written on an empty copy / drops fx4.w, which holds no value on this database / drops fx4.v, which holds no value on this database".into())));
+    tries.push(("fx5".into(), "drop check fx5_cv, drop column v;\nalter table fx5 add column v text;\nalter table fx5 drop check fx5_cw, drop column w;\nalter table fx5 add column n int".into(), base.concat().replace("create table fx5 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft5 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx5_cv check (v <> cast(z as char)), constraint fx5_cw check (w <> cast(z as char)));", "create table fx5 (id int not null, FTS_DOC_ID bigint unsigned not null, z int, v text, n int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some([untried.replace("users", "fx5"), "drops fx5.w, which holds no value on this database".to_string(), "drops fx5.v, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx6".into(), "drop check fx6_cv, drop column v;\nalter table fx6 rename index ft6 to renamed;\nalter table fx6 drop check fx6_cw, drop column w;\nalter table fx6 add column n int".into(), base.concat().replace("create table fx6 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key ft6 (v, w), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx6_cv check (v <> cast(z as char)), constraint fx6_cw check (w <> cast(z as char)));", "create table fx6 (id int not null, FTS_DOC_ID bigint unsigned not null, z int, n int, primary key (id), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some([untried.replace("users", "fx6"), "drops fx6.v, which holds no value on this database".to_string(), "drops fx6.w, which holds no value on this database".to_string()].join(" / "))));
+    tries.push(("fx7".into(), "drop check fx7_cv, drop column v;\nalter table fx7 rename index a to b, rename index b to c;\nalter table fx7 drop check fx7_cw, drop column w;\nalter table fx7 add column n int".into(), base.concat().replace("create table fx7 (id int not null, FTS_DOC_ID bigint unsigned not null, v text, w text, z int, primary key (id), fulltext key a (v, w), key b (z), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID), constraint fx7_cv check (v <> cast(z as char)), constraint fx7_cw check (w <> cast(z as char)));", "create table fx7 (id int not null, FTS_DOC_ID bigint unsigned not null, z int, n int, primary key (id), key c (z), unique key FTS_DOC_ID_INDEX (FTS_DOC_ID));"), Some([untried.replace("users", "fx7"), "drops fx7.v, which holds no value on this database".to_string(), "drops fx7.w, which holds no value on this database".to_string()].join(" / "))));
     // A copy that keeps the index its AUTO_INCREMENT column needs.
     tries.push(("ai".into(), "drop index kv, add column x int invisible;\nalter table ai add column n int".into(), base.concat().replace("create table ai (id int not null auto_increment, v int, key ai (id), key kv (v));", "create table ai (id int not null auto_increment, v int, x int invisible, n int, key ai (id));"), Some(["blocks reads and writes to ai while it reads every row".to_string(), untried.replace("users", "ai")].join(" / "))));
     tries.push(("fts".into(), "add constraint `k\\v` check (v > 0) not enforced;\nalter table fts drop constraint `k\\v`;\nalter table fts drop index a;\nalter table fts add column n int".into(), fts("n int, ", ", key b (v)"), Some(untried.replace("users", "fts"))));
     tries.push(("fts".into(), "drop index a, add column x int invisible;\nalter table fts add column n int".into(), fts("x int invisible, n int, ", ", key b (v)"), Some(["blocks reads and writes to fts while it reads every row".to_string(), untried.replace("users", "fts")].join(" / "))));
     tries.push(("swapping".into(), "add constraint `k\\v` check (v > 0) not enforced;\nalter table swapping drop constraint `k\\v`;\nalter table swapping modify column v bigint".into(), base.concat().replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", "create table swapping (id int not null, v bigint, w int, primary key (id), unique key a (v), key b (w));"), Some("rewrites swapping, copying every row while it blocks reads and writes to it / holds rows to a, which can't be checked here: it converts their values".into())));
-    // A unique index dropped as a constraint, and an index the copy can't be given as the earlier
-    // statements left it, which still says what copies the table and what may.
+    // A unique index dropped as a constraint, and an index dropped on its own between two renames.
     let moved = |columns: &str| base.concat().replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", &format!("create table swapping (id int not null, {columns}, primary key (id), key a (w));"));
     tries.push(("swapping".into(), "drop constraint a, rename index b to a;\nalter table swapping drop index a, rename column w to x".into(), base.concat().replace("create table swapping (id int not null, v int, w int, primary key (id), unique key a (v), key b (w));", "create table swapping (id int not null, v int, x int, primary key (id));"), None));
-    tries.push(("swapping".into(), "rename index b to c;\ndrop index a on swapping;\nalter table swapping rename index c to a;\nalter table swapping modify column v bigint".into(), moved("v bigint, w int"), Some(["rewrites swapping, copying every row while it blocks reads and writes to it".to_string(), untried.replace("users", "swapping")].join(" / "))));
+    tries.push(("swapping".into(), "rename index b to c;\ndrop index a on swapping;\nalter table swapping rename index c to a;\nalter table swapping modify column v bigint".into(), moved("v bigint, w int"), Some(format!("rewrites swapping, copying every row while it blocks reads and writes to it"))));
     // On a table without a primary key of its own: an index dropped that isn't the table's, and one added.
     let bare = |keys: &str| base.concat().replace("create table bare (id int not null, v int, w int, key bv (v));", &format!("create table bare (id int not null, v int, w int{keys});"));
     tries.push(("bare".into(), "drop index bv".into(), bare(""), None));
     tries.push(("bare".into(), "drop index bv, add index bv (v, w)".into(), bare(", key bv (v, w)"), Some(format!("blocks reads and writes to bare while it reads every row"))));
+    tries.push(("bare".into(), "lock tables bare write;\ndrop index bv on bare;\nunlock tables;".into(), bare(""), None));
     // A trigger leaves its table as it was.
     let trigger = "create trigger users_touch before insert on users for each row set new.v = 1;";
     tries.push(("users".into(), format!("lock tables users write;\n{trigger}\nalter table users add column n int;\nunlock tables;"), format!("{}{}{trigger}\n", plain("users", "v int, n int"), base[1..].concat()), None));
     // A column renamed as another, whose own change the copy tells wrongly, and an index of another kind.
     tries.push(("pairs".into(), "rename column a to x, rename column b to a;\nalter table pairs modify column a bigint, lock=none".into(), base.concat().replace("a int, b bigint", "x int, a bigint"), Some(untried.replace("users", "pairs"))));
-    tries.push(("users".into(), "add column n varchar(9);\ncreate /*!90000 trigger */ fulltext index ft on users (n);\nalter table users add column m int".into(), plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), Some(untried.into())));
+    tries.push(("users".into(), "add column n varchar(9);\ncreate /*!90000 trigger */ fulltext index ft on users (n);\nalter table users add column m int".into(), plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), Some([blocks("users"), blocks("users")].join(" / "))));
     tries.push(("users".into(), "add column n int;\nalter table users add column m int".into(), plain("users", "v int, n int, m int") + &base[1..].concat(), None));
     tries.push(("kept".into(), "drop check kept_v, add column n int, algorithm=inplace".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), Some(untried.replace("users", "kept"))));
     // Its statements on a partition the grammar doesn't read, beside.
@@ -8080,7 +8134,9 @@ mod adversarial {
             create index users_code_idx on users (code);",
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &Default::default(), log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        let out = p.output();
+        assert_has!(&out, r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update \(even unrelated columns\), and it stays applied if validation fails");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_tighten")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
         let all = made.join("-- next\n");
         let statements = |f: &str| f.lines().filter(|l| !l.starts_with("--") && !l.trim().is_empty()).count();
@@ -8096,6 +8152,30 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert!(!p.output().contains(" It "), "nothing pending holds a lock");
+        // A new table with a check and an index on an existing table don't emit the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique);
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "fresh_and_index", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert!(!p.output().contains("Backfill existing rows"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A new column added alongside its check on an existing table also emits the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique, score int default 0 constraint users_score_pos check (score > 0));
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_score", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"» Backfill existing rows before add constraint … not valid:");
+        let score_files = written(&p, "add_score");
+        assert_eq!(score_files.len(), 2, "{score_files:?}");
+        assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
+        assert!(score_files[1].contains("validate constraint users_score_pos"), "{}", score_files[1]);
     }
 
     /// The files `reylo migrate new <name>` wrote, in order, each as its text.
