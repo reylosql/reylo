@@ -207,6 +207,7 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command), String> {
         cache: home.join(".cache"),
         root: PathBuf::new(),
         exclude,
+        strict_checks: true,
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
     Ok((options, dialect, command))
