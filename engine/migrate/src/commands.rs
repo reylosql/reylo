@@ -12694,8 +12694,11 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
                 before = after;
                 continue;
             }
+            // What the comparison's own run of the command left is no reason to run again either.
+            before = snapshot();
+        } else {
+            before = after;
         }
-        before = after;
         // Until a file changes, and a moment longer, so an editor's save of several files is one run;
         // a scan of the whole project, less often.
         loop {

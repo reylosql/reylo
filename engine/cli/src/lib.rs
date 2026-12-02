@@ -297,6 +297,12 @@ fn declared(project: &Project, cwd: &Path, schema_sql: &Path, mode: SchemaRead) 
     if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
         return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::unread(file, runs))));
     }
+    // A deploy reads the schema of plain SQL the file it parsed declares, never the file as it
+    // reads later, which could run a command.
+    if mode == SchemaRead::WithoutCommands {
+        let read = project.migrate_schema().and_then(|t| t.ok_or_else(|| "The project file no longer sets migrate.schema".to_string()));
+        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::new(file, false, move || read.clone()))));
+    }
     let (cwd, read_cwd, schema_sql) = (cwd.to_path_buf(), cwd.to_path_buf(), schema_sql.to_path_buf());
     let declared = reylo_migrate::Declared::new(file, runs, move || {
         // A schema.sql that appeared since the command started is refused as at its start.
