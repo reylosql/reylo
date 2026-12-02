@@ -817,20 +817,34 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         // test to where they meet, the furthest a branch jumps to, and the OR is served only by an
         // index on each; a test outside them is a term of the AND around it.
         let reading = |tests: &[&Op]| -> Vec<Vec<(String, bool)>> { tests.iter().map(|t| read_test(t).0).filter(|cols| !cols.is_empty()).collect() };
-        let is_served = if branches.is_empty() {
-            reading(&skips).iter().any(|cols| served(cols))
-        } else {
-            // A test a branch can jump over, from the branch to where it lands, is an arm of an OR. A
-            // branch jumps where its comparison holds, so `Ne` and `NotNull` there are `<>` and `is
-            // not null`, which no index serves: an OR with such an arm is one no index serves, and
-            // no finding of its own.
-            let (arms, terms): (Vec<&Op>, Vec<&Op>) = skips.iter().chain(&branches).copied().partition(|t| branches.iter().any(|b| t.addr >= b.addr && t.addr < b.p2));
-            let unservable = branches.iter().any(|b| b.opcode == "Ne" || b.opcode == "NotNull");
-            reading(&terms).iter().any(|cols| served(cols)) || (unservable && reading(&terms).is_empty()) || {
-                let arms = reading(&arms);
-                !unservable && !arms.is_empty() && arms.iter().all(|cols| served(cols))
+        // An AND is served by an index on any of its terms. An OR's arms are the tests its branches
+        // can jump over, from a branch to where it lands, grouped where their spans overlap; an OR
+        // is served only by an index on each arm. A branch jumps where its comparison holds, so a
+        // `Ne` or `NotNull` there is `<>` or `is not null`, which no index serves: an OR with such
+        // an arm is a term no index could serve, and no finding of its own.
+        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
+        let mut sorted: Vec<&&Op> = branches.iter().collect();
+        sorted.sort_by_key(|b| b.addr);
+        for b in sorted {
+            let unservable = b.opcode == "Ne" || b.opcode == "NotNull";
+            match spans.last_mut() {
+                Some(last) if b.addr < last.1 => {
+                    last.1 = last.1.max(b.p2);
+                    last.2 |= unservable;
+                }
+                _ => spans.push((b.addr, b.p2, unservable)),
             }
-        };
+        }
+        let tests: Vec<&Op> = skips.iter().chain(&branches).copied().collect();
+        let terms: Vec<&Op> = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to)).collect();
+        let mut parts: Vec<bool> = reading(&terms).iter().map(|cols| served(cols)).collect();
+        for &(from, to, unservable) in &spans {
+            let arms = reading(&tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect::<Vec<_>>());
+            if !unservable && !arms.is_empty() {
+                parts.push(arms.iter().all(|cols| served(cols)));
+            }
+        }
+        let is_served = parts.is_empty() || parts.iter().any(|served| *served);
         if columns.is_empty() || is_served {
             continue;
         }
@@ -1310,6 +1324,10 @@ mod tests {
         // `… where (workspace_id <> ?1 or model = ?2) and status = ?3`, an index on model alone: its arm is optional.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 13, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 12, 3), op(7, "Column", 0, 3, 5), op(8, "Ne", 6, 12, 5), op(9, "Rowid", 0, 7, 0), op(10, "ResultRow", 7, 1, 0), op(12, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
+        // `… where (workspace_id <> ?1 or model = ?2) and (status = ?3 or at = ?4)`, an index on model alone: the second OR is unserved.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 15, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 14, 3), op(7, "Column", 0, 3, 5), op(8, "Eq", 6, 11, 5), op(9, "Column", 0, 4, 7), op(10, "Ne", 8, 14, 7), op(11, "Rowid", 0, 9, 0), op(12, "ResultRow", 9, 1, 0), op(14, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status", "at"])])), []);
         // Without the AND's term, `… where workspace_id <> ?1 or model = ?2`: an OR no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 10, 3), op(7, "Rowid", 0, 7, 0), op(8, "ResultRow", 7, 1, 0), op(10, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
