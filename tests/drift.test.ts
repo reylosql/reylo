@@ -3,12 +3,14 @@
 // no catalog lookup in the process (src/decode.ts, `declaredColumn`), and a column it doesn't declare
 // is the server's text. This file defines no query by hand, so nothing installs the lookup.
 import { test } from "node:test";
+import { tracingChannel } from "node:diagnostics_channel";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
+import type { QueryTrace } from "../src/index.ts";
 import { closeSessions, driver, MODULE, pgLive, postgresDatabase } from "./helpers.ts";
 
 test("postgres: after a migration adds a column under select *, a created type the module declares is still read by its kind on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
@@ -178,6 +180,82 @@ test("postgres: after a migration adds a column under select *, a created type t
   } finally {
     await client.end();
     await js.end();
+    await admin.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("postgres: a column a migration retyped since the build is read by its type and named on the trace event, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
+  const postgres = driver("postgres");
+  const pg = driver("pg");
+  const pgPromise = driver("pg-promise");
+  const postgres3 = driver("postgres-3");
+  const { PGlite } = driver("@electric-sql/pglite");
+  const setup = `create table users (id int primary key, full_name text not null, cm_id text, created_at timestamptz not null default '2026-10-30 10:00:00.123+00', fee numeric(5,2) not null default 1); insert into users (id, full_name, cm_id) values (1, 'Ada', '42')`;
+  const own = await postgresDatabase("reylo_retyped", setup);
+  const root = mkdtempSync(join(tmpdir(), "reylo-retyped-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const built = async (name: string, sql: string) => {
+    writeFileSync(join(root, `${name}.sql`), sql);
+    const { code } = await sqlModule(join(root, `${name}.sql`), sql);
+    writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+    return (await import(pathToFileURL(join(root, `${name}.mjs`)).href)).default;
+  };
+  // Matched by name, since a column was added under `select *`, and by position.
+  const all = await built("all_users", "select * from users where id = :id");
+  const some = await built("some_users", "select id, cm_id, full_name from users where id = :id");
+  const kept = await built("kept_users", "select id, full_name from users where id = :id");
+  // A module imports the readers of its own columns' kinds alone: another query of the app reads a
+  // float and a timestamp, so a value retyped to one is read as the app's other queries read it.
+  await built("readers", "select 1.5::float8 as f, localtimestamp as t");
+  const migration = `alter table users alter column cm_id type integer using cm_id::integer, alter column created_at type timestamp(3), alter column fee type float8, alter column full_name drop not null, add column extra int`;
+  const admin = postgres(own.url, { max: 1, onnotice: () => {} });
+  await admin.unsafe(migration);
+  const changed: (readonly string[] | undefined)[] = [];
+  const channel = tracingChannel<any>("reylo:query");
+  const handlers = { start() {}, end() {}, asyncStart() {}, error() {}, asyncEnd(context: QueryTrace) { changed.push(context.changed); } };
+  channel.subscribe(handlers);
+  const warnings: string[] = [];
+  const onWarning = (w: Error & { code?: string }) => {
+    if (w.code === "REYLO_COLUMN_RETYPED") warnings.push(w.message);
+  };
+  process.on("warning", onWarning);
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  const promise = pgPromise()(own.url);
+  const js = postgres(own.url, { max: 1 });
+  const js3 = postgres3(own.url, { max: 1 });
+  const lite = new PGlite();
+  await lite.exec(setup + "; " + migration);
+  try {
+    for (const db of [client, promise, js, js3, lite]) {
+      changed.length = 0;
+      const row = await all.run(db, { id: 1 });
+      assert.equal(row.cm_id, 42);
+      assert.equal(row.fee, 1);
+      assert.equal(row.extra, null);
+      assert.match(row.created_at, /^2026-10-30T\d\d:00:00\.123(000)?$/);
+      assert.deepEqual(await some.run(db, { id: 1 }), { id: 1, cm_id: 42, full_name: "Ada" });
+      assert.deepEqual(await kept.run(db, { id: 1 }), { id: 1, full_name: "Ada" });
+      // A column added under `select *` and a dropped NOT NULL keep the type: neither is named.
+      assert.deepEqual(changed, [["cm_id", "created_at", "fee"], ["cm_id"], undefined]);
+    }
+    // One warning per query in a process, whichever client runs it, and none for a query whose columns kept their types.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(warnings, [
+      `all_users.sql: "cm_id" came back as int, "created_at" as timestamp and "fee" as float, but the query was built when they were text, timestamptz and decimal. Their values follow the database until the next build.`,
+      `some_users.sql: "cm_id" came back as int, but the query was built when it was text. Its values follow the database until the next build.`,
+    ]);
+  } finally {
+    process.off("warning", onWarning);
+    channel.unsubscribe(handlers);
+    await client.end();
+    await promise.$pool.end();
+    await js.end();
+    await js3.end();
+    await lite.close();
     await admin.end();
     await closeSessions();
     await own.drop();

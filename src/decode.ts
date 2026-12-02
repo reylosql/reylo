@@ -32,6 +32,7 @@ import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
+import { markRetyped, type Retyped } from "./trace.ts";
 
 type AnyClient = Record<string, any>;
 type Field = { name: string; oid: number };
@@ -232,25 +233,56 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
  * name that only looks like a declared one may be a column a migration added beside it.
  */
 function declaredColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): (f: Field, i: number) => Columns[number] | undefined {
-  if (!columns?.length) return () => undefined;
-  // A field of a built-in type whose kind is not the declared one (a column a migration retyped or
-  // replaced) is read by its type. Postgres gives an array of every rank one oid, so an array's kind
-  // is compared without its rank. A row type's oid (`record`, a shared catalog's) says nothing of its
-  // fields, and the declaration does.
-  const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
-  const fits = (f: Field, c: Columns[number] | undefined) => {
-    if (c === undefined) return undefined;
-    const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
-    return b === undefined || rankless(b.kind) === rankless(c[1]) ? c : undefined;
+  const matched = matchedColumn(fields, columns, rename);
+  return (f, i) => {
+    const c = matched(f, i);
+    return c !== undefined && fits(f, c) ? c : undefined;
   };
-  if (columns.length === fields.length) return (f, i) => fits(f, columns[i]);
+}
+
+/**
+ * The module's column a result's field stands for, whatever its type: by position where the result
+ * has the module's count of columns, else by name (`declaredColumn`).
+ */
+function matchedColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): (f: Field, i: number) => Columns[number] | undefined {
+  if (!columns?.length) return () => undefined;
+  if (columns.length === fields.length) return (_, i) => columns[i];
   const byName = new Map(lastOfEach(columns).map((c) => [rename ? rename(c[0]) : c[0], c] as const));
   // A name more than one field has (a column a migration added under a name the statement gives
   // another, or one a renaming makes the same) says nothing of which field a declaration is: none of
   // them takes a declared kind, and each is read by its type, or as its text, never by a guess.
   const count = new Map<string, number>();
   for (const f of fields) count.set(f.name, (count.get(f.name) ?? 0) + 1);
-  return (f) => fits(f, count.get(f.name) === 1 ? byName.get(f.name) : undefined);
+  return (f) => (count.get(f.name) === 1 ? byName.get(f.name) : undefined);
+}
+
+/**
+ * Whether a field's type is the module's column's kind. A field of a built-in type whose kind is not
+ * the declared one (a column a migration retyped or replaced) is read by its type. Postgres gives an
+ * array of every rank one oid, so an array's kind is compared without its rank. A row type's oid
+ * (`record`, a shared catalog's) says nothing of its fields, and the declaration does; nor does a
+ * type the database created, which the declaration names.
+ */
+function fits(f: Field, c: Columns[number]): boolean {
+  const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
+  return b === undefined || rankless(b.kind) === rankless(c[1]);
+}
+
+const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
+
+/**
+ * The module's columns the result has under another built-in type than the one the query was built
+ * against (`fits`): a column a migration retyped since the build. A column the result adds, as one a
+ * migration added under `select *`, is none of them.
+ */
+function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): Retyped[] {
+  const matched = matchedColumn(fields, columns, rename);
+  const out: Retyped[] = [];
+  fields.forEach((f, i) => {
+    const c = matched(f, i);
+    if (c !== undefined && !fits(f, c) && !out.some(([name]) => name === c[0])) out.push([c[0], c[1], builtin(f.oid)!.kind]);
+  });
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -321,6 +353,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
   // Where the result names its fields, each is the module's column only as `declaredColumn` matches it
   // (a column a migration retyped is read by its type).
   const resultFields = !Array.isArray(result) && result.fields ? result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID })) : undefined;
+  if (resultFields) markRetyped(rows, retypedColumns(resultFields, columns));
   const declared = resultFields && declaredColumn(resultFields, columns);
   const moduleColumns = resultFields && declared
     ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
@@ -525,7 +558,7 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
     if (pgliteOids.size >= PGLITE_STATEMENTS) pgliteOids.clear();
     pgliteOids.set(text, (named = new Set([...(named ?? []), ...fields.map((f) => f.oid)])));
   }
-  return rows;
+  return markRetyped(rows, retypedColumns(fields, columns));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -598,7 +631,8 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
  */
 async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false): Promise<unknown[]> {
   const fields: Field[] = (raw.columns ?? []).map((f) => ({ name: f.name, oid: f.type }));
-  if (!raw.length) return [];
+  const changed = retypedColumns(fields, columns, rename);
+  if (!raw.length) return markRetyped([], changed);
   for (const r of raw) {
     if (!Array.isArray(r) || r.length !== fields.length || !r.every((v) => v === null || (text ? typeof v === "string" : v instanceof Uint8Array))) throw new TypeError(transformed);
   }
@@ -624,7 +658,7 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
     }
     out[r] = build(decoded);
   }
-  return out;
+  return markRetyped(out, changed);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -852,6 +886,9 @@ export const BUN_MYSQL: BunDatabase = { value: (kind, v, name) => coerce(kind, v
 export const BUN_POSTGRES: BunDatabase = { value: (kind, v, name, delim) => coercePostgres(kind, v, name, delim, "decoded"), oid: (oid) => builtin(oid) };
 
 export function bunRows(rows: unknown[], columns: Columns | undefined, db: BunDatabase): unknown[] {
+  // Only Postgres's columns name a type the module's kinds are compared with, by oid.
+  const fields = db.oid && Array.isArray(rows) ? described(rows) : undefined;
+  if (fields) markRetyped(rows, retypedColumns(fields.map((f) => ({ name: f.name, oid: f.type })), columns));
   if (!Array.isArray(rows) || !rows.length) return Array.isArray(rows) ? rows : [];
   const work = columns ? declaredWork(rows, columns, db) : describedWork(rows, db);
   if (!work.length) return rows;
@@ -1046,6 +1083,7 @@ export async function slonik(c: AnyClient, text: string, marks: Marks | undefine
 
 /** Slonik's rows in Reylo's representation, by each column's kind, or for a query defined by hand by its type's oid. */
 function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined): unknown[] {
+  markRetyped(rows, retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns));
   if (!rows.length) return rows;
   const work: readonly (readonly [string, Kind, string?])[] =
     columns ??
