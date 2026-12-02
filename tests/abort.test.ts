@@ -163,6 +163,10 @@ test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is canc
     try {
       await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }));
       assert.equal(await one.run(sql), 1);
+      // A query waiting for the pool's one connection is cancelled before it is sent, which postgres.js reports as its own 57014.
+      const holding = sleep.run(sql, { s: 0.5 });
+      await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }), 100);
+      assert.deepEqual(await holding, [""]);
       // A cancelled statement fails its transaction, as any error does, and postgres.js rolls it back.
       await assert.rejects(
         sql.begin(async (tx: unknown) => {

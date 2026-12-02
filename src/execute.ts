@@ -420,20 +420,22 @@ export function takeSignal(query: QueryModule, bound: Bound, readOnly: boolean):
 
 /**
  * Whether `error` is the cancellation's own, which a statement its driver cancelled on the signal
- * fails with: the signal's reason, an AbortError, either as what the driver's error wraps
- * (`cause`, or Neon's `sourceError`), or the database's own error for a statement it cancelled
- * (Postgres's query_canceled, ClickHouse's QUERY_WAS_CANCELLED). Any other error, a unique
- * violation or a lost connection, is the statement's own, and the call rejects with it.
+ * fails with: the signal's reason, an AbortError, or Postgres's query_canceled (57014), which
+ * postgres.js also gives a query it cancels before sending it, itself or as what the driver's error
+ * wraps (`cause`, or Neon's `sourceError`). ClickHouse's cancellation is Reylo's own abort of its
+ * request (src/decode-clickhouse.ts). Any other error, a unique violation or a lost connection, is
+ * the statement's own, and the call rejects with it.
  */
-async function cancellation(query: QueryModule, error: unknown, signal: AbortSignal): Promise<boolean> {
+function cancellation(error: unknown, signal: AbortSignal): boolean {
   let e: unknown = error;
-  for (let depth = 0; e !== null && typeof e === "object" && depth < 4; depth++) {
-    if (e === signal.reason || (e as { name?: unknown }).name === "AbortError") return true;
-    e = (e as { cause?: unknown; sourceError?: unknown }).cause ?? (e as { sourceError?: unknown }).sourceError;
+  for (let depth = 0; depth < 4; depth++) {
+    if (e === signal.reason) return true;
+    if (e === null || typeof e !== "object") return false;
+    const { name, code, cause, sourceError } = e as { name?: unknown; code?: unknown; cause?: unknown; sourceError?: unknown };
+    if (name === "AbortError" || code === "57014") return true;
+    e = cause ?? sourceError;
   }
-  if (error === signal.reason) return true;
-  const read = (await query.runtime.readError(error)) as { code?: unknown; number?: unknown } | undefined;
-  return read?.code === "57014" || read?.number === 394;
+  return false;
 }
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
@@ -707,7 +709,7 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   try {
     rows = await query.runtime.run(c, query, bound);
   } catch (error) {
-    if (bound.taken && signal?.aborted && (await cancellation(query, error, signal))) throw signal.reason;
+    if (bound.taken && signal?.aborted && cancellation(error, signal)) throw signal.reason;
     throw error;
   }
   if (rows === undefined) throw unsupported(c, query);
