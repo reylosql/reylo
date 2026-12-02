@@ -5644,25 +5644,39 @@ async fn lock_tables_base(p: &mut P, base: &[String]) {
     assert_eq!(p.dev().await, 0, "{}", p.peek());
 }
 
-/// How many projects the tries of `a_mysql_change_under_lock_tables_says_what_it_blocks` share. Each
-/// dry run builds an empty copy of the whole schema, which takes the server seconds, so they run side
-/// by side, each project's share in turn.
-const LOCK_TABLES_PROJECTS: usize = 6;
+/// How many projects the tries of `a_mysql_change_under_lock_tables_says_what_it_blocks` share, of each
+/// kind: with the base's FULLTEXT tables, and without them. Each dry run builds an empty copy of the whole
+/// schema, which takes the server seconds, so they run side by side, each project's share in turn.
+const LOCK_TABLES_PROJECTS: usize = 3;
 
 /// Each try, `(table, change, schema, says)`, as a dry run of the file that makes `change` under `lock
 /// tables`, with a change to `posts` after it (`posts`, its table before and after) that it is warned
 /// of whatever came before: each try that said otherwise than `says`.
 async fn lock_tables_tries(base: &[String], tries: Vec<(String, String, String, Option<String>)>, posts: (String, String)) -> Vec<String> {
-    let mut shares: Vec<Vec<_>> = (0..LOCK_TABLES_PROJECTS).map(|_| Vec::new()).collect();
-    for (k, t) in tries.into_iter().enumerate() {
-        shares[k % LOCK_TABLES_PROJECTS].push(t);
+    // MySQL takes seconds to make a table with a FULLTEXT index, in every empty copy, so a try that neither
+    // names one of the base's nor changes one runs on a project without them, its schema without them too.
+    let fulltext: Vec<&String> = base.iter().filter(|t| t.contains("fulltext")).collect();
+    let names: Vec<&str> = fulltext.iter().filter_map(|t| t.strip_prefix("create table ")?.split(' ').next()).collect();
+    let named = |text: &str, name: &str| text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name);
+    let without: Vec<String> = base.iter().filter(|t| !t.contains("fulltext")).cloned().collect();
+    let mut shares: Vec<(Vec<String>, Vec<_>)> = (0..2 * LOCK_TABLES_PROJECTS).map(|k| (if k < LOCK_TABLES_PROJECTS { base.to_vec() } else { without.clone() }, Vec::new())).collect();
+    let (mut wide, mut narrow) = (0, 0);
+    for (table, change, schema, says) in tries {
+        if fulltext.iter().any(|t| !schema.contains(t.as_str())) || names.iter().any(|n| table == *n || named(&change, n)) {
+            shares[wide % LOCK_TABLES_PROJECTS].1.push((table, change, schema, says));
+            wide += 1;
+        } else {
+            let schema = fulltext.iter().fold(schema, |s, t| s.replace(t.as_str(), ""));
+            shares[LOCK_TABLES_PROJECTS + narrow % LOCK_TABLES_PROJECTS].1.push((table, change, schema, says));
+            narrow += 1;
+        }
     }
     let local = tokio::task::LocalSet::new();
     let mut wrong: Vec<String> = local
         .run_until(async {
             let mut running = tokio::task::JoinSet::new();
-            for share in shares {
-                let (base, posts) = (base.to_vec(), posts.clone());
+            for (base, share) in shares {
+                let posts = posts.clone();
                 running.spawn_local(async move {
                     let mut p = P::new(Dialect::Mysql).await.unwrap();
                     lock_tables_base(&mut p, &base).await;
