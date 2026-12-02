@@ -467,7 +467,7 @@ select unhex('ff') as raw,
 
 Your driver's SQLite may be older than Reylo's or lack extensions Reylo loads for libSQL and Turso Cloud. For example, libSQL ships SQLite 3.45.1 with no `json_pretty`, and `node:sqlite` lacks `regexp` and `generate_series`. The type check prepares each query on every SQLite driver your app depends on, reporting errors in that driver's words.
 
-That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, Astro DB and Payload that bring a driver. When no SQLite driver is listed and your app doesn't run on Bun, Reylo checks against `node:sqlite`. With `wrangler` and a D1 database or Durable Object, it also runs each query on Cloudflare's SQLite. D1 and Durable Objects block some functions, such as `power`. It can't check `bun:sqlite`, `Bun.sql` or `@tursodatabase/serverless`.
+That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, Astro DB and Payload that bring a driver. When no SQLite driver is listed and your app doesn't run on Bun, Reylo checks against the `node:sqlite` of the Node running the type check. With `wrangler` and a D1 database or Durable Object, it also runs each query on Cloudflare's SQLite. D1 and Durable Objects block some functions, such as `power`. It can't check `bun:sqlite`, `Bun.sql` or `@tursodatabase/serverless`.
 
 ## Nullability
 

@@ -84,10 +84,15 @@ test("an app that depends on no SQLite driver's package runs on node:sqlite, whi
   // A wrapper is no driver: Drizzle over node:sqlite is still node:sqlite.
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "drizzle-orm": "*" } }));
   assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
-  // Bun's drivers run in Bun, which can't be asked.
+  // Installing with Bun says nothing of where the app runs; Bun's types say it runs on Bun, whose drivers can't be asked.
   writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "bun@1.3.0" }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ devDependencies: { "@types/bun": "*" } }));
   assert.deepEqual(projectDrivers(root), []);
   assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics, []);
+  // A workspace's root runs none of its own.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["apps/*"] }));
+  assert.deepEqual(projectDrivers(root), []);
   // A driver's package says the app runs on it, and not on node:sqlite: libSQL lets sqlean's functions through.
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@libsql/client": "*" } }));
   link(root, "@libsql/client");
@@ -122,6 +127,24 @@ test("a package that carries a driver as its own dependency has that driver aske
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@prisma/adapter-better-sqlite3": "*" } }));
   assert.deepEqual(projectDrivers(root), ["better-sqlite3"]);
   assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^better-sqlite3 runs SQLite 3\.\d+\.\d+, which refuses this statement: no such function: left$/);
+  // Any package that depends on a driver brings it, as Effect's libSQL client brings @libsql/client.
+  const client = join(root, "node_modules", "@effect", "sql-libsql");
+  mkdirSync(join(client, "node_modules", "@libsql"), { recursive: true });
+  writeFileSync(join(client, "package.json"), JSON.stringify({ name: "@effect/sql-libsql", version: "0.0.0", dependencies: { "@libsql/client": "*" } }));
+  symlinkSync(join(DRIVERS, "@libsql", "client"), join(client, "node_modules", "@libsql", "client"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { effect: "*", "@effect/sql-libsql": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^@libsql\/client runs SQLite 3\.45\.1, which refuses this statement: no such function: json_pretty$/);
+});
+
+test("sql.js passes a statement on a table its SQLite can't make, which the file holds", { skip: wasm, timeout: 60_000 }, async () => {
+  const { root, env } = project(["sql.js"]);
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.function("shout", (s: unknown) => String(s).toUpperCase());
+  db.exec("create table people (name text check (shout(name) <> ''))");
+  db.close();
+  assert.deepEqual((await analyze(root, env, "select name from people")).analysis.diagnostics, []);
 });
 
 test("every SQLite driver the run time takes is one the type check asks, or says why it can't", () => {

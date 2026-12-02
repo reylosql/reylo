@@ -26,7 +26,7 @@ function projects(): { plain: string; codecs: string } {
   // Apps on Bun, whose SQLite the type check can't ask, so that it holds each statement to the
   // engine's analysis alone, as the binary prints it: an app on node:sqlite would have it refuse
   // the oracle's calls of libSQL's and sqlean's functions (src/sqlite-drivers.ts).
-  const manifest = JSON.stringify({ packageManager: "bun@1.3.0" });
+  const manifest = JSON.stringify({ devDependencies: { "@types/bun": "*" } });
   const plain = mkdtempSync(join(tmpdir(), "reylo-ts-plain-"));
   writeFileSync(join(plain, "package.json"), manifest);
   const codecs = mkdtempSync(join(tmpdir(), "reylo-ts-codecs-"));

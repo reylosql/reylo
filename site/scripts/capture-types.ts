@@ -277,7 +277,7 @@ function project(root: string, dialect: Dialect, name: string = dialect): string
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const driver = DRIVER[dialect];
-  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: `reylo-capture-${dialect}`, private: true, type: 'module', ...(dialect === 'sqlite' && { packageManager: 'bun@1.3.0' }), dependencies: driver ? { [driver]: '*' } : {} }, null, 2));
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: `reylo-capture-${dialect}`, private: true, type: 'module', dependencies: driver ? { [driver]: '*' } : {}, ...(dialect === 'sqlite' && { devDependencies: { '@types/bun': '*' } }) }, null, 2));
   symlinkSync(path.join(site, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
   return dir;
 }
