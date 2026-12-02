@@ -1913,6 +1913,13 @@ fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
         const OPENING: [&str; 7] = ["create", "or", "replace", "function", "procedure", "trigger", "constraint"];
         let name = rest.split_whitespace().find(|w| !OPENING.contains(&w.to_ascii_lowercase().as_str()))?;
         let mut name = name.split('(').next().unwrap_or(name).to_ascii_lowercase();
+        // A MySQL trigger's line writes its name unquoted, before its timing and event.
+        if *kind == "trigger" && d == Dialect::Mysql {
+            static MYSQL_TRIGGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ (.+?) (?:before|after) (?:insert|update|delete) on ").expect("a valid pattern"));
+            if let Some(c) = MYSQL_TRIGGER.captures(rest) {
+                name = c[1].to_ascii_lowercase();
+            }
+        }
         // On Postgres a trigger's name is its table's, two tables each having one of a name: the table
         // is the name after the first ON outside quotes, which a column's quoted name may hold. A
         // MySQL trigger's name is the schema's own.
@@ -12916,6 +12923,8 @@ mod tests {
         // A quoted table's name and a quoted column's that holds ON are read as Postgres reads them.
         assert!(excludable(&lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Lines" FOR EACH ROW EXECUTE FUNCTION f()"#]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Items" FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
         assert!(!excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE OF "available on date" ON public.users FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        // A MySQL trigger's whole name, spaces and all.
+        assert!(excludable(&lines(&["trigger sync orders after insert on orders order=1 set @x = 1"]), &lines(&["trigger sync users after insert on users order=1 set @x = 1"]), Dialect::Mysql));
         // A MySQL trigger moved to another table is the one the migrations make.
         assert!(!excludable(&lines(&["trigger touch after update on orders order=1 set @x = 1"]), &lines(&["trigger touch after update on users order=1 set @x = 1"]), Dialect::Mysql));
         // A view the migrations make, defined anew, is theirs.
