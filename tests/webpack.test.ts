@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import loader from "../src/webpack.ts";
+import loader, { rule } from "../src/webpack.ts";
 import { closeSessions } from "./helpers.ts";
 
 const SQL = "select id, email from users where id = :id";
@@ -58,4 +58,45 @@ test("reylo/webpack lets no host keep its module, so a build after a migration h
   } finally {
     await closeSessions();
   }
+});
+
+test("reylo/webpack fills reylo's placeholder with the project's migrations, which rebuild it as they change, and passes any other file of its name", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-webpack-migrations-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), 'direct_url: "file:./app.db"\n');
+  mkdirSync(join(root, "reylo", "migrations"), { recursive: true });
+  writeFileSync(join(root, "reylo", "migrations", "20261105120000_users.sql"), "create table users (id integer primary key);\n");
+  const load = (resourcePath: string, source: string) => {
+    const files: string[] = [];
+    const dirs: string[] = [];
+    return new Promise<{ code: string; files: string[]; dirs: string[] }>((done, fail) =>
+      loader.call(
+        {
+          resourcePath,
+          rootContext: root,
+          addDependency: (file: string) => void files.push(file),
+          addContextDependency: (dir: string) => void dirs.push(dir),
+          async: () => (error, code) => (error ? fail(error) : done({ code: code!, files, dirs })),
+        },
+        source,
+      ),
+    );
+  };
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  const filled = await load(placeholder, readFileSync(placeholder, "utf8"));
+  assert.match(filled.code, /20261105120000_users\.sql/);
+  assert.match(filled.code, /create table users \(id integer primary key\);/);
+  assert.deepEqual(filled.dirs, [join(root, "reylo", "migrations")]);
+  assert.ok(filled.files.includes(join(root, "reylo", "reylo.lock")));
+  // A project's own file of that name is no placeholder.
+  const own = join(root, "embedded-migrations.js");
+  writeFileSync(own, "export const mine = 1;\n");
+  assert.equal((await load(own, "export const mine = 1;\n")).code, "export const mine = 1;\n");
+});
+
+test("rule() sends .sql files and reylo's placeholder, in the package and in a checkout, through the loader, and nothing else", () => {
+  const { test: matches, use } = rule();
+  assert.equal(use, "reylo/webpack");
+  for (const path of ["/app/q.sql", "/app/node_modules/reylo/src/embedded-migrations.js", "/repo/src/embedded-migrations.ts"]) assert.ok(matches.test(path), path);
+  for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs"]) assert.ok(!matches.test(path), path);
 });

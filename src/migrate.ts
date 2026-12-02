@@ -312,7 +312,7 @@ async function projectMigrations(): Promise<readonly Migration[]> {
  * object hasn't run yet, in the order `reylo migrate deploy` runs them, each in a transaction with its
  * row in `__reylo_migrations`. Returns the names it ran. Call it in the object's constructor.
  *
- * Reylo's Vite or esbuild plugin puts the locked migrations in the bundle. Before it runs any, it
+ * Reylo's bundler plugin puts the locked migrations in the bundle. Before it runs any, it
  * throws, running nothing, where the object ran a migration the bundle lacks, has edited or orders
  * differently.
  */
@@ -323,7 +323,7 @@ export function migrate(storage: MigrationStorage): string[];
  * `reylo migrate deploy` runs them, each in a transaction with its row in `__reylo_migrations`.
  * Resolves to the names it ran. Call it as the app starts, before it serves requests.
  *
- * The migrations are those in the bundle, where Reylo's Vite or esbuild plugin built it, else the
+ * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's locked migrations. Before it runs any, it rejects, running nothing, where the database
  * ran a migration the project lacks, has edited or orders differently.
  */
@@ -341,7 +341,7 @@ export function migrate(db: MigrationConnection): Promise<string[]>;
  * lock doesn't list, one edited since the database ran it, a database changed by hand since the
  * last deploy, and a connection through a transaction pooler, which can't hold the lock.
  *
- * The migrations are those in the bundle, where Reylo's Vite or esbuild plugin built it, else the
+ * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's, from the working directory.
  */
 export function migrate(client: ServerClient): Promise<string[]>;

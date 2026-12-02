@@ -17,7 +17,7 @@ type Built = {
 /** The hook withReylo leaves in the config it returns, which next build runs after the compile. */
 const afterCompile = (config: Built) => (withReylo(config) as Built).compiler!.runAfterProductionCompile!;
 
-test("withReylo adds the loader on the server for Turbopack and webpack, and keeps the project's config", () => {
+test("withReylo adds the loader on the server for Turbopack and webpack, for .sql files and reylo's migrations, and keeps the project's config", () => {
   const seen: string[] = [];
   const config = withReylo({
     reactStrictMode: true,
@@ -31,10 +31,13 @@ test("withReylo adds the loader on the server for Turbopack and webpack, and kee
   assert.equal(config.turbopack.root, "/app");
   assert.deepEqual(config.turbopack.rules, {
     "*.sql": { condition: { not: "browser" }, loaders: ["reylo/turbopack"], as: "*.js" },
+    // reylo's placeholder, which takes the project's migrations.
+    "embedded-migrations.js": { condition: { not: "browser" }, loaders: ["reylo/turbopack"] },
+    "embedded-migrations.ts": { condition: { not: "browser" }, loaders: ["reylo/turbopack"] },
     "*.md": { loaders: ["md-loader"], as: "*.js" },
   });
   const server = config.webpack({ module: { rules: [] } }, { isServer: true });
-  assert.deepEqual(server.module.rules, [{ test: /\.sql$/, use: "reylo/webpack" }]);
+  assert.deepEqual(server.module.rules, [{ test: /\.sql$|embedded-migrations\.[jt]s$/, use: "reylo/webpack" }]);
   const client = config.webpack({ module: { rules: [] } }, { isServer: false });
   assert.deepEqual(client.module.rules, []);
   assert.deepEqual(seen, ["server", "client"]);
