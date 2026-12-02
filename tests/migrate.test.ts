@@ -84,7 +84,7 @@ test("a rebuild that leaves every foreign key whole commits, though SQLite still
 test("a history the bundle doesn't continue is refused before anything runs, naming the migration", () => {
   const AGE = { name: "20261108120000_age.sql", sql: "alter table users add column age int;" };
   const history = (s: { db: DatabaseSync }) => (s.db.prepare("select name from __reylo_migrations order by rowid").all() as { name: string }[]).map((r) => r.name);
-  // A migration the object ran that the bundle lacks, as after a deploy rolled back past it.
+  // A migration the object ran that the bundle lacks, before one the bundle has: the histories split.
   const s = storage();
   runMigrations(s, [USERS, BIO]);
   assert.throws(() => runMigrations(s, [USERS, AGE]), /^Error: reylo: this Durable Object ran the migration 20261106120000_bio\.sql, which this build doesn't have/);
@@ -100,6 +100,29 @@ test("a history the bundle doesn't continue is refused before anything runs, nam
   runMigrations(t, [USERS, AGE]);
   assert.throws(() => runMigrations(t, [USERS, BIO, AGE]), /^Error: reylo: this Durable Object ran 20261108120000_age\.sql where this build's order has 20261106120000_bio\.sql first/);
   assert.deepEqual(columns(t), ["id", "name", "age"]);
+});
+
+test("after a rollback, an object that ran a newer build's migrations runs nothing, starts, and warns", () => {
+  const s = storage();
+  runMigrations(s, [USERS, BIO]);
+  s.db.exec("insert into users (name, bio) values ('ada', 'x')");
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (message: string) => warned.push(message);
+  try {
+    // The build before bio: it runs nothing, and the object keeps bio and its rows.
+    assert.deepEqual(runMigrations(s, [USERS]), []);
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(warned, [`reylo: this Durable Object ran a migration this code doesn't have, so nothing runs: ${BIO.name}`]);
+  assert.deepEqual(columns(s), ["id", "name", "bio"]);
+  assert.equal((s.db.prepare("select count(*) as n from users").get() as { n: number }).n, 1);
+  // Rolled forward again, it runs what's new after bio.
+  const AGE = { name: "20261108120000_age.sql", sql: "alter table users add column age int;" };
+  assert.deepEqual(runMigrations(s, [USERS, BIO, AGE]), [AGE.name]);
+  // A bundle with no migrations shares none of them: its history isn't these migrations', and it's refused.
+  assert.throws(() => runMigrations(s, []), /^Error: reylo: this Durable Object ran the migration 20261105120000_users\.sql, which this build doesn't have/);
 });
 
 test("migrate(ctx.storage) in a bundle Reylo's plugin didn't build says so, running nothing", () => {
@@ -220,7 +243,17 @@ test("migrate(db) takes a migration another start of the app ran after it read t
 test("migrate(db) refuses a history the project's migrations don't continue, running nothing", async () => {
   const db = await driver("@tursodatabase/database").connect(":memory:");
   await runMigrationsOn(db, [USERS, BIO]);
-  await assert.rejects(runMigrationsOn(db, [USERS]), /^Error: reylo: this database ran the migration 20261106120000_bio\.sql, which the project doesn't have: put it back in the project's migrations/);
+  // One the project lacks, before one it has: the histories split.
+  const AGE = { name: "20261108120000_age.sql", sql: "alter table users add column age int;" };
+  await assert.rejects(runMigrationsOn(db, [USERS, AGE]), /^Error: reylo: this database ran the migration 20261106120000_bio\.sql, which the project doesn't have: put it back in the project's migrations/);
+  // One after all of the project's, as after a rollback, is passed over: nothing runs.
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.deepEqual(await runMigrationsOn(db, [USERS]), []);
+  } finally {
+    console.warn = warn;
+  }
   await assert.rejects(runMigrationsOn(db, [USERS, { ...BIO, sql: "alter table users add column bio text not null default '';" }]), /^Error: reylo: the migration 20261106120000_bio\.sql isn't the text this database ran/);
   assert.deepEqual(await names(db), [USERS.name, BIO.name]);
 });

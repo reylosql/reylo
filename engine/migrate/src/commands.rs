@@ -2059,6 +2059,9 @@ pub struct Plan {
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
     pub deploys: Vec<Migration>,
+    /// Migrations the database ran after every one of the files, which the files don't have, as
+    /// where the code was rolled back past a migration a newer build ran ([`check`]): nothing runs.
+    pub ahead: Vec<String>,
 }
 
 /// An index a lone `create index concurrently` (or `reindex concurrently`) left invalid when it was
@@ -2932,13 +2935,6 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // What schema.sql declares is held against the migrations in development and CI, not at deploy;
     // a project without one keeps its schema in its migrations alone.
     let schema_sql = if server.is_some() { opts.schema_text() } else { None };
-    // At deploy, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
-    // the same), after whatever else deploy refuses.
-    let stamped = (server.is_none() && stamp(opts, opts.schema_text().as_deref()) == Stamp::Changed).then(|| stamp_problem(opts));
-    let with_stamp = |mut problems: Vec<Problem>| {
-        problems.extend(stamped.clone());
-        problems
-    };
     // Whether another run holds a MySQL database, asked before its history is read: a dry run takes no
     // lock, so a row marked started may be a deploy's still running ([`cut_off_problem`]).
     let running = server.is_some() && d == Dialect::Mysql && deploy_running(db).await;
@@ -2957,8 +2953,21 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let applied: Vec<&HistoryRow> = history.iter().filter(|r| r.applied).collect();
     let by_name = |name: &str| files.iter().find(|f| f.name == name);
     let dir = shown(&opts.dir);
+    // A database ahead of the files: it ran every one of them, in their order, then migrations they
+    // don't have, as where the code was rolled back past a migration a newer build ran. Nothing of
+    // the files is left to run, so the deploy runs nothing and says so; queries of the code that read
+    // what those migrations changed fail when they run. One that ran a migration the files lack
+    // before one they have is refused, as before: its history and the files went separate ways. So
+    // is one that shares none of them: those files aren't its migrations.
+    let known = applied.iter().position(|r| by_name(&r.name).is_none()).unwrap_or(applied.len());
+    let ahead: Vec<String> = if known > 0 && applied[known..].iter().all(|r| by_name(&r.name).is_none()) && applied[..known].iter().map(|r| r.name.as_str()).eq(files.iter().map(|f| f.name.as_str())) {
+        applied[known..].iter().map(|r| r.name.clone()).collect()
+    } else {
+        vec![]
+    };
     for r in &applied {
         match by_name(&r.name) {
+            None if ahead.contains(&r.name) => {}
             None => problems.push(missing_problem(&r.name, &r.sql, &dir)),
             // An edit to comments or spacing alone changes nothing that ran.
             Some(f) if !same_statements(&f.sql, &r.sql, d) => problems.push(edited_problem(&r.name, &r.sql, &f.sql)),
@@ -2966,8 +2975,18 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
     }
     let applied_files: Vec<Migration> = applied.iter().filter_map(|r| by_name(&r.name).cloned()).collect();
+    // No shadow replays what a database ahead of the files ran beyond them, so a dry run checks it as
+    // the deploy does: its fingerprint, and a run cut off on it.
+    let server = if ahead.is_empty() { server } else { None };
+    // At deploy, and in a dry run of a database ahead of the files, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
+    // the same), after whatever else deploy refuses.
+    let stamped = (server.is_none() && stamp(opts, opts.schema_text().as_deref()) == Stamp::Changed).then(|| stamp_problem(opts));
+    let with_stamp = |mut problems: Vec<Problem>| {
+        problems.extend(stamped.clone());
+        problems
+    };
     if problems.is_empty() {
-        problems.extend(lock_order_problem(opts, &applied, &files, d));
+        problems.extend(lock_order_problem(opts, &applied[..applied.len() - ahead.len()], &files, d));
     }
     // Nothing is recorded without running but what a cut-off run of Reylo's own left (below).
     let records: Vec<Migration> = Vec::new();
@@ -3036,9 +3055,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     };
     if unread && !resumed && server.is_none() {
         let problem = Problem::new("fingerprint-cut-off", format!("A run was cut off after {} applied, before it stored this database's fingerprint", applied.last().map(|r| r.name.as_str()).unwrap_or_default()))
-            .note("So nothing shows that its schema is as that migration left it.")
-            .fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"])
-            .fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]);
+            .note("So nothing shows that its schema is as that migration left it.");
+        let problem = match ahead.is_empty() {
+            true => problem.fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"]).fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]),
+            false => ahead_note(problem, &ahead),
+        };
         return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
     }
     let resumed = resumed.then(|| applied.last().map(|r| r.name.clone())).flatten();
@@ -3068,10 +3089,13 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 added = excludable(&came, &gone, db.dialect());
                 problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
-            let mut problem = problem
-                .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
-                .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
-                .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]);
+            let mut problem = match ahead.is_empty() {
+                true => problem
+                    .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
+                    .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
+                    .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]),
+                false => ahead_note(problem, &ahead),
+            };
             if added {
                 problem = left_out_fix(problem);
             }
@@ -3084,7 +3108,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 .fix("Where they don't, start the project's migrations from it", &["reylo migrate init"]);
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
-        return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ..Plan::default() });
+        return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ahead, ..Plan::default() });
     };
     // Without the `cli` feature there is no server to make shadows on.
     #[cfg(not(feature = "cli"))]
@@ -3101,7 +3125,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead })
     }
 }
 
@@ -4216,6 +4240,19 @@ fn missing_dir(opts: &Options, history: &[HistoryRow]) -> Option<Problem> {
     })
 }
 
+/// What a deploy says of a database ahead of the files ([`Plan::ahead`]), running nothing.
+fn ahead_line(ahead: &[String]) -> String {
+    let (one, many) = ("a migration these files don't have", format!("{} migrations these files don't have", ahead.len()));
+    format!("{} This database ran {}, so nothing here runs: {}", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.join(", "))
+}
+
+/// A refusal of a database ahead of the files, with the one fix that holds: the usual ones, run from
+/// these files, would record this database's history without the migrations it ran beyond them.
+fn ahead_note(problem: Problem, ahead: &[String]) -> Problem {
+    let it = if ahead.len() == 1 { "it" } else { "them" };
+    problem.note(format!("This database also ran {}, which these files don't have.", ahead.join(", "))).fix(format!("From the code that has {it}, see how to fix this"), &["reylo migrate deploy --dry-run"])
+}
+
 /// A migration a database ran whose file is gone: the text it ran is the way back.
 fn missing_problem(name: &str, ran: &str, dir: &str) -> Problem {
     Problem::new("applied-migration-missing", format!("This database applied {name}, which isn't in {dir}"))
@@ -4427,7 +4464,12 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             }
         }
         runs.finish(db).await;
-        log(&format!("{} Up to date", paint("green", "✓")));
+        if plan.ahead.is_empty() {
+            log(&format!("{} Up to date", paint("green", "✓")));
+        } else {
+            log(&ahead_line(&plan.ahead));
+            set_result(serde_json::json!({ "migrations": [], "ahead": plan.ahead }));
+        }
         return Ok(0);
     }
     ensure_history(db).await?;
@@ -5251,7 +5293,9 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         print_problems(&plan.problems, log);
         return Ok(1);
     }
-    if !plan.ran.is_empty() {
+    if !plan.ahead.is_empty() {
+        log(&ahead_line(&plan.ahead));
+    } else if !plan.ran.is_empty() {
         log(&format!("{} This database is as its migrations left it", paint("green", "✓")));
     }
     if plan.unchanged == Some(false) {

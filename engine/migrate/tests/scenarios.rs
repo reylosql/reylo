@@ -508,6 +508,7 @@ for_each_dialect!(
     new_refuses_a_migration_the_database_ran_differently,
     a_change_by_hand_before_dev_without_schema_sql_is_refused,
     applies_pending_migrations_once,
+    a_database_ahead_of_its_migrations_runs_nothing_and_says_so,
     refuses_migrations_that_do_not_add_up,
     column_order_is_not_compared,
     refuses_drift,
@@ -1087,6 +1088,51 @@ async fn a_change_by_hand_before_dev_without_schema_sql_is_refused(mut p: P) {
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_orders.sql"]);
+}
+
+/// Code rolled back past a migration a newer build ran: the database ran every migration of the
+/// files and then one they don't have. A deploy and its dry run run nothing, say so and succeed;
+/// status still reports it; and once the code rolls forward, what's new runs. A migration the
+/// database ran before one the files have is still refused: the history and the files split.
+async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.linear();
+    p.file("20261201100000_users.sql", &format!("create table users (id {id}, name {text});"));
+    p.file("20261201110000_bio.sql", &format!("alter table users add column bio {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110000_bio.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before bio, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_bio.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_bio\.sql");
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_bio.sql"]);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_bio\.sql");
+    assert_ne!(p.status().await, 0, "status reports a database ahead of its files");
+    // Changed by hand as well: the dry run refuses it as the deploy does, and says what it ran beyond the files.
+    p.exec(&format!("alter table users add column hotfix {text}")).await;
+    p.output();
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"This database also ran 20261201110000_bio\.sql, which these files don't have");
+    assert_eq!(p.migrate().await, 1);
+    p.exec("alter table users drop column hotfix").await;
+    p.output();
+    // Rolled forward, with a migration after bio: it runs.
+    p.file("20261201110000_bio.sql", &format!("alter table users add column bio {text};"));
+    p.file("20261201120000_age.sql", &format!("alter table users add column age {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110000_bio.sql", "20261201120000_age.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_bio.sql", "20261201120000_age.sql"]);
+    // Code with a migration of its own in bio's place: the histories split, and the deploy refuses.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_bio.sql")).unwrap();
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_age.sql")).unwrap();
+    p.file("20261201110500_about.sql", &format!("alter table users add column about {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110500_about.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"This database applied 20261201110000_bio\.sql, which isn't in");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {
