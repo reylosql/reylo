@@ -879,8 +879,9 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
                     Ok(slot) => *column = Column { described: Some(ty.to_string()), folded: true, ..Column::new(column.name.clone(), slot.ty, slot.nullable) },
                     Err(_) => continue,
                 },
-                None if types::without_null(&described).is_some() => column.folded = true,
-                None => {}
+                // One already nullable, or of a type no `Nullable` holds, whose type may follow the
+                // rows past nullability: an array's elements (a documented limit).
+                None => column.folded = true,
             }
         }
     }

@@ -600,6 +600,9 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                         Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()) => {
                             held.insert((state, format!("type of {name}")));
                         }
+                        // A column computed from a scalar subquery the server folded in takes its type
+                        // from the rows the subquery finds, past nullability too (a documented limit).
+                        _ if column["folded"].as_bool() == Some(true) => notes.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {}): it is computed from a scalar subquery, whose answer ClickHouse folds into its type", shown())),
                         _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
                     named.push(came);
