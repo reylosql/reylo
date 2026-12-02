@@ -193,12 +193,15 @@ pub fn rows(lines: &[&str]) -> Rows {
     // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
     // into a constant.
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
+    // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
+    // sort's expression stands under the sort's.
+    let under_constant = |k: usize| tree.nodes[k].1 == "EXPRESSION" && parent(k).is_some_and(|c| tree.kind(c) == "CONSTANT");
     // An aggregate of this query's own: one in a subquery is that query's, and one the server
     // folded into a constant is a constant.
     let holds_aggregate = |j: usize| {
         let mut k = j;
         while k < tree.end(j) {
-            if matches!(tree.kind(k), "QUERY" | "UNION") || tree.nodes[k].1 == "EXPRESSION" {
+            if matches!(tree.kind(k), "QUERY" | "UNION") || under_constant(k) {
                 k = tree.end(k);
                 continue;
             }
@@ -213,10 +216,11 @@ pub fn rows(lines: &[&str]) -> Rows {
         let mut child = i;
         loop {
             let Some(up) = parent(child) else { return true };
-            match tree.nodes[up].1 {
-                "EXPRESSION" => return false,
-                _ if tree.kind(up) != "LIST" => return true,
-                _ => {}
+            if under_constant(up) {
+                return false;
+            }
+            if tree.kind(up) != "LIST" {
+                return true;
             }
             let Some(arguments) = parent(up).filter(|&a| tree.nodes[a].1 == "ARGUMENTS") else { return true };
             let Some(call) = parent(arguments) else { return true };
@@ -1461,6 +1465,10 @@ mod tests {
         // condition is a constant, `if((SELECT count() FROM t) = {p:UInt8}, NULL, avg(n))`.
         let subquery = around("if", 3, 2).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8\n              EXPRESSION\n                QUERY id: 30, is_subquery: 1\n                  PROJECTION COLUMNS\n                    count() UInt64\n                  PROJECTION\n                    LIST id: 31, nodes: 1\n                      FUNCTION id: 32, function_name: count, function_type: aggregate, result_type: UInt64\n                  JOIN TREE\n                    TABLE id: 33, table_name: app.t");
         assert_eq!(read(&subquery).aggregate, false);
+        // A window's ORDER BY holds its expression under the sort's EXPRESSION, a live aggregate there: the condition of
+        // `if(row_number() OVER (ORDER BY sum(number)) > 0, max(number), 0)` is no constant, as ClickHouse 26.9 trees it.
+        let window = "QUERY id: 0\n  PROJECTION COLUMNS\n    a UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            FUNCTION id: 4, function_name: greater, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: row_number, function_type: window, result_type: UInt64\n                    WINDOW\n                      WINDOW id: 7, frame_type: RANGE, frame_begin_type: unbounded preceding, frame_end_type: current\n                        ORDER BY\n                          LIST id: 8, nodes: 1\n                            SORT id: 9, sort_direction: ASCENDING, with_fill: 0\n                              EXPRESSION\n                                FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64\n                                  ARGUMENTS\n                                    LIST id: 11, nodes: 1\n                                      COLUMN id: 12, column_name: number, result_type: UInt64, source_id: 13\n                  CONSTANT id: 14, constant_value: UInt64_0, constant_value_type: UInt8\n            FUNCTION id: 15, function_name: max, function_type: aggregate, result_type: UInt64\n              ARGUMENTS\n                LIST id: 16, nodes: 1\n                  COLUMN id: 12, column_name: number, result_type: UInt64, source_id: 13\n            CONSTANT id: 17, constant_value: UInt64_0, constant_value_type: UInt8\n  JOIN TREE\n    TABLE_FUNCTION id: 13, alias: __table1, table_function_name: numbers\n      ARGUMENTS\n        LIST id: 18, nodes: 1\n          CONSTANT id: 19, constant_value: UInt64_3, constant_value_type: UInt8";
+        assert_eq!(read(window), Rows { at_most_one: true, one: true, aggregate: true });
         let folded = AGGREGATE.replace("      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64", "      CONSTANT id: 2, constant_value: NULL, constant_value_type: Nullable(Nothing)\n        EXPRESSION\n          FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64");
         assert_eq!(read(&folded).aggregate, false);
     }

@@ -40,3 +40,4 @@ no_table.sql: many (n: UInt8) -> { one: UInt8, next: UInt16 }
 one_value.sql: one () -> { sum(balance): Decimal(39,4) } value
 subquery_condition.sql: many (p: UInt8) -> { a: Float64? }
 unused_cte_settings.sql: many () -> { n: UInt8 }
+window_condition.sql: one () -> { a: UInt64 }
