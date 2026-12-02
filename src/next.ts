@@ -29,6 +29,8 @@ type NextConfig = object & {
   turbopack?: object & { rules?: Record<string, unknown> };
   webpack?: ((config: any, context: any) => any) | null;
   compiler?: object & { runAfterProductionCompile?: AfterCompile };
+  transpilePackages?: string[];
+  serverExternalPackages?: string[];
 };
 
 // reylo's placeholder module, by its file's name as the package has it (`.js`) and as a checkout's
@@ -36,11 +38,16 @@ type NextConfig = object & {
 const PLACEHOLDER_RULES = Object.fromEntries(["embedded-migrations.js", "embedded-migrations.ts"].map((name) => [name, { condition: { not: "browser" }, loaders: ["reylo/turbopack"] }]));
 
 export function withReylo<Config extends NextConfig>(config: Config = {} as Config): Config {
-  const { typescript, turbopack, webpack, compiler } = config;
+  const { typescript, turbopack, webpack, compiler, transpilePackages, serverExternalPackages } = config;
   // A project that turned Next's type check off has turned Reylo's off with it.
   const check = !typescript?.ignoreBuildErrors;
+  // Next bundles reylo, and so its placeholder, into App Router code alone: Pages Router code loads
+  // its packages from node_modules, unless they are transpiled. A project that keeps reylo external
+  // reads its migrations from its directory at run time, as Next refuses a package that is both.
+  const transpile = serverExternalPackages?.includes("reylo") || transpilePackages?.includes("reylo") ? transpilePackages : [...(transpilePackages ?? []), "reylo"];
   return {
     ...config,
+    ...(transpile && { transpilePackages: transpile }),
     turbopack: {
       ...turbopack,
       // Each .sql file becomes a module that runs its statement, on the server only: a client

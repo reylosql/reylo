@@ -19,7 +19,7 @@ type LoaderContext = {
   addContextDependency?(dir: string): void;
   /** Absent on a host that keeps no result of a loader. */
   cacheable?(flag: boolean): void;
-  async(): (error: Error | null, code?: string) => void;
+  async(): (error: Error | null, code?: string, map?: unknown) => void;
 };
 
 /**
@@ -28,20 +28,22 @@ type LoaderContext = {
  * function, as Reylo's other bundler plugins are, so that options it may take reach the loader.
  */
 export function rule(): { test: RegExp; use: string } {
-  return { test: /\.sql$|embedded-migrations\.[jt]s$/, use: "reylo/webpack" };
+  return { test: /\.sql$|(?:^|[\\/])embedded-migrations\.[jt]s$/, use: "reylo/webpack" };
 }
 
-export default function reyloSqlLoader(this: LoaderContext, source: string): void {
-  // The module changes with the database's schema, which is no file a bundler can watch: a cached
-  // result, webpack's on disk above all, would outlive a migration. So the loader runs in every
-  // build, and `reylo/.cache/` answers it while the schema is unchanged.
-  this.cacheable?.(false);
+export default function reyloSqlLoader(this: LoaderContext, source: string, map?: unknown): void {
   const done = this.async();
   const root = this.rootContext ?? process.cwd();
-  // reylo's placeholder takes the project's migrations, for `migrate`; any other file of that name
-  // passes through as it is.
-  if (/embedded-migrations\.[jt]s$/.test(this.resourcePath)) {
-    if (!isPlaceholder(this.resourcePath)) return done(null, source);
+  // Any other file of the placeholder's name passes through as it is.
+  const placeholder = /(?:^|[\\/])embedded-migrations\.[jt]s$/.test(this.resourcePath);
+  if (placeholder && !isPlaceholder(this.resourcePath)) return done(null, source, map);
+  // The module changes with the database's schema, which is no file a bundler can watch, and the
+  // placeholder with a migration added: a cached result, webpack's on disk above all, would outlive
+  // either. So the loader runs in every build, and `reylo/.cache/` answers it while the schema is
+  // unchanged.
+  this.cacheable?.(false);
+  // reylo's placeholder takes the project's migrations, for `migrate`.
+  if (placeholder) {
     tooling(root).then((t) => t.embeddedModule(root)).then(
       ({ code, watched }) => {
         // A migration added or removed rebuilds it, as an edit to one does.

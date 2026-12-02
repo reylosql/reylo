@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -83,6 +83,12 @@ test("reylo/webpack fills reylo's placeholder with the project's migrations, whi
     );
   };
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  // Another copy of reylo, as pnpm makes one for each set of its optional peers, is filled too.
+  const copy = join(root, "node_modules", "reylo");
+  mkdirSync(join(copy, "src"), { recursive: true });
+  writeFileSync(join(copy, "package.json"), '{ "name": "reylo" }');
+  writeFileSync(join(copy, "src", "embedded-migrations.js"), "export const embedded = undefined;\n");
+  assert.match((await load(join(copy, "src", "embedded-migrations.js"), "export const embedded = undefined;\n")).code, /20261105120000_users\.sql/);
   const filled = await load(placeholder, readFileSync(placeholder, "utf8"));
   assert.match(filled.code, /20261105120000_users\.sql/);
   assert.match(filled.code, /create table users \(id integer primary key\);/);
@@ -92,11 +98,15 @@ test("reylo/webpack fills reylo's placeholder with the project's migrations, whi
   const own = join(root, "embedded-migrations.js");
   writeFileSync(own, "export const mine = 1;\n");
   assert.equal((await load(own, "export const mine = 1;\n")).code, "export const mine = 1;\n");
+  // A project whose migrations can't be read builds, and gives migrate the error to throw.
+  rmSync(join(root, "reylo", "migrations"), { recursive: true });
+  writeFileSync(join(root, "reylo", "migrations"), "");
+  assert.match((await load(placeholder, readFileSync(placeholder, "utf8"))).code, /^export const embedded = \{"error":"Reylo can't read the project's migrations: /);
 });
 
 test("rule() sends .sql files and reylo's placeholder, in the package and in a checkout, through the loader, and nothing else", () => {
   const { test: matches, use } = rule();
   assert.equal(use, "reylo/webpack");
   for (const path of ["/app/q.sql", "/app/node_modules/reylo/src/embedded-migrations.js", "/repo/src/embedded-migrations.ts"]) assert.ok(matches.test(path), path);
-  for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs"]) assert.ok(!matches.test(path), path);
+  for (const path of ["/app/q.sql.ts", "/app/main.ts", "/app/embedded-migrations.mjs", "/app/old-embedded-migrations.js"]) assert.ok(!matches.test(path), path);
 });

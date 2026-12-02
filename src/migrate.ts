@@ -354,7 +354,7 @@ export function migrate(client: ServerClient): Promise<string[]>;
 export function migrate(options?: MigrateOptions): Promise<string[]>;
 export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions): string[] | Promise<string[]> {
   if (isStorage(arg)) {
-    if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with reylo/vite or reylo/esbuild, in a project whose migrations are in reylo/migrations");
+    if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with Reylo's bundler plugin (reylo/vite, reylo/esbuild, or rule() from reylo/webpack), in a project whose migrations are in reylo/migrations");
     if ("error" in embedded) throw new Error(`reylo: ${embedded.error}`);
     return runMigrations(arg, embedded as readonly Migration[]);
   }
