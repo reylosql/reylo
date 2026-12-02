@@ -799,6 +799,47 @@ static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnSt
       strictInputs(p->pLeft, pTab, aMark, aStack, pnStack);
       strictInputs(p->pRight, pTab, aMark, aStack, pnStack);
       return;
+    case TK_CASE: {
+      /* A CASE is NULL wherever a column is where each result it can give is, a NULL or NULL
+      ** wherever that column is, a CASE with no ELSE giving NULL where no WHEN holds: whichever
+      ** WHEN holds, it is NULL. The list holds each WHEN and its result in turn, then the ELSE. */
+      ExprList *pList = p->x.pList;
+      u8 *aAll, *aOne;
+      int *aSkip;
+      int j, nSkip, any = 0;
+      if( pList==0 || pTab->nCol<=0 ) return;
+      aAll = sqlite3_malloc64(pTab->nCol);
+      aOne = sqlite3_malloc64(pTab->nCol);
+      aSkip = sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)pTab->nCol);
+      if( aAll && aOne && aSkip ){
+        for(j=0; j<pList->nExpr; j++){
+          Expr *pResult = pList->a[j].pExpr;
+          if( (j&1)==0 && j+1<pList->nExpr ) continue;
+          if( pResult==0 || pResult->op==TK_NULL ) continue;
+          memset(aOne, 0, pTab->nCol);
+          nSkip = 0;
+          strictInputs(pResult, pTab, aOne, aSkip, &nSkip);
+          if( !any ){
+            memcpy(aAll, aOne, pTab->nCol);
+            any = 1;
+          }else{
+            for(i=0; i<pTab->nCol; i++) aAll[i] &= aOne[i];
+          }
+        }
+        for(i=0; any && i<pTab->nCol; i++){
+          if( (aAll[i] & GEN_REFUSED)==0 ) continue;
+          aMark[i] |= GEN_REFUSED;
+          if( (pTab->aCol[i].colFlags & COLFLAG_GENERATED)!=0 && (aMark[i] & GEN_READ)==0 ){
+            aMark[i] |= GEN_READ;
+            aStack[(*pnStack)++] = i;
+          }
+        }
+      }
+      sqlite3_free(aAll);
+      sqlite3_free(aOne);
+      sqlite3_free(aSkip);
+      return;
+    }
     default: return;
   }
   if( i<0 || i>=pTab->nCol ) return;
