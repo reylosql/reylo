@@ -100,7 +100,7 @@ export function mapperHandlers(): MapperHandlers {
         diagnostics.push(diag(size, `The content mapper has no project for this file; restart the TypeScript server.`, 0, 1, DIAGNOSTIC.noProject));
         const leading = leadingComment(sql);
         const doc = docComment(leading.prose, statementAfter(sql, leading));
-        const text = queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError`, doc });
+        const text = queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError<"postgres">`, doc });
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
       }
       // The analysis first, and the dialect from the session after it: a session whose `direct_url`

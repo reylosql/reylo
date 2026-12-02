@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -100,4 +101,15 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
   } finally {
     await lsp.close();
   }
+});
+
+test("a project that emits declarations writes the type of a value that holds a query", () => {
+  const root = project();
+  writeFileSync(join(root, "emit.ts"), `import posts from "@/queries/posts.sql";\nexport const handle = posts;\n`);
+  const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+  const compilerOptions = { ...tsconfig.compilerOptions, noEmit: false, declaration: true, emitDeclarationOnly: true, outDir: "out", rootDir: "." };
+  writeFileSync(join(root, "tsconfig.emit.json"), JSON.stringify({ ...tsconfig, compilerOptions, include: ["emit.ts"] }));
+  const run = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--runExternalCode", "-p", "tsconfig.emit.json"], { cwd: root, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(readFileSync(join(root, "out", "emit.d.ts"), "utf8"), /export declare const handle: import\("reylo"\)\.Query<\{\s+after: number;/);
 });

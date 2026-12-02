@@ -83,10 +83,22 @@ export type QueryModule = {
   ordered?: boolean | undefined;
 };
 
-/** The text of a `.sql` file's module. */
+/**
+ * The query's Standard Query member, as a `.sql` file's module and `reylo generate typescript` declare
+ * it, or undefined where it has nothing to add: each output column's name and decoder, which a driver
+ * that decodes each value once as it reads it calls, typed column by column so it knows what each
+ * gives; and a total order as the literal `true`, which a driver's signature can require of a query
+ * it compares results of by position.
+ */
+export function standardMember(columns: string | undefined, ordered: boolean | undefined): string | undefined {
+  const members = [columns === undefined ? "" : `readonly columns: ${columns}`, ordered ? "readonly ordered: true" : ""].filter(Boolean);
+  return members.length ? `readonly "~standard": { readonly query: { ${members.join("; ")} } }` : undefined;
+}
+
+/** The text of a `.sql` file's module. Every type its query's type names is exported or comes from `reylo`, so a project that emits declarations can write the type of a value that holds the query. */
 export function queryModule(m: QueryModule): string {
   const name = queryName(m.fileName);
-  const standard = [m.columns === undefined ? "" : `readonly columns: ${m.columns}`, m.ordered ? "readonly ordered: true" : ""].filter(Boolean);
+  const standard = standardMember(m.columns, m.ordered);
   // The literal types go in the Query type directly rather than through the aliases, so a hover
   // shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`.
   const query = `${m.doc}declare const ${name}: Query<${m.params}, ${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, QueryError>`;
@@ -110,11 +122,7 @@ export function queryModule(m: QueryModule): string {
           // missing. Its text is not given: the build reads the root from the file's own project,
           // which may not be the project the type check opened.
           `  readonly source: string;`,
-          // Each output column's name and decoder, which a driver that decodes each value once as it
-          // reads it calls: typed column by column, so it knows what each gives. A total order is the
-          // literal `true`, which a driver's signature can require of a query it compares results of
-          // by position.
-          ...(standard.length ? [`  readonly "~standard": { readonly query: { ${standard.join("; ")} } };`] : []),
+          ...(standard === undefined ? [] : [`  ${standard};`]),
           `};`,
         ]),
     `export default ${name};`,
