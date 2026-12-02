@@ -146,11 +146,8 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
-  /**
-   * The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`.
-   * `{ signal }` after the client cancels each statement the function runs, as `.run()` takes it.
-   */
-  with(client: ClientFor<D>, options?: RunOptions): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
+  /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
+  with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
@@ -380,13 +377,9 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    // The options go with the client, so that the function takes its parameters alone, and `rows.map(get)` binds none of map's other arguments.
-    with: ((client: ClientFor<D>, options?: RunOptions) => {
-      signalOf(options);
-      return (params?: Params) => call(client, params, options);
-    }) as Query<Params, Row, C, D>["with"],
+    with: ((client: ClientFor<D>) => (params?: Params) => call(client, params, undefined)) as Query<Params, Row, C, D>["with"],
   };
-  // `.run()`, `.try()` and the function `.with()` returns, with the options after the parameters.
+  // `.run()`, `.try()` and the function `.with()` returns, `.run()` and `.try()` with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;
     try {

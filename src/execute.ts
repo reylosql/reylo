@@ -358,13 +358,13 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters, and `.with()` after the client. */
+/** What `.run()` and `.try()` take after the parameters. */
 export type RunOptions = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it can, and a statement that then
    * fails rejects with `signal.reason`. One the database finished first resolves as it would have,
-   * except on Drizzle's Postgres driver and Neon's HTTP, which reject the moment the signal aborts,
+   * except on Drizzle's Postgres driver, Neon's HTTP and mysql2, which reject the moment the signal aborts,
    * and so take it only for a statement that writes nothing (`readOnly`).
    */
   readonly signal?: AbortSignal | undefined;
@@ -402,21 +402,13 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | und
   });
 }
 
-/** A connection mysql2 opens to send a `KILL QUERY` (`mysql2KillConnection`). */
-export type KillConnection = { on(event: "error", listener: () => void): unknown; query(sql: string, callback: (error: unknown, rows: any) => void): unknown; destroy(): void };
-
 /**
- * A connection of its own to the server a mysql2 connection reaches, as mysql2 would make one, for a
- * `KILL QUERY` that a pool with no free slot could not run: mysql2's `Connection`, which a pool's
- * `PoolConnection` extends, on a copy of its pool's config, else of its own. Effect's MySQL client
- * (src/effect.ts) and a signal on a mysql2 Pool (src/decode-mysql.ts) both kill through it.
+ * The signal, for a driver that rejects a statement the moment its signal aborts, before the
+ * database has answered (Neon's HTTP, Drizzle's driver, mysql2): a statement that may write has
+ * none, so that a write the database committed is never reported as cancelled, and is checked
+ * before it is sent alone.
  */
-export function mysql2KillConnection(connection: unknown): KillConnection {
-  const c = connection as { constructor: Function; config: object; _pool?: { _createConnectionConfig?: () => object } | null };
-  const Connection = (Object.hasOwn(c, "_pool") ? Object.getPrototypeOf(c.constructor) : c.constructor) as new (options: { config: object }) => KillConnection;
-  const config = c._pool?._createConnectionConfig?.() ?? Object.create(Object.getPrototypeOf(c.config), Object.getOwnPropertyDescriptors(c.config));
-  return new Connection({ config });
-}
+export const readSignal = (query: QueryModule, signal: AbortSignal | undefined): AbortSignal | undefined => (query.readOnly === true ? signal : undefined);
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {

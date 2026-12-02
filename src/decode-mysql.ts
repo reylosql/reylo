@@ -28,7 +28,7 @@ import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { checkedOut, driversOf, knexDriver, mysql2KillConnection, vectorParameter, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, knexDriver, readSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -322,14 +322,14 @@ const PRIVATE_NAMES = new Set(["__proto__", "__defineGetter__", "__defineSetter_
  * sql_mode it was built under, or a value holds a backslash, the session's sql_mode is read first,
  * on the connection the statement then runs on.
  */
-async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined): Promise<[unknown, unknown]> {
+async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined): Promise<[unknown, unknown]> {
   if (marks === undefined) throw new TypeError("reylo cannot run this mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
   const config = configOf(m);
   if (typeof config?.queryFormat === "function") throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo runs mysql2's query(), which passes every statement through the app's queryFormat. Connect without a queryFormat, or with the mariadb driver.");
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
   if (config?.charsetNumber !== undefined && !isUtf8(config.charsetNumber) && wide) throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and this connection's charset is not UTF-8, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.");
   const proto = columns?.some(([name]) => name === "__proto__") || values.some((v) => typeof v === "string" && PRIVATE_NAMES.has(v.replace(/^[\x00-\x20]+/, ""))) ? { disableEval: true } : {};
-  const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: mysql2TextCast };
+  const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: mysql2TextCast, ...(signal ? { signal } : {}) };
   const pool = typeof m.getConnection === "function" && typeof m.release !== "function";
   return await inTurn(pool ? undefined : (m.connection ?? m), false, async (handed) => {
     // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
@@ -356,19 +356,19 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
 export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal): Promise<unknown[]> {
-  if (signal !== undefined) return await mysql2WithSignal(m, text, signal, (on) => mysql2(on, text, values, columns, marks, built));
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
   if (refusesPrepares.has(preparesKey(m))) {
-    answer = await mysql2Query(m, text, marks, built, values, columns);
+    answer = await mysql2Query(m, text, marks, built, values, columns, signal);
   } else {
     try {
-      answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto }, values);
+      // A mysql2 with its `signal` option keeps a statement not yet sent off the wire, and rejects one already sent at once, so `readSignal` passes it for a statement that writes nothing; an older one ignores it.
+      answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto, ...(signal ? { signal } : {}) }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
-      answer = await mysql2Query(m, text, marks, built, values, columns);
+      answer = await mysql2Query(m, text, marks, built, values, columns, signal);
     }
   }
   const [result, fields] = answer;
@@ -397,88 +397,6 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
   fixRows(rows, fixes);
   return rows;
 }
-
-/** The errors on which mysql2's own Pool.execute destroys the connection rather than releasing it: a server gone read-only (1290, 1792, 1836), as after a failover. */
-const MYSQL2_READ_ONLY = new Set([1290, 1792, 1836]);
-
-/**
- * A statement on mysql2 that `signal` cancels on the server, where it runs on a connection Reylo
- * holds alone: on a Pool, a connection checked out for it, given back as mysql2's own Pool.execute
- * gives one back. Aborted while it runs, it gets `KILL QUERY` for the connection's thread from a
- * connection of its own (`mysql2KillConnection`), once the thread is found still running it on the
- * server that connection reached, and the connection is given back only once the KILL has answered:
- * MySQL ignores a KILL QUERY on an idle connection and clears one that came late as the next
- * statement starts. A KILL that has not answered in five seconds may still land, so the connection
- * is destroyed. A connection the app holds may run another caller's statement as the KILL lands, so
- * its statement runs to its end, the signal checked before it was sent.
- */
-async function mysql2WithSignal(m: AnyClient, text: string, signal: AbortSignal, run: (on: AnyClient) => Promise<unknown[]>): Promise<unknown[]> {
-  if (typeof m.getConnection !== "function" || typeof m.release === "function") return await run(m);
-  const conn = await checkedOut(m.getConnection(), signal, (conn: AnyClient) => conn.release());
-  let destroy = false;
-  try {
-    if (signal.aborted) throw signal.reason;
-    const core: AnyClient = conn.connection ?? conn;
-    return await whileRunning(run(conn), signal, () => killMysql2Query(core, text).then((unsure) => void (destroy ||= unsure))).catch((error: { errno?: unknown }) => {
-      destroy ||= MYSQL2_READ_ONLY.has(error?.errno as number);
-      throw error;
-    });
-  } finally {
-    if (destroy) conn.destroy();
-    else conn.release();
-  }
-}
-
-/**
- * `KILL QUERY` for a mysql2 connection's thread, sent only where the server the KILL reaches has
- * that thread running, as the same user, a statement that opens as `text` does up to its first
- * placeholder: a host whose name reaches several servers (a cluster's reader endpoint) may connect
- * the KILL to another, whose thread of that number is a stranger's. Resolves true where the KILL
- * was sent and has not answered in five seconds.
- */
-function killMysql2Query(core: AnyClient, text: string): Promise<boolean> {
-  const clock = globalThis as unknown as { setTimeout(f: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
-  const id = core.threadId;
-  if (!Number.isInteger(id)) return Promise.resolve(false);
-  const opening = text.slice(0, text.indexOf("?") === -1 ? text.length : text.indexOf("?"));
-  // MySQL's left() counts characters, where a JavaScript string counts UTF-16 units.
-  const characters = [...opening].length;
-  return new Promise((resolve) => {
-    let killing = false;
-    let kill: AnyClient | undefined;
-    const done = (unsure: boolean) => {
-      clock.clearTimeout(timer);
-      try {
-        kill?.destroy();
-      } catch {}
-      resolve(unsure);
-    };
-    const timer = clock.setTimeout(() => done(killing), 5000);
-    try {
-      kill = mysql2KillConnection(core);
-      kill.on("error", () => done(killing));
-      // The thread's number and the text with no values, which an app's queryFormat would rewrite.
-      kill.query(`select 1 from information_schema.processlist where id = ${Number(id)} and user = substring_index(current_user(), '@', 1) and left(info, ${characters}) = ${mysqlString(opening)}`, (error: unknown, rows: unknown[]) => {
-        if (error || !Array.isArray(rows) || !rows.length || !sameServer(core, kill!)) return done(false);
-        killing = true;
-        // An error the server sent says it read the KILL; one of the connection's own may have come after it did.
-        kill!.query(`KILL QUERY ${Number(id)}`, (error: unknown) => done(error != null && typeof (error as { errno?: unknown }).errno !== "number"));
-      });
-    } catch {
-      done(false);
-    }
-  });
-}
-
-/** Whether two mysql2 connections reach the same address and port, where both are on TCP: a name that resolves to several servers may have given them different ones. */
-function sameServer(a: AnyClient, b: AnyClient): boolean {
-  const x = a.stream as { remoteAddress?: string; remotePort?: number } | undefined;
-  const y = b.stream as { remoteAddress?: string; remotePort?: number } | undefined;
-  return x?.remoteAddress === undefined || y?.remoteAddress === undefined || (x.remoteAddress === y.remoteAddress && x.remotePort === y.remotePort);
-}
-
-/** A string as a MySQL literal, which reads the same whatever the session's sql_mode: its quotes doubled, and its backslashes written as CHAR(92). */
-const mysqlString = (s: string): string => `concat(${s.split("\\").map((part) => `'${part.replace(/'/g, "''")}'`).join(", char(92), ")})`;
 
 // ---------------------------------------------------------------------------------------------
 // mariadb
@@ -989,7 +907,7 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, bound.signal) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, readSignal(query, bound.signal)) : undefined;
   },
 };
 

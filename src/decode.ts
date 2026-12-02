@@ -30,7 +30,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, checkedOut, driversOf, EFFECT_SQL, knexDriver, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, readSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
@@ -566,7 +566,7 @@ const isNeonFunction = (c: AnyClient) => typeof c === "function" && typeof (c as
  * Runs a Postgres statement on pg's Client, PoolClient or Pool, or Neon's or @vercel/postgres's,
  * with Reylo's decoder table. pg's native client and a client set up to read binary are refused.
  */
-async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined): Promise<unknown[]> {
+async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined): Promise<unknown[]> {
   if (isPgNative(c)) throw refusePgNative();
   // pg's Pool, Neon's and @vercel/postgres's: query() checks a client out of the pool, and the
   // table goes with the query, so a `connect` listener's parsers do not apply either.
@@ -574,126 +574,7 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   // for a binary parser, a write would have committed before its error.
   if (typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) throw refuseBinary();
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
-  return pgFamily(c, (types) => (signal ? pgWithSignal(c, { text, values, types }, signal) : c.query({ text, values, types })), columns, load);
-}
-
-type PgConfig = { text: string; values: unknown[]; types: object };
-
-/**
- * A statement on pg's Client, PoolClient or Pool that `signal` cancels on the server. On a Pool it
- * runs on a client checked out for it, whose process the cancel names, given back as pg's own
- * `Pool.query` gives one back: destroyed after an error, and after a cancel that may still land.
- */
-async function pgWithSignal(c: AnyClient, config: PgConfig, signal: AbortSignal): Promise<PgResult> {
-  if (typeof c.getTypeParser === "function") return onPgClient(c, config, signal, () => new (c.constructor as new (config: unknown) => AnyClient)(c.connectionParameters), {});
-  const client = await checkedOut(c.connect(), signal, (client: AnyClient) => client.release());
-  const cancel: PgCancel = {};
-  let failed: unknown;
-  try {
-    if (signal.aborted) throw signal.reason;
-    return await onPgClient(client, config, signal, () => new c.Client(c.options), cancel).catch((error: unknown) => {
-      failed = error ?? true;
-      throw error;
-    });
-  } finally {
-    client.release(failed ?? cancel.unsure);
-  }
-}
-
-/** Whether a cancel request was sent and may not have landed yet, as `cancelPg` leaves it. */
-type PgCancel = { unsure?: boolean };
-
-const aborted = () => Object.assign(new Error("The statement was cancelled before it was sent."), { name: "AbortError" });
-
-/**
- * A statement on one pg client that `signal` cancels. Waiting in the client's queue, it leaves the
- * queue unsent. Running, with nothing queued or pipelined behind it, it gets Postgres's cancel
- * request, sent from a socket of its own as pg's own cancel() sends one, and the client sends
- * nothing more until the request has landed, so that it can reach no statement but this one. With
- * another statement behind it, it runs to its end. A client of a pg without `Client.Query` or its
- * queue runs it as it is, the signal checked before it was sent.
- */
-function onPgClient(client: AnyClient, config: PgConfig, signal: AbortSignal, canceller: () => AnyClient, cancel: PgCancel): Promise<PgResult> {
-  const Query = (client.constructor as { Query?: new (config: PgConfig, values: undefined, callback: (error: unknown, result: PgResult) => void) => AnyClient } | undefined)?.Query;
-  if (typeof Query !== "function" || !Array.isArray(client._queryQueue) || typeof client._pulseQueryQueue !== "function") return client.query(config);
-  let query: AnyClient;
-  const result = new Promise<PgResult>((resolve, reject) => {
-    query = new Query(config, undefined, (error: unknown, result: PgResult) => (error ? reject(error) : resolve(result)));
-    const submit = query.submit;
-    // pg sends a statement when the client reaches it in its queue, and fails one whose submit()
-    // returns an error, moving on to the next.
-    query.submit = function (this: unknown, connection: unknown) {
-      return signal.aborted ? aborted() : submit.call(this, connection);
-    };
-    client.query(query);
-  });
-  return whileRunning(result, signal, () => {
-    const queue: unknown[] = client._queryQueue;
-    const at = queue.indexOf(query);
-    if (at !== -1) {
-      queue.splice(at, 1);
-      query.handleError(aborted(), client.connection);
-      return undefined;
-    }
-    // pg 8.23 deprecated its activeQuery getter for _activeQuery; earlier releases have activeQuery alone.
-    const active = "_activeQuery" in client ? client._activeQuery : client.activeQuery;
-    if (active !== query || client.pipeline || queue.length || client._sentQueryQueue?.length) return undefined;
-    // The client's queue is held until the request has landed: a statement the app sends meanwhile waits, and goes after.
-    const own = Object.hasOwn(client, "_pulseQueryQueue");
-    const pulse = client._pulseQueryQueue;
-    client._pulseQueryQueue = () => {};
-    const release = () => {
-      if (own) client._pulseQueryQueue = pulse;
-      else delete client._pulseQueryQueue;
-      client._pulseQueryQueue();
-    };
-    let sent: Promise<boolean> | undefined;
-    try {
-      sent = cancelPg(client, canceller());
-    } finally {
-      if (sent === undefined) release();
-    }
-    return sent
-      ?.then(
-        (unsure) => void (cancel.unsure = unsure),
-        () => {},
-      )
-      .finally(release);
-  });
-}
-
-/**
- * Sends Postgres's cancel request for the backend `client` runs on, from `canceller`'s connection,
- * which Postgres closes once it has signalled the backend: a backend the signal reaches between two
- * statements ignores it, so the call waits for the close before it settles. A request that fails
- * leaves the statement to finish; one still open after five seconds is given up, and resolves true
- * where it was sent and may yet land.
- */
-function cancelPg(client: AnyClient, canceller: AnyClient): Promise<boolean> | undefined {
-  const clock = globalThis as unknown as { setTimeout(f: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
-  const { processID, secretKey } = client;
-  const con = canceller.connection;
-  if (processID == null || secretKey == null || typeof con?.cancel !== "function") return undefined;
-  return new Promise((resolve) => {
-    let sent = false;
-    const timer = clock.setTimeout(() => {
-      con.stream?.destroy?.();
-      resolve(sent);
-    }, 5000);
-    const done = () => {
-      clock.clearTimeout(timer);
-      resolve(false);
-    };
-    con.on("error", done);
-    con.on("end", done);
-    con.on("connect", () => {
-      sent = true;
-      con.cancel(processID, secretKey);
-    });
-    const { host, port } = canceller;
-    if (typeof host === "string" && host.startsWith("/")) con.connect(`${host}/.s.PGSQL.${port}`);
-    else con.connect(port, host);
-  });
+  return pgFamily(c, (types) => c.query({ text, values, types }), columns, load);
 }
 
 // pg-promise sends a { text, values, types } object to pg as it is, on the database, a task or a
@@ -830,11 +711,10 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   const pending = c.unsafe(text, params, { prepare: true });
   // postgres.js's own query has raw(). One without it comes from a wrapper, whose values the driver already converted.
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
-  // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a query not yet sent is never sent, and one
-  // running gets Postgres's cancel request once it is the connection's own, with no other caller's
-  // statement pipelined behind it. postgres.js 3's cancel() can reach another caller's statement
-  // pipelined on the connection, and loses the cancel's failure, so there the signal is checked
-  // before the statement is sent alone.
+  // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a
+  // query not yet sent is never sent, and one running gets Postgres's cancel request once it is the
+  // connection's own, with no other caller's statement pipelined behind it. An earlier one has the
+  // signal checked before the statement is sent alone.
   if (signal !== undefined && typeof pending.signal === "function" && takesOwnParsers(pending)) pending.signal(signal);
   // A query with no columns of its own names its rows from the result, which `transform(false)` would
   // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
@@ -842,12 +722,7 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
     const load: Load = async (sql) => await textRows(c.unsafe(sql));
     return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true);
   }
-  return await rawPostgresJs(c, pending.raw(), columns, row);
-}
-
-/** A postgres.js query's `.raw()` rows, each value's bytes, as the module's rows. */
-async function rawPostgresJs(c: AnyClient, pending: PromiseLike<unknown[] & { columns?: { name: string; type: number }[] | null }>, columns: Columns | undefined, row: RowBuilder | undefined): Promise<unknown[]> {
-  const raw = await pending;
+  const raw = await pending.raw();
   // A row transform (`transform: { row }`) runs on `.raw()` rows too, and leaves them not an array of each value's bytes.
   const transformed = `Reylo cannot read this postgres.js client's rows: its transform.row rewrites every row, Reylo's too, so they would not have the types the query declares. Run Reylo's queries on a postgres() instance without transform.row.`;
   const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
@@ -1454,13 +1329,6 @@ async function runPostgres(c: Client, query: QueryModule<"postgres">, { text, va
 }
 
 /**
- * The signal, for a driver that rejects a statement the moment its signal aborts, before the
- * database has answered (Neon's HTTP, Drizzle's driver): a statement that may write has none, so
- * that a write the database committed is never reported as cancelled, and is checked before it is sent alone.
- */
-const readSignal = (p: Prepared): AbortSignal | undefined => (p.query.readOnly === true ? p.signal : undefined);
-
-/**
  * The values with each JSON parameter's as its JSON text. A JSON parameter goes to pg's family,
  * PGlite and Neon as its JSON text, and to postgres.js as its JSON text declared `unknown`.
  */
@@ -1490,7 +1358,7 @@ export const slonikDriver: PostgresDriver = {
 export const drizzlePostgresDriver: PostgresDriver = {
   label: "Drizzle's Postgres driver's Pool or Connection",
   run(c, p) {
-    if (isDrizzlePostgres(c)) return drizzlePostgres(c, p.text, withJson(p), p.query.columns, p.query.row, readSignal(p));
+    if (isDrizzlePostgres(c)) return drizzlePostgres(c, p.text, withJson(p), p.query.columns, p.query.row, readSignal(p.query, p.signal));
     if (isDrizzleHttp(c)) throw refuseDrizzleHttp();
     return undefined;
   },
@@ -1511,7 +1379,7 @@ export const pgliteDriver: PostgresDriver = {
 /** pg's Client, PoolClient and Pool, and Neon's and @vercel/postgres's, which are pg's shape. */
 export const pgDriver: PostgresDriver = {
   label: "query(text, values) as on pg, Neon's Pool and Client, and @vercel/postgres",
-  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns, p.signal) : undefined),
+  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns) : undefined),
 };
 
 /** Neon's neon() function: from 1.0 its query(text, params, options); before, the function itself, called with them. Its unsafe() builds a fragment for a template instead of running anything. */
@@ -1522,14 +1390,14 @@ export const neonDriver: PostgresDriver = {
     if (typeof c.query === "function") {
       const load: Load = async (sql) => (await c.query(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
       // Its fetchOptions go to the HTTP request, whose signal aborts it, and Neon cancels the query (`readSignal`).
-      const signal = readSignal(p);
+      const signal = readSignal(p.query, p.signal);
       return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load);
     }
     // A function with unsafe() and no query() is Bun.sql's (whose transaction() aliases begin()),
     // postgres.js's, or a wrapper around one, and one with raw() and a client is a Knex instance,
     // whose call starts a query builder: never Neon's.
     if (typeof c.unsafe === "function" || typeof c.raw === "function") return undefined;
-    return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, readSignal(p));
+    return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, readSignal(p.query, p.signal));
   },
 };
 

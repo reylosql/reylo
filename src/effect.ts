@@ -29,7 +29,7 @@
 
 import { Cause, Effect, Exit, Fiber, Option, type Context, type Scope, type Semaphore } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
-import { EFFECT_SQL, mysql2KillConnection, type Dialect, type EffectSql, type KillConnection } from "./execute.ts";
+import { EFFECT_SQL, type Dialect, type EffectSql } from "./execute.ts";
 import type { Cardinality, Materialize, ParamsArg, Query } from "./index.ts";
 
 /** An Effect SQL connection, as each client's own class implements one. */
@@ -37,6 +37,9 @@ type Connection = { readonly executeUnprepared: (sql: string, params: ReadonlyAr
 
 /** @effect/sql-mysql2's connection: mysql2's PoolConnection on `conn`, and the permit every statement on it holds. */
 type MysqlConnection = Connection & { readonly conn?: { promise?: unknown; threadId?: number; destroy?: () => void }; readonly permit?: Semaphore.Semaphore };
+
+/** The few members of a mysql2 connection the kill below calls. */
+type KillConnection = { on(event: "error", listener: () => void): unknown; query(sql: string, callback: () => void): unknown; destroy(): void };
 
 /** Each Effect SQL client's `driver`, by the dialect whose statements it runs. */
 const DRIVERS: { readonly [D in Dialect]: readonly string[] } = {
@@ -185,7 +188,7 @@ function onMysql<A>(sql: SqlClient.SqlClient, conn: Required<MysqlConnection>, r
           end();
         };
         try {
-          kill = mysql2KillConnection(conn.conn);
+          kill = killConnection(conn.conn);
           kill.on("error", () => {});
           // The thread's number in the text, with no values, which an app's queryFormat would rewrite.
           kill.query(`KILL QUERY ${Number(conn.conn.threadId)}`, onKilled);
@@ -196,6 +199,17 @@ function onMysql<A>(sql: SqlClient.SqlClient, conn: Required<MysqlConnection>, r
     });
   });
   return conn.permit.withPermit(statement);
+}
+
+/**
+ * A connection of its own to the server a pool connection of mysql2's reaches, as the pool would
+ * make one: mysql2's `Connection`, which `PoolConnection` extends, on a copy of the pool's config.
+ */
+function killConnection(pooled: unknown): KillConnection {
+  const c = pooled as { constructor: Function; config: object; _pool?: { _createConnectionConfig?: () => object } };
+  const Connection = Object.getPrototypeOf(c.constructor) as new (options: { config: object }) => KillConnection;
+  const config = c._pool?._createConnectionConfig?.() ?? Object.create(Object.getPrototypeOf(c.config), Object.getOwnPropertyDescriptors(c.config));
+  return new Connection({ config });
 }
 
 // mysql2's error numbers as @effect/sql-mysql2 classifies them, so that an error reads the same
