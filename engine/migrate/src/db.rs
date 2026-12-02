@@ -156,6 +156,11 @@ pub trait Session: Send {
     fn turso(&self) -> Option<(std::path::PathBuf, Vec<String>)> {
         None
     }
+    /// Whether the database runs on Turso's own engine: the command line's host of it, or an app's
+    /// own connection through its `@tursodatabase/database`.
+    fn is_turso(&self) -> bool {
+        self.turso().is_some()
+    }
 }
 
 /// How a script failed: waiting for a lock past its limit, having changed nothing; otherwise, with
@@ -396,7 +401,9 @@ fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
 
 #[cfg(feature = "cli")]
 pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
-    Error::new(e.to_string())
+    // Busy, as a host's driver names it too, which a run waits on as on a lock.
+    let busy = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy);
+    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }
 }
 
 /// The statements of a SQLite script, each ended where SQLite's own reading ends it: at the first `;`
@@ -507,12 +514,108 @@ pub(crate) async fn pg_rows(client: &tokio_postgres::Client, sql: &str) -> Resul
     let mut out = Vec::new();
     for message in client.simple_query(sql).await.map_err(pg_error)? {
         if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
-            let columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-            let values = (0..row.len()).map(|i| row.get(i).map(String::from)).collect();
-            out.push(Row { columns, values });
+            out.push(pg_row(&row));
         }
     }
     Ok(out)
+}
+
+#[cfg(feature = "cli")]
+fn pg_row(row: &tokio_postgres::SimpleQueryRow) -> Row {
+    let columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+    let values = (0..row.len()).map(|i| row.get(i).map(String::from)).collect();
+    Row { columns, values }
+}
+
+/// The rows of each of `sqls` over Postgres's simple protocol, in their order, every one sent before
+/// the first answer is read: they wait on the network once, where one at a time they would wait once
+/// each. The server still runs them one after another, each as its own statement, so each answers
+/// alone, a failure included.
+#[cfg(feature = "cli")]
+async fn pg_rows_each(client: &tokio_postgres::Client, sqls: &[String]) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+    use futures_util::StreamExt;
+    let mut sent = Vec::with_capacity(sqls.len());
+    for sql in sqls {
+        sent.push(client.simple_query_raw(sql).await.map_err(pg_error)?);
+    }
+    let mut out = Vec::with_capacity(sent.len());
+    for answer in sent {
+        let mut answer = std::pin::pin!(answer);
+        let mut rows = Ok(Vec::new());
+        while let Some(message) = answer.next().await {
+            match (message, &mut rows) {
+                (Ok(tokio_postgres::SimpleQueryMessage::Row(row)), Ok(rows)) => rows.push(pg_row(&row)),
+                (Err(e), Ok(_)) => rows = Err(pg_error(e)),
+                _ => {}
+            }
+        }
+        out.push(rows);
+    }
+    Ok(out)
+}
+
+/// How many of `sqls`, from the first, go in one MySQL query: as many as its text holds within
+/// `budget` bytes, each on lines of its own, and at least one.
+#[cfg(feature = "cli")]
+pub(crate) fn together(sqls: &[String], budget: usize) -> usize {
+    let mut length = 0;
+    let n = sqls.iter().take_while(|sql| {
+        length += sql.len() + 3;
+        length <= budget
+    });
+    n.count().max(1)
+}
+
+/// The rows of each of `sqls` on MySQL, in their order, as few queries of them as hold within
+/// `budget` bytes each, which a server that takes no larger packet closes the connection on: they
+/// wait on the network once each, where one at a time they would wait once per statement. The
+/// server stops at a statement that fails, whose error is its own, and the rest go again together
+/// after it. A first statement that fails may be the server refusing statements together (a
+/// proxy's), so the rest go one by one.
+#[cfg(feature = "cli")]
+async fn mysql_rows_each(conn: &mut mysql_async::Conn, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+    use mysql_async::prelude::Queryable;
+    let mut out: Vec<Result<Vec<Row>, Error>> = Vec::with_capacity(sqls.len());
+    let mut allowed = true;
+    while out.len() < sqls.len() {
+        let rest = &sqls[out.len()..];
+        let rest = &rest[..together(rest, budget)];
+        if !allowed || rest.len() == 1 {
+            out.push(conn.query::<mysql_async::Row, _>(rest[0].as_str()).await.map(|rows| rows.iter().map(mysql_row).collect()).map_err(mysql_error));
+            continue;
+        }
+        let start = out.len();
+        // Each on lines of its own, so that a comment closing one ends before the separator.
+        let failed = match conn.query_iter(rest.join("\n;\n")).await {
+            Err(e) => Some(mysql_error(e)),
+            Ok(mut answers) => {
+                let mut failed = None;
+                for _ in rest {
+                    match answers.collect::<mysql_async::Row>().await {
+                        Ok(rows) => out.push(Ok(rows.iter().map(mysql_row).collect())),
+                        Err(e) => {
+                            failed = Some(mysql_error(e));
+                            break;
+                        }
+                    }
+                }
+                failed
+            }
+        };
+        match failed {
+            Some(_) if out.len() == start => allowed = false,
+            Some(e) => out.push(Err(e)),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cli")]
+fn mysql_row(row: &mysql_async::Row) -> Row {
+    let columns = row.columns_ref().iter().map(|c| c.name_str().into_owned()).collect();
+    let values = (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect();
+    Row { columns, values }
 }
 
 /// A connection to the Postgres database a URL names, as the engine opens one (its TLS, timeout and
@@ -597,12 +700,21 @@ impl Db {
         }
     }
 
+    /// Whether the database runs on Turso's own engine, which takes `pragma foreign_keys` inside a
+    /// transaction and counts broken keys only from their declarations.
+    pub fn is_turso(&self) -> bool {
+        match self {
+            Db::Host(session) => session.is_turso(),
+            #[cfg(feature = "cli")]
+            _ => false,
+        }
+    }
+
     /// The rows that break a foreign key, as `pragma foreign_key_check` counts them: on Turso's engine,
     /// whose pragma answers with no rows before 0.9, counted from each key's declaration.
     pub async fn broken_keys(&mut self) -> Result<usize, Error> {
-        #[cfg(feature = "cli")]
-        if self.turso().is_some() {
-            return crate::turso::broken_keys(self).await;
+        if self.is_turso() {
+            return crate::keys::broken_keys(self).await;
         }
         Ok(self.rows("pragma foreign_key_check").await?.len())
     }
@@ -661,14 +773,7 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::Mysql(conn) => {
                 let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(mysql_error)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        let columns = row.columns_ref().iter().map(|c| c.name_str().into_owned()).collect();
-                        let values = (0..row.len()).map(|i| row.as_ref(i).and_then(mysql_text)).collect();
-                        Row { columns, values }
-                    })
-                    .collect())
+                Ok(rows.iter().map(mysql_row).collect())
             }
             #[cfg(feature = "cli")]
             Db::Sqlite(conn) => {
@@ -691,6 +796,29 @@ impl Db {
             #[cfg(feature = "cli")]
             Db::LibsqlLocal(local) => local.rows(sql),
         }
+    }
+
+    /// The rows of each of `sqls`, in their order, each as [`Db::rows`] would read it alone, a
+    /// failure included. On Postgres and MySQL they are sent at once and wait on the network once: a
+    /// read of the catalog is dozens of statements, and a server across the internet answers each a
+    /// round trip later. On MySQL they go as one query of as many as hold within `budget` bytes, the
+    /// server's largest packet. The `Err` is a connection lost before they were sent.
+    pub async fn rows_each(&mut self, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+        // A host's session, the one there is without the command line's clients, reads one at a time.
+        #[cfg(not(feature = "cli"))]
+        let _ = budget;
+        match self {
+            #[cfg(feature = "cli")]
+            Db::Postgres(client, _) => return pg_rows_each(client, sqls).await,
+            #[cfg(feature = "cli")]
+            Db::Mysql(conn) => return mysql_rows_each(conn, sqls, budget).await,
+            _ => {}
+        }
+        let mut out = Vec::with_capacity(sqls.len());
+        for sql in sqls {
+            out.push(self.rows(sql).await);
+        }
+        Ok(out)
     }
 
     /// Runs `sql` as written: one statement or several.
@@ -2596,20 +2724,27 @@ pub(crate) async fn pg_close(admin: &tokio_postgres::Client, db: Db, name: &str)
 /// role makes, which is the platform's, and only that role may set them, so no shadow and no
 /// migration can.
 pub(crate) async fn default_privileges(target: &mut Db) -> Result<Vec<String>, Error> {
-    let rows = target
-        .rows(&format!(
-            "select format('%s', d.defaclrole::regrole) as role, d.defaclrole = {} as mine,
-              case when d.defaclnamespace <> 0 then format('%I', n.nspname) end as schema, d.defaclobjtype as kind,
-              format('%s', (select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
-                 from aclexplode(d.defaclacl) x where x.grantee <> d.defaclrole)) as acl
-            from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
-            where {} and (d.defaclnamespace = 0 or {})",
-            crate::catalog::runner(),
-            crate::catalog::not_platform("d.defaclrole"),
-            // In a platform's schema, they are the platform's (Supabase's own in `storage`).
-            crate::catalog::not_platform_schema("n")
-        ))
-        .await?;
+    Ok(default_privileges_of(target.rows(&default_privileges_read()).await?))
+}
+
+/// The read [`default_privileges`] makes.
+pub(crate) fn default_privileges_read() -> String {
+    format!(
+        "select format('%s', d.defaclrole::regrole) as role, d.defaclrole = {} as mine,
+          case when d.defaclnamespace <> 0 then format('%I', n.nspname) end as schema, d.defaclobjtype as kind,
+          format('%s', (select json_agg(json_build_object('grantee', case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, 'privilege', x.privilege_type, 'grantable', x.is_grantable))
+             from aclexplode(d.defaclacl) x where x.grantee <> d.defaclrole)) as acl
+        from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace
+        where {} and (d.defaclnamespace = 0 or {})",
+        crate::catalog::runner(),
+        crate::catalog::not_platform("d.defaclrole"),
+        // In a platform's schema, they are the platform's (Supabase's own in `storage`).
+        crate::catalog::not_platform_schema("n")
+    )
+}
+
+/// [`default_privileges`] from the rows of its read.
+pub(crate) fn default_privileges_of(rows: Vec<Row>) -> Vec<String> {
     let mut out = Vec::new();
     for r in rows {
         let objects = match r.text("kind") {
@@ -2636,7 +2771,7 @@ pub(crate) async fn default_privileges(target: &mut Db) -> Result<Vec<String>, E
             out.push(format!("{head} grant {} on {objects} to {}{option}", g["privilege"].as_str().unwrap_or_default().to_lowercase(), g["grantee"].as_str().unwrap_or_default()));
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

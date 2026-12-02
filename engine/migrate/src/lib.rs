@@ -41,6 +41,7 @@ mod held;
 mod past;
 #[cfg(feature = "cli")]
 mod replay;
+mod keys;
 pub mod sql;
 pub mod terminal;
 mod time;
@@ -49,7 +50,7 @@ pub mod turso;
 
 #[cfg(feature = "cli")]
 pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, run_sql, status, Choices, Push};
-pub use commands::{deploy_on_host, release_on_host, status_on_host, Embedded, Options};
+pub use commands::{deploy_on_host, release_on_host, status_on_host, Declared, Embedded, Options};
 
 /// What went wrong, as a sentence for the person running the command, with the database's own code
 /// for it where the database gave one: Postgres's SQLSTATE or MySQL's error number. A reader decides
@@ -78,16 +79,17 @@ impl Error {
     }
 
     /// Whether the database gave up waiting for another session's lock: Postgres's
-    /// `lock_not_available` (55P03, at `lock_timeout`) or MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205).
+    /// `lock_not_available` (55P03, at `lock_timeout`), MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205), or
+    /// SQLite's `SQLITE_BUSY`, where another connection writes to the database past its busy timeout.
     pub fn waited_for_a_lock(&self) -> bool {
-        matches!(self.code.as_deref(), Some("55P03" | "1205"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "SQLITE_BUSY"))
     }
 
-    /// Whether the database stopped a statement at a limit on its time: a lock waited for
-    /// ([`Error::waited_for_a_lock`]), Postgres's `statement_timeout` (`query_canceled`, 57014) or
-    /// MySQL's `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024).
+    /// Whether the database stopped a statement at a limit on its time: a lock waited for past its
+    /// limit (55P03, 1205), Postgres's `statement_timeout` (`query_canceled`, 57014) or MySQL's
+    /// `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024). SQLite's busy waits for no limit of time.
     pub fn timed_out(&self) -> bool {
-        self.waited_for_a_lock() || matches!(self.code.as_deref(), Some("57014" | "3024"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "57014" | "3024"))
     }
 }
 

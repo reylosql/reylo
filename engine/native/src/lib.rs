@@ -65,6 +65,8 @@ pub mod clients;
 
 pub mod server_errors;
 
+pub mod scans;
+
 /// Why a client could not answer the engine at all: a lost connection, a catalog query the
 /// database refused, a describe the server failed for a reason of its own rather than the
 /// statement's ([`server_errors`]). A describe refused for the statement's reason is not one: the
@@ -190,6 +192,8 @@ fn locked(message: &str) -> Value {
 
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.
 pub mod project;
+#[cfg(windows)]
+pub mod shell;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "mysql")]

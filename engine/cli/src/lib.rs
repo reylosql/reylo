@@ -26,8 +26,10 @@
 
 mod analyze;
 mod compact_json;
+mod lint;
 mod lsp;
 mod matched;
+mod scans;
 mod typescript;
 mod yaml;
 
@@ -47,6 +49,8 @@ Commands:
     --url <url>            The database, in place of the project's
     --format <format>      json, the default, yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
+  lint <paths>             Report each filter or join no index serves
+    --url <url>            The database, in place of the project's
   generate <generator>     Write every .sql file's module into one file
     --out <file>           The file to write
   migrate <command>        Write, check and run your migrations
@@ -98,6 +102,7 @@ Commands:
     --drop <names>         Accept what it drops: tables, columns and partitions
     --rename <old>=<new>   Say a table or column was renamed
     --blocking             Accept a statement that blocks writes while it reads every row
+    --no-strict-checks     Skip the pre-check before split Postgres check constraints
   dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, running nothing here
@@ -238,7 +243,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// The project's settings for these commands, `--url` over the file; each needs a database.
-fn settings(args: &Args) -> Result<Options, String> {
+/// `schema` is how the command reads the project's schema ([`SchemaRead`]).
+fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = Project::resolve(&cwd, environment())?;
     let url = match args.values.get("url") {
@@ -253,17 +259,67 @@ fn settings(args: &Args) -> Result<Options, String> {
     let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
+    let schema_sql = home.join("schema.sql");
     Ok(Options {
         url,
         shadow_url,
         dir: home.join("migrations"),
-        schema: home.join("schema.sql"),
+        declared: declared(&project, &cwd, &schema_sql, schema)?,
+        schema: schema_sql,
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: project.root.clone(),
         embedded: None,
         exclude: project.config.migrate.exclude.clone(),
+        strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
     })
+}
+
+/// How a command reads the project's schema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaRead {
+    /// It holds the migrations to the schema, so it reads it, running its commands.
+    Always,
+    /// A deploy: it holds the schema to the lock where reading it runs no command, and never runs one.
+    WithoutCommands,
+    /// It doesn't read the schema at all.
+    Never,
+}
+
+/// The schema the project file's `migrate.schema` declares, refused beside a `schema.sql`, so that a
+/// project's schema has one source. Each read resolves the project file again, as it then reads,
+/// which `db push --watch` makes once for each run.
+fn declared(project: &Project, cwd: &Path, schema_sql: &Path, mode: SchemaRead) -> Result<Option<std::sync::Arc<reylo_migrate::Declared>>, String> {
+    if project.config.migrate.schema.is_none() {
+        return Ok(None);
+    }
+    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
+    let shown = |p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let both = format!("{} sets migrate.schema, and {} is here too: the schema is declared in one place, so delete {1}, or take migrate.schema out of {0}", shown(&file), shown(schema_sql));
+    if schema_sql.exists() {
+        return Err(both);
+    }
+    let runs = project.migrate_schema_runs();
+    if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
+        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::unread(file, runs))));
+    }
+    // A deploy reads the schema of plain SQL the file it parsed declares, never the file as it
+    // reads later, which could run a command.
+    if mode == SchemaRead::WithoutCommands {
+        let read = project.migrate_schema().and_then(|t| t.ok_or_else(|| "The project file no longer sets migrate.schema".to_string()));
+        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::new(file, false, move || read.clone()))));
+    }
+    let (cwd, read_cwd, schema_sql) = (cwd.to_path_buf(), cwd.to_path_buf(), schema_sql.to_path_buf());
+    let declared = reylo_migrate::Declared::new(file, runs, move || {
+        // A schema.sql that appeared since the command started is refused as at its start.
+        if schema_sql.exists() {
+            return Err(both.clone());
+        }
+        let project = Project::resolve(&read_cwd, environment())?;
+        project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
+    })
+    .probed(move || Project::resolve(&cwd, environment()).is_ok_and(|p| p.migrate_schema_runs()));
+    Ok(Some(std::sync::Arc::new(declared)))
 }
 
 /// The process environment, a variable that isn't UTF-8 read lossily, as `reylo analyze` reads it.
@@ -352,7 +408,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     let takes: &[&str] = match command {
         "db push" => &["watch", "force"],
         "migrate deploy" => &["dry-run"],
-        "migrate new" => &["blocking"],
+        "migrate new" => &["blocking", "strict-checks", "no-strict-checks"],
         _ => &[],
     };
     let short = args[..words].join(" ");
@@ -375,6 +431,9 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     }
     if json && has("watch") {
         return Ok(usage_error(group, args, "reylo db push --watch runs until it's stopped, so it can't print one JSON object", ""));
+    }
+    if has("strict-checks") && has("no-strict-checks") {
+        return Ok(usage_error(group, args, "reylo migrate new takes --strict-checks or --no-strict-checks, not both", ""));
     }
     if !matches!(command, "migrate new" | "db push") && !parsed.drops.is_empty() {
         return refused("--drop");
@@ -440,7 +499,15 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
 /// to print.
 fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_migrate::commands::Log<'_>, sql: &mut Option<String>) -> Result<i32, String> {
     let has = |s: &str| parsed.switches.iter().any(|x| x == s);
-    let opts = settings(parsed)?;
+    // The commands that hold the migrations to the schema read it; a deploy runs none of
+    // `migrate.schema`'s commands where it runs, and the rest don't read it.
+    let schema = match command {
+        "migrate new" | "migrate dev" | "migrate status" | "migrate lock" | "migrate history push" | "db push" => SchemaRead::Always,
+        "migrate deploy" if has("dry-run") => SchemaRead::Always,
+        "migrate deploy" => SchemaRead::WithoutCommands,
+        _ => SchemaRead::Never,
+    };
+    let opts = settings(parsed, schema)?;
     // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
         if let Some(refusal) = reylo_migrate::db::transaction_pooler(url, key) {
@@ -456,6 +523,12 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         let home = opts.schema.parent().unwrap_or(&opts.root);
         return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()));
     }
+    // A declared schema is read before any database is opened, and a schema that can't be read is
+    // the command's refusal.
+    // `--watch` reads it afresh for each run.
+    if let (Some(declared), false) = (&opts.declared, has("watch")) {
+        declared.read()?;
+    }
     // The development commands change a database in ways no deploy wants.
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
@@ -464,7 +537,14 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
-                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking") };
+                let strict_checks = if has("no-strict-checks") {
+                    Some(false)
+                } else if has("strict-checks") {
+                    Some(true)
+                } else {
+                    None
+                };
+                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks };
                 reylo_migrate::create(&opts, parsed.rest.first().map(String::as_str).unwrap_or_default(), &choices, &mut log).await
             }
             "migrate history push" => reylo_migrate::history_push(&opts, &mut log).await,
@@ -578,7 +658,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
         return Err("run takes SQL, --file and --url".into());
     }
-    let opts = settings(&parsed)?;
+    let opts = settings(&parsed, SchemaRead::Never)?;
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;
@@ -629,8 +709,13 @@ pub fn main() {
             0
         }
         Some("analyze") => analyze::run(&args[1..]),
+        Some("lint") => lint::run(&args[1..]),
         Some("lsp") => lsp::run(&args[1..]),
         Some("engine") => engine_command(&args[1..]),
+        // The shell a project file's `$(command)` runs in on Windows, for the type check's TypeScript
+        // side: plumbing, as `engine` and `lsp` are.
+        #[cfg(windows)]
+        Some("shell") if args.get(1).is_some_and(|a| a == "-c") && args.len() == 3 => reylo_engine::shell::run(&args[2]),
         Some("play") => {
             eprintln!("reylo play runs from reylo's npm package, which renders the playground's TypeScript: npx reylo play");
             2
