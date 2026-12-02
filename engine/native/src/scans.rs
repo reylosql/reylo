@@ -780,7 +780,7 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
         // Each test's columns of this table, read bare or through a function, and whether it reads
         // another table's.
-        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool) {
+        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool, bool) {
             let mut mine = Vec::new();
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
@@ -800,15 +800,16 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
                 }
             }
             // Two columns of one row, compared with each other, which no index on either narrows.
-            if mine.len() == 2 {
+            let same_row = mine.len() == 2;
+            if same_row {
                 mine.clear();
             }
-            (mine, other)
+            (mine, other, same_row)
         };
         let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
         let served = |cols: &[(String, bool)]| cols.iter().any(|(c, bare)| *bare && leading.contains(c));
         let (mut columns, mut join) = (Vec::new(), false);
-        for (cols, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
+        for (cols, other, _) in skips.iter().chain(&branches).map(|t| read_test(t)) {
             columns.extend(cols.into_iter().map(|(c, _)| c));
             join |= other;
         }
@@ -839,7 +840,10 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
         let terms: Vec<&Op> = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to)).collect();
         let mut parts: Vec<bool> = reading(&terms).iter().map(|cols| served(cols)).collect();
         for &(from, to, unservable) in &spans {
-            let arms = reading(&tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect::<Vec<_>>());
+            let span: Vec<&Op> = tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect();
+            // An arm comparing two columns of one row is one no index serves, as `<>` is.
+            let unservable = unservable || span.iter().any(|t| read_test(t).2);
+            let arms = reading(&span);
             if !unservable && !arms.is_empty() {
                 parts.push(arms.iter().all(|cols| served(cols)));
             }
@@ -1328,6 +1332,9 @@ mod tests {
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 15, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 14, 3), op(7, "Column", 0, 3, 5), op(8, "Eq", 6, 11, 5), op(9, "Column", 0, 4, 7), op(10, "Ne", 8, 14, 7), op(11, "Rowid", 0, 9, 0), op(12, "ResultRow", 9, 1, 0), op(14, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])).len(), 1);
         assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["status", "at"])])), []);
+        // `… where (workspace_id <> ?1 or model = ?2) and (status = ?3 or at < id)`: the second OR has an arm no index serves.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 16, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 15, 3), op(7, "Column", 0, 3, 5), op(8, "Eq", 6, 12, 5), op(9, "Column", 0, 4, 7), op(10, "Column", 0, 0, 8), op(11, "Ge", 8, 15, 7), op(12, "Rowid", 0, 9, 0), op(13, "ResultRow", 9, 1, 0), op(15, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["model"])])), []);
         // Without the AND's term, `… where workspace_id <> ?1 or model = ?2`: an OR no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Ne", 2, 7, 1), op(5, "Column", 0, 2, 3), op(6, "Ne", 4, 10, 3), op(7, "Rowid", 0, 7, 0), op(8, "ResultRow", 7, 1, 0), op(10, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
