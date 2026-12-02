@@ -963,11 +963,15 @@ impl Runs {
         if self.stamp.is_none() {
             self.stamp = Some(SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None)));
         }
+        let before = if may_retype(&m.sql, db.dialect()) { column_types(db).await.ok() } else { None };
         let result = run_undone(db, m, self.stamp.as_ref(), self.applied).await;
         match &result {
             Ok(()) => {
                 self.unread = Some(m.name.clone());
                 self.applied = self.applied.map(|n| n + 1);
+                if let Some(before) = before {
+                    analyze_retyped(db, &before).await;
+                }
             }
             // Another run's migrations are in the schema now: the next read of the database stores it.
             Err(f) if f.error.code.as_deref() == Some(RACED) => {}
@@ -986,6 +990,47 @@ impl Runs {
         if let Some(name) = self.unread.take() {
             let _ = store_fingerprint(db, &name).await;
         }
+    }
+}
+
+/// Whether a Postgres migration may change a column's type, which drops the column's statistics:
+/// every statement that does says `type` (`alter column … type`, `set data type`), so one whose text
+/// never does is spared the reads of the catalog around it ([`column_types`]).
+fn may_retype(sql: &str, d: Dialect) -> bool {
+    d == Dialect::Postgres && sql.to_ascii_lowercase().contains("type")
+}
+
+/// Each column of a table's, by its table's oid and its number, with its table's name, its own,
+/// and its type and modifier: what a change of type changes and a rename doesn't.
+type ColumnTypes = std::collections::HashMap<(String, String), (String, String, String)>;
+
+async fn column_types(db: &mut Db) -> Result<ColumnTypes, Error> {
+    let rows = db
+        .rows(
+            "select c.oid::text as rel, a.attnum::text as num, format('%I.%I', n.nspname, c.relname) as tbl, format('%I', a.attname) as col, a.atttypid::text || ':' || a.atttypmod as typ \
+             from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             where c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_(toast_)?temp_'",
+        )
+        .await?;
+    Ok(rows.iter().map(|r| ((r.text("rel").to_string(), r.text("num").to_string()), (r.text("tbl").to_string(), r.text("col").to_string(), r.text("typ").to_string()))).collect())
+}
+
+/// Analyzes each column a migration changed the type of, from `before`, the columns as they were:
+/// a change of type drops a column's statistics, and autovacuum gathers them again only once a share
+/// of the table's rows has changed, so until then the planner guesses how many rows a condition on it
+/// keeps. An analyze that fails (a table the run's role doesn't own) leaves the column as the change
+/// left it, which is no worse than without one, so it fails nothing.
+async fn analyze_retyped(db: &mut Db, before: &ColumnTypes) {
+    let Ok(after) = column_types(db).await else { return };
+    let mut tables: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (key, (table, column, typ)) in &after {
+        if before.get(key).is_some_and(|(_, _, was)| was != typ) {
+            tables.entry(table.clone()).or_default().push(column.clone());
+        }
+    }
+    for (table, mut columns) in tables {
+        columns.sort();
+        let _ = db.exec(&format!("analyze {table} ({})", columns.join(", "))).await;
     }
 }
 
