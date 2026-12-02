@@ -233,20 +233,19 @@ interface MemoryDatabase {
  * A driver that holds its database in memory, asked on a database of its own (`create`) that holds
  * the schema of the file at `path`, read for each statement as D1's is and made again when it
  * changes, so the driver compiles a statement against the tables the analysis read, after a
- * migration too. A table its SQLite cannot make, as one whose CHECK calls a function the app
- * registers, is left out, and a statement it refuses only for want of such a table is passed, since
- * the file itself holds that table.
+ * migration too. A table its SQLite cannot make as written, as one whose CHECK calls a function the
+ * app registers, is made with its columns alone, so the rest of a statement that reads it is still
+ * checked; a virtual table of a module it lacks is left out, as the driver can't read one either.
  */
 function inMemory(name: string, version: string, path: string, create: () => MemoryDatabase, message: (e: unknown) => string): SqliteDriver {
   const schema = new DatabaseSync(path, { readOnly: true, timeout: LOCK_WAIT });
   let db: MemoryDatabase | undefined;
   let made: string | undefined;
-  let missing = new Set<string>();
   return {
     name,
     says: (refusal) => `${name} runs SQLite ${version}, which refuses this statement: ${refusal}`,
     async refuses(sql) {
-      let rows: { name: string; sql: string }[];
+      let rows: { type: string; name: string; sql: string }[];
       try {
         rows = schemaRows(schema);
       } catch (e) {
@@ -261,12 +260,15 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
         } catch (e) {
           throw new NotPrepared((e as Error).message);
         }
-        missing = new Set();
         for (const row of rows) {
           try {
             db.exec(row.sql);
           } catch {
-            missing.add(row.name.toLowerCase());
+            if (row.type !== "table" || /^\s*create\s+virtual\b/i.test(row.sql)) continue;
+            const columns = (schema.prepare("select name from pragma_table_xinfo(?)").all(row.name) as { name: string }[]).map((c) => quoted(c.name));
+            try {
+              db.exec(`create table ${quoted(row.name)} (${columns.join(", ")})`);
+            } catch {}
           }
         }
         made = text;
@@ -275,9 +277,7 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
         db.prepare(sql);
         return undefined;
       } catch (e) {
-        const said = message(e);
-        const table = /^no such table: (?:main\.)?(.+)$/.exec(said)?.[1];
-        return table !== undefined && missing.has(table.toLowerCase()) ? undefined : refusal(e, said);
+        return refusal(e, message(e));
       }
     },
     async close() {
@@ -527,17 +527,22 @@ async function openD1(require: Require, path: string, installedAt: string | unde
  * table's shadow tables (its module makes them) and D1's `_cf_` tables (D1 refuses them).
  */
 function schemaDdl(db: DatabaseSync): string[] {
-  return schemaRows(db).map((r) => r.sql);
+  return schemaRows(db).filter((r) => !r.name.startsWith("_cf_")).map((r) => r.sql);
 }
 
-/** The schema's statements as `schemaDdl` reads them, each with the name of what it makes. */
-function schemaRows(db: DatabaseSync): { name: string; sql: string }[] {
+/** The schema as SQLite keeps it, in the order it was made, without SQLite's own tables and a virtual table's shadow tables, each statement with the name and kind of what it makes. */
+function schemaRows(db: DatabaseSync): { type: string; name: string; sql: string }[] {
   return db
     .prepare(
-      `select s.name, s.sql from sqlite_schema s where s.sql is not null and substr(s.name, 1, 7) <> 'sqlite_' and substr(s.name, 1, 4) <> '_cf_'
+      `select s.type, s.name, s.sql from sqlite_schema s where s.sql is not null and substr(s.name, 1, 7) <> 'sqlite_'
        and not exists (select 1 from pragma_table_list p where p.name = s.name and p.type = 'shadow') order by s.rowid`,
     )
-    .all() as { name: string; sql: string }[];
+    .all() as { type: string; name: string; sql: string }[];
+}
+
+/** A name in double quotes, as SQLite reads one. */
+function quoted(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
 }
 
 /** Starts the D1 child of the project in `dir`; `ended` is called when it ends or fails after it started, before what waits on it is settled. */
@@ -667,7 +672,7 @@ function readManifest(file: string): { declared: ReadonlySet<string>; bun: boole
   let stamp: string;
   try {
     const { size, mtimeMs } = statSync(file);
-    stamp = `${size} ${mtimeMs}`;
+    stamp = `${size} ${mtimeMs} ${readOr(join(dirname(file), "pnpm-workspace.yaml"))}`;
   } catch {
     return undefined;
   }

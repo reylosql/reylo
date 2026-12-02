@@ -145,13 +145,17 @@ test("a package that carries a driver as its own dependency has that driver aske
   assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /^@libsql\/client runs SQLite 3\.45\.1, which refuses this statement: no such function: json_pretty$/);
 });
 
-test("sql.js passes a statement on a table its SQLite can't make, which the file holds", { skip: wasm, timeout: 60_000 }, async () => {
+test("sql.js reads a table its SQLite can't make as written by its columns, and still checks the rest of the statement", { skip: wasm, timeout: 60_000 }, async () => {
   const { root, env } = project(["sql.js"]);
   const db = new DatabaseSync(join(root, "app.db"));
   db.function("shout", (s: unknown) => String(s).toUpperCase());
   db.exec("create table people (name text check (shout(name) <> ''))");
+  db.exec("create table _cf_notes (body text)");
   db.close();
   assert.deepEqual((await analyze(root, env, "select name from people")).analysis.diagnostics, []);
+  assert.match((await analyze(root, env, "select left(name, 1) as initial from people")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such function: left$/);
+  // Only D1 refuses its own `_cf_` tables.
+  assert.deepEqual((await analyze(root, env, "select body from _cf_notes")).analysis.diagnostics, []);
 });
 
 test("every SQLite driver the run time takes is one the type check asks, or says why it can't", () => {
