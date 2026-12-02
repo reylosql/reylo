@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, LocalSet};
 
 fn cases(dialect: &str) -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/diff").join(dialect);
@@ -296,29 +296,35 @@ async fn again(db: &mut Db, target: &diff::Schema, alterer: &diff::postgres::Pos
 /// side, and the time goes to the server rather than to waiting on it.
 const AT_ONCE: usize = 8;
 
-/// Runs `each` over the cases, `AT_ONCE` at a time, and gives what each gave, in the cases' order. A
-/// case that panics panics the test with its own message.
-async fn side_by_side<T: Send + 'static, F: Future<Output = T> + Send + 'static>(cases: Vec<PathBuf>, each: impl Fn(usize, PathBuf) -> F) -> Vec<T> {
+/// Runs `each` over the cases, `AT_ONCE` at a time, and gives what each gave, in the cases' order. They
+/// share this thread, since a plan's alterer keeps state as it plans, and the server does their work side
+/// by side. A case that panics panics the test with its own message.
+async fn side_by_side<T: 'static, F: Future<Output = T> + 'static>(cases: Vec<PathBuf>, each: impl Fn(usize, PathBuf) -> F) -> Vec<T> {
     let limit = Arc::new(Semaphore::new(AT_ONCE));
-    let mut running = JoinSet::new();
-    for (n, case) in cases.into_iter().enumerate() {
-        let permit = limit.clone().acquire_owned().await.unwrap();
-        let case = each(n, case);
-        running.spawn(async move {
-            let out = case.await;
-            drop(permit);
-            (n, out)
-        });
-    }
-    let mut out = Vec::new();
-    while let Some(done) = running.join_next().await {
-        out.push(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())));
-    }
-    out.sort_by_key(|(n, _)| *n);
-    out.into_iter().map(|(_, t)| t).collect()
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let mut running = JoinSet::new();
+            for (n, case) in cases.into_iter().enumerate() {
+                let permit = limit.clone().acquire_owned().await.unwrap();
+                let case = each(n, case);
+                running.spawn_local(async move {
+                    let out = case.await;
+                    drop(permit);
+                    (n, out)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(done) = running.join_next().await {
+                out.push(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())));
+            }
+            out.sort_by_key(|(n, _)| *n);
+            out.into_iter().map(|(_, t)| t).collect()
+        })
+        .await
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "current_thread")]
 async fn postgres() {
     let Ok(base) = std::env::var("REYLO_TEST_PG") else {
         eprintln!("skipped: REYLO_TEST_PG is not set");
@@ -327,7 +333,6 @@ async fn postgres() {
     let here = std::env::temp_dir();
     let mut admin = Db::connect(&base, &here).await.unwrap();
     let version: i64 = admin.rows("select current_setting('server_version_num') as v").await.unwrap()[0].text("v").parse().unwrap();
-    let alterer = Arc::new(diff::postgres::PostgresAlterer::read(&mut admin, version).await.unwrap());
     let bless = std::env::var("REYLO_BLESS").is_ok();
     let cases = cases("postgres");
     // What the cases need of the server itself, such as a role, made before any of them runs.
@@ -336,14 +341,16 @@ async fn postgres() {
         admin.exec(&read(&case.join("server.sql"))).await.unwrap_or_else(|e| panic!("{name}: server.sql: {e}"));
     }
     admin.close().await;
-    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), alterer.clone(), bless)).await.into_iter().flatten().collect();
+    let failures: Vec<String> = side_by_side(cases, |n, case| postgres_case(n, case, base.clone(), version, bless)).await.into_iter().flatten().collect();
     assert!(failures.is_empty(), "{} cases failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
-/// One case of the corpus, on databases of its own: how it failed, if it did.
-async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff::postgres::PostgresAlterer>, bless: bool) -> Option<String> {
+/// One case of the corpus, on databases of its own and with an alterer of its own, which keeps the types of
+/// the schemas it plans between: how it failed, if it did.
+async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bless: bool) -> Option<String> {
     let here = std::env::temp_dir();
     let mut admin = Db::connect(&base, &here).await.unwrap();
+    let alterer = diff::postgres::PostgresAlterer::read(&mut admin, version).await.unwrap();
     let name = case.file_name().unwrap().to_string_lossy().into_owned();
     let (a, b) = (format!("diff_{}_{n}_a", std::process::id()), format!("diff_{}_{n}_b", std::process::id()));
     for db in [&a, &b] {
@@ -377,7 +384,7 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
     }
     let stated: Vec<(String, String)> = read(&case.join("renames.txt")).lines().filter_map(|l| l.split_once(" -> ")).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect();
     let back_stated: Vec<(String, String)> = stated.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-    let mut plan = diff::plan_with(&diff::postgres::read(&mut from).await.unwrap(), &target, &*alterer, &stated, &Default::default());
+    let mut plan = diff::plan_with(&diff::postgres::read(&mut from).await.unwrap(), &target, &alterer, &stated, &Default::default());
     // Written as `create` writes it, in schema.sql's style and in the lock-safe shape where a
     // statement would block writes to a table with rows while it reads them all, and run as
     // written: each file in a transaction of its own, but an index built concurrently.
@@ -429,7 +436,7 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
     // Planned again, a database the plan took to the target needs nothing more.
     let reached = failed.is_none() && only_a.is_empty() && only_b.is_empty();
     if reached {
-        let more = again(&mut from, &target, &*alterer).await;
+        let more = again(&mut from, &target, &alterer).await;
         if !more.is_empty() {
             problems.push(format!("after the plan, the plan again is not empty:\n{}", more.join(";\n")));
         }
@@ -452,7 +459,7 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
         let mut ready = true;
         if !back_fails.is_empty() {
             let (held, valued) = (counts(&mut from).await, values(&mut from, None, &Default::default(), &skip).await);
-            let (_, _, failed) = apply(&mut from, &origin, &*alterer, &back_stated).await;
+            let (_, _, failed) = apply(&mut from, &origin, &alterer, &back_stated).await;
             let (only_a, only_b) = differences(&mut from, &mut to).await;
             let refused = match failed {
                 Some(f) if f.contains(&back_fails) => None,
@@ -466,11 +473,11 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
             empty(&mut from).await;
         }
         let indent = |lines: Vec<String>| lines.iter().map(|l| format!("  {}", l.replace('\n', "\n  "))).collect::<Vec<_>>().join("\n");
-        let back = if ready { leg(&mut from, &origin, &mut first, &*alterer, &skip, &back_stated).await } else { vec![] };
+        let back = if ready { leg(&mut from, &origin, &mut first, &alterer, &skip, &back_stated).await } else { vec![] };
         if !back.is_empty() {
             problems.push(format!("back from v2 to v1:\n{}", indent(back)));
         } else if ready {
-            let up = leg(&mut from, &target, &mut to, &*alterer, &skip, &stated).await;
+            let up = leg(&mut from, &target, &mut to, &alterer, &skip, &stated).await;
             if !up.is_empty() {
                 problems.push(format!("up from v1 to v2 again:\n{}", indent(up)));
             }
@@ -490,7 +497,7 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
 /// Every Postgres schema the oracle's cases set up (`oracle/cases/<case>/setup.sql`), built from an
 /// empty database by its plan, and dropped back to an empty one by the plan the other way: each
 /// direction must end with the other side's catalog.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "current_thread")]
 async fn postgres_oracle_schemas() {
     let Ok(base) = std::env::var("REYLO_TEST_PG") else {
         eprintln!("skipped: REYLO_TEST_PG is not set");
@@ -499,7 +506,6 @@ async fn postgres_oracle_schemas() {
     let here = std::env::temp_dir();
     let mut admin = Db::connect(&base, &here).await.unwrap();
     let version: i64 = admin.rows("select current_setting('server_version_num') as v").await.unwrap()[0].text("v").parse().unwrap();
-    let alterer = Arc::new(diff::postgres::PostgresAlterer::read(&mut admin, version).await.unwrap());
     admin.close().await;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/cases");
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("setup.sql").exists() && !p.join("dialect").exists()).collect();
@@ -508,12 +514,12 @@ async fn postgres_oracle_schemas() {
         cases.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&only)));
     }
     let total = cases.len();
-    let mut outcomes = side_by_side(cases.clone(), |n, case| oracle_schema(n, case, base.clone(), alterer.clone())).await;
+    let mut outcomes = side_by_side(cases.clone(), |n, case| oracle_schema(n, case, base.clone(), version)).await;
     // A schema that could not be set up beside the others is set up again alone before it counts as one
     // that can't be set up here, which fails nothing: so that running side by side can't drop one.
     for (n, case) in cases.into_iter().enumerate() {
         if outcomes[n].skipped.is_some() {
-            outcomes[n] = oracle_schema(n, case, base.clone(), alterer.clone()).await;
+            outcomes[n] = oracle_schema(n, case, base.clone(), version).await;
         }
     }
     let (mut failures, mut skipped, mut unmade) = (Vec::new(), Vec::new(), Vec::new());
@@ -536,10 +542,11 @@ struct Planned {
     unmade: Vec<String>,
 }
 
-/// One oracle case's schema, planned both ways on databases of its own.
-async fn oracle_schema(n: usize, case: PathBuf, base: String, alterer: Arc<diff::postgres::PostgresAlterer>) -> Planned {
+/// One oracle case's schema, planned both ways on databases of its own, with an alterer of its own.
+async fn oracle_schema(n: usize, case: PathBuf, base: String, version: i64) -> Planned {
     let here = std::env::temp_dir();
     let mut admin = Db::connect(&base, &here).await.unwrap();
+    let alterer = diff::postgres::PostgresAlterer::read(&mut admin, version).await.unwrap();
     let (mut failure, mut skipped, mut unmade) = (None, None, Vec::new());
     let name = case.file_name().unwrap().to_string_lossy().into_owned();
     let (a, b, e) = (format!("odiff_{}_{n}_a", std::process::id()), format!("odiff_{}_{n}_b", std::process::id()), format!("odiff_{}_{n}_e", std::process::id()));
@@ -561,7 +568,7 @@ async fn oracle_schema(n: usize, case: PathBuf, base: String, alterer: Arc<diff:
             if direction == "from empty" {
                 diff::postgres::declare(to, &mut target, &read(&case.join("setup.sql"))).await.unwrap();
             }
-            let mut plan = diff::plan(&diff::postgres::read(from).await.unwrap(), &target, &*alterer);
+            let mut plan = diff::plan(&diff::postgres::read(from).await.unwrap(), &target, &alterer);
             diff::postgres::style(from, &mut plan, &target.verbatim).await.unwrap();
             // One case's plans are shown, to be read.
             if std::env::var("REYLO_CASE").is_ok() {
