@@ -1907,12 +1907,20 @@ fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
         let kind = kinds.iter().filter(|k| line.strip_prefix(**k).is_some_and(|rest| rest.starts_with(' '))).max_by_key(|k| k.len())?;
         let rest = &line[kind.len()..];
         // MySQL's line of a table's options names the table after `options`; a table named so has its engine next.
-        if *kind == "table" && rest.starts_with(" options ") && !rest[" options ".len()..].starts_with("engine=") {
+        if d == Dialect::Mysql && *kind == "table" && rest.starts_with(" options ") && !rest[" options ".len()..].starts_with("engine=") {
             return None;
         }
         const OPENING: [&str; 7] = ["create", "or", "replace", "function", "procedure", "trigger", "constraint"];
         let name = rest.split_whitespace().find(|w| !OPENING.contains(&w.to_ascii_lowercase().as_str()))?;
-        Some((kind.to_string(), name.split('(').next().unwrap_or(name).to_ascii_lowercase()))
+        let mut name = name.split('(').next().unwrap_or(name).to_ascii_lowercase();
+        // A trigger's name is its table's: two tables may each have one of a name.
+        if *kind == "trigger" {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(on) = words.iter().position(|w| w.eq_ignore_ascii_case("on")).and_then(|k| words.get(k + 1)) {
+                name = format!("{} on {}", name, on.to_ascii_lowercase());
+            }
+        }
+        Some((kind.to_string(), name))
     };
     let made: std::collections::BTreeSet<(String, String)> = removed.iter().filter_map(|l| object(l)).collect();
     added.iter().filter_map(|l| object(l)).any(|o| !made.contains(&o))
@@ -12896,6 +12904,10 @@ mod tests {
         // A column or an index is its table's; a table's options are its table's.
         assert!(!excludable(&lines(&["column public.users.hotfix bigint", "index public.users_hotfix on users (hotfix)"]), &[], Dialect::Postgres));
         assert!(!excludable(&lines(&["table options users row_format=compressed"]), &[], Dialect::Mysql));
+        // A table named `options` is a table, and only MySQL writes a table's options on a line.
+        assert!(excludable(&lines(&["table options strict"]), &[], Dialect::Sqlite));
+        // A trigger on another table, of a name one has, is new.
+        assert!(excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), Dialect::Postgres));
         // A view the migrations make, defined anew, is theirs.
         assert!(!excludable(&lines(&["view v select 2"]), &lines(&["view v select 1"]), Dialect::Sqlite));
         assert!(!excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 2"]), &lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 1"]), Dialect::Postgres));
