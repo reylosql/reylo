@@ -26,8 +26,10 @@
 
 mod analyze;
 mod compact_json;
+mod lint;
 mod lsp;
 mod matched;
+mod scans;
 mod typescript;
 mod yaml;
 
@@ -47,6 +49,8 @@ Commands:
     --url <url>            The database, in place of the project's
     --format <format>      json, the default, yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
+  lint <paths>             Report each filter or join no index serves
+    --url <url>            The database, in place of the project's
   generate <generator>     Write every .sql file's module into one file
     --out <file>           The file to write
   migrate <command>        Write, check and run your migrations
@@ -75,11 +79,13 @@ Generators:
 
 Each module is named after its file, whatever directory it is in: get_user.sql is getUser in
 TypeScript and get_user in Rust, and two files with one name fail. A directory is searched for
-.sql files, and a glob in quotes is expanded by Reylo. typescript reads the paths it is given;
-rust-sqlx with none reads every .sql file under the crate's src/, from the nearest Cargo.toml, or
-at a workspace's root under each member's. A Rust module checks as the crate compiles that its .sql
-file reads as it did, so a query edited since fails to compile until it is written again. Exits
-with 1 when any statement fails, writing nothing.";
+.sql files, leaving out node_modules, dist, build, out, target, coverage, hidden directories and
+what git ignores in it, unless git ignores the directory itself; a glob in quotes is expanded by
+Reylo. typescript reads the paths it is given; rust-sqlx with none reads every .sql file under the
+crate's src/, from the nearest Cargo.toml, or at a workspace's root under each member's. A Rust
+module checks as the crate compiles that its .sql file reads as it did, so a query edited since
+fails to compile until it is written again. Exits with 1 when any statement fails, writing
+nothing.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
@@ -639,6 +645,7 @@ pub fn main() {
             0
         }
         Some("analyze") => analyze::run(&args[1..]),
+        Some("lint") => lint::run(&args[1..]),
         Some("lsp") => lsp::run(&args[1..]),
         Some("engine") => engine_command(&args[1..]),
         Some("play") => {

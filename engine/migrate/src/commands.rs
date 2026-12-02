@@ -924,7 +924,7 @@ async fn insert_row(db: &mut Db, m: &Migration, applied: bool, mark: Option<&str
 
 /// Runs a migration and records nothing of it, as a shadow's replay and the check of its locks do.
 pub(crate) async fn run(db: &mut Db, m: &Migration) -> Result<(), Error> {
-    run_undone(db, m, None).await.map_err(|f| f.error)
+    run_undone(db, m, None, None).await.map_err(|f| f.error)
 }
 
 /// How a migration failed: its error, whether nothing of it is known to be in place, and the row
@@ -949,11 +949,13 @@ struct Runs {
     unread: Option<String>,
     /// How its pending marks stamp the schema, read once the run first needs it.
     stamp: Option<SchemaStamp>,
+    /// On a deploy, how many applied rows the history holds, as the run read it and added to it.
+    applied: Option<usize>,
 }
 
 impl Runs {
     fn new() -> Runs {
-        Runs { unread: None, stamp: None }
+        Runs { unread: None, stamp: None, applied: None }
     }
 
     /// Runs `m` and records it; a failure says whether nothing of it is in place, as [`run_undone`]'s
@@ -965,9 +967,14 @@ impl Runs {
         if self.stamp.is_none() {
             self.stamp = Some(SchemaStamp::of(db).await.unwrap_or(SchemaStamp(None)));
         }
-        let result = run_undone(db, m, self.stamp.as_ref()).await;
-        match result {
-            Ok(()) => self.unread = Some(m.name.clone()),
+        let result = run_undone(db, m, self.stamp.as_ref(), self.applied).await;
+        match &result {
+            Ok(()) => {
+                self.unread = Some(m.name.clone());
+                self.applied = self.applied.map(|n| n + 1);
+            }
+            // Another run's migrations are in the schema now: the next read of the database stores it.
+            Err(f) if f.error.code.as_deref() == Some(RACED) => {}
             Err(Failure { undone: true, .. }) => self.finish(db).await,
             // What it may have left must not be read as the schema the rows before it left: they stay
             // pending, as a run cut off leaves them.
@@ -990,11 +997,11 @@ impl Runs {
 /// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
 /// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
 /// have left part of itself, or finished before its row could be written.
-async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Failure> {
+async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
     let undone = db.dialect() != Dialect::Mysql;
     let mut tries = 1;
     loop {
-        match run_once(db, m, record).await {
+        match run_once(db, m, record, applied).await {
             Ok(()) => return Ok(()),
             Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
             Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
@@ -1065,7 +1072,17 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
     }
 }
 
-async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
+/// The code of the error a SQLite migration's run gives where another run applied migrations since
+/// this one read the history: the deploy reads the database again.
+const RACED: &str = "reylo-raced";
+
+/// Why a migration may not turn foreign keys on, on Turso's engine.
+const TURSO_KEYS_ON: &str = "It turns foreign keys on, which Turso's engine takes inside the migration's transaction, so dropping a table others reference would cascade to their rows: take it out, since Reylo sets them back as they were after each migration.";
+
+/// Runs `m`, with its row where `record` says; on SQLite, `applied` is how many applied rows the
+/// history holds as the deploy last read it, which a history read again before the migration runs
+/// must still hold.
+async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Ran> {
     let d = db.dialect();
     if db.is_dsql() {
         return run_on_dsql(db, m, record).await;
@@ -1142,13 +1159,46 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
     if d == Dialect::Sqlite {
         db.exec("pragma foreign_keys = off").await?;
     }
-    db.exec(if d == Dialect::Mysql { "start transaction" } else { "begin" }).await?;
+    // On SQLite the write lock is taken as the transaction begins, so that the history read under it
+    // is the one the migration's row joins. A database another connection is writing to answers busy,
+    // which is a wait like a lock's.
+    let begun = match d {
+        Dialect::Mysql => db.exec("start transaction").await,
+        Dialect::Sqlite => sqlite_wait(db, "begin immediate").await,
+        Dialect::Postgres => db.exec("begin").await,
+    };
+    if let Err(e) = begun {
+        if d == Dialect::Sqlite {
+            let _ = db.exec("pragma foreign_keys = on").await;
+        }
+        return Err(e.into());
+    }
     let result = async {
         if d == Dialect::Postgres {
             limit_lock_wait(db).await?;
         }
+        // A SQLite database holds no lock of a run's for its whole length where no file of this
+        // machine's can stand for it (an app's own connection, a libSQL server another machine
+        // deploys to too): a history another run added to since this one read it is read again.
+        if let (Dialect::Sqlite, Some(expected)) = (d, applied) {
+            let history = history_table(db).await?;
+            let now = db.rows(&format!("select count(*) as n from {history} where applied_at is not null")).await?;
+            if now.first().and_then(|r| r.text("n").parse::<usize>().ok()) != Some(expected) {
+                return Err(Ran::Failed(Error { message: format!("another run of reylo migrate applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
+            }
+        }
         db.script_or_wait(&m.sql).await?;
         if d == Dialect::Sqlite {
+            // Turso's engine takes the pragma inside a transaction, where a rebuilt table's drop
+            // then cascades: a migration that turned them on in a way the check before the run didn't
+            // read fails here, and its rollback undoes the cascade.
+            // A migration that turns them on itself only after its last change is run as written,
+            // here and in `reylo migrate dev`, which refuses nothing before the run; a replay runs
+            // what a database already ran.
+            let after_last_change = crate::sql::assigns_foreign_keys(&m.sql) && !crate::sql::turns_foreign_keys_on(&m.sql);
+            if record.is_some() && db.is_turso() && !after_last_change && db.rows("pragma foreign_keys").await?.first().and_then(|r| r.first()) == Some("1") {
+                return Err(Ran::Failed(Error::new(TURSO_KEYS_ON.into())));
+            }
             let broken = db.broken_keys().await?;
             if broken > 0 {
                 return Err(Ran::Failed(Error::new(format!("{broken} rows break a foreign key after this migration"))));
@@ -1159,7 +1209,12 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
             let mark = stamp.mark(db).await?;
             insert_row(db, m, true, Some(&mark)).await?;
         }
-        db.exec("commit").await?;
+        // SQLite's commit answers busy while another connection reads, in a journal that isn't WAL.
+        if d == Dialect::Sqlite {
+            sqlite_wait(db, "commit").await?;
+        } else {
+            db.exec("commit").await?;
+        }
         Ok(())
     }
     .await;
@@ -1888,6 +1943,59 @@ fn refuse(problems: &[Problem], log: Log<'_>) -> i32 {
 
 /// What every command calls a database changed by hand since its last migration.
 const CHANGED_OUTSIDE: &str = "This database was changed outside its migrations";
+
+/// The fix for a change outside the migrations that holds what they don't make, which another tool
+/// may have made: a sync tool's table, the trigger it puts on the project's, its functions.
+fn left_out_fix(problem: Problem) -> Problem {
+    problem.fix("If another tool made it, leave it out in .reylo.yaml under migrate.exclude", &["https://reylo.dev/docs/configuration#migrateexclude"])
+}
+
+/// Whether `added`, catalog lines a database has that its migrations don't make, name an object
+/// `migrate.exclude` can leave out on `d` that none of `removed`, the lines the migrations make that
+/// it doesn't have, names too: a column or an index is its table's, which the list would leave out
+/// whole, an object whose definition changed is the migrations', and SQLite keeps every trigger in
+/// the migrations.
+fn excludable(added: &[String], removed: &[String], d: Dialect) -> bool {
+    let kinds: &[&str] = match d {
+        Dialect::Postgres => &["schema", "table", "view", "materialized view", "foreign table", "sequence", "function", "trigger", "publication", "event trigger"],
+        Dialect::Mysql => &["table", "view", "function", "procedure", "trigger", "event"],
+        Dialect::Sqlite => &["table", "view"],
+    };
+    // A line's object: its kind and its name, past the words a routine's definition opens with.
+    let object = |line: &str| -> Option<(String, String)> {
+        let kind = kinds.iter().filter(|k| line.strip_prefix(**k).is_some_and(|rest| rest.starts_with(' '))).max_by_key(|k| k.len())?;
+        let rest = &line[kind.len()..];
+        // MySQL's line of a table's options names the table after `options`; a table named so has its engine next.
+        if d == Dialect::Mysql && *kind == "table" && rest.starts_with(" options ") && !rest[" options ".len()..].starts_with("engine=") {
+            return None;
+        }
+        const OPENING: [&str; 7] = ["create", "or", "replace", "function", "procedure", "trigger", "constraint"];
+        let name = rest.split_whitespace().find(|w| !OPENING.contains(&w.to_ascii_lowercase().as_str()))?;
+        let mut name = name.split('(').next().unwrap_or(name).to_ascii_lowercase();
+        // A MySQL trigger's line writes its name unquoted, before its timing and event.
+        if *kind == "trigger" && d == Dialect::Mysql {
+            static MYSQL_TRIGGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ (.+?) (?:BEFORE|AFTER) (?:INSERT|UPDATE|DELETE) on ").expect("a valid pattern"));
+            if let Some(c) = MYSQL_TRIGGER.captures(rest) {
+                name = c[1].to_ascii_lowercase();
+            }
+        }
+        // On Postgres a trigger's name is its table's, two tables each having one of a name: the table
+        // is the name after the first ON outside quotes, which a column's quoted name may hold. A
+        // MySQL trigger's name is the schema's own.
+        if *kind == "trigger" && d == Dialect::Postgres {
+            let def = rest.trim_start().strip_prefix("CREATE ").unwrap_or(rest);
+            let def = def.strip_prefix("CONSTRAINT ").unwrap_or(def);
+            if let Some((trigger, after)) = def.strip_prefix("TRIGGER ").map(first_name) {
+                if let Some((_, on)) = outside_quotes(after.trim_start(), " ON ") {
+                    name = format!("{} on {}", trigger, first_name(on).0);
+                }
+            }
+        }
+        Some((kind.to_string(), name))
+    };
+    let made: std::collections::BTreeSet<(String, String)> = removed.iter().filter_map(|l| object(l)).collect();
+    added.iter().filter_map(|l| object(l)).any(|o| !made.contains(&o))
+}
 
 /// One thing a check refuses: its heading, and the lines under it, the SQL first and what to run last.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2945,10 +3053,17 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             problems.push(problem);
         }
     }
-    // init.sql, which `init` writes, holds the whole schema and runs only on an empty database.
-    for p in pending.iter().filter(|f| f.name != INIT) {
+    // init.sql, which `init` writes, holds the whole schema and runs only on an empty database. On
+    // SQLite it runs in a transaction like any migration, so its own commit would end that transaction
+    // before its row is written: it is held to the same.
+    for p in pending.iter().filter(|f| f.name != INIT || d == Dialect::Sqlite) {
         if let Some(why) = atomicity_problem(&p.sql, d) {
             problems.push(Problem::new("not-atomic", format!("Migration {} can't run atomically", p.name)).note(why));
+        }
+    }
+    if db.is_turso() {
+        for p in pending.iter().filter(|p| crate::sql::turns_foreign_keys_on(&p.sql)) {
+            problems.push(Problem::new("turns-foreign-keys-on", format!("Migration {} may turn foreign keys on", p.name)).note(TURSO_KEYS_ON));
         }
     }
     if server.is_some() {
@@ -3008,16 +3123,24 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // No replay: the fingerprint says whether the database is as Reylo's last run left it.
         if unchanged == Some(false) {
             let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+            // Unknown where no catalog was stored: then it may hold something new.
+            let mut added = true;
             if let Some(stored) = match applied.last() {
                 Some(last) => stored_catalog(db, &last.name).await?,
                 None => None,
             } {
-                problem = problem.lines(changed_lines(&stored, &fingerprinted(&live, db.dialect()), db.dialect()));
+                let now = fingerprinted(&live, db.dialect());
+                let (gone, came) = difference(&stored, &now);
+                added = excludable(&came, &gone, db.dialect());
+                problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
-            let problem = problem
+            let mut problem = problem
                 .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
                 .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
                 .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]);
+            if added {
+                problem = left_out_fix(problem);
+            }
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
         // A first run is on an empty database: there is no history to say what else this one holds.
@@ -3192,6 +3315,9 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         problem = problem.fix(format!("Migration {it} makes exactly this change: record it here, running nothing, and deploy runs {rest} after it"), &["reylo migrate history push"]);
     } else {
         problem = keep_fixes(problem, run.schema_sql.is_some().then_some(run.schema.as_str()), only_live.is_empty(), only_history.is_empty());
+        if excludable(&only_live, &only_history, run.d) {
+            problem = left_out_fix(problem);
+        }
     }
     Ok(vec![problem])
 }
@@ -4343,53 +4469,100 @@ fn left_out_note(server: &Server, log: Log<'_>) {
     }
 }
 
+/// What one read of the database came to: the exit code, or, where another run applied migrations
+/// after this one read it (SQLite, which no lock of a run's holds everywhere), how many applied rows
+/// that read found.
+enum Attempt {
+    Done(i32),
+    Raced(usize),
+}
+
 async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
-    let _held = lock(db, opts).await?;
-    let mut plan = check(db, None, opts).await?;
-    if plan.ok() {
-        plan.problems.extend(late_on(db, opts, &plan).await?);
-    }
-    if !plan.ok() {
-        return Ok(refuse(&plan.problems, log));
-    }
-    let history = read_history(db).await?;
-    if plan.unchanged.is_none() && history.iter().any(|r| r.applied) {
-        log(&uncompared_line());
-    }
-    // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
-    let mut runs = Runs { unread: plan.resumed.clone(), ..Runs::new() };
-    if plan.pending.is_empty() {
-        // A fingerprint that can't be compared is stored again, for the next run to compare.
-        if plan.unchanged.is_none() {
-            if let Some(last) = history.iter().rfind(|r| r.applied) {
-                ensure_history(db).await?;
-                store_fingerprint(db, &last.name).await?;
+    let held = lock(db, opts).await?;
+    // A SQLite database no lock of the run's holds (an app's own connection) takes the database's
+    // write lock for the check instead. Elsewhere it would only stop the app's writes for the check's
+    // length: the command line's file lock holds its runs apart, and a libSQL server's write lock,
+    // over a pipeline per statement, would stop them for the whole of a long read.
+    let guard = db.dialect() == Dialect::Sqlite && held.is_none() && !db.is_libsql();
+    // What this run applied, across its reads of the database.
+    let mut applied: Vec<serde_json::Value> = Vec::new();
+    let mut read: Option<usize> = None;
+    loop {
+        match deploy_once(db, opts, log, &mut applied, guard).await? {
+            Attempt::Done(code) => return Ok(code),
+            // Each race is another run's migration committed, so each read finds more applied, and
+            // the reads end; one that finds no more is a fault, not a race.
+            Attempt::Raced(seen) => {
+                if read.is_some_and(|before| seen <= before) {
+                    return Err(Error::new(format!("this database's history read {seen} applied migrations twice, though another run of reylo migrate was applying more: try again")));
+                }
+                read = Some(seen);
+                log(&note("Another run of reylo migrate applied migrations meanwhile: reading the database again"));
             }
         }
-        runs.finish(db).await;
-        log(&format!("{} Up to date", paint("green", "✓")));
-        return Ok(0);
     }
-    ensure_history(db).await?;
-    drop_leftovers(db, &plan.leftovers, log).await?;
+}
+
+/// How long a run waits for a SQLite database's write lock, as long as it waits for MySQL's: another
+/// run holds it for the whole of a migration, however long that runs.
+const SQLITE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Runs `sql`, a transaction's `begin immediate` or its `commit`, on SQLite, again after a pause
+/// while another connection holds the database and it answers busy.
+async fn sqlite_wait(db: &mut Db, sql: &str) -> Result<(), Error> {
+    let started = crate::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(20);
+    loop {
+        match db.exec(sql).await {
+            // Busy with this connection's own statements is no other connection's lock, and never ends by waiting.
+            Err(e) if e.waited_for_a_lock() && !e.message.contains("statements in progress") => {
+                if started.elapsed() >= SQLITE_WAIT {
+                    return Err(Error::new(format!("another connection held this database's write lock for ten minutes: {e}")));
+                }
+                db.sleep(pause).await?;
+                pause = (pause * 2).min(std::time::Duration::from_secs(1));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// What the check left the run: its exit code, done, or the plan to run with the history it read.
+enum Ready {
+    Done(i32),
+    Run(Plan, Vec<HistoryRow>),
+}
+
+/// One read of the database and the run of what it has pending. `applied` gathers each migration
+/// this run applied. Where `guard` says, the check and what readies the run hold SQLite's write lock,
+/// so that another run's migration commits before it or after it, never between its reads.
+async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Vec<serde_json::Value>, guard: bool) -> Result<Attempt, Error> {
+    if guard {
+        sqlite_wait(db, "begin immediate").await?;
+    }
+    let mut ready = ready_run(db, opts, log, applied).await;
+    if guard {
+        if ready.is_ok() {
+            if let Err(e) = sqlite_wait(db, "commit").await {
+                ready = Err(e);
+            }
+        }
+        // A commit that failed leaves its transaction open, on a connection the app goes on using.
+        if ready.is_err() {
+            let _ = db.exec("rollback").await;
+        }
+    }
+    let (plan, history) = match ready? {
+        Ready::Done(code) => return Ok(Attempt::Done(code)),
+        Ready::Run(plan, history) => (plan, history),
+    };
+    let read = history.iter().filter(|r| r.applied).count();
+    // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
+    let mut runs = Runs { unread: plan.resumed.clone(), applied: Some(read), ..Runs::new() };
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
-    // On Aurora DSQL the check refused any it read, so one here is a deploy's that started since.
-    if let Some(r) = history.iter().find(|r| !r.applied).filter(|_| db.is_dsql()) {
-        let (files, _) = opts.migrations()?;
-        return Ok(refuse(&[cut_off_problem(r, &files, &shown(&opts.dir), false, db)], log));
-    }
-    // Rows marked started belong to pending migrations: they are written again below. On Aurora DSQL,
-    // which has no lock to hold deploys apart, the check refused any it read, so one here was written
-    // since by a deploy running now: it stays, and this run's own row for that migration conflicts
-    // with it, so the migration runs once.
-    if !db.is_dsql() {
-        let history_name = history_table(db).await?;
-        db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
-    }
     let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
     let mut code = 0;
-    let mut applied: Vec<serde_json::Value> = Vec::new();
     for m in &plan.pending {
         let at = crate::time::Instant::now();
         match runs.run(db, m).await {
@@ -4398,12 +4571,14 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                 rows.row(log, &paint("green", "✓"), &m.name, &format!("applied {}", paint("dim", &format!("· {ms} ms"))));
                 applied.push(serde_json::json!({ "name": m.name, "state": "applied", "ms": ms as u64 }));
             }
+            // The next read of the database, under its lock, stores what this run's migrations left.
+            Err(f) if f.error.code.as_deref() == Some(RACED) => return Ok(Attempt::Raced(read)),
             Err(f) => {
                 rows.row(log, &paint("bold red", "✗"), &m.name, "failed");
                 applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.message }));
                 log("");
                 let started = started.contains(&m.name.as_str());
-                let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from))).collect();
+                let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from)).filter(|n| !history.iter().any(|r| r.applied && &r.name == n))).collect();
                 let problem = match if started { None } else { rows_failure(db, opts, m, &f, &ran, &plan.pending).await } {
                     Some(problem) => problem,
                     None => deploy_failure(m, &f.error, d, started, f.undone),
@@ -4417,9 +4592,65 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     runs.finish(db).await;
     set_result(serde_json::json!({ "migrations": applied }));
     if code == 0 {
-        log(&format!("{} Applied {} migration{}", paint("green", "✓"), plan.pending.len(), if plan.pending.len() == 1 { "" } else { "s" }));
+        log(&applied_line(applied.len()));
     }
-    Ok(code)
+    Ok(Attempt::Done(code))
+}
+
+/// The check, and the history table readied for the run: done where the check refused or nothing is
+/// pending, else the plan and the history it was made from.
+async fn ready_run(db: &mut Db, opts: &Options, log: Log<'_>, applied: &[serde_json::Value]) -> Result<Ready, Error> {
+    let mut plan = check(db, None, opts).await?;
+    if plan.ok() {
+        plan.problems.extend(late_on(db, opts, &plan).await?);
+    }
+    if !plan.ok() {
+        // What an earlier read of the database ran stays in the result.
+        if !applied.is_empty() {
+            set_result(serde_json::json!({ "migrations": applied }));
+        }
+        return Ok(Ready::Done(refuse(&plan.problems, log)));
+    }
+    let history = read_history(db).await?;
+    if plan.unchanged.is_none() && history.iter().any(|r| r.applied) {
+        log(&uncompared_line());
+    }
+    if plan.pending.is_empty() {
+        // A fingerprint that can't be compared is stored again, for the next run to compare.
+        if plan.unchanged.is_none() {
+            if let Some(last) = history.iter().rfind(|r| r.applied) {
+                ensure_history(db).await?;
+                store_fingerprint(db, &last.name).await?;
+            }
+        }
+        // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
+        Runs { unread: plan.resumed.clone(), ..Runs::new() }.finish(db).await;
+        if !applied.is_empty() {
+            set_result(serde_json::json!({ "migrations": applied }));
+        }
+        log(&if applied.is_empty() { format!("{} Up to date", paint("green", "✓")) } else { applied_line(applied.len()) });
+        return Ok(Ready::Done(0));
+    }
+    ensure_history(db).await?;
+    drop_leftovers(db, &plan.leftovers, log).await?;
+    // On Aurora DSQL the check refused any it read, so one here is a deploy's that started since.
+    if let Some(r) = history.iter().find(|r| !r.applied).filter(|_| db.is_dsql()) {
+        let (files, _) = opts.migrations()?;
+        return Ok(Ready::Done(refuse(&[cut_off_problem(r, &files, &shown(&opts.dir), false, db)], log)));
+    }
+    // Rows marked started belong to pending migrations: they are written again below. On Aurora DSQL,
+    // which has no lock to hold deploys apart, the check refused any it read, so one here was written
+    // since by a deploy running now: it stays, and this run's own row for that migration conflicts
+    // with it, so the migration runs once.
+    if !db.is_dsql() {
+        let history_name = history_table(db).await?;
+        db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
+    }
+    Ok(Ready::Run(plan, history))
+}
+
+fn applied_line(n: usize) -> String {
+    format!("{} Applied {n} migration{}", paint("green", "✓"), if n == 1 { "" } else { "s" })
 }
 
 /// A failed migration's row and its error; on MySQL, or for a statement that runs alone, what of it
@@ -7785,18 +8016,21 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                 } else {
                     database = "changed";
                     let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+                    let mut added = true;
                     if let Some(last) = history.iter().rfind(|r| r.applied) {
                         if let Some(stored) = stored_catalog(db, &last.name).await? {
-                            let lines = changed_lines(&stored, &fingerprinted(&now_lines, db.dialect()), db.dialect());
+                            let now = fingerprinted(&now_lines, db.dialect());
+                            let (gone, came) = difference(&stored, &now);
+                added = excludable(&came, &gone, db.dialect());
+                            let lines = changed_lines(&stored, &now, db.dialect());
                             changes = lines.iter().map(|l| l.trim().to_string()).collect();
                             problem = problem.lines(lines);
                         }
                     }
-                    problems.push(
-                        problem
-                            .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
-                            .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]),
-                    );
+                    let problem = problem
+                        .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
+                        .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]);
+                    problems.push(if added { left_out_fix(problem) } else { problem });
                 }
             }
             None => said.push(uncompared_line()),
@@ -8161,7 +8395,8 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
     };
     let problem = problem.note("Files written from its history wouldn't make it either.");
     let schema = opts.schema_exists().then(|| shown(&opts.schema));
-    Ok((history, vec![keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty())]))
+    let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
+    Ok((history, vec![if excludable(&only_live, &only_history, db.dialect()) { left_out_fix(problem) } else { problem }]))
 }
 
 /// `reylo migrate new <name>`: a migration named with the current UTC time, refused while any
@@ -12177,6 +12412,10 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         Some(statements) => problem.fix("To undo it", &[&format!("reylo run {}", shell_word(&statements.join(" ")))]),
         None => problem.note("To undo it, change it back by hand."),
     };
+    let unexplained: Vec<String> = extra.iter().filter(|l| !explained_extra(l)).cloned().collect();
+    if excludable(&unexplained, &missing, d) {
+        problem = left_out_fix(problem);
+    }
     Ok(Some(problem.fix("To rebuild this database from the migrations, losing its rows", &["reylo db reset"])))
 }
 
@@ -12892,6 +13131,39 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    fn lines(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_exclude_hint_is_for_a_new_object_the_list_can_leave_out() {
+        // A new table, view, trigger or routine: another tool's, maybe.
+        assert!(excludable(&lines(&["table public.sync_state"]), &[], Dialect::Postgres));
+        assert!(excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.track() RETURNS trigger"]), &[], Dialect::Postgres));
+        assert!(excludable(&lines(&["table options engine=InnoDB collate=utf8mb4_0900_ai_ci"]), &[], Dialect::Mysql));
+        // A column or an index is its table's; a table's options are its table's.
+        assert!(!excludable(&lines(&["column public.users.hotfix bigint", "index public.users_hotfix on users (hotfix)"]), &[], Dialect::Postgres));
+        assert!(!excludable(&lines(&["table options users row_format=compressed"]), &[], Dialect::Mysql));
+        // A table named `options` is a table, and only MySQL writes a table's options on a line.
+        assert!(excludable(&lines(&["table options strict"]), &[], Dialect::Sqlite));
+        // A trigger on another table, of a name one has, is new.
+        assert!(excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), Dialect::Postgres));
+        // A quoted table's name and a quoted column's that holds ON are read as Postgres reads them.
+        assert!(excludable(&lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Lines" FOR EACH ROW EXECUTE FUNCTION f()"#]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE ON public."Order Items" FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        assert!(!excludable(&lines(&["trigger CREATE TRIGGER touch AFTER UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION f()"]), &lines(&[r#"trigger CREATE TRIGGER touch AFTER UPDATE OF "available on date" ON public.users FOR EACH ROW EXECUTE FUNCTION f()"#]), Dialect::Postgres));
+        // A MySQL trigger's whole name, spaces and all.
+        assert!(excludable(&lines(&["trigger sync orders AFTER INSERT on orders order=1 set @x = 1"]), &lines(&["trigger sync users AFTER INSERT on users order=1 set @x = 1"]), Dialect::Mysql));
+        // Its body, which may hold words like its header's, changed, is the same trigger.
+        assert!(!excludable(&lines(&["trigger touch AFTER INSERT on users order=1 set @x = 'audit BEFORE INSERT on users'"]), &lines(&["trigger touch AFTER INSERT on users order=1 set @x = 'BEFORE INSERT on users'"]), Dialect::Mysql));
+        // A MySQL trigger moved to another table is the one the migrations make.
+        assert!(!excludable(&lines(&["trigger touch AFTER UPDATE on orders order=1 set @x = 1"]), &lines(&["trigger touch AFTER UPDATE on users order=1 set @x = 1"]), Dialect::Mysql));
+        // A view the migrations make, defined anew, is theirs.
+        assert!(!excludable(&lines(&["view v select 2"]), &lines(&["view v select 1"]), Dialect::Sqlite));
+        assert!(!excludable(&lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 2"]), &lines(&["function CREATE OR REPLACE FUNCTION public.f() RETURNS int AS 1"]), Dialect::Postgres));
+        // SQLite keeps every trigger in the migrations.
+        assert!(!excludable(&lines(&["trigger t on orders"]), &[], Dialect::Sqlite));
+    }
+
     /// A read that would write is told from any other that fails by the server's code, on the servers
     /// `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name and skipped without them.
     #[cfg(feature = "cli")]
