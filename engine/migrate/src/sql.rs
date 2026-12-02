@@ -508,6 +508,35 @@ pub fn builds_index_alone(sql: &str, dialect: Dialect) -> bool {
     dialect == Dialect::Postgres && matches!(split_statements(sql, dialect).as_slice(), [one] if PG_BUILDS_INDEX.is_match(&head(one, 6)))
 }
 
+/// Whether a SQLite migration may turn foreign keys on: any `pragma foreign_keys` assignment (its name
+/// quoted or not, as itself or `main.foreign_keys`, explained or not) but a plain off, `0`, `off`, `no`
+/// or `false`, quoted or not. The engines read more spellings as on than any list keeps up with (`2`,
+/// `0x1`, `1.0`, `full`), so every other value counts. Turso's engine takes the pragma inside a
+/// transaction, where SQLite ignores it, so there a rebuilt table's drop would cascade.
+pub fn turns_foreign_keys_on(sql: &str) -> bool {
+    let bare = |t: &Token| t.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_uppercase();
+    split_statements(sql, Dialect::Sqlite).iter().any(|s| {
+        let t: Vec<&Token> = s.tokens.iter().filter(|t| t.kind != TokenKind::Symbol).collect();
+        let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.upper() == w);
+        // The command, past an `explain`, `explain query plan` or Turso's `… format = text|json`.
+        let mut i = 0;
+        if word(i, "EXPLAIN") {
+            i += 1;
+        }
+        if i == 1 && word(1, "QUERY") && word(2, "PLAN") {
+            i = 3;
+        }
+        if i == 3 && word(3, "FORMAT") {
+            i = 5;
+        }
+        if !word(i, "PRAGMA") {
+            return false;
+        }
+        let Some(at) = [i + 1, i + 2].into_iter().find(|&j| t.get(j).is_some_and(|x| bare(x) == "FOREIGN_KEYS")) else { return false };
+        t.get(at + 1).map(|x| bare(x)).is_some_and(|v| !["0", "OFF", "NO", "FALSE"].contains(&v.as_str()))
+    })
+}
+
 /// Why `sql` cannot run as one atomic migration on the dialect, or None when it can. A file runs in
 /// one transaction with its history row; so a statement that cannot run in a transaction must be
 /// its file's only statement, the file must not manage the transaction itself, and on MySQL, where

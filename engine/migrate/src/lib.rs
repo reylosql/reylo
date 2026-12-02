@@ -41,6 +41,7 @@ mod held;
 mod past;
 #[cfg(feature = "cli")]
 mod replay;
+mod keys;
 pub mod sql;
 pub mod terminal;
 mod time;
@@ -78,9 +79,10 @@ impl Error {
     }
 
     /// Whether the database gave up waiting for another session's lock: Postgres's
-    /// `lock_not_available` (55P03, at `lock_timeout`) or MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205).
+    /// `lock_not_available` (55P03, at `lock_timeout`), MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205), or
+    /// SQLite's `SQLITE_BUSY`, where another connection writes to the database past its busy timeout.
     pub fn waited_for_a_lock(&self) -> bool {
-        matches!(self.code.as_deref(), Some("55P03" | "1205"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "SQLITE_BUSY"))
     }
 
     /// Whether the database stopped a statement at a limit on its time: a lock waited for

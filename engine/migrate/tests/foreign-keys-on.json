@@ -1,0 +1,28 @@
+{
+  "about": "SQLite migrations that may turn foreign keys on (on) and ones that can't (off), however SQLite reads the pragma: any foreign_keys assignment but a plain off, 0, no or false, as itself or main.foreign_keys, quoted or not, explained or not. Turso's engine takes the pragma inside a migration's transaction, where a rebuilt table's drop would then cascade, so a deploy on it refuses one. engine/migrate/src/sql.rs (turns_foreign_keys_on) is held to it.",
+  "on": [
+    "pragma foreign_keys = on;",
+    "PRAGMA \"foreign_keys\" = ON;",
+    "pragma main.foreign_keys = 2;",
+    "pragma foreign_keys = 01;",
+    "pragma foreign_keys = 0x1;",
+    "pragma foreign_keys = 1.0;",
+    "pragma foreign_keys('yes');",
+    "pragma foreign_keys = full;",
+    "create table a (b); pragma [Foreign_Keys] = true;",
+    "explain pragma foreign_keys = on;",
+    "EXPLAIN QUERY PLAN PRAGMA foreign_keys = 1;",
+    "explain query plan format = json pragma foreign_keys = on;"
+  ],
+  "off": [
+    "pragma foreign_keys = off;",
+    "pragma foreign_keys = 0;",
+    "PRAGMA foreign_keys = 'No';",
+    "pragma foreign_keys;",
+    "pragma foreign_key_check;",
+    "-- pragma foreign_keys = on\ncreate table a (b);",
+    "select 'pragma foreign_keys = on';",
+    "create table pragma (foreign_keys integer);",
+    "create table t (pragma text, foreign_keys int, yes int);"
+  ]
+}
