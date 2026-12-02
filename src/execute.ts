@@ -273,7 +273,7 @@ export type DriverClient<D extends Dialect = Dialect, P = Bound> = {
   /** The rows of the statement on a client `atOnce` took: at once, or a promise where its statement answers with one. */
   runSync?(c: AnyClient, prepared: P): unknown[] | Promise<unknown[]>;
   /** The rows of `run` on a connection a wrapper lends (a Knex instance's), or undefined where `c` is no such wrapper. */
-  lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined;
+  lend?(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
 
 /** The drivers a query runs on: a module passes them, and a query defined by hand with `defineQuery` has every one. */
@@ -292,10 +292,10 @@ function unwrapped(query: QueryModule, c: AnyClient): AnyClient {
 }
 
 /** The rows of `run` on a connection a wrapper lends (a Knex instance), by the drivers that know one, or undefined where `c` is no such wrapper. */
-function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined {
-  if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run);
+function lent(query: QueryModule, c: AnyClient, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal: AbortSignal | undefined): Promise<unknown[]> | undefined {
+  if (!query.drivers) return query.runtime.wrappers?.knex(c, query.dialect, run, signal);
   for (const d of query.drivers) {
-    const rows = d.lend?.(c, query.dialect, run);
+    const rows = d.lend?.(c, query.dialect, run, signal);
     if (rows !== undefined) return rows;
   }
   return undefined;
@@ -358,7 +358,7 @@ export type AbortSignal = {
   removeEventListener(type: "abort", listener: () => void): void;
 };
 
-/** What `.run()` and `.try()` take after the parameters. */
+/** What `.run()` and `.try()` take after the parameters, and `.with()` after the client. */
 export type RunOptions = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
@@ -369,6 +369,38 @@ export type RunOptions = {
    */
   readonly signal?: AbortSignal | undefined;
 };
+
+/**
+ * A connection a pool or a wrapper hands out, waited for no longer than `signal` lasts: aborted
+ * first, it rejects with the signal's reason, and the connection, once it comes, goes straight back
+ * through `giveBack`, having run nothing.
+ */
+export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | undefined, giveBack: (connection: T) => unknown): Promise<T> {
+  const got = Promise.resolve(getting);
+  if (signal === undefined) return got;
+  return new Promise<T>((resolve, reject) => {
+    let gone = false;
+    const abort = () => {
+      gone = true;
+      reject(signal.reason);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    got.then(
+      (connection) => {
+        signal.removeEventListener("abort", abort);
+        if (!gone) return resolve(connection);
+        try {
+          Promise.resolve(giveBack(connection)).catch(() => {});
+        } catch {}
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
 
 /** A connection mysql2 opens to send a `KILL QUERY` (`mysql2KillConnection`). */
 export type KillConnection = { on(event: "error", listener: () => void): unknown; query(sql: string, callback: (error: unknown, rows: any) => void): unknown; destroy(): void };
@@ -488,7 +520,7 @@ export function execute<D extends Dialect>(
 ): unknown[] | Promise<unknown[]> {
   const { runtime } = query;
   const c = unwrapped(query, client as AnyClient);
-  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal));
+  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal), signal);
   if (onConnection) return onConnection;
   if (runtime.answersAtOnce?.(c, query)) return withCodecs(query, syncRows(c, query, params));
   const rows = executeAsync(c, query, params, signal);
@@ -571,13 +603,13 @@ const knexDrivers: Readonly<Record<string, Dialect>> = { pg: "postgres", mysql2:
  * rolled back has given its connection back to the pool, so it is refused, as Knex refuses it. Its
  * type cannot say which database an instance is for, so one for another database is refused here.
  */
-async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> {
+async function onKnexConnection(knex: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> {
   const driver: unknown = knex.client.driverName;
   const database = typeof driver === "string" && Object.hasOwn(knexDrivers, driver) ? knexDrivers[driver] : undefined;
   if (typeof driver === "string" && database === undefined) throw new TypeError(`reylo cannot run on a Knex instance over ${driver}: it reads the connections of ${Object.keys(knexDrivers).join(", ")}.`);
   if (database !== undefined && database !== dialect) throw new TypeError(`reylo cannot run a ${dialect} statement on a Knex instance for ${driver}, a ${database} driver: pass a Knex instance for ${dialect}.`);
   if (typeof knex.isCompleted === "function" && knex.isCompleted()) throw new Error("reylo cannot run a statement on a Knex transaction that has already committed or rolled back: its connection is back in the pool.");
-  const connection = await knex.client.acquireConnection();
+  const connection: AnyClient = await checkedOut(knex.client.acquireConnection(), signal, (connection) => knex.client.releaseConnection(connection));
   try {
     return await run(connection);
   } finally {
@@ -590,14 +622,14 @@ export type Wrappers = {
   /** The driver's client a Drizzle database runs on (`underneath`), else `c` itself. */
   underneath(c: AnyClient): AnyClient;
   /** The rows of `run` on a connection a Knex instance lends, or undefined where `c` is none. */
-  knex(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>): Promise<unknown[]> | undefined;
+  knex(c: AnyClient, dialect: Dialect, run: (connection: AnyClient) => unknown[] | Promise<unknown[]>, signal?: AbortSignal): Promise<unknown[]> | undefined;
 };
-export const wrappers: Wrappers = { underneath, knex: (c, dialect, run) => (isKnex(c) ? onKnexConnection(c, dialect, run) : undefined) };
+export const wrappers: Wrappers = { underneath, knex: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined) };
 
 /** A Knex instance, transaction or savepoint over one of the dialect's drivers: Reylo runs on a connection it lends. */
 export const knexDriver: DriverClient = {
   label: "a Knex instance over one of them",
-  lend: (c, dialect, run) => (isKnex(c) ? onKnexConnection(c, dialect, run) : undefined),
+  lend: (c, dialect, run, signal) => (isKnex(c) ? onKnexConnection(c, dialect, run, signal) : undefined),
 };
 
 /** The synchronous path alone, for `runSync`: any other client is refused before anything runs. */

@@ -37,7 +37,7 @@ test("an aborted signal rejects with its reason and touches nothing: .run(), .tr
   await assert.rejects(one.run(untouchable, {}, { signal }), (e) => e === reason);
   await assert.rejects(one.run(untouchable, undefined, { signal }), (e) => e === reason);
   await assert.rejects(sleep.try(untouchable, { s: 1 }, { signal }), (e) => e === reason);
-  await assert.rejects(sleep.with(untouchable)({ s: 1 }, { signal }), (e) => e === reason);
+  await assert.rejects(sleep.with(untouchable, { signal })({ s: 1 }), (e) => e === reason);
   // The default reason is the AbortError the signal made.
   await assert.rejects(one.run(untouchable, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
@@ -48,6 +48,13 @@ test("the options are { signal } alone, and anything else is refused before the 
   await assert.rejects(one.run(untouchable, {}, { sginal: signal } as never), { name: "TypeError", message: 'The options after the parameters take signal alone; got "sginal".' });
   await assert.rejects(one.run(untouchable, {}, { signal: "soon" } as never), { name: "TypeError", message: "The option signal takes an AbortSignal; got string." });
   await assert.rejects(one.try(untouchable, {}, null as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got null." });
+  assert.throws(() => one.with(untouchable, signal as never), { name: "TypeError", message: "The options after the parameters are an object, { signal }; got an AbortSignal itself: pass { signal }." });
+  // A signal among the parameters, which a statement that takes none would otherwise ignore.
+  await assert.rejects(one.run(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, {}, { signal })." });
+  await assert.rejects(sleep.run(untouchable, { s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, { ... }, { signal })." });
+  // A synchronous statement can't be cancelled, so it takes nothing after its parameters.
+  assert.throws(() => (one.runSync as (...args: unknown[]) => unknown)(untouchable, {}, { signal }), { name: "TypeError", message: ".runSync() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one." });
+  assert.throws(() => (one.trySync as (...args: unknown[]) => unknown)(untouchable, {}, { signal }), { name: "TypeError", message: ".trySync() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one." });
 });
 
 test("whileRunning: the cancel runs once, on abort, the listener goes when the statement settles, and the result waits for the cancel", async () => {
@@ -131,13 +138,24 @@ test("pg: a running statement is cancelled on the server, on a Pool, a Client an
     assert.equal(await one.run(client), 1);
     const checkedOut = await pool.connect();
     try {
-      await cancels((signal) => sleep.with(checkedOut)({ s: 5 }, { signal }));
+      await cancels((signal) => sleep.with(checkedOut, { signal })({ s: 5 }));
       assert.equal(await one.run(checkedOut), 1);
     } finally {
       checkedOut.release();
     }
     // `.try()` rejects with the reason, not with Postgres's query_canceled (57014).
     await cancels((signal) => sleep.try(pool, { s: 5 }, { signal }));
+    // A wait for a connection of an exhausted pool ends with the signal, and the connection that comes later goes back unused.
+    const held = await pool.connect();
+    const waited = timed(() => sleep.run(pool, { s: 5 }, { signal: AbortSignal.timeout(150) }));
+    const { ms, error } = await waited;
+    assert.equal((error as Error)?.name, "TimeoutError");
+    assert.ok(ms < 1000, `took ${ms} ms`);
+    held.release();
+    assert.equal(await one.run(pool), 1);
+    assert.equal(pool.idleCount + pool.waitingCount, 1);
+    // The function .with() returns takes its parameters alone, so map's other arguments bind nothing.
+    assert.deepEqual(await Promise.all([{ s: 0 }, { s: 0 }].map(sleep.with(pool, { signal: new AbortController().signal }))), [[""], [""]]);
     // A custom reason is the rejection itself.
     const controller = new AbortController();
     const mine = new Error("mine");
@@ -285,7 +303,7 @@ test("mysql2: a running statement on a Pool is killed on the server, on the conn
     await cancels((signal) => mysqlSleep.run(pool, { s: 5 }, { signal }));
     assert.equal(await mysqlOne.run(pool), 1n);
     await cancels((signal) => mysqlSleep.try(pool, { s: 5 }, { signal }));
-    await cancels((signal) => mysqlSleep.with(callbackPool)({ s: 5 }, { signal }));
+    await cancels((signal) => mysqlSleep.with(callbackPool, { signal })({ s: 5 }));
     assert.equal(await mysqlOne.run(callbackPool), 1n);
     const [conn] = [await pool.getConnection()];
     try {

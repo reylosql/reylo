@@ -38,8 +38,6 @@ type Connection = { readonly executeUnprepared: (sql: string, params: ReadonlyAr
 /** @effect/sql-mysql2's connection: mysql2's PoolConnection on `conn`, and the permit every statement on it holds. */
 type MysqlConnection = Connection & { readonly conn?: { promise?: unknown; threadId?: number; destroy?: () => void }; readonly permit?: Semaphore.Semaphore };
 
-/** The few members of a mysql2 connection the kill below calls. */
-
 /** Each Effect SQL client's `driver`, by the dialect whose statements it runs. */
 const DRIVERS: { readonly [D in Dialect]: readonly string[] } = {
   postgres: ["pg"],
@@ -199,7 +197,6 @@ function onMysql<A>(sql: SqlClient.SqlClient, conn: Required<MysqlConnection>, r
   });
   return conn.permit.withPermit(statement);
 }
-
 
 // mysql2's error numbers as @effect/sql-mysql2 classifies them, so that an error reads the same
 // whichever of the two ran the statement. An error with no number, as a lost connection's, is

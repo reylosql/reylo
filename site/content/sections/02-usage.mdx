@@ -944,19 +944,19 @@ const user = await getUser.run(db, { id: 1 }, { signal: controller.signal });
 const posts = await listPosts.run(db, {}, { signal: AbortSignal.timeout(5000) });
 ```
 
-If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database. If the database finishes before the cancel lands, `.run()` resolves so a committed write never looks aborted. Inside a transaction, a cancelled statement fails the transaction as any error does.
+If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database, and it stops waiting for a pool's connection when the signal aborts. A statement the database finishes before the cancel lands resolves as usual. Inside a transaction, a cancelled statement fails the transaction as any error does.
 
 What an abort mid-statement does depends on your driver:
 
 | Driver | Mid-statement abort |
 | --- | --- |
-| `pg`, `postgres.js` 4, Knex (`pg`) | Cancels the running query on Postgres, unless another query waits behind it on the same client (`pg` also drops a queued query) |
-| Drizzle Postgres pools, Neon HTTP | Cancels a query that writes nothing (`.readOnly`); one that may write runs to its end |
+| `pg`, `postgres.js` 4.2, Knex (`pg`) | Cancels the running query on Postgres, unless another query waits behind it on the same client (`pg` also drops a queued query) |
+| Pools of `drizzle-orm/postgres/client`, Neon HTTP | Cancels a query that writes nothing (`.readOnly`) at once; one that may write runs to its end |
 | `mysql2` pools | Runs `KILL QUERY` from a second connection |
 | `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID |
-| `postgres.js` 3, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mysql2` and `mariadb` connections, `mariadb` pools, Knex (`mysql2`), Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
+| `postgres.js` before 4.2, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mysql2` and `mariadb` connections, `mariadb` pools, Knex (`mysql2`), Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
 
-Cancelled calls reject with `signal.reason`, wait for cancellation before settling and remove their listener so one signal works across calls. Passing a bare `AbortSignal` or unknown option throws a `TypeError`, and `.runSync()` takes no signal.
+Drizzle over one of these drivers cancels as that driver does. A cancelled call rejects with `signal.reason`, and Reylo removes its listener, so one signal can serve many calls. A bare `AbortSignal`, an unknown option, or a `signal` among the parameters rejects with a `TypeError`. `.runSync()` takes no signal.
 
 ### `.runSync()`
 
@@ -1111,4 +1111,4 @@ const get = getUser.with(db);
 const user = await get({ id: 1 });
 ```
 
-The bound function accepts the same options object, such as `get({ id: 1 }, { signal })`.
+To cancel the queries it runs, pass `{ signal }` after the client, as in `getUser.with(db, { signal })`.

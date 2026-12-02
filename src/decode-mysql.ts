@@ -28,7 +28,7 @@ import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { driversOf, knexDriver, mysql2KillConnection, vectorParameter, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { checkedOut, driversOf, knexDriver, mysql2KillConnection, vectorParameter, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -414,7 +414,7 @@ const MYSQL2_READ_ONLY = new Set([1290, 1792, 1836]);
  */
 async function mysql2WithSignal(m: AnyClient, text: string, signal: AbortSignal, run: (on: AnyClient) => Promise<unknown[]>): Promise<unknown[]> {
   if (typeof m.getConnection !== "function" || typeof m.release === "function") return await run(m);
-  const conn = await m.getConnection();
+  const conn = await checkedOut(m.getConnection(), signal, (conn: AnyClient) => conn.release());
   let destroy = false;
   try {
     if (signal.aborted) throw signal.reason;

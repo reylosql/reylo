@@ -30,7 +30,7 @@
 import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
-import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
+import { arrayLiteral, asByteaHex, checkedOut, driversOf, EFFECT_SQL, knexDriver, whileRunning, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
 import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
@@ -586,7 +586,7 @@ type PgConfig = { text: string; values: unknown[]; types: object };
  */
 async function pgWithSignal(c: AnyClient, config: PgConfig, signal: AbortSignal): Promise<PgResult> {
   if (typeof c.getTypeParser === "function") return onPgClient(c, config, signal, () => new (c.constructor as new (config: unknown) => AnyClient)(c.connectionParameters), {});
-  const client = await c.connect();
+  const client = await checkedOut(c.connect(), signal, (client: AnyClient) => client.release());
   const cancel: PgCancel = {};
   let failed: unknown;
   try {
@@ -830,12 +830,12 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   const pending = c.unsafe(text, params, { prepare: true });
   // postgres.js's own query has raw(). One without it comes from a wrapper, whose values the driver already converted.
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
-  // postgres.js 4.2 cancels a query on its signal(): a query not yet sent is never sent, and one
+  // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a query not yet sent is never sent, and one
   // running gets Postgres's cancel request once it is the connection's own, with no other caller's
   // statement pipelined behind it. postgres.js 3's cancel() can reach another caller's statement
   // pipelined on the connection, and loses the cancel's failure, so there the signal is checked
   // before the statement is sent alone.
-  if (signal !== undefined && typeof pending.signal === "function") pending.signal(signal);
+  if (signal !== undefined && typeof pending.signal === "function" && takesOwnParsers(pending)) pending.signal(signal);
   // A query with no columns of its own names its rows from the result, which `transform(false)` would
   // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
   if (columns !== undefined && takesOwnParsers(pending)) {

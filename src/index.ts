@@ -146,8 +146,11 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
-  /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
-  with(client: ClientFor<D>): (...args: RunArgs<Params>) => Promise<Materialize<Row, C>>;
+  /**
+   * The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`.
+   * `{ signal }` after the client cancels each statement the function runs, as `.run()` takes it.
+   */
+  with(client: ClientFor<D>, options?: RunOptions): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
@@ -221,6 +224,9 @@ export type QueryDefinition = {
   /** The checks of a typed JSON, structured or cast parameter, `checks` from "reylo": a build step passes them where the statement has one, so that an app none of whose statements has one bundles none of them. */
   checks?: Checks;
 };
+
+/** `.runSync()` or `.trySync()` given more than the client and the parameters: a synchronous statement takes no signal, since nothing can cancel it once it runs. */
+const unbounded = (method: string) => new TypeError(`.${method}() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one.`);
 
 /** The value of a row of one column. Its key is a name the database or the driver made up, which can differ from the one the analysis read, so the value is read without it. */
 function onlyValue(row: unknown): unknown {
@@ -338,7 +344,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
-    runSync: ((client: SyncClientFor<D>, params?: Params) => {
+    runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      if (rest.length) throw unbounded("runSync");
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
@@ -363,7 +370,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
           throw error;
         },
       )) as Query<Params, Row, C, D>["try"],
-    trySync: ((client: SyncClientFor<D>, params?: Params) => {
+    trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      if (rest.length) throw unbounded("trySync");
       try {
         return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
       } catch (error) {
@@ -372,13 +380,21 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) => (params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["with"],
+    // The options go with the client, so that the function takes its parameters alone, and `rows.map(get)` binds none of map's other arguments.
+    with: ((client: ClientFor<D>, options?: RunOptions) => {
+      signalOf(options);
+      return (params?: Params) => call(client, params, options);
+    }) as Query<Params, Row, C, D>["with"],
   };
   // `.run()`, `.try()` and the function `.with()` returns, with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;
     try {
       signal = signalOf(options);
+      // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
+      if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
+        throw new TypeError(`${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`);
+      }
     } catch (error) {
       return Promise.reject(error);
     }
