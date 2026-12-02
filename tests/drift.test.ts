@@ -213,7 +213,7 @@ test("postgres: a table whose columns are in another order than the build's is r
   const kinds = `create type account_type as enum ('user', 'organization')`;
   // Row values, whose text names no field: a table's two text columns, a type's fields, and a type a field was added to.
   const rowsBuilt = `create table people (id int primary key, email text, name text); insert into people values (1, 'ada@example.com', 'Ada'); create type pair as (n bigint, label text); create table boxes (id int primary key, p pair); insert into boxes values (1, row(42, 'x')); create type wide as (a int); create table wides (id int primary key, w wide); insert into wides values (1, row(1))`;
-  const rowsRunning = `create table people (id int primary key, name text, email text); insert into people values (1, 'Ada', 'ada@example.com'); create type pair as (label text, n bigint); create table boxes (id int primary key, p pair); insert into boxes values (1, row('x', 42)); create type wide as (a int, b account_type[]); create table wides (id int primary key, w wide); insert into wides values (1, row(1, '{user}'))`;
+  const rowsRunning = `create table people (id int primary key, name text, email text); insert into people values (1, 'Ada', 'ada@example.com'); create type pair as (label text, n bigint); create table boxes (id int primary key, p pair); insert into boxes values (1, row('x', 42)); create type wide as (a int, b account_type[]); create table wides (id int primary key, w wide); insert into wides values (1, row(1, '{user}')); create schema other; create table other.people (id int primary key, email text, name text); insert into other.people values (1, 'grace@example.com', 'Grace')`;
   const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization'); create table tagged (id int primary key, tags account_type[]); insert into tagged values (1, '{user}'); ${rowsBuilt}`;
   // The same table, its two last columns made in the other order, as a database built otherwise than the migrations can be;
   // and beside a declared enum array, an added column of the same type, which no declaration speaks for.
@@ -238,6 +238,7 @@ test("postgres: a table whose columns are in another order than the build's is r
   const box = await build("box", "select b from boxes b");
   const wides = await build("wides", "select w from wides");
   const nested = await build("nested", "select s from (select p from people p) s");
+  const repeated = await build("repeated", "select s from (select 1 as x, 2 as x, p from people p) s");
   const pg = driver("pg");
   const postgres = driver("postgres");
   const { PGlite } = driver("@electric-sql/pglite");
@@ -271,6 +272,25 @@ test("postgres: a table whose columns are in another order than the build's is r
         assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
       }
     }
+    // A client whose search_path finds another schema's table of the name, in the built order: read by the type the result names.
+    const elsewhere = new pg.Client({ connectionString: other.url, options: "-c search_path=other,public" });
+    await elsewhere.connect();
+    try {
+      assert.deepEqual(await person.run(elsewhere), [{ p: { id: 1, email: "grace@example.com", name: "Grace" } }]);
+    } finally {
+      await elsewhere.end();
+    }
+    // Two first reads at once on a fresh pool, each publishing a whole layout.
+    const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
+    try {
+      await Promise.all([person.run(fresh), nested.run(fresh)]);
+      assert.deepEqual(await person.run(fresh), [{ p: { id: 1, email: "ada@example.com", name: "Ada" } }]);
+      assert.deepEqual(await nested.run(fresh), [{ s: { p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
+    } finally {
+      await fresh.end();
+    }
+    // A name a row the statement builds repeats keeps every field in its place.
+    assert.deepEqual(await repeated.run(client), [{ s: { x: 2, p: { id: 1, email: "ada@example.com", name: "Ada" } } }]);
     // A transaction of postgres.js 3, which keeps no options and so no renaming, names its columns all the same.
     assert.deepEqual(await js3.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
     assert.deepEqual(await js.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
