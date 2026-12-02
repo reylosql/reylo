@@ -4057,11 +4057,11 @@ async fn create_refuses_a_type_change_postgres_has_no_cast_for(mut p: P) {
     if p.d != Dialect::Postgres {
         return;
     }
-    let types = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as integer;";
-    p.file("20261027100000_jobs.sql", &format!("{types} create table jobs (id integer primary key, timeout_ms integer, token uuid, m mood, price cents, pause wait, code varchar(10));"));
+    let types = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as integer; create domain dollars as money;";
+    p.file("20261027100000_jobs.sql", &format!("{types} create table jobs (id integer primary key, timeout_ms integer, token uuid, m mood, price cents, pause wait, elapsed wait, fee dollars, code varchar(10));"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.exec("insert into jobs values (1, 5000, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'busy', 12.5, 90, 'x')").await;
-    let after = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as interval; create table jobs (id integer primary key, timeout_ms interval, token bytea, m state, price integer, pause wait, code varchar(20));";
+    p.exec("insert into jobs values (1, 5000, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'busy', 12.5, 90, 5000, 12.34, 'x')").await;
+    let after = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as interval; create domain dollars as numeric; create table jobs (id integer primary key, timeout_ms interval, token bytea, m state, price integer, pause wait, duration wait, fee dollars, code varchar(20));";
     p.schema(after);
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "retype", &Default::default(), log).await).await, 1);
@@ -4071,15 +4071,22 @@ async fn create_refuses_a_type_change_postgres_has_no_cast_for(mut p: P) {
     // A domain's values are its base type's.
     assert_has!(&out, r"✗ Column jobs\.price changes from (public\.)?cents to integer, which rounds to whole numbers\n");
     assert_has!(&out, r"✗ Column jobs\.pause changes from integer to interval with its domain (public\.)?wait, which Postgres has no cast for\n");
-    // An enum's labels go to another enum's, and a longer varchar holds every value.
-    assert!(!out.contains("Column jobs.m ") && !out.contains("Column jobs.code "), "{out}");
+    // A column renamed as its domain's base type changes is refused by its name before.
+    assert_has!(&out, r"✗ Column jobs\.elapsed changes from integer to interval with its domain (public\.)?wait, which Postgres has no cast for\n");
+    // An enum's labels go to another enum's, a longer varchar holds every value, and a domain's
+    // base type with a cast to the new one converts by it.
+    assert!(!out.contains("Column jobs.m ") && !out.contains("Column jobs.code ") && !out.contains("Column jobs.fee "), "{out}");
     assert!(p.files().iter().all(|f| !f.contains("_retype")), "nothing is written");
-    let choices = reylo_migrate::Choices { drop: vec!["jobs.timeout_ms".into(), "jobs.token".into(), "jobs.price".into(), "jobs.pause".into()], rename: vec![], blocking: true };
+    let choices = reylo_migrate::Choices { drop: vec!["jobs.timeout_ms".into(), "jobs.token".into(), "jobs.price".into(), "jobs.pause".into(), "jobs.elapsed".into()], rename: vec![], blocking: true };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "retype", &choices, log).await).await, 0, "{}", p.peek());
     let sql = p.files().into_iter().filter(|f| f.contains("_retype")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
     assert!(sql.contains("-- loses data: jobs.timeout_ms changes from integer to interval, which Postgres has no cast for"), "{sql}");
     assert!(sql.contains("alter table jobs alter column m type state using m::text::state;"), "{sql}");
     assert!(sql.contains("alter table jobs alter column price type integer;"), "{sql}");
+    assert!(sql.contains("alter table jobs alter column fee type dollars;"), "{sql}");
+    // Run, the money a row holds is the numeric the server converts it to.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select fee::text as fee from jobs").await[0].text("fee"), "12.34");
 }
 
 async fn create_assumes_a_rename_where_one_goes_and_one_comes(mut p: P) {

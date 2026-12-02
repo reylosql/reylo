@@ -390,6 +390,11 @@ pub const ROWS_ELSEWHERE: &str = "its rows are another table's";
 /// its own, so a check of a written migration leaves this out.
 pub const NO_CAST: &str = "which Postgres has no cast for";
 
+/// Why a change that moves a column through its text is refused where a cast the database has
+/// would convert its values differently: a composite type's column, around a change of its
+/// attribute's type, goes through the composite's text.
+pub const THROUGH_TEXT: &str = "which converts each value through its text";
+
 /// What a change of a column's values from one type to another loses without failing, written
 /// after "which": None where every value is kept or the change fails on one it can't hold.
 pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
@@ -2234,7 +2239,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     for (id, a) in from.objects.iter().filter(|(id, o)| o.kind != Some(Kind::Column) && alters.contains_key(*id)) {
         let Some(b) = to.objects.get(id) else { continue };
         for (column, why) in alterer.narrows_columns(a, b) {
-            if !plan.narrowings.iter().any(|(c, _)| *c == column) {
+            if !drops.contains(&column) && !plan.narrowings.iter().any(|(c, _)| *c == column) {
                 plan.narrowings.push((column, why));
             }
         }

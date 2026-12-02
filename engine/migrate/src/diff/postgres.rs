@@ -4249,7 +4249,7 @@ fn carried_over(from: &Object, to: &Object) -> (Vec<String>, Vec<String>) {
         }
         moved
     };
-    let (domains_before, domains_after) = domains_moved(from, to, &both);
+    let (domains_before, domains_after) = domains_moved(from, to, &both, &Moved::through_text);
     before.extend(domains_before);
     after.extend(domains_after);
     before.extend(attributes_moved(from, to));
@@ -4272,6 +4272,11 @@ impl Moved {
         self.had_default.then(|| format!("alter table {} alter column {} drop default", self.table, self.column))
     }
 
+    /// The column moved to its type again through its text: an enum's labels, or a type's own text.
+    fn through_text(&self) -> String {
+        format!("alter table {} alter column {} type {} using {}::text::{}", self.table, self.column, self.ty, self.column, self.ty)
+    }
+
     fn default_back(&self) -> Option<String> {
         (!self.default.is_empty()).then(|| format!("alter table {} alter column {} set default {}", self.table, self.column, self.default))
     }
@@ -4285,7 +4290,7 @@ fn carried(o: &Object, what: &str) -> Vec<Vec<String>> {
 /// The domains over a type made again that `from` and `to` both carry, made again as the target
 /// has them (the old set aside and dropped at the end), with their grants and comment, and their
 /// columns moved to them: the statements before the old type is dropped, and the drops.
-fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>) -> (Vec<String>, Vec<String>) {
+fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String]) -> Vec<Moved>, moving: &dyn Fn(&Moved) -> String) -> (Vec<String>, Vec<String>) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let had = carried(from, DOMAIN);
     for d in carried(to, DOMAIN) {
@@ -4298,7 +4303,7 @@ fn domains_moved(from: &Object, to: &Object, both: &dyn Fn(&[String], &[String])
         before.extend(metadata.split(";\n").filter(|m| !m.is_empty()).map(String::from));
         for m in both(had_users, users) {
             before.extend(m.defaultless());
-            before.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+            before.push(moving(&m));
             before.extend(m.default_back());
         }
         after.push(format!("drop domain {}", if schema.is_empty() { set_aside } else { format!("{schema}.{set_aside}") }));
@@ -4330,6 +4335,11 @@ fn attribute_columns(from: &Object, to: &Object) -> Vec<Moved> {
 /// The columns of its own a domain carries, as fields.
 fn columns_of(o: &Object) -> Vec<String> {
     o.extra.iter().find_map(|l| l.strip_prefix(COLUMNS_OF)).map(|l| l.split(SEP).map(String::from).collect()).unwrap_or_default()
+}
+
+/// A domain's base type, without its collation.
+fn domain_base(o: &Object) -> String {
+    o.extra.iter().find_map(|l| l.strip_prefix("base ")).map(|b| b.split(" collate ").next().unwrap_or(b).to_string()).unwrap_or_default()
 }
 
 /// Whether a domain's base type changes, which makes it again.
@@ -4753,26 +4763,33 @@ impl Alterer for PostgresAlterer {
         if !domain_rebased(from, to) {
             return Vec::new();
         }
-        let base = |o: &Object| o.extra.iter().find_map(|l| l.strip_prefix("base ")).map(|b| b.split(" collate ").next().unwrap_or(b).to_string()).unwrap_or_default();
-        let (a, b) = (base(from), base(to));
-        let Some(why) = self.loss(&a, &b) else { return Vec::new() };
+        let (a, b) = (domain_base(from), domain_base(to));
         let name = to.id.strip_prefix("type ").unwrap_or(&to.id);
-        // Its own columns, and those it moves with it: the columns of the domains over it and of
-        // the composite types with an attribute of it, which its change takes through their text.
-        let mut moved = columns_both(&columns_of(from), &columns_of(to));
-        let had = carried(from, DOMAIN);
-        for d in carried(to, DOMAIN) {
-            let [domain, _, _, users @ ..] = &d[..] else { continue };
-            if let Some([_, _, _, had_users @ ..]) = had.iter().find(|h| h.first() == Some(domain)).map(|h| &h[..]) {
-                moved.extend(columns_both(had_users, users));
+        // The columns that held its values, by their names before the change (one the change also
+        // renames is the planner's to follow): its own and those of the domains over it, which move
+        // as its values convert, and those of the composite types with an attribute of it, which
+        // move through their text, so that even a cast the server has isn't what converts them.
+        let names = |l: &[String]| -> Vec<String> { l.chunks(4).filter(|c| c.len() == 4).map(|c| format!("column {}.{}", c[0], c[1])).collect() };
+        let mut converted = names(&columns_of(from));
+        let remade = carried(to, DOMAIN);
+        for h in carried(from, DOMAIN) {
+            if let [domain, _, _, users @ ..] = &h[..] {
+                if remade.iter().any(|d| d.first() == Some(domain)) {
+                    converted.extend(names(users));
+                }
             }
         }
-        moved.extend(attribute_columns(from, to));
+        let attributes = carried(to, ATTRIBUTE);
+        let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
+        let why = self.loss(&a, &b);
+        let why_in_text = why.clone().or_else(|| (self.conversion(&a, &b) == Conversion::Cast).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
-        for m in moved {
-            let id = format!("column {}.{}", m.table, m.column);
-            if !out.iter().any(|(c, _)| *c == id) {
-                out.push((id, format!("changes from {a} to {b} with its domain {name}, {why}")));
+        for (columns, why) in [(converted, why), (in_text, why_in_text)] {
+            let Some(why) = why else { continue };
+            for id in columns {
+                if !out.iter().any(|(c, _)| *c == id) {
+                    out.push((id, format!("changes from {a} to {b} with its domain {name}, {why}")));
+                }
             }
         }
         out
@@ -5519,20 +5536,31 @@ impl Alterer for PostgresAlterer {
                 // A domain's default, NOT NULL and checks change in place; its base type does not.
                 let part = |o: &Object, what: &str| o.extra.iter().find_map(|l| l.strip_prefix(what)).map(String::from);
                 let name = to.id.strip_prefix("type ")?;
-                // Its base type changes by making it again under its name, its columns moved to the
-                // new one through their text, and its grants and comment set again.
+                // Its base type changes by making it again under its name, its columns (and those of
+                // the domains over it) moved to the new one as the old base type's values become the
+                // new one's, and its grants and comment set again.
                 if part(from, "base ") != part(to, "base ") {
+                    let (old_base, new_base) = (domain_base(from), domain_base(to));
+                    let conversion = self.conversion(&old_base, &new_base);
+                    let moving = |m: &Moved| match conversion {
+                        Conversion::Assigned => format!("alter table {} alter column {} type {}", m.table, m.column, m.ty),
+                        Conversion::Cast => {
+                            let base = if m.ty.ends_with("[]") && !new_base.ends_with("[]") { format!("{new_base}[]") } else { new_base.clone() };
+                            format!("alter table {} alter column {} type {} using {}::{base}::{}", m.table, m.column, m.ty, m.column, m.ty)
+                        }
+                        Conversion::Text => m.through_text(),
+                    };
                     let (schema, bare) = split_last(name);
                     let aside = if bare.ends_with('"') { format!("{}__old\"", bare.trim_end_matches('"')) } else { format!("{bare}__old") };
                     let mut out = vec![format!("alter domain {name} rename to {aside}")];
                     out.extend(to.create.iter().cloned());
                     out.extend(to.extra.iter().filter_map(|l| l.strip_prefix(AGAIN)).map(String::from));
-                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both);
+                    let (domains_before, domains_after) = domains_moved(from, to, &columns_both, &moving);
                     out.extend(domains_before);
                     out.extend(attributes_moved(from, to));
                     for m in columns_both(&columns_of(from), &columns_of(to)) {
                         out.extend(m.defaultless());
-                        out.push(format!("alter table {} alter column {} type {} using {}::text::{}", m.table, m.column, m.ty, m.column, m.ty));
+                        out.push(moving(&m));
                         out.extend(m.default_back());
                     }
                     out.extend(domains_after);
@@ -6159,5 +6187,9 @@ mod tests {
         }
         let why = |c: &str| (format!("column {c}"), "changes from integer to interval with its domain public.d, which Postgres has no cast for".to_string());
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![why("public.t.c"), why("public.t.e"), why("public.q.j")]);
+        // A cast the server has converts the domain's own columns, but a composite's go through its text.
+        let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
+        d_to.extra[b] = "base bytea".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
     }
 }
