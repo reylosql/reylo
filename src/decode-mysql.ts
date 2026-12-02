@@ -363,7 +363,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     answer = await mysql2Query(m, text, marks, built, values, columns, signal);
   } else {
     try {
-      // A mysql2 with its `signal` option keeps a statement not yet sent off the wire, and rejects one already sent at once, so `readSignal` passes it for a statement that writes nothing; an older one ignores it.
+      // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `readSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
       answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto, ...(signal ? { signal } : {}) }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;

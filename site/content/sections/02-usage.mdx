@@ -951,9 +951,9 @@ What an abort mid-statement does depends on your driver:
 | Driver | Mid-statement abort |
 | --- | --- |
 | `postgres.js` 4.2 | Cancels the running query on Postgres |
-| `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID |
-| Pools of `drizzle-orm/postgres/client`, Neon HTTP, `mysql2` with its `signal` option | Stops a query that writes nothing (`.readOnly`) at once; one that may write runs to its end |
-| `pg`, `postgres.js` before 4.2, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb`, Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
+| `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID on a query that writes nothing (`.readOnly`); one that may write runs to its end |
+| Pools of `drizzle-orm/postgres/client`, Neon HTTP | Stops a query that writes nothing (`.readOnly`) at once; one that may write runs to its end |
+| `pg`, `postgres.js` before 4.2, `mysql2`, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb`, Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
 
 Drizzle or Knex over one of these drivers cancels as that driver does, and Knex stops waiting for a pool's connection when the signal aborts. A cancelled call rejects with `signal.reason`, and Reylo removes its listener, so one signal can serve many calls. A bare `AbortSignal`, an unknown option, or a `signal` among the parameters rejects with a `TypeError`. `.runSync()` takes no signal.
 

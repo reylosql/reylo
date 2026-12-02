@@ -36,7 +36,7 @@ import { DecodeError, describe, ParameterError, type Columns, type Kind } from "
 import { decimalOf, integerOf, parseType, plain, sameColumnType, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
-import { whileRunning, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { readSignal, whileRunning, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 
 type AnyClient = Record<string, any>;
 
@@ -769,11 +769,13 @@ async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound:
   texts(query, bound).forEach((value, i) => (settings[`param_${names[i]}`] = value));
   let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
   // A signal kills the statement by its id on the server, which fails its response, and has
-  // nothing to kill once the statement finished.
-  const id = bound.signal !== undefined ? (globalThis as { crypto?: { randomUUID?(): string } }).crypto?.randomUUID?.() : undefined;
+  // nothing to kill once the statement finished. ClickHouse keeps what a killed write wrote, so a
+  // statement that may write has none (`readSignal`).
+  const signal = readSignal(query, bound.signal);
+  const id = signal !== undefined ? (globalThis as { crypto?: { randomUUID?(): string } }).crypto?.randomUUID?.() : undefined;
   try {
     const running = c.exec({ query: text, clickhouse_settings: settings, ...(id !== undefined ? { query_id: id } : {}) });
-    response = await whileRunning(Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => ({ ...r, read: await bytesOf(r?.stream) })), id === undefined ? undefined : bound.signal, () => c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } }));
+    response = await whileRunning(Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => ({ ...r, read: await bytesOf(r?.stream) })), id === undefined ? undefined : signal, () => c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } }));
   } catch (error) {
     throw tooLong(error, names, settings) ?? error;
   }

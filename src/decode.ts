@@ -1389,7 +1389,7 @@ export const neonDriver: PostgresDriver = {
     if (!isNeonFunction(c)) return undefined;
     if (typeof c.query === "function") {
       const load: Load = async (sql) => (await c.query(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
-      // Its fetchOptions go to the HTTP request, whose signal aborts it, and Neon cancels the query (`readSignal`).
+      // Its fetchOptions go to the HTTP request, whose signal aborts it (`readSignal`).
       const signal = readSignal(p.query, p.signal);
       return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load);
     }

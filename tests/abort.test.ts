@@ -50,9 +50,6 @@ test("the options are { signal } alone, and anything else is refused before the 
   // A signal among the parameters, which a statement that takes none would otherwise ignore.
   await assert.rejects(one.run(untouchable, { signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, {}, { signal })." });
   await assert.rejects(sleep.run(untouchable, { s: 1, signal } as never), { name: "TypeError", message: "The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, { ... }, { signal })." });
-  // A synchronous statement can't be cancelled, so it takes nothing after its parameters.
-  assert.throws(() => (one.runSync as (...args: unknown[]) => unknown)(untouchable, {}, { signal }), { name: "TypeError", message: ".runSync() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one." });
-  assert.throws(() => (one.trySync as (...args: unknown[]) => unknown)(untouchable, {}, { signal }), { name: "TypeError", message: ".trySync() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one." });
 });
 
 test("whileRunning: the cancel runs once, on abort, the listener goes when the statement settles, and the result waits for the cancel", async () => {
@@ -200,15 +197,18 @@ test("Knex: a wait for a connection of an exhausted pool ends when the signal ab
   }
 });
 
-test("ClickHouse: a running statement is killed on the server by its query id, and the client runs the next one", { skip: clickhouseLive }, async () => {
+test("ClickHouse: a running statement that writes nothing is killed on the server by its query id, and one that may write runs to its end", { skip: clickhouseLive }, async () => {
   const { createClient } = driver("@clickhouse/client");
   const client = createClient({ url: CLICKHOUSE, log: { level: 127 } });
-  const slow = defineQuery<Record<never, never>, number, "many", "clickhouse">({ dialect: "clickhouse", sql: "select sleepEachRow(0.5) from numbers(10) settings max_block_size = 1", params: [], value: true });
+  const slow = defineQuery<Record<never, never>, number, "many", "clickhouse">({ dialect: "clickhouse", sql: "select sleepEachRow(0.5) from numbers(10) settings max_block_size = 1", params: [], value: true, readOnly: true });
+  // The same statement, defined as one that may write: ClickHouse keeps what a killed write wrote, so it isn't killed.
+  const mayWrite = defineQuery<Record<never, never>, number, "many", "clickhouse">({ dialect: "clickhouse", sql: "select sleepEachRow(0.1) from numbers(3) settings max_block_size = 1", params: [], value: true });
   const once = defineQuery<Record<never, never>, number, "one", "clickhouse">({ dialect: "clickhouse", sql: "select 1", params: [], cardinality: "one", value: true });
   try {
     await cancels((signal) => slow.run(client, {}, { signal }));
     await cancels((signal) => slow.try(client, {}, { signal }));
     assert.equal(await once.run(client), 1);
+    assert.deepEqual(await runsToItsEnd((signal) => mayWrite.run(client, {}, { signal })), [0, 0, 0]);
     const left = await client.query({ query: "select count() as n from system.processes where query like '%sleepEachRow(0.5)%' and query not like '%system.processes%'", format: "JSONEachRow" });
     assert.deepEqual(((await left.json()) as { n: string | number }[]).map(({ n }) => Number(n)), [0]);
   } finally {

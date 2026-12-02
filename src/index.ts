@@ -222,9 +222,6 @@ export type QueryDefinition = {
   checks?: Checks;
 };
 
-/** `.runSync()` or `.trySync()` given more than the client and the parameters: a synchronous statement takes no signal, since nothing can cancel it once it runs. */
-const unbounded = (method: string) => new TypeError(`.${method}() takes the client and the parameters alone: a synchronous statement can't be cancelled, so it takes no signal. .run() takes one.`);
-
 /** The value of a row of one column. Its key is a name the database or the driver made up, which can differ from the one the analysis read, so the value is read without it. */
 function onlyValue(row: unknown): unknown {
   for (const name in row as Record<string, unknown>) return (row as Record<string, unknown>)[name];
@@ -341,8 +338,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
-    runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
-      if (rest.length) throw unbounded("runSync");
+    runSync: ((client: SyncClientFor<D>, params?: Params) => {
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
@@ -367,8 +363,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
           throw error;
         },
       )) as Query<Params, Row, C, D>["try"],
-    trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
-      if (rest.length) throw unbounded("trySync");
+    trySync: ((client: SyncClientFor<D>, params?: Params) => {
       try {
         return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
       } catch (error) {

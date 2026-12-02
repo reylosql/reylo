@@ -344,7 +344,7 @@ export type Runtime<D extends Dialect = Dialect> = {
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
 export type Marks = readonly (readonly [number, number])[];
 
-/** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on (`whileRunning`). */
+/** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on. */
 export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined };
 
 /**
@@ -364,8 +364,9 @@ export type RunOptions = {
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it can, and a statement that then
    * fails rejects with `signal.reason`. One the database finished first resolves as it would have,
-   * except on Drizzle's Postgres driver, Neon's HTTP and mysql2, which reject the moment the signal aborts,
-   * and so take it only for a statement that writes nothing (`readOnly`).
+   * except where a cancel can leave a write behind it (Drizzle's Postgres driver, Neon's HTTP and
+   * mysql2, which reject the moment the signal aborts, and ClickHouse), which take it only for a
+   * statement that writes nothing (`readOnly`).
    */
   readonly signal?: AbortSignal | undefined;
 };
@@ -403,10 +404,10 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | und
 }
 
 /**
- * The signal, for a driver that rejects a statement the moment its signal aborts, before the
- * database has answered (Neon's HTTP, Drizzle's driver, mysql2): a statement that may write has
- * none, so that a write the database committed is never reported as cancelled, and is checked
- * before it is sent alone.
+ * The signal, for a driver whose cancel can leave a write behind it: one that rejects the moment its
+ * signal aborts, before the database has answered (Neon's HTTP, Drizzle's driver, mysql2), and
+ * ClickHouse, which keeps what a killed write wrote. A statement that may write has none there, so
+ * that a write the database made is never reported as cancelled, and is checked before it is sent alone.
  */
 export const readSignal = (query: QueryModule, signal: AbortSignal | undefined): AbortSignal | undefined => (query.readOnly === true ? signal : undefined);
 
@@ -426,7 +427,7 @@ const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "o
  * `running`, with `cancel` run once if `signal` aborts before it settles: the driver's own way of
  * cancelling the statement it sent. The listener is removed once `running` settles, so a signal
  * that outlives many statements holds none of them, and the result waits for a cancel that
- * started to finish, so that it never reaches the next statement on the connection.
+ * started to finish.
  */
 export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undefined, cancel: () => unknown): Promise<T> {
   if (signal === undefined) return running;
@@ -514,7 +515,11 @@ export function execute<D extends Dialect>(
   const c = unwrapped(query, client as AnyClient);
   const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal), signal);
   if (onConnection) return onConnection;
-  if (runtime.answersAtOnce?.(c, query)) return withCodecs(query, syncRows(c, query, params));
+  if (runtime.answersAtOnce?.(c, query)) {
+    // A connection a wrapper lent may have come after the signal aborted.
+    if (signal?.aborted) throw signal.reason;
+    return withCodecs(query, syncRows(c, query, params));
+  }
   const rows = executeAsync(c, query, params, signal);
   const plans = jsonPlans(query);
   const after = runtime.after;
