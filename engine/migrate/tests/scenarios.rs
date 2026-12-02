@@ -7978,22 +7978,27 @@ mod adversarial {
     /// A temporary table is its session's: its key, its checks, its policies, its statistics (made in
     /// `public`, the first schema of the search path) and their comments are gone when the run that
     /// made them ends, and are in no fingerprint and no comparison.
-    /// A change of a column's type drops the column's statistics, which autovacuum gathers again only
-    /// once a share of the table's rows has changed: deploy analyzes the column after the migration,
-    /// and only the columns whose type changed.
+    /// A change of a column's type, of its collation alone or a rewrite to the same type drops the
+    /// column's statistics, which autovacuum gathers again only once a share of the table's rows has
+    /// changed: deploy analyzes each such column after the migration, and no column that had none.
     pub async fn deploy_analyzes_the_columns_a_migration_retypes(mut p: P) {
         let stats = async |p: &P| p.rows("select attname::text as a from pg_stats where schemaname = 'public' and tablename = 'events' order by attname").await.iter().map(|r| r.text("a").to_string()).collect::<Vec<_>>();
         // Autovacuum off, so that no analyze but the test's and deploy's runs.
-        p.schema("create table events (id int primary key, at timestamp not null, note text, kind text) with (autovacuum_enabled = false);");
-        p.file("20261027100000_events.sql", "create table events (id int primary key, at timestamp not null, note text, kind text) with (autovacuum_enabled = false);");
+        let table = |at: &str, note: &str, tag: &str| format!("create table events (id int primary key, at {at} not null, note {note}, tag {tag}, kind text) with (autovacuum_enabled = false);");
+        p.schema(&table("timestamp", "text", "text collate \"C\""));
+        p.file("20261027100000_events.sql", &table("timestamp", "text", "text collate \"C\""));
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec("insert into events select g, timestamp '2026-01-01' + g * interval '1 minute', 'n', 'k' from generate_series(1, 1000) g; analyze events (id, at);").await;
-        assert_eq!(stats(&p).await, ["at", "id"]);
-        p.schema("create table events (id int primary key, at timestamptz not null, note varchar(20), kind text) with (autovacuum_enabled = false);");
-        p.file("20261027110000_retype.sql", "alter table events alter column at type timestamptz, alter column note type varchar(20);");
+        p.exec("insert into events select g, timestamp '2026-01-01' + g * interval '1 minute', 'n', 't', 'k' from generate_series(1, 1000) g; analyze events (id, at, note, tag);").await;
+        assert_eq!(stats(&p).await, ["at", "id", "note", "tag"]);
+        p.schema(&table("timestamptz", "varchar(20)", "text collate \"POSIX\""));
+        p.file("20261027110000_retype.sql", "alter table events alter column at type timestamptz, alter column note type varchar(20), alter column tag type text collate \"POSIX\";");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        // The two retyped columns, and `id` kept from before; `kind`, never analyzed and not retyped, still has none.
-        assert_eq!(stats(&p).await, ["at", "id", "note"]);
+        // The retyped and recollated columns analyzed again, `id` kept from before, and `kind`, which had none, still none.
+        assert_eq!(stats(&p).await, ["at", "id", "note", "tag"]);
+        // A rewrite to the same type.
+        p.file("20261027120000_rewrite.sql", "alter table events alter column note type varchar(20) using upper(note);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(stats(&p).await, ["at", "id", "note", "tag"]);
     }
 
     pub async fn a_temporary_tables_constraints_and_policies_are_no_drift(mut p: P) {
