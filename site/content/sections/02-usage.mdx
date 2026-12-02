@@ -950,11 +950,11 @@ What an abort mid-statement does depends on your driver:
 
 | Driver | Mid-statement abort |
 | --- | --- |
-| `pg`, `postgres.js`, Drizzle Postgres pools, Knex (`pg`), Neon HTTP | Cancels the running query on Postgres (`pg` also drops queued queries) |
-| `mysql2`, Knex (`mysql2`) | Runs `KILL QUERY` on a second connection (skipped if busy behind another caller) |
-| `mariadb` pools | Kills the checked-out connection and opens a fresh one |
+| `pg`, `postgres.js` 4, Knex (`pg`) | Cancels the running query on Postgres, unless another query waits behind it on the same client (`pg` also drops a queued query) |
+| Drizzle Postgres pools, Neon HTTP | Cancels a query that writes nothing (`.readOnly`); one that may write runs to its end |
+| `mysql2` pools | Runs `KILL QUERY` from a second connection |
 | `@clickhouse/client`, `@clickhouse/client-web` | Runs `KILL QUERY` by query ID |
-| PGlite, `pg-promise`, Slonik, `Bun.sql`, `mariadb` connections, Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
+| `postgres.js` 3, PGlite, `pg-promise`, Slonik, `Bun.sql`, `mysql2` and `mariadb` connections, `mariadb` pools, Knex (`mysql2`), Drizzle `connect()`, PlanetScale, SQLite drivers | Checked before sending only; running statements finish normally |
 
 Cancelled calls reject with `signal.reason`, wait for cancellation before settling and remove their listener so one signal works across calls. Passing a bare `AbortSignal` or unknown option throws a `TypeError`, and `.runSync()` takes no signal.
 
