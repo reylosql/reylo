@@ -2996,8 +2996,10 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             problems.push(problem);
         }
     }
-    // init.sql, which `init` writes, holds the whole schema and runs only on an empty database.
-    for p in pending.iter().filter(|f| f.name != INIT) {
+    // init.sql, which `init` writes, holds the whole schema and runs only on an empty database. On
+    // SQLite it runs in a transaction like any migration, so its own commit would end that transaction
+    // before its row is written: it is held to the same.
+    for p in pending.iter().filter(|f| f.name != INIT || d == Dialect::Sqlite) {
         if let Some(why) = atomicity_problem(&p.sql, d) {
             problems.push(Problem::new("not-atomic", format!("Migration {} can't run atomically", p.name)).note(why));
         }

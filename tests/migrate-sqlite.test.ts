@@ -283,3 +283,19 @@ test("migrate(db) on Turso's engine runs SQLite's own recipe for a rebuild, whic
     await turso.close();
   }
 });
+
+test("migrate(db) refuses an init.sql with its own commit, which runs in a transaction like any migration, running nothing", async () => {
+  // A project with no lock runs its migrations in name order, init.sql first.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-migrate-sqlite-")));
+  writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: sqlite:dev.db\n");
+  mkdirSync(join(root, "reylo", "migrations"), { recursive: true });
+  writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\ncommit;\ncreate table posts (id integer primary key);\n");
+  const db = new DatabaseSync(join(root, "app.db"));
+  try {
+    await assert.rejects(inProject(root, () => migrate(db)), /Migration init\.sql can't run atomically[\s\S]*its own commit/);
+    assert.equal(await count(db, "select count(*) from sqlite_schema where name in ('users', 'posts')"), 0);
+  } finally {
+    db.close();
+  }
+});
