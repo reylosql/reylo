@@ -5,19 +5,20 @@ import { markdownOf } from '@/lib/markdown';
 
 // Every page as Markdown, for a coding agent or a language model (https://llmstxt.org): a concise
 // page index at the top (so an agent can fetch a single page's .md file directly), followed by the
-// full Markdown of every page in sidebar order, plus unlisted guides (Prisma, Type Defs) and the
+// full Markdown of every page in sidebar order, plus unlisted guides (Prisma, Drizzle) and the
 // playground's API (/play/api.md). Written to build/client/llms.txt at build time.
 
 /** Map a sidebar href back to its content/docs slug ('' for index.mdx). */
 function slugOf(href: string): string {
   if (href === '/docs') return '';
+  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
   if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
   return href.replace(/^\/docs\//, '');
 }
 
 const EXTRA_GUIDES: readonly { title: string; slug: string }[] = [
   { title: 'Migrating from Prisma', slug: 'prisma' },
-  { title: 'Reylo Type Defs', slug: 'typedefs' },
+  { title: 'Migrating from Drizzle', slug: 'drizzle' },
 ];
 
 const PAGES: readonly string[] = [

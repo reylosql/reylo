@@ -1,6 +1,6 @@
-import { copyFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import type { Config } from '@react-router/dev/config';
-import { docsPrerender, ogPrerender } from 'docs-kit/routes';
+import { docsPrerender, ogPrerender, writeNotFoundPage } from 'docs-kit/routes';
 import { builtPage } from './lib/rust-content.ts';
 
 // The site builds to static files only (build/client), which Vercel serves as they are: no server
@@ -15,7 +15,14 @@ import { builtPage } from './lib/rust-content.ts';
 const names = readdirSync('content/docs')
   .filter(builtPage)
   .map((name) => name.slice(0, -'.mdx'.length));
-const docPath = (name: string) => (name === 'index' ? '/docs' : name.startsWith('migrate-') ? `/docs/migrate/${name.slice('migrate-'.length)}` : `/docs/${name}`);
+const docPath = (name: string) =>
+  name === 'index'
+    ? '/docs'
+    : name.startsWith('reylo-')
+      ? `/docs/reylo/${name.slice('reylo-'.length)}`
+      : name.startsWith('migrate-')
+        ? `/docs/migrate/${name.slice('migrate-'.length)}`
+        : `/docs/${name}`;
 const posts = readdirSync('content/blog')
   .filter((name) => name.endsWith('.mdx'))
   .map((name) => `/blog/${name.slice(0, -'.mdx'.length)}`);
@@ -26,7 +33,5 @@ const cards = [...ogPrerender(names.map((name) => (name === 'index' ? '' : name)
 export default {
   ssr: false,
   prerender: [...routes, ...names.map((name) => `${docPath(name)}.md`), '/blog.md', ...posts.map((p) => `${p}.md`), ...docsPrerender({ page: false, markdown: false, og: false }), '/play', '/play/og.png', '/play/api.md', '/opengraph-image.png', '/migrate/opengraph-image.png', ...cards],
-  buildEnd() {
-    copyFileSync('build/client/404/index.html', 'build/client/404.html');
-  },
+  buildEnd: writeNotFoundPage,
 } satisfies Config;
