@@ -365,7 +365,7 @@ pub enum TypeClass {
     Numeric(Option<u32>),
     Date,
     Timestamp { zone: bool, precision: u32 },
-    Time { precision: u32 },
+    Time { zone: bool, precision: u32 },
     /// An interval, with the fields it keeps (`day`, `hour to minute`), or all of them.
     Interval(Option<String>),
     /// Text: a string type, or SQLite's text or no affinity, for which numbers are kept as written.
@@ -405,7 +405,8 @@ pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
         (Timestamp { .. }, Date) => Some("keeps only the date".into()),
         (Timestamp { .. }, Time { .. }) => Some("keeps only the time of day".into()),
         (Timestamp { zone: true, .. }, Timestamp { zone: false, .. }) => Some("keeps the local time, not the moment".into()),
-        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a }, Time { precision: b }) if b < a => Some(places(*b)),
+        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a, .. }, Time { precision: b, .. }) if b < a => Some(places(*b)),
+        (Time { zone: true, .. }, Time { zone: false, .. }) => Some("keeps the local time, not its offset".into()),
         (Numeric(a), Numeric(Some(b))) if a.is_none_or(|a| *b < a) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Float(_), Numeric(Some(b))) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Numeric(s), Int(_)) if *s != Some(0) => Some("rounds to whole numbers".into()),

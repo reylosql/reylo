@@ -4693,7 +4693,7 @@ fn type_class(ty: &str) -> TypeClass {
         "numeric" => TypeClass::Numeric(params.map(|(_, s)| s.unwrap_or(0))),
         "date" => TypeClass::Date,
         "timestamp with time zone" | "timestamp without time zone" => TypeClass::Timestamp { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
-        "time with time zone" | "time without time zone" => TypeClass::Time { precision: params.map_or(6, |(p, _)| p) },
+        "time with time zone" | "time without time zone" => TypeClass::Time { zone: base.ends_with("with time zone"), precision: params.map_or(6, |(p, _)| p) },
         "text" | "character varying" | "character" | "name" | "citext" | "\"char\"" => TypeClass::Text,
         "json" => TypeClass::Json,
         "jsonb" => TypeClass::Jsonb,
@@ -4784,12 +4784,18 @@ impl Alterer for PostgresAlterer {
         let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
         let why = self.loss(&a, &b);
         // Through text, a new base type reads the old one's text with its own input, which needn't
-        // take it (money's `$12.34` as numeric) or mean the same: it does for a pair the server
-        // assigns between the types whose changes `narrowing` judges (numbers, times, text, JSON),
-        // and from one enum's labels to another's.
+        // take it (money's `$12.34` as numeric) or mean the same (a real's shortest decimal read as
+        // a double, a time's offset dropped): it does from one enum's labels to another's, and for
+        // the widenings whose text the wider type reads exactly, which are the ones taken.
         let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
-        let known = |t: &str| type_class(t) != TypeClass::Other;
-        let keeps = unmodified(&x) == unmodified(&y) || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || (self.conversion(&x, &y) == Conversion::Assigned && known(&x) && known(&y));
+        let strings = ["text", "character varying"];
+        let widens = match (type_class(&x), type_class(&y)) {
+            (TypeClass::Int(p), TypeClass::Int(q)) => p <= q,
+            (TypeClass::Int(_) | TypeClass::Numeric(_), TypeClass::Numeric(_)) => true,
+            (TypeClass::Text, TypeClass::Text) => strings.contains(&unmodified(&x).as_str()) && strings.contains(&unmodified(&y).as_str()),
+            _ => false,
+        };
+        let keeps = unmodified(&x) == unmodified(&y) || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || widens;
         let why_in_text = why.clone().or_else(|| (!keeps).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
@@ -6140,7 +6146,7 @@ mod tests {
         let pair = |s: &str, t: &str| (s.to_string(), t.to_string());
         let alterer = PostgresAlterer {
             version: 180000,
-            assignment: [pair("integer", "bigint"), pair("numeric", "integer"), pair("public.geometry", "public.geography")].into_iter().collect(),
+            assignment: [pair("integer", "bigint"), pair("numeric", "integer"), pair("real", "double precision"), pair("public.geometry", "public.geography")].into_iter().collect(),
             strings: ["text".to_string(), "character varying".to_string()].into_iter().collect(),
             explicit: [pair("integer", "bytea")].into_iter().collect(),
             types: Default::default(),
@@ -6174,6 +6180,7 @@ mod tests {
         assert_eq!(narrows("public.geometry(Point,4326)", "public.geography(Point,4326)"), None);
         assert_eq!(narrows("interval", "interval day"), Some("changes from interval to interval day, which keeps only the day of each interval".to_string()));
         assert!(narrows("public.cents", "integer").is_some_and(|w| w.ends_with("which rounds to whole numbers")));
+        assert!(narrows("time(6) with time zone", "time(6) without time zone").is_some_and(|w| w.ends_with("which keeps the local time, not its offset")));
         assert_eq!(alterer.conversion("public.geometry(Point,4326)", "public.geometry(Point,3857)"), Conversion::Assigned);
         assert_eq!(alterer.conversion("public.cents", "integer"), Conversion::Assigned);
         assert_eq!(alterer.conversion("public.a", "public.b"), Conversion::Text);
@@ -6198,9 +6205,13 @@ mod tests {
         let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
         d_to.extra[b] = "base bytea".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
-        // A pair the server assigns between types the input reads alike goes through text intact.
+        // A widening whose text the wider type reads exactly goes through text intact.
         d_to.extra[b] = "base bigint".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But a real's shortest decimal isn't the double it widens to.
+        d_from.extra[b] = "base real".into();
+        d_to.extra[b] = "base double precision".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
         // But not one between types of their own text forms (PostGIS's geometry to geography).
         d_from.extra[b] = "base public.geometry".into();
         d_to.extra[b] = "base public.geography".into();
