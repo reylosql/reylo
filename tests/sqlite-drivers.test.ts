@@ -98,11 +98,15 @@ test("an app that depends on no SQLite driver's package runs on node:sqlite, whi
   link(root, "@libsql/client");
   assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
   assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
-  // A driver installed under an alias is the package the alias names.
+  // A driver installed under an alias is the package the alias names, opened from where the alias installs it.
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { edge: "npm:@libsql/client@0.18.0" } }));
   symlinkSync(join(DRIVERS, "@libsql", "client"), join(root, "node_modules", "edge"));
   assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
   assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { lite: "npm:sqlite3@6.0.1" } }));
+  symlinkSync(join(DRIVERS, "sqlite3"), join(root, "node_modules", "lite"));
+  assert.deepEqual(projectDrivers(root), ["sqlite3"]);
+  assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^sqlite3 runs SQLite [\d.]+, which refuses this statement: no such function: left$/);
 });
 
 test("a session asks the drivers the package.json names now, after an edit of it", { skip }, async () => {
@@ -116,7 +120,8 @@ test("a session asks the drivers the package.json names now, after an edit of it
     };
     assert.deepEqual(await refusals(), []);
     writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: {} }));
-    assert.deepEqual(await refusals(), ["node:sqlite: left"]);
+    // Analyses at once all wait on the one refresh.
+    assert.deepEqual(await Promise.all([refusals(), refusals(), refusals()]), [["node:sqlite: left"], ["node:sqlite: left"], ["node:sqlite: left"]]);
   } finally {
     await session.close();
   }
@@ -172,12 +177,17 @@ test("sql.js and SQLite Wasm make a table whose CHECK calls a function the app r
     const { root, env } = project([driver]);
     const db = new DatabaseSync(join(root, "app.db"));
     db.function("shout", (s: unknown) => String(s).toUpperCase());
+    db.function("normalize", { deterministic: true }, (s: unknown) => String(s).toLowerCase());
     db.exec("create table people (id integer primary key, name text unique check (shout(name) <> ''), initial text generated always as (substr(name, 1, 1)))");
+    db.exec("create table handles (name text, handle text generated always as (normalize(name)))");
     db.close();
     for (const sql of ["select name from people", "insert into people (name) values ('Ada') on conflict (name) do nothing", "insert into people values (1, 'Ada') on conflict (id) do update set name = excluded.name returning name"]) {
       assert.deepEqual((await analyze(root, env, sql)).analysis.diagnostics, [], `${driver}: ${sql}`);
     }
     assert.match((await analyze(root, env, "select left(name, 1) as first from people")).analysis.diagnostics[0]?.message ?? "", /refuses this statement: no such function: left$/, driver);
+    // A generated column may call only a deterministic function, which SQLite Wasm lets an app register and sql.js does not, so sql.js refuses the table as the app's sql.js does.
+    const handles = (await analyze(root, env, "select handle from handles")).analysis.diagnostics.map((d) => d.message.replace(/ runs SQLite [\d.]+,/, ""));
+    assert.deepEqual(handles, driver === "sql.js" ? ["sql.js which refuses this statement: non-deterministic functions prohibited in generated columns"] : [], driver);
   }
 });
 

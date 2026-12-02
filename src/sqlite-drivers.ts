@@ -23,7 +23,7 @@
 import { fork } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { packageDir } from "./project.ts";
@@ -229,7 +229,7 @@ function sync(name: string, db: SyncDatabase, server = false): SqliteDriver {
 interface MemoryDatabase {
   exec(sql: string): void;
   prepare(sql: string): void;
-  /** Defines a function `name` of any number of arguments, whose result is never read. */
+  /** Defines a deterministic function `name` of any number of arguments, as a generated column or an index may call, whose result is never read. */
   stub(name: string): void;
   close(): void;
 }
@@ -330,12 +330,12 @@ function openSqlJs(name: string): Open {
 
 /** The official build of SQLite to WebAssembly, whose `oo1` database runs in Node too. */
 const openSqliteWasm: Open = async (_require, path, dir) => {
-  type Database = { exec(sql: string): void; prepare(sql: string): { finalize(): void }; createFunction(options: { name: string; xFunc: () => null; arity: number }): void; close(): void };
+  type Database = { exec(sql: string): void; prepare(sql: string): { finalize(): void }; createFunction(options: { name: string; xFunc: () => null; arity: number; deterministic: boolean }): void; close(): void };
   const { default: init } = (await import(pathToFileURL(entry(dir!, "@sqlite.org/sqlite-wasm")).href)) as { default: () => Promise<{ oo1: { DB: new (name: string) => Database }; version: { libVersion: string } }> };
   const sqlite3 = await init();
   const create = (): MemoryDatabase => {
     const db = new sqlite3.oo1.DB(":memory:");
-    return { exec: (sql) => db.exec(sql), prepare: (sql) => db.prepare(sql).finalize(), stub: (fn) => db.createFunction({ name: fn, xFunc: () => null, arity: -1 }), close: () => db.close() };
+    return { exec: (sql) => db.exec(sql), prepare: (sql) => db.prepare(sql).finalize(), stub: (fn) => db.createFunction({ name: fn, xFunc: () => null, arity: -1, deterministic: true }), close: () => db.close() };
   };
   // Its message carries the result code first: "SQLITE_ERROR: sqlite3 result code 1: no such function: x".
   return inMemory("@sqlite.org/sqlite-wasm", sqlite3.version.libVersion, path, create, (e) => (e as Error).message.replace(/^SQLITE_\w+: sqlite3 result code \d+: /, ""));
@@ -387,14 +387,23 @@ function find(r: Require, name: string): string | undefined {
   return dir === undefined ? undefined : realpathSync(dir);
 }
 
-/** The entry point of the package `name` installed in `dir`, as Node resolves it for Node: through its exports, where it has them. */
+/**
+ * The entry point of the package `name` installed in `dir`, as Node resolves it for Node: by its
+ * name, through its exports, where that finds this copy; else by its directory, as for a package
+ * with no exports installed under an alias (`"edge": "npm:sqlite3@6"`).
+ */
 function entry(dir: string, name: string): string {
-  return createRequire(join(dir, "package.json")).resolve(name);
+  const require = createRequire(join(dir, "package.json"));
+  try {
+    const found = realpathSync(require.resolve(name));
+    if (found.startsWith(dir + sep)) return found;
+  } catch {}
+  return require.resolve(dir);
 }
 
 /** The package `name` installed in `dir`, loaded as Node loads it. */
 function load(dir: string, name: string): unknown {
-  return createRequire(join(dir, "package.json"))(name);
+  return createRequire(join(dir, "package.json"))(entry(dir, name));
 }
 
 /** A SQLite the app may run on, by the type check's name for it. */

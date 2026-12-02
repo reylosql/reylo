@@ -645,14 +645,18 @@ export class Session {
       await c.close();
       throw e;
     }
+    // One refresh at a time, which every analysis waits on, so that none asks the drivers it replaces.
+    let refreshed: Promise<void> = Promise.resolve();
     const current = async (): Promise<SqliteDriver[]> => {
-      const now = JSON.stringify(projectDriverVersions(root));
-      if (now !== named) {
+      refreshed = refreshed.then(async () => {
+        const now = JSON.stringify(projectDriverVersions(root));
+        if (now === named) return;
         named = now;
         const old = drivers ?? [];
         drivers = await openProjectDrivers(root, target);
         await Promise.all(old.map((d) => d.close().catch(() => {})));
-      }
+      });
+      await refreshed;
       return drivers ?? [];
     };
     return {
