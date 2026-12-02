@@ -1151,7 +1151,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
                     faithful = copied.faithful;
-                    let refused = copies || t.assumed || t.guessed && guessable;
+                    let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
                     let (mut answer, failed) = probe(db, &copy, t, refused, copied.stricter).await?;
                     // A copy that took the earlier statements may not take this one where the table would,
                     // as a foreign key to a column the copy alone has changed: the table as it was before
@@ -1314,16 +1314,30 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) 
         Ok(()) => ((!t.in_place).then_some(false), false),
         Err(e) if online_refused(&e) => match &t.own {
             Some(in_place) => {
-                let before = table_id(db, copy).await;
+                let before = innodb_ids(db, copy).await;
                 match db.script(in_place).await {
                     Err(e) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
                         Some(true) => (Some(true), false),
-                        // A table InnoDB rebuilds in place is a new one, with an id of its own; where the
-                        // ids can't be read, it is taken to read every row.
-                        Some(false) => match (before, table_id(db, copy).await) {
-                            (Some(before), Some(after)) if before == after => (Some(false), false),
+                        // A table InnoDB rebuilds in place, and an index it builds or builds again, has an
+                        // id of its own, in each partition there before: a partition only added or
+                        // dropped reads no other's row. Where the ids can't be read, it is taken to read
+                        // every row; another engine makes in place only what reads no row.
+                        Some(false) => match (before, innodb_ids(db, copy).await) {
+                            (Some(before), Some(after)) => {
+                                // An index dropped takes its id away; one built, or built again, brings one. Where
+                                // InnoDB doesn't list a partition's indexes, the table's id says only whether it
+                                // was rebuilt: a change tried in place only to see whether it reads no row keeps
+                                // its instant try's refusal.
+                                let kept: Vec<_> = before.iter().filter_map(|(p, ids)| Some((ids, after.get(p)?))).collect();
+                                let listed = kept.iter().all(|((_, indexes), (_, those))| !indexes.is_empty() && !those.is_empty());
+                                match !kept.is_empty() && kept.iter().all(|((table, indexes), (now, those))| table == now && those.is_subset(indexes)) {
+                                    true if listed || !t.assumed => (Some(false), false),
+                                    _ => (copies(true), false),
+                                }
+                            }
+                            _ if !innodb(db, copy).await => (Some(false), false),
                             _ => (copies(true), false),
                         },
                     },
@@ -1339,12 +1353,26 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) 
     Ok(answer)
 }
 
-/// The ids InnoDB gives `table` of the database, or each of its partitions, which a rebuild changes; None
-/// where they can't be read, as without the PROCESS privilege.
-async fn table_id(db: &mut Db, table: &str) -> Option<String> {
+/// The ids InnoDB gives `table` of the database and each of its indexes, by each of its partitions (or
+/// the table where it has none): an index MySQL builds, builds again or rebuilds with the table has a
+/// new one. A partition's indexes InnoDB doesn't list, which are then none. None where they can't be
+/// read, as without the PROCESS privilege, or of another engine.
+async fn innodb_ids(db: &mut Db, table: &str) -> Option<BTreeMap<String, (String, BTreeSet<String>)>> {
     let name = format!("concat(database(), '/', '{table}')");
-    let rows = db.rows(&format!("select group_concat(table_id order by name) as id from information_schema.innodb_tables where name = {name} or left(name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
-    rows.first().map(|r| r.text("id").to_string()).filter(|id| !id.is_empty())
+    let rows = db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
+    let mut ids: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for r in &rows {
+        let entry = ids.entry(r.text("p").to_string()).or_insert_with(|| (r.text("t").to_string(), BTreeSet::new()));
+        if !r.text("i").is_empty() {
+            entry.1.insert(r.text("i").to_string());
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Whether `table` of the database is InnoDB's.
+async fn innodb(db: &mut Db, table: &str) -> bool {
+    db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await.ok().is_some_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB")))
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -1483,18 +1511,18 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
     }
     if !known {
         strip(db, copy).await?;
-        return Ok(Copied { faithful: false, ..copied });
+        return Ok(Copied { faithful: false, stricter: true });
     }
     Ok(copied)
 }
 
 /// Each check of `table` by its name in lowercase, with the name the copy `copy` has for it, matched by
-/// what it checks; None where they can't be read.
+/// what it checks and whether it is enforced; None where they can't be read.
 async fn check_names(db: &mut Db, copy: &str, table: &str) -> Option<BTreeMap<String, String>> {
     if table.contains('\\') {
         return None;
     }
-    let rows = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, cc.check_clause as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await.ok()?;
+    let rows = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await.ok()?;
     let (mut theirs, mut ours) = (Vec::new(), Vec::new());
     for r in &rows {
         let entry = (r.text("n").to_string(), r.text("c").to_string());
@@ -2854,14 +2882,14 @@ mod tests {
         db.exec("alter table keyed disable keys").await.unwrap();
         db.exec("create table ck (id int not null, v int, primary key (id), constraint ck_v check (v < 100))").await.unwrap();
         // A table InnoDB keeps has an id, which a table of another engine hasn't, nor one a user can't read.
-        assert!(table_id(&mut db, "spare").await.is_some());
-        assert_eq!(table_id(&mut db, "keyed").await, None);
+        assert!(innodb_ids(&mut db, "spare").await.is_some());
+        assert_eq!(innodb_ids(&mut db, "keyed").await, None);
         let user = format!("reylo_np_{}", std::process::id());
         db.exec(&format!("create user '{user}'@'%'")).await.unwrap();
         db.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
         let at = url.find('@').expect("a user in the URL");
         let mut plain = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}{}/{name}", url[at..].trim_end_matches('/'))).await.unwrap());
-        let unread = table_id(&mut plain, "spare").await;
+        let unread = innodb_ids(&mut plain, "spare").await;
         db.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
         assert_eq!(unread, None);
         for (sql, says) in [
