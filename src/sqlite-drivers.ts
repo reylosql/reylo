@@ -5,9 +5,13 @@
 // read-only connection to the same database, and a driver that refuses it fails the type check
 // with that SQLite's own message. Preparing compiles the statement without running it.
 //
-// A driver is the project's when its package.json lists it. One this Node cannot load (a native
+// A driver is the project's when the app depends on a package that brings it, read as its bundle
+// reads it (src/installed-drivers.ts): its own package, or one that carries it, as Prisma's adapter
+// carries better-sqlite3. An app that depends on none runs on node:sqlite, unless it runs on Bun,
+// whose drivers run in another runtime and are not asked. One this Node cannot load (a native
 // module built for another Node) or that cannot open the database (Turso's engine refuses a
-// schema with an FTS5 table) is left out, as is bun:sqlite, which runs in another runtime.
+// schema with an FTS5 table) is left out. sql.js and SQLite Wasm run in memory, so they are asked
+// on a database of their own holding the file's schema.
 //
 // Cloudflare D1 is asked through the project's wrangler, which runs D1 locally: D1 refuses
 // functions its SQLite has (an allowlist it applies as SQLite compiles a statement, which nothing
@@ -15,11 +19,12 @@
 // to know is to compile the statement there (src/d1-proxy.ts). A Durable Object's SQL storage
 // refuses the same, so a project with SQLite-backed Durable Objects and no D1 database is asked as well.
 import { fork } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appDependencies } from "./installed-drivers.ts";
 import { packageDir } from "./project.ts";
 import { statementError } from "./server-errors.ts";
 
@@ -34,7 +39,8 @@ export interface SqliteDriver {
 }
 
 type Require = NodeJS.Require;
-type Open = (require: Require, path: string) => Promise<SqliteDriver>;
+/** Opens a driver on the database at `path`, from its package installed in `dir` (none for node:sqlite); `require` is the project's. */
+type Open = (require: Require, path: string, dir: string | undefined) => Promise<SqliteDriver>;
 
 /** better-sqlite3's API, which the `libsql` package and Turso's compat module copy. */
 interface SyncDatabase {
@@ -169,15 +175,21 @@ export function withoutSqlean(sql: string, name: string): string | undefined {
  */
 export class NotPrepared extends Error {}
 
+/** SQLite's primary result codes by number, for a driver that gives the number alone (node:sqlite's `errcode`, SQLite Wasm's `resultCode`). */
+const RESULT_CODES = ["OK", "ERROR", "INTERNAL", "PERM", "ABORT", "BUSY", "LOCKED", "NOMEM", "READONLY", "INTERRUPT", "IOERR", "CORRUPT", "NOTFOUND", "FULL", "CANTOPEN", "PROTOCOL", "EMPTY", "SCHEMA", "TOOBIG", "CONSTRAINT", "MISMATCH", "MISUSE", "NOLFS", "AUTH", "FORMAT", "RANGE", "NOTADB"];
+
 /**
  * A driver's error as its refusal of the statement: SQLite's message, where the result code the
- * driver gives (better-sqlite3's, libsql's and node-sqlite3's `code`) is a statement's
- * (src/server-errors.ts) or where it gives none of SQLite's, as Turso's (`GenericFailure`). A
- * `NotPrepared` where it is not.
+ * driver gives (better-sqlite3's, libsql's and node-sqlite3's `code`, node:sqlite's `errcode` and
+ * SQLite Wasm's `resultCode`, extended codes read by their primary one) is a statement's
+ * (src/server-errors.ts) or where it gives none of SQLite's, as Turso's (`GenericFailure`) and
+ * sql.js's. A `NotPrepared` where it is not.
  */
 function refusal(e: unknown, message: string): string {
-  const code = (e as { code?: unknown }).code;
-  if (typeof code === "string" && code.startsWith("SQLITE_") && !statementError("sqlite", code)) throw new NotPrepared(`${message} (${code})`);
+  const { code, errcode, resultCode } = e as { code?: unknown; errcode?: unknown; resultCode?: unknown };
+  const number = typeof errcode === "number" ? errcode : typeof resultCode === "number" ? resultCode : undefined;
+  const name = typeof code === "string" && code.startsWith("SQLITE_") ? code : number !== undefined ? `SQLITE_${RESULT_CODES[number & 0xff] ?? "ERROR"}` : undefined;
+  if (name !== undefined && !statementError("sqlite", name)) throw new NotPrepared(`${message} (${name})`);
   return message;
 }
 
@@ -207,71 +219,215 @@ function sync(name: string, db: SyncDatabase, server = false): SqliteDriver {
   };
 }
 
-/** The drivers, in the order a message lists them. */
-const DRIVERS: [string, Open][] = [
-  [
-    "better-sqlite3",
-    async (require, path) => {
-      const Database = require("better-sqlite3") as new (path: string, options: object) => SyncDatabase;
+/** A database in memory, as sql.js and SQLite Wasm hold one: `prepare` throws SQLite's error where it refuses a statement. */
+interface MemoryDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): void;
+  close(): void;
+}
+
+/**
+ * A driver that holds its database in memory, asked on a database of its own (`create`) that holds
+ * the schema of the file at `path`, read for each statement as D1's is and made again when it
+ * changes, so the driver compiles a statement against the tables the analysis read, after a
+ * migration too. A table its SQLite cannot make, such as a virtual table of a module it lacks, is
+ * left out, and a statement that reads it is refused as the driver refuses it.
+ */
+function inMemory(name: string, version: string, path: string, create: () => MemoryDatabase, message: (e: unknown) => string): SqliteDriver {
+  const schema = new DatabaseSync(path, { readOnly: true });
+  let db: MemoryDatabase | undefined;
+  let made: string | undefined;
+  return {
+    name,
+    says: (refusal) => `${name} runs SQLite ${version}, which refuses this statement: ${refusal}`,
+    async refuses(sql) {
+      let ddl: string[];
+      try {
+        ddl = schemaDdl(schema);
+      } catch {
+        return undefined;
+      }
+      const text = JSON.stringify(ddl);
+      if (db === undefined || text !== made) {
+        db?.close();
+        db = create();
+        for (const statement of ddl) {
+          try {
+            db.exec(statement);
+          } catch {}
+        }
+        made = text;
+      }
+      try {
+        db.prepare(sql);
+        return undefined;
+      } catch (e) {
+        return refusal(e, message(e));
+      }
+    },
+    async close() {
+      db?.close();
+      schema.close();
+    },
+  };
+}
+
+/** sql.js, or its build with FTS5, `sql.js-fts5`, whose `Database` takes the same calls. */
+function openSqlJs(name: string): Open {
+  return async (_require, path, dir) => {
+    type Database = { run(sql: string): void; exec(sql: string): { values: unknown[][] }[]; prepare(sql: string): { free(): void }; close(): void };
+    const init = load(dir!, name) as (options?: object) => Promise<{ Database: new () => Database }>;
+    const SQL = await init();
+    const first = new SQL.Database();
+    const version = String(first.exec("select sqlite_version()")[0]!.values[0]![0]);
+    first.close();
+    const create = (): MemoryDatabase => {
+      const db = new SQL.Database();
+      return { exec: (sql) => db.run(sql), prepare: (sql) => db.prepare(sql).free(), close: () => db.close() };
+    };
+    return inMemory(name, version, path, create, (e) => (e as Error).message);
+  };
+}
+
+/** The official build of SQLite to WebAssembly, whose `oo1` database runs in Node too. */
+const openSqliteWasm: Open = async (_require, path, dir) => {
+  type Database = { exec(sql: string): void; prepare(sql: string): { finalize(): void }; close(): void };
+  const { default: init } = (await import(pathToFileURL(entry(dir!, "@sqlite.org/sqlite-wasm")).href)) as { default: () => Promise<{ oo1: { DB: new (name: string) => Database }; version: { libVersion: string } }> };
+  const sqlite3 = await init();
+  const create = (): MemoryDatabase => {
+    const db = new sqlite3.oo1.DB(":memory:");
+    return { exec: (sql) => db.exec(sql), prepare: (sql) => db.prepare(sql).finalize(), close: () => db.close() };
+  };
+  // Its message carries the result code first: "SQLITE_ERROR: sqlite3 result code 1: no such function: x".
+  return inMemory("@sqlite.org/sqlite-wasm", sqlite3.version.libVersion, path, create, (e) => (e as Error).message.replace(/^SQLITE_\w+: sqlite3 result code \d+: /, ""));
+};
+
+/** node-sqlite3, or its fork `@vscode/sqlite3`, which takes the same calls. */
+function openSqlite3(name: string): Open {
+  return async (_require, path, dir) => {
+    type Db = {
+      get(sql: string, cb: (e: Error | null, row: { v: string }) => void): void;
+      prepare(sql: string, cb: (e: Error | null) => void): { finalize(): void };
+      close(cb: () => void): void;
+    };
+    const sqlite3 = load(dir!, name) as { Database: new (path: string, mode: number, cb: (e: Error | null) => void) => Db; OPEN_READONLY: number };
+    const db = await new Promise<Db>((done, fail) => {
+      const d: Db = new sqlite3.Database(path, sqlite3.OPEN_READONLY, (e) => (e ? fail(e) : done(d)));
+    });
+    const version = await new Promise<string>((done, fail) => db.get("select sqlite_version() as v", (e, row) => (e ? fail(e) : done(row.v))));
+    return {
+      name,
+      says: (refusal) => `${name} runs SQLite ${version}, which refuses this statement: ${refusal}`,
+      refuses: (sql) =>
+        new Promise((done, fail) => {
+          const statement = db.prepare(sql, (e) => {
+            if (!e) return (statement.finalize(), done(undefined));
+            // node-sqlite3 writes the result code before SQLite's message.
+            try {
+              done(refusal(e, e.message.replace(/^SQLITE_\w+: /, "")));
+            } catch (failed) {
+              fail(failed);
+            }
+          });
+        }),
+      close: () => new Promise<void>((done) => db.close(() => done())),
+    };
+  };
+}
+
+/**
+ * The directory of the package `name` as the project at `require` resolves it, else as one of the
+ * packages in `via` it resolves does, which carries it as a dependency of its own; its links
+ * resolved, so that what it depends on is found beside it.
+ */
+function installed(require: Require, name: string, via: readonly string[] = []): string | undefined {
+  const find = (r: Require, n: string) => r.resolve.paths(n)?.map((p) => join(p, n)).find((d) => existsSync(join(d, "package.json")));
+  const own = find(require, name);
+  if (own !== undefined) return realpathSync(own);
+  for (const v of via) {
+    const carrier = find(require, v);
+    const found = carrier === undefined ? undefined : find(createRequire(join(realpathSync(carrier), "package.json")), name);
+    if (found !== undefined) return realpathSync(found);
+  }
+  return undefined;
+}
+
+/** The entry point of the package `name` installed in `dir`, as Node resolves it for Node: through its exports, where it has them. */
+function entry(dir: string, name: string): string {
+  return createRequire(join(dir, "package.json")).resolve(name);
+}
+
+/** The package `name` installed in `dir`, loaded as Node loads it. */
+function load(dir: string, name: string): unknown {
+  return createRequire(join(dir, "package.json"))(name);
+}
+
+/** A SQLite the app may run on, by the type check's name for it. */
+interface Driver {
+  /** The name a message gives it: its package's. */
+  readonly name: string;
+  /** The packages that bring it: its own first, then those that carry it as a dependency of their own. None for a runtime's own. */
+  readonly from: readonly string[];
+  /** How the type check opens it, or why it can't. */
+  readonly check: Open | { readonly unchecked: string };
+}
+
+/**
+ * Each SQLite an app may run on, in the order a message lists them: every driver the run time
+ * takes (src/installed-drivers.ts) is one of these, which tests/sqlite-drivers.test.ts holds.
+ */
+export const DRIVERS: readonly Driver[] = [
+  {
+    name: "better-sqlite3",
+    from: ["better-sqlite3", "@prisma/adapter-better-sqlite3"],
+    check: async (_require, path, dir) => {
+      const Database = load(dir!, "better-sqlite3") as new (path: string, options: object) => SyncDatabase;
       return sync("better-sqlite3", new Database(path, { readonly: true, fileMustExist: true }));
     },
-  ],
-  [
+  },
+  {
     // `@libsql/client` opens a file through the `libsql` package, its own dependency.
-    "@libsql/client",
-    async (require, path) => {
-      const Database = createRequire(require.resolve("@libsql/client"))("libsql") as new (path: string, options: object) => SyncDatabase;
+    name: "@libsql/client",
+    from: ["@libsql/client", "@prisma/adapter-libsql", "@astrojs/db", "@payloadcms/db-sqlite"],
+    check: async (_require, path, dir) => {
+      const Database = createRequire(entry(dir!, "@libsql/client"))("libsql") as new (path: string, options: object) => SyncDatabase;
       return sync("@libsql/client", new Database(path, { readonly: true }), true);
     },
-  ],
-  [
-    "libsql",
-    async (require, path) => {
-      const Database = require("libsql") as new (path: string, options: object) => SyncDatabase;
+  },
+  {
+    name: "libsql",
+    from: ["libsql"],
+    check: async (_require, path, dir) => {
+      const Database = load(dir!, "libsql") as new (path: string, options: object) => SyncDatabase;
       return sync("libsql", new Database(path, { readonly: true }), true);
     },
-  ],
-  [
-    "sqlite3",
-    async (require, path) => {
-      type Db = {
-        get(sql: string, cb: (e: Error | null, row: { v: string }) => void): void;
-        prepare(sql: string, cb: (e: Error | null) => void): { finalize(): void };
-        close(cb: () => void): void;
-      };
-      const sqlite3 = require("sqlite3") as { Database: new (path: string, mode: number, cb: (e: Error | null) => void) => Db; OPEN_READONLY: number };
-      const db = await new Promise<Db>((done, fail) => {
-        const d: Db = new sqlite3.Database(path, sqlite3.OPEN_READONLY, (e) => (e ? fail(e) : done(d)));
-      });
-      const version = await new Promise<string>((done, fail) => db.get("select sqlite_version() as v", (e, row) => (e ? fail(e) : done(row.v))));
-      return {
-        name: "sqlite3",
-        says: (refusal) => `sqlite3 runs SQLite ${version}, which refuses this statement: ${refusal}`,
-        refuses: (sql) =>
-          new Promise((done, fail) => {
-            const statement = db.prepare(sql, (e) => {
-              if (!e) return (statement.finalize(), done(undefined));
-              // node-sqlite3 writes the result code before SQLite's message.
-              try {
-                done(refusal(e, e.message.replace(/^SQLITE_\w+: /, "")));
-              } catch (failed) {
-                fail(failed);
-              }
-            });
-          }),
-        close: () => new Promise<void>((done) => db.close(() => done())),
-      };
-    },
-  ],
-  [
-    "@tursodatabase/database",
-    async (require, path) => {
-      const { Database } = (await import(pathToFileURL(require.resolve("@tursodatabase/database/compat")).href)) as { Database: new (path: string, options: object) => SyncDatabase };
+  },
+  { name: "sqlite3", from: ["sqlite3"], check: openSqlite3("sqlite3") },
+  { name: "@vscode/sqlite3", from: ["@vscode/sqlite3"], check: openSqlite3("@vscode/sqlite3") },
+  {
+    name: "@tursodatabase/database",
+    from: ["@tursodatabase/database"],
+    check: async (_require, path, dir) => {
+      const { Database } = (await import(pathToFileURL(entry(dir!, "@tursodatabase/database/compat")).href)) as { Database: new (path: string, options: object) => SyncDatabase };
       return sync("@tursodatabase/database", new Database(path, { readonly: true }));
     },
-  ],
-  ["wrangler", openD1],
+  },
+  { name: "sql.js", from: ["sql.js"], check: openSqlJs("sql.js") },
+  { name: "sql.js-fts5", from: ["sql.js-fts5"], check: openSqlJs("sql.js-fts5") },
+  { name: "@sqlite.org/sqlite-wasm", from: ["@sqlite.org/sqlite-wasm"], check: openSqliteWasm },
+  // Cloudflare D1 and a Durable Object's SQL storage, which the project's wrangler runs locally.
+  { name: "wrangler", from: ["wrangler"], check: openD1 },
+  { name: "node:sqlite", from: [], check: async (_require, path) => sync("node:sqlite", new DatabaseSync(path, { readOnly: true }) as unknown as SyncDatabase) },
+  { name: "bun:sqlite", from: [], check: { unchecked: "Bun's drivers run in Bun, which this Node cannot load" } },
+  { name: "sqlite", from: ["sqlite"], check: { unchecked: "it runs on the driver it is given, which is asked as itself" } },
+  { name: "@libsql/client-wasm", from: ["@libsql/client-wasm"], check: { unchecked: "a build for the browser, which this Node does not load" } },
+  { name: "@tursodatabase/database-wasm", from: ["@tursodatabase/database-wasm"], check: { unchecked: "a build for the browser, which this Node does not load" } },
+  { name: "@tursodatabase/serverless", from: ["@tursodatabase/serverless"], check: { unchecked: "it sends each statement to Turso Cloud, whose SQLite is the server's" } },
+  { name: "@tursodatabase/sync", from: ["@tursodatabase/sync"], check: { unchecked: "it opens a database only by syncing it with Turso Cloud" } },
 ];
+
+/** node:sqlite, the SQLite of an app that depends on no driver's package and does not run on Bun. */
+const NODE_SQLITE = DRIVERS.find((d) => d.name === "node:sqlite")!;
 
 /** How long workerd may take to start before D1 is left out. */
 const D1_START = 30_000;
@@ -481,39 +637,69 @@ function installedVersion(name: string, entry: string): string {
   return "";
 }
 
+/**
+ * Every package the project's app depends on, of any kind, and whether it runs on Bun: as its bundle
+ * reads them, through the workspace, else, for an app that is a workspace's root, from its own
+ * package.json. Undefined for a project with no package.json.
+ */
+function dependencies(root: string): { names: ReadonlySet<string>; bun: boolean } | undefined {
+  const dir = packageDir(root);
+  if (!existsSync(join(dir, "package.json"))) return undefined;
+  const read = appDependencies(dir);
+  if (read) return read;
+  try {
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, Record<string, string> | undefined>;
+    return { names: new Set(["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].flatMap((key) => Object.keys(pkg[key] ?? {}))), bun: false };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The drivers each statement is prepared on: each that a package the app depends on brings and this Node can open, or node:sqlite where none is brought and the app does not run on Bun. */
+function projectChecks(root: string): Driver[] {
+  const deps = dependencies(root);
+  if (!deps) return [];
+  const brought = DRIVERS.filter((d) => d.from.some((p) => deps.names.has(p)));
+  if (!brought.length && !deps.bun) return [NODE_SQLITE];
+  return brought.filter((d) => typeof d.check === "function");
+}
+
+/** Where the package of `driver` is installed for the project at `require`, and the version it is; node:sqlite's is this Node's SQLite. */
+function located(require: Require, driver: Driver): { dir: string | undefined; version: string | null } {
+  if (!driver.from.length) return { dir: undefined, version: process.versions.sqlite ?? null };
+  const dir = installed(require, driver.from[0]!, driver.from.slice(1));
+  if (dir === undefined) return { dir, version: null };
+  try {
+    return { dir, version: (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: string }).version ?? null };
+  } catch {
+    return { dir, version: null };
+  }
+}
+
 /** Each of the project's drivers with its installed version, or `null` where it does not resolve: what the statements are prepared on too. */
 export function projectDriverVersions(root: string): [string, string | null][] {
   const require = createRequire(join(packageDir(root), "package.json"));
-  return projectDrivers(root).map((name) => {
-    try {
-      return [name, installedVersion(name, require.resolve(name))];
-    } catch {
-      return [name, null];
-    }
-  });
+  return projectChecks(root).map((d) => [d.name, located(require, d).version]);
 }
 
-/** The SQLite drivers the project's package.json lists, by package name. */
+/** The SQLite drivers the project's statements are prepared on, by the name a message gives each. */
 export function projectDrivers(root: string): string[] {
-  const file = join(packageDir(root), "package.json");
-  if (!existsSync(file)) return [];
-  let listed: Set<string>;
-  try {
-    const pkg = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, string> | undefined>;
-    listed = new Set(["dependencies", "devDependencies", "optionalDependencies"].flatMap((key) => Object.keys(pkg[key] ?? {})));
-  } catch {
-    return [];
-  }
-  return DRIVERS.map(([name]) => name).filter((name) => listed.has(name));
+  return projectChecks(root).map((d) => d.name);
 }
 
 /** Opens each of the project's drivers on the database at `path`, read-only; one that cannot load or open it is left out. */
 export async function openProjectDrivers(root: string, path: string): Promise<SqliteDriver[]> {
   if (path === ":memory:") return [];
-  const names = projectDrivers(root);
-  if (!names.length) return [];
+  const checks = projectChecks(root);
+  if (!checks.length) return [];
   const require = createRequire(join(packageDir(root), "package.json"));
-  const opened = await Promise.all(DRIVERS.filter(([name]) => names.includes(name)).map(([, open]) => open(require, path).catch(() => undefined)));
+  const opened = await Promise.all(
+    checks.map(async (d) => {
+      const { dir } = located(require, d);
+      if (d.from.length && dir === undefined) return undefined;
+      return (async () => (d.check as Open)(require, path, dir))().catch(() => undefined);
+    }),
+  );
   return opened.filter((d): d is SqliteDriver => d !== undefined);
 }
 

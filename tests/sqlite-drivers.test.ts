@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
-import { placeRefusal, projectDrivers, SQLEAN_AGGREGATES, SQLEAN_FUNCTIONS, withoutSqlean } from "../src/sqlite-drivers.ts";
+import { driverPackages } from "../src/installed-drivers.ts";
+import { DRIVERS as CHECKED, placeRefusal, projectDrivers, SQLEAN_AGGREGATES, SQLEAN_FUNCTIONS, withoutSqlean } from "../src/sqlite-drivers.ts";
 import { DRIVERS } from "./helpers.ts";
 
 // The drivers are the labs' (lab/drivers), linked into each project as an install would put them.
@@ -60,12 +61,77 @@ test("a statement the app's SQLite refuses fails the type check at the call, wit
   assert.deepEqual((await analyze(root, env, "select id, iif(id > 1, 'big', 'small') as size from notes")).analysis.diagnostics, []);
 });
 
-test("drivers whose SQLite has the function prepare it, and a project that lists no driver is not checked", { skip }, async () => {
+test("drivers whose SQLite has the function prepare it", { skip }, async () => {
   for (const drivers of [["better-sqlite3", "sqlite3"], []]) {
     const { root, env } = project(drivers);
-    assert.deepEqual(projectDrivers(root), drivers);
+    assert.deepEqual(projectDrivers(root), drivers.length ? drivers : ["node:sqlite"]);
     for (const sql of [PRETTY, IIF]) assert.deepEqual((await analyze(root, env, sql)).analysis.diagnostics, [], `${drivers.join(", ") || "no driver"}: ${sql}`);
   }
+});
+
+// Reylo's SQLite has generate_series, carray, regexp and sqlean's functions, as libSQL and Turso
+// Cloud do; node:sqlite, sql.js and SQLite Wasm have none of them.
+const SERIES = "select value from generate_series(1, 3)";
+const LEFT = "select id, left(body, 3) as head from notes";
+
+test("an app that depends on no SQLite driver's package runs on node:sqlite, which is asked; one on Bun is not", { skip }, async () => {
+  const { root, env } = project([]);
+  const node = `node:sqlite runs SQLite ${process.versions.sqlite}, which refuses this statement:`;
+  assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics, [{ message: `${node} no such table: generate_series`, start: 0, length: 6, code: 6 }]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, [{ message: `${node} no such function: left`, start: LEFT.indexOf("left"), length: 4, code: 6 }]);
+  assert.deepEqual((await analyze(root, env, "select id, body regexp 'a' as m from notes")).analysis.diagnostics.map((d) => d.message), [`${node} no such function: regexp`]);
+  assert.deepEqual((await analyze(root, env, "select id from notes")).analysis.diagnostics, []);
+  // A wrapper is no driver: Drizzle over node:sqlite is still node:sqlite.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "drizzle-orm": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["node:sqlite"]);
+  // Bun's drivers run in Bun, which can't be asked.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "bun@1.3.0" }));
+  assert.deepEqual(projectDrivers(root), []);
+  assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics, []);
+  // A driver's package says the app runs on it, and not on node:sqlite: libSQL lets sqlean's functions through.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@libsql/client": "*" } }));
+  link(root, "@libsql/client");
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+});
+
+const wasm = skip || (["sql.js", "@sqlite.org/sqlite-wasm"].find((d) => !existsSync(join(DRIVERS, d))) && "lab/drivers has no sql.js or @sqlite.org/sqlite-wasm installed");
+
+test("sql.js and SQLite Wasm are asked on a database in memory that holds the file's schema, as it is now", { skip: wasm, timeout: 60_000 }, async () => {
+  for (const driver of ["sql.js", "@sqlite.org/sqlite-wasm"]) {
+    const { root, env } = project([driver]);
+    const version = (await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message;
+    assert.match(version ?? "", new RegExp(`^${driver.replace(/[./]/g, "\\$&")} runs SQLite 3\\.\\d+\\.\\d+, which refuses this statement: no such function: left$`), driver);
+    assert.deepEqual((await analyze(root, env, SERIES)).analysis.diagnostics.map((d) => d.message.replace(/^.*: /, "")), ["generate_series"], driver);
+    // The schema the driver is asked against is the file's: a table it holds is read, and one added later too.
+    assert.deepEqual((await analyze(root, env, "select id, body from notes")).analysis.diagnostics, [], driver);
+    const db = new DatabaseSync(join(root, "app.db"));
+    db.exec("create table tags (id integer primary key, label text not null)");
+    db.close();
+    assert.deepEqual((await analyze(root, env, "select label from tags")).analysis.diagnostics, [], driver);
+  }
+});
+
+test("a package that carries a driver as its own dependency has that driver asked", { skip }, async () => {
+  const { root, env } = project([]);
+  // Prisma's adapter for better-sqlite3 depends on better-sqlite3, which the app need not list.
+  const adapter = join(root, "node_modules", "@prisma", "adapter-better-sqlite3");
+  mkdirSync(join(adapter, "node_modules"), { recursive: true });
+  writeFileSync(join(adapter, "package.json"), JSON.stringify({ name: "@prisma/adapter-better-sqlite3", version: "0.0.0", dependencies: { "better-sqlite3": "*" } }));
+  symlinkSync(join(DRIVERS, "better-sqlite3"), join(adapter, "node_modules", "better-sqlite3"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@prisma/adapter-better-sqlite3": "*" } }));
+  assert.deepEqual(projectDrivers(root), ["better-sqlite3"]);
+  assert.match((await analyze(root, env, LEFT)).analysis.diagnostics[0]?.message ?? "", /^better-sqlite3 runs SQLite 3\.\d+\.\d+, which refuses this statement: no such function: left$/);
+});
+
+test("every SQLite driver the run time takes is one the type check asks, or says why it can't", () => {
+  const { packages, bun, runtime } = driverPackages("sqlite");
+  const named = new Set(CHECKED.flatMap((d) => d.from));
+  assert.deepEqual(packages.filter((p) => !named.has(p)), []);
+  const names = CHECKED.map((d) => d.name);
+  if (bun) assert.ok(names.includes("bun:sqlite"));
+  if (runtime) for (const name of ["node:sqlite", "wrangler"]) assert.ok(names.includes(name), name);
+  for (const d of CHECKED) assert.ok(typeof d.check === "function" || d.check.unchecked.length > 0, d.name);
 });
 
 test("an analysis read from reylo/.cache/ is checked on the drivers too", { skip }, async () => {
