@@ -203,11 +203,13 @@ impl P {
             shadow_url: None,
             dir: self.dir.join("migrations"),
             schema: self.dir.join("schema.sql"),
+            declared: None,
             lock: self.dir.join(reylo_migrate::lock::LOCK),
             cache: self.dir.join(".cache"),
             root: self.dir.clone(),
             embedded: None,
             exclude: self.exclude.clone(),
+            strict_checks: true,
         }
     }
 
@@ -508,6 +510,8 @@ for_each_dialect!(
     new_refuses_a_migration_the_database_ran_differently,
     a_change_by_hand_before_dev_without_schema_sql_is_refused,
     applies_pending_migrations_once,
+    a_database_ahead_of_its_migrations_runs_nothing_and_says_so,
+    a_build_ahead_of_the_files_holds_its_shadow_to_the_database,
     refuses_migrations_that_do_not_add_up,
     column_order_is_not_compared,
     refuses_drift,
@@ -570,9 +574,11 @@ for_each_dialect!(
     create_guesses_no_rename_of_unrelated_tables,
     the_drift_advice_in_a_locked_project_locks_the_migration_first,
     create_names_a_type_change_that_loses_values_in_drop,
+    create_refuses_a_type_change_postgres_has_no_cast_for,
     create_accepts_several_lossy_changes_with_one_command,
     create_assumes_a_rename_where_one_goes_and_one_comes,
     db_push_watch_syncs_again_when_schema_sql_changes,
+    db_push_watch_pushes_a_save_made_while_the_schema_command_runs,
     db_push_takes_a_development_database_to_schema_sql,
     db_push_rewinds_what_no_longer_agrees,
     db_push_keeps_what_no_migration_makes_yet,
@@ -1091,6 +1097,102 @@ async fn a_change_by_hand_before_dev_without_schema_sql_is_refused(mut p: P) {
     p.exec(&undo_in(&out)).await;
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.history().await, ["20261027100000_users.sql", "20261027110000_orders.sql"]);
+}
+
+/// Code rolled back past a migration a newer build ran: the database ran every migration of the
+/// files and then one they don't have. A deploy and its dry run run nothing, say so and succeed;
+/// status still reports it; and once the code rolls forward, what's new runs. A migration the
+/// database ran before one the files have is still refused: the history and the files split.
+async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.linear();
+    p.file("20261201100000_users.sql", &format!("create table users (id {id}, name {text});"));
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_ne!(p.status().await, 0, "status reports a database ahead of its files");
+    // A build before the deploy types against what the deploy leaves: the column as renamed, from the text the history kept.
+    let dir = p.dir.display().to_string();
+    let script = format!(r#"case "$REYLO_ANALYSIS_URL" in sqlite:*) cp "${{REYLO_ANALYSIS_URL#sqlite:}}" '{dir}/seen.db';; esac"#);
+    assert_eq!(dry_run_then(&mut p, &script).await, 0, "{}", p.peek());
+    if p.d == Dialect::Sqlite {
+        let mut seen = Db::connect(&format!("sqlite:{dir}/seen.db"), &p.dir).await.unwrap();
+        let columns: Vec<String> = seen.rows("select name from pragma_table_info('users')").await.unwrap().iter().map(|r| r.text("name").to_string()).collect();
+        seen.close().await;
+        assert_eq!(columns, ["id", "display_name"]);
+    }
+    // Changed by hand as well: the dry run refuses it as the deploy does, and says what it ran beyond the files.
+    p.exec(&format!("alter table users add column hotfix {text}")).await;
+    p.output();
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert_eq!(p.migrate().await, 1);
+    p.exec("alter table users drop column hotfix").await;
+    p.output();
+    // Rolled forward, with a migration after display_name: it runs.
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.file("20261201120000_age.sql", &format!("alter table users add column age {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
+    // Code with a migration of its own in display_name's place: the histories split, and the deploy refuses.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_age.sql")).unwrap();
+    p.file("20261201110500_about.sql", &format!("alter table users add column about {text};"));
+    p.lock(&["20261201100000_users.sql", "20261201110500_about.sql"]);
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"This database applied 20261201110000_display_name\.sql, which isn't in");
+}
+
+/// A database ahead of its files is held to its fingerprint, which can't say that a replay of its
+/// history makes its schema: a migration that took another branch on the rows it held makes another
+/// on an empty shadow. A build before the deploy holds its shadow to the database, and runs nothing
+/// where the two differ.
+async fn a_build_ahead_of_the_files_holds_its_shadow_to_the_database(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    p.linear();
+    p.file("20261201100000_users.sql", "create table users (id int primary key, name text);");
+    p.lock(&["20261201100000_users.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users values (1, 'Ada')").await;
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql"]);
+    p.output();
+    let ran = p.dir.join("ran.txt");
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"✗ This database's migrations make another schema on a shadow database[\s\S]*display_name[\s\S]*This database also ran 20261201110000_display_name\.sql, which these files don't have");
+    assert!(!ran.exists(), "the command ran on a shadow without the database's schema");
+    // The deploy itself still runs nothing, and says so.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    // Rolled forward past one that fails without the rows the database holds: on a rollback, its
+    // replay fails on the empty shadow, and nothing is built.
+    p.file("20261201110000_display_name.sql", "do $$ begin if exists (select from users) then alter table users rename column name to display_name; end if; end $$;");
+    p.file("20261201120000_needs_rows.sql", "do $$ begin if not exists (select from users) then raise exception 'users is empty'; end if; end $$;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_needs_rows.sql"]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("migrations/20261201120000_needs_rows.sql")).unwrap();
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
+    p.output();
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"20261201120000_needs_rows\.sql failed on the shadow database[^\n]*users is empty");
+    assert!(!ran.exists(), "the command ran on a shadow whose replay failed");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {
@@ -4040,7 +4142,7 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
     };
     assert_has!(&out, &format!(r"✗ {why}[^\n]*\n{rewrites}  To accept that:\n    {accept}"));
     assert!(p.files().iter().all(|f| !f.contains("_narrow")), "nothing is written");
-    let choices = reylo_migrate::Choices { drop: vec!["users.stamp".into()], rename: vec![], blocking: p.d != Dialect::Sqlite };
+    let choices = reylo_migrate::Choices { drop: vec!["users.stamp".into()], rename: vec![], blocking: p.d != Dialect::Sqlite, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "narrow", &choices, log).await).await, 0, "{}", p.peek());
     let sql = p.files().into_iter().filter(|f| f.contains("_narrow")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
     assert!(sql.contains("-- loses data: users.stamp changes from"), "{sql}");
@@ -4063,6 +4165,45 @@ async fn create_names_a_type_change_that_loses_values_in_drop(mut p: P) {
     // MySQL widens a datetime's fractions by copying the table, which --blocking accepts.
     let choices = reylo_migrate::Choices { blocking: p.d == Dialect::Mysql, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &choices, log).await).await, 0, "{}", p.peek());
+}
+
+/// Values of a type Postgres has no cast to another for would go through their text, whose meaning
+/// the other type may read differently (an integer of milliseconds as seconds of an interval): such
+/// a change is refused as a lossy one is, but one enum's labels go to another's. A domain's base
+/// type converts its columns as their own type would.
+async fn create_refuses_a_type_change_postgres_has_no_cast_for(mut p: P) {
+    if p.d != Dialect::Postgres {
+        return;
+    }
+    let types = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as integer; create domain dollars as money;";
+    p.file("20261027100000_jobs.sql", &format!("{types} create table jobs (id integer primary key, timeout_ms integer, m mood, price cents, pause wait, elapsed wait, fee dollars, code varchar(10));"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into jobs values (1, 5000, 'busy', 12.5, 90, 5000, 12.34, 'x')").await;
+    let after = "create type mood as enum ('calm', 'busy'); create type state as enum ('calm', 'busy', 'gone'); create domain cents as numeric(10, 2); create domain wait as interval; create domain dollars as numeric; create table jobs (id integer primary key, timeout_ms interval, m state, price integer, pause wait, duration wait, fee dollars, code varchar(20));";
+    p.schema(after);
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "retype", &Default::default(), log).await).await, 1);
+    let out = p.output();
+    assert_has!(&out, r"✗ Column jobs\.timeout_ms changes from integer to interval, which Postgres has no cast for\n");
+    // A domain's values are its base type's.
+    assert_has!(&out, r"✗ Column jobs\.price changes from (public\.)?cents to integer, which rounds to whole numbers\n");
+    assert_has!(&out, r"✗ Column jobs\.pause changes from integer to interval with its domain (public\.)?wait, which Postgres has no cast for\n");
+    // A column renamed as its domain's base type changes is refused by its name before.
+    assert_has!(&out, r"✗ Column jobs\.elapsed changes from integer to interval with its domain (public\.)?wait, which Postgres has no cast for\n");
+    // An enum's labels go to another enum's, a longer varchar holds every value, and a domain's
+    // base type with a cast to the new one converts by it.
+    assert!(!out.contains("Column jobs.m ") && !out.contains("Column jobs.code ") && !out.contains("Column jobs.fee "), "{out}");
+    assert!(p.files().iter().all(|f| !f.contains("_retype")), "nothing is written");
+    let choices = reylo_migrate::Choices { drop: vec!["jobs.timeout_ms".into(), "jobs.price".into(), "jobs.pause".into(), "jobs.elapsed".into()], rename: vec![], blocking: true };
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "retype", &choices, log).await).await, 0, "{}", p.peek());
+    let sql = p.files().into_iter().filter(|f| f.contains("_retype")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
+    assert!(sql.contains("-- loses data: jobs.timeout_ms changes from integer to interval, which Postgres has no cast for"), "{sql}");
+    assert!(sql.contains("alter table jobs alter column m type state using m::text::state;"), "{sql}");
+    assert!(sql.contains("alter table jobs alter column price type integer;"), "{sql}");
+    assert!(sql.contains("alter table jobs alter column fee type dollars;"), "{sql}");
+    // Run, the money a row holds is the numeric the server converts it to.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select fee::text as fee from jobs").await[0].text("fee"), "12.34");
 }
 
 async fn create_assumes_a_rename_where_one_goes_and_one_comes(mut p: P) {
@@ -4098,6 +4239,33 @@ async fn create_assumes_a_rename_where_one_goes_and_one_comes(mut p: P) {
     assert_eq!(p.rows("select handle from users").await[0].text("handle"), "ada");
     assert_eq!(p.rows("select name from members").await[0].text("name"), "Ada");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+}
+
+async fn db_push_watch_pushes_a_save_made_while_the_schema_command_runs(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.file("20261027100000_users.sql", &format!("create table users (id {id});"));
+    p.schema(&format!("create table users (id {id});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::dev(o, false, log).await).await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("schema.sql")).unwrap();
+    p.output();
+    // migrate.schema's command reads input.sql, which is saved again before the first run is over:
+    // that save is pushed at once, though the project is no git repository.
+    let input = p.dir.join("input.sql");
+    std::fs::write(&input, format!("create table users (id {id});")).unwrap();
+    let later = format!("create table users (id {id}, bio {text});");
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = move || {
+        let sql = std::fs::read_to_string(&input).map_err(|e| e.to_string())?;
+        if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::fs::write(&input, &later).unwrap();
+        }
+        Ok(sql)
+    };
+    let declared = std::sync::Arc::new(reylo_migrate::Declared::new(p.dir.join(".reylo.yaml"), true, read).probed(|| true));
+    let code = p.run(async move |o, log| reylo_migrate::db_push_watch(&Options { declared: Some(declared), ..o.clone() }, false, &Default::default(), Some(2), log).await).await;
+    assert_eq!(code, 0, "{}", p.peek());
+    assert_has!(p.output(), r"Watching the project's files, for migrate\.schema's command, and \S*migrations");
+    assert!(p.try_rows("select bio from users").await.is_ok());
 }
 
 async fn db_push_watch_syncs_again_when_schema_sql_changes(mut p: P) {
@@ -4619,6 +4787,7 @@ on!(
     more_type_changes_that_lose_values_are_named_in_drop,
     a_schemas_table_is_never_read_as_a_renamed_tables_column,
     new_writes_constraints_and_indexes_that_block_no_writes,
+    strict_checks_precheck_existing_rows_before_adding_not_valid,
     new_refuses_a_table_rewrite_until_blocking,
     deploy_waits_out_a_lock_another_session_holds,
     deploys_at_once_wait_out_a_concurrent_index_build,
@@ -6743,7 +6912,7 @@ mod adversarial {
         {
             let link = p.dir.join("linked");
             std::os::unix::fs::symlink(p.dir.join("nowhere"), &link).unwrap();
-            let opts = Options { dir: link.join("migrations"), schema: link.join("schema.sql"), lock: link.join(reylo_migrate::lock::LOCK), cache: link.join(".cache"), ..p.opts() };
+            let opts = Options { dir: link.join("migrations"), schema: link.join("schema.sql"), declared: None, lock: link.join(reylo_migrate::lock::LOCK), cache: link.join(".cache"), ..p.opts() };
             assert_eq!(reylo_migrate::init(&opts, &["public".to_string()], &mut |_: &str| {}).await.unwrap(), 1);
             assert!(std::fs::symlink_metadata(&link).is_ok(), "init took the link away");
         }
@@ -7029,7 +7198,7 @@ mod adversarial {
         p.exec("create table users (id int primary key)").await;
         // In a directory init makes, as a new project's `reylo/` is.
         let home = p.dir.join("reylo");
-        let opts = Options { dir: home.join("migrations"), schema: home.join("schema.sql"), lock: home.join(reylo_migrate::lock::LOCK), cache: home.join(".cache"), ..p.opts() };
+        let opts = Options { dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(reylo_migrate::lock::LOCK), cache: home.join(".cache"), ..p.opts() };
         let mut out = Vec::new();
         let code = reylo_migrate::init(&opts, &[], &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("init: {e}"));
         let said = out.join("\n");
@@ -8190,12 +8359,14 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"✓ Wrote \d+ migrations, so that none blocks writes to a table while it reads every row:");
-        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update \(even unrelated columns\), and it stays applied if validation fails");
+        assert!(!out.contains("Backfill existing rows"), "pre-checked split checks shouldn't emit the unguarded backfill note:\n{out}");
         let made: Vec<String> = p.files().into_iter().filter(|f| f.contains("_tighten")).map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect();
         let all = made.join("-- next\n");
         let statements = |f: &str| f.lines().filter(|l| !l.starts_with("--") && !l.trim().is_empty()).count();
-        // Each constraint added without reading a row, each index built concurrently in a file of
-        // its own, and the constraints validated in the last file, with the column made not null.
+        // Each constraint added without reading a row, preceded by a lock-free `do` pre-check,
+        // each index built concurrently in a file of its own, and the constraints validated in the
+        // last file, with the column made not null.
+        assert!(made[0].starts_with("do $$") && made[0].contains("select 1 from users where not (n > 0)") && made[0].contains("select 1 from users where n is null"), "{}", made[0]);
         assert!(all.contains("check (n > 0) not valid") && all.contains("check (n is not null) not valid"), "{all}");
         let concurrent: Vec<&String> = made.iter().filter(|f| f.contains(" concurrently ")).collect();
         assert!(concurrent.len() == 2 && concurrent.iter().all(|f| statements(f) == 1), "{all}");
@@ -8229,7 +8400,177 @@ mod adversarial {
         let score_files = written(&p, "add_score");
         assert_eq!(score_files.len(), 2, "{score_files:?}");
         assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
+        assert!(!score_files[0].contains("do $$"), "new column check should skip pre-check:\n{}", score_files[0]);
         assert!(score_files[1].contains("validate constraint users_score_pos"), "{}", score_files[1]);
+    }
+
+    pub async fn strict_checks_precheck_existing_rows_before_adding_not_valid(mut p: P) {
+        p.schema("create table events (id int primary key, note text, score int);");
+        p.file("20261027100000_events.sql", "create table events (id int primary key, note text, score int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into events values (1, 'ok', 10), (2, null, -5)").await;
+        p.output();
+
+        // 1. New CHECK on existing table: File 1 pre-checks and rolls back before `add constraint ... not valid`.
+        p.schema("create table events (id int primary key, note text, score int constraint events_score_pos check (score > 0));");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_score_check", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("Backfill existing rows"), "{out}");
+        let files = written(&p, "add_score_check");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].starts_with("do $$") && files[0].contains("where not (score > 0)") && files[0].contains("add constraint events_score_pos check (score > 0) not valid"), "{}", files[0]);
+        assert!(files[1].contains("validate constraint events_score_pos"), "{}", files[1]);
+        // Dry-run still checks existing rows (the read-only `do` pre-check does not disable row checks).
+        assert_eq!(p.dry_run().await, 1);
+        let dry = p.output();
+        assert!(dry.contains("events_score_pos") && dry.contains("select * from events where not (score > 0)"), "{dry}");
+        // Live deploy fails File 1 cleanly with the row query, leaves no `not valid` check behind,
+        // and unrelated UPDATEs still succeed.
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows that break events_score_pos") && dep.contains("select * from events where not (score > 0);"), "{dep}");
+        assert!(!dep.contains("added events_score_pos without checking"), "{dep}");
+        assert!(p.rows("select conname from pg_constraint where conrelid = 'events'::regclass and conname = 'events_score_pos'").await.is_empty());
+        p.exec("update events set note = 'still works' where id = 2").await;
+        // Backfill row 2 and deploy again: succeeds.
+        p.exec("update events set score = 1 where id = 2").await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+
+        // 2. Modified CHECK: pre-check sits BEFORE `drop constraint`, so bad rows keep the old check intact.
+        p.schema("create table events (id int primary key, note text, score int constraint events_score_pos check (score >= 10));");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten_score", &Default::default(), log).await).await, 0, "{}", p.peek());
+        p.output();
+        let files = written(&p, "tighten_score");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].find("do $$").unwrap() < files[0].find("drop constraint events_score_pos").unwrap(), "{}", files[0]);
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows that break events_score_pos") && dep.contains("select * from events where not (score >= 10);"), "{dep}");
+        // Old check `score > 0` is still validated and enforced; unrelated UPDATE on row 2 (`score = 1`) still works.
+        assert_eq!(p.rows("select convalidated::text as v from pg_constraint where conrelid = 'events'::regclass and conname = 'events_score_pos'").await[0].text("v"), "true");
+        p.exec("update events set note = 'still works 2' where id = 2").await;
+        p.exec("update events set score = 10, note = null where id = 2").await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+
+        // 3. SET NOT NULL on a column with a NULL row: fails File 1 cleanly with `where note is null;`.
+        p.schema("create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "require_note", &Default::default(), log).await).await, 0, "{}", p.peek());
+        p.output();
+        let files = written(&p, "require_note");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].starts_with("do $$") && files[0].contains("where note is null") && files[0].contains("not_null_violation"), "{}", files[0]);
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows with nulls in events.note") && dep.contains("select * from events where note is null;"), "{dep}");
+        assert!(p.rows("select conname from pg_constraint where conrelid = 'events'::regclass and conname = 'note_not_null'").await.is_empty());
+        p.exec("update events set score = 20 where id = 2").await;
+        p.exec("update events set note = 'filled' where id = 2").await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+
+        // 4. Function-calling check (`char_length`) and `timestamp with time zone` check both keep
+        // dry-run row checks active and report the row query on deploy failure.
+        p.schema("create table events (id int primary key, note text not null constraint events_note_len check (char_length(note) >= 10), score int constraint events_score_pos check (score >= 10));");
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "len_check", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("Backfill existing rows"), "{out}");
+        assert_eq!(p.dry_run().await, 1);
+        let dry = p.output();
+        assert!(dry.contains("events_note_len") && dry.contains("char_length(note)"), "{dry}");
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows that break events_note_len") && dep.contains("select * from events where not (char_length(note) >= 10);"), "{dep}");
+        for f in p.files().into_iter().filter(|f| f.contains("_len_check")) {
+            std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+        }
+
+        // 5. Column named `found` (collides with PL/pgSQL's implicit `FOUND` variable): emits
+        // `#variable_conflict use_column`, keeps the 2-file split, and catches bad rows on File 1.
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean);",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_items", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into items values (1, true), (2, false)").await;
+        p.output();
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "check_found", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("Backfill existing rows"), "{out}");
+        let found_files = written(&p, "check_found");
+        assert_eq!(found_files.len(), 2, "{found_files:?}");
+        assert!(found_files[0].contains("#variable_conflict use_column"), "{}", found_files[0]);
+        assert_eq!(p.migrate().await, 1);
+        let dep = p.output();
+        assert!(dep.contains("failed on rows that break items_found_ok") && dep.contains("select * from items where not (found);"), "{dep}");
+        p.exec("update items set found = true where id = 2").await;
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+
+        // 6. Table with `force row level security` skips the pre-check and retains the backfill note.
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int);
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_secrets", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        p.schema(
+            "create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int constraint secrets_n_pos check (n > 0));
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "check_secrets", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid:");
+        let rls_files = written(&p, "check_secrets");
+        assert_eq!(rls_files.len(), 2, "{rls_files:?}");
+        assert!(!rls_files[0].contains("do $$"), "force RLS table should skip pre-check:\n{}", rls_files[0]);
+        for f in p.files().into_iter().filter(|f| f.contains("_check_secrets")) {
+            std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+        }
+
+        // 7. Opt-out via `--no-strict-checks` omits `do $$` and emits the backfill note; `--strict-checks`
+        // overrides `migrate.strict_checks: false`.
+        p.schema(
+            "create table events (id int primary key, note text not null constraint events_note_nonempty check (note <> ''), score int constraint events_score_pos check (score >= 10));
+            create table items (id int primary key, found boolean not null constraint items_found_ok check (found));
+            create table secrets (id int primary key, n int);
+            alter table secrets enable row level security;
+            alter table secrets force row level security;",
+        );
+        let no_strict = reylo_migrate::Choices { strict_checks: Some(false), ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "opt_out", &no_strict, log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"» Backfill existing rows before add constraint … not valid:");
+        let opt_out = written(&p, "opt_out");
+        assert_eq!(opt_out.len(), 2, "{opt_out:?}");
+        assert!(!opt_out[0].contains("do $$") && opt_out[0].contains("add constraint events_note_nonempty check (note <> '') not valid"), "{}", opt_out[0]);
+        for f in p.files().into_iter().filter(|f| f.contains("_opt_out")) {
+            std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+        }
+        let force_on = reylo_migrate::Choices { strict_checks: Some(true), ..Default::default() };
+        assert_eq!(
+            p.run(async |o, log| reylo_migrate::create(&Options { strict_checks: false, ..o.clone() }, "force_on", &force_on, log).await).await,
+            0,
+            "{}",
+            p.peek()
+        );
+        let out = p.output();
+        assert!(!out.contains("Backfill existing rows"), "{out}");
+        let forced = written(&p, "force_on");
+        assert!(forced[0].starts_with("do $$") && forced[0].contains("where not (note <> '')"), "{}", forced[0]);
     }
 
     /// The files `reylo migrate new <name>` wrote, in order, each as its text.
@@ -8955,7 +9296,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "generated", &Default::default(), log).await).await, 1);
         assert_has!(p.output(), r"This migration drops the column t\.total and its data");
-        let choices = reylo_migrate::Choices { drop: vec!["t.total".into()], rename: vec![], blocking: true };
+        let choices = reylo_migrate::Choices { drop: vec!["t.total".into()], rename: vec![], blocking: true, strict_checks: None };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "generated", &choices, log).await).await, 0, "{}", p.peek());
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -8968,7 +9309,7 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into users values (1, 42)").await;
         p.schema(r#"create table users (id int, "Total" bigint);"#);
-        let choices = reylo_migrate::Choices { drop: vec![], rename: vec![("users.n".into(), "Total".into())], blocking: true };
+        let choices = reylo_migrate::Choices { drop: vec![], rename: vec![("users.n".into(), "Total".into())], blocking: true, strict_checks: None };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "total", &choices, log).await).await, 0, "{}", p.peek());
         let made = p.files().into_iter().find(|f| f.ends_with("_total.sql")).unwrap();
         let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();

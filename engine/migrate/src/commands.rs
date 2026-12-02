@@ -22,7 +22,10 @@ pub struct Options {
     /// A server to make shadow databases on, where the target's refuses `create database`.
     pub shadow_url: Option<String>,
     pub dir: PathBuf,
+    /// `schema.sql`, which the project's schema is read from unless `declared` is.
     pub schema: PathBuf,
+    /// The schema the project file's `migrate.schema` declares, read in place of `schema`.
+    pub declared: Option<std::sync::Arc<Declared>>,
     /// The lock's file, `reylo/reylo.lock`.
     pub lock: PathBuf,
     /// The cache of replays and the SQLite lock files, `reylo/.cache/`.
@@ -35,6 +38,10 @@ pub struct Options {
     /// [`crate::exclude::scope`], which the binary and the host's runs open around it; a command called
     /// on its own runs inside one.
     pub exclude: reylo_engine_core::config::Exclude,
+    /// Whether `reylo migrate new` prepends a lock-free `do` pre-check before split Postgres
+    /// `check` and `set not null` constraints (`not valid`), from `migrate.strict_checks` (`true`
+    /// by default).
+    pub strict_checks: bool,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -51,6 +58,71 @@ pub struct Embedded {
     /// Whether the lock's name before 0.8.0 is beside them, which every command refuses.
     pub old_lock: bool,
 }
+
+/// The schema the project file's `migrate.schema` declares: its SQL, each `$(command)` in it run once
+/// per command, on its first read, by the host that read the file. A command that doesn't read the
+/// schema (a deploy, `init`, `history pull`, `db introspect`, `reset`, `wipe`) holds it unread: it
+/// runs none of its commands, and reads it as no text.
+pub struct Declared {
+    /// The project file that declares it, which `db push --watch` reads again on a change.
+    pub file: PathBuf,
+    /// Whether reading it runs a command.
+    pub runs: bool,
+    read: Option<std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
+    /// Whether the project file, as it reads now, has the schema run a command.
+    probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    text: std::sync::OnceLock<Result<String, String>>,
+}
+
+impl Declared {
+    pub fn new(file: PathBuf, runs: bool, read: impl Fn() -> Result<String, String> + Send + Sync + 'static) -> Declared {
+        Declared { file, runs, read: Some(std::sync::Arc::new(read)), probe: None, text: std::sync::OnceLock::new() }
+    }
+
+    /// The same, with `probe` saying whether the project file, as it reads now, has the schema run a
+    /// command, which `db push --watch` asks as the file changes.
+    pub fn probed(self, probe: impl Fn() -> bool + Send + Sync + 'static) -> Declared {
+        Declared { probe: Some(std::sync::Arc::new(probe)), ..self }
+    }
+
+    /// Whether the schema runs a command, as the project file reads now.
+    fn runs_now(&self) -> bool {
+        self.probe.as_ref().map_or(self.runs, |probe| probe())
+    }
+
+    /// The declaration as a command that doesn't read the schema holds it.
+    pub fn unread(file: PathBuf, runs: bool) -> Declared {
+        Declared { file, runs, read: None, probe: None, text: std::sync::OnceLock::new() }
+    }
+
+    /// Reads it now, before the command opens a database: a SQLite project's engine is chosen by
+    /// the SQL its schema holds. Its refusal, if it can't be read, is the command's.
+    pub fn read(&self) -> Result<(), String> {
+        self.text().map(|_| ()).map_err(str::to_string)
+    }
+
+    fn text(&self) -> Result<Option<&str>, &str> {
+        let Some(read) = &self.read else { return Ok(None) };
+        self.text.get_or_init(|| read()).as_deref().map(Some).map_err(String::as_str)
+    }
+
+    /// The same declaration, unread, for a command that reads it again (`db push --watch`).
+    fn fresh(&self) -> Declared {
+        Declared { file: self.file.clone(), runs: self.runs, read: self.read.clone(), probe: self.probe.clone(), text: std::sync::OnceLock::new() }
+    }
+}
+
+impl std::fmt::Debug for Declared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Declared").field("runs", &self.runs).field("text", &self.text.get()).finish()
+    }
+}
+
+/// How messages name the schema `migrate.schema` declares.
+pub const DECLARED: &str = "migrate.schema";
+
+/// How `migrate new` names its target in a project with no schema: the development database.
+const THIS_DATABASE: &str = "this database";
 
 impl Options {
     /// The migrations and the files beside them that aren't migrations, from the build where it
@@ -70,7 +142,7 @@ impl Options {
             return true;
         }
         let files = self.migrations().map(|(files, _)| files).unwrap_or_default();
-        files.iter().any(|m| crate::libsql::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::libsql::uses_own_sql(&s))
+        files.iter().any(|m| crate::libsql::uses_own_sql(&m.sql)) || self.schema_text_unrun().is_some_and(|s| crate::libsql::uses_own_sql(&s))
     }
 
     /// Whether the project's SQL holds Turso's own, an index of one of its access methods, which only
@@ -78,7 +150,7 @@ impl Options {
     #[cfg(feature = "cli")]
     pub fn turso_engine(&self) -> bool {
         let files = self.migrations().map(|(files, _)| files).unwrap_or_default();
-        files.iter().any(|m| crate::turso::uses_own_sql(&m.sql)) || self.schema_text().is_some_and(|s| crate::turso::uses_own_sql(&s))
+        files.iter().any(|m| crate::turso::uses_own_sql(&m.sql)) || self.schema_text_unrun().is_some_and(|s| crate::turso::uses_own_sql(&s))
     }
 
     fn lock_state(&self) -> lock::State {
@@ -88,11 +160,31 @@ impl Options {
         }
     }
 
-    fn schema_text(&self) -> Option<String> {
-        match &self.embedded {
+    /// The schema the migrations are to reach: what `migrate.schema` declares, else `schema.sql`'s
+    /// text; None for a project with neither, whose migrations are its schema.
+    fn schema_text(&self) -> Result<Option<String>, Error> {
+        if let Some(d) = &self.declared {
+            return d.text().map(|t| t.map(str::to_string)).map_err(|e| Error::new(e.to_string()));
+        }
+        Ok(match &self.embedded {
             Some(e) => e.schema.clone(),
             None => std::fs::read_to_string(&self.schema).ok(),
+        })
+    }
+
+    /// The schema's text where reading it runs no command: what a deploy holds to the lock, and what
+    /// a check of the project's SQL that any command makes reads. A schema whose command already ran
+    /// for this command is read as it printed.
+    fn schema_text_unrun(&self) -> Option<String> {
+        match &self.declared {
+            Some(d) if d.runs && d.text.get().is_none() => None,
+            _ => self.schema_text().ok().flatten(),
         }
+    }
+
+    /// How messages name the schema: `reylo/schema.sql`, or `migrate.schema`.
+    fn schema_shown(&self) -> String {
+        if self.declared.is_some() { DECLARED.to_string() } else { shown(&self.schema) }
     }
 
     /// Whether the migrations directory exists: always, for the files a build holds, since
@@ -102,7 +194,7 @@ impl Options {
     }
 
     fn schema_exists(&self) -> bool {
-        self.embedded.as_ref().map_or_else(|| self.schema.exists(), |e| e.schema.is_some())
+        self.declared.is_some() || self.embedded.as_ref().map_or_else(|| self.schema.exists(), |e| e.schema.is_some())
     }
 }
 
@@ -2163,6 +2255,10 @@ pub struct Plan {
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
     pub deploys: Vec<Migration>,
+    /// Migrations the database ran after every one of the files, which the files don't have, as
+    /// where the code was rolled back past a migration a newer build ran ([`check`]): nothing runs.
+    /// Each holds the text the history kept of it, which is all there is of it here.
+    pub ahead: Vec<Migration>,
 }
 
 /// An index a lone `create index concurrently` (or `reindex concurrently`) left invalid when it was
@@ -3037,14 +3133,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let mut problems: Vec<Problem> = stray_problem(opts, &files, &strays).into_iter().collect();
     // What schema.sql declares is held against the migrations in development and CI, not at deploy;
     // a project without one keeps its schema in its migrations alone.
-    let schema_sql = if server.is_some() { opts.schema_text() } else { None };
-    // At deploy, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
-    // the same), after whatever else deploy refuses.
-    let stamped = (server.is_none() && stamp(opts, opts.schema_text().as_deref()) == Stamp::Changed).then(|| stamp_problem(opts));
-    let with_stamp = |mut problems: Vec<Problem>| {
-        problems.extend(stamped.clone());
-        problems
-    };
+    let schema_sql = if server.is_some() { opts.schema_text()? } else { None };
     // Whether another run holds a MySQL database, asked before its history is read: a dry run takes no
     // lock, so a row marked started may be a deploy's still running ([`cut_off_problem`]).
     let running = server.is_some() && d == Dialect::Mysql && deploy_running(db).await;
@@ -3063,8 +3152,21 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let applied: Vec<&HistoryRow> = history.iter().filter(|r| r.applied).collect();
     let by_name = |name: &str| files.iter().find(|f| f.name == name);
     let dir = shown(&opts.dir);
+    // A database ahead of the files: it ran every one of them, in their order, then migrations they
+    // don't have, as where the code was rolled back past a migration a newer build ran. Nothing of
+    // the files is left to run, so the deploy runs nothing and says so; queries of the code that read
+    // what those migrations changed fail when they run. One that ran a migration the files lack
+    // before one they have is refused, as before: its history and the files went separate ways. So
+    // is one that shares none of them: those files aren't its migrations.
+    let known = applied.iter().position(|r| by_name(&r.name).is_none()).unwrap_or(applied.len());
+    let ahead: Vec<Migration> = if known > 0 && applied[known..].iter().all(|r| by_name(&r.name).is_none()) && applied[..known].iter().map(|r| r.name.as_str()).eq(files.iter().map(|f| f.name.as_str())) {
+        applied[known..].iter().map(|r| Migration { name: r.name.clone(), time: String::new(), path: PathBuf::new(), sql: r.sql.clone() }).collect()
+    } else {
+        vec![]
+    };
     for r in &applied {
         match by_name(&r.name) {
+            None if ahead.iter().any(|m| m.name == r.name) => {}
             None => problems.push(missing_problem(&r.name, &r.sql, &dir)),
             // An edit to comments or spacing alone changes nothing that ran.
             Some(f) if !same_statements(&f.sql, &r.sql, d) => problems.push(edited_problem(&r.name, &r.sql, &f.sql)),
@@ -3072,8 +3174,19 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
     }
     let applied_files: Vec<Migration> = applied.iter().filter_map(|r| by_name(&r.name).cloned()).collect();
+    // The files and schema.sql describe the schema from before what a database ahead of them ran
+    // beyond them, so the shadows' checks don't hold for it: a dry run checks it as the deploy does,
+    // by its fingerprint, and a run cut off on it.
+    let server = if ahead.is_empty() { server } else { None };
+    // At deploy, and in a dry run of a database ahead of the files, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
+    // the same), after whatever else deploy refuses.
+    let stamped = (server.is_none() && stamp(opts, opts.schema_text_unrun().as_deref()) == Stamp::Changed).then(|| stamp_problem(opts));
+    let with_stamp = |mut problems: Vec<Problem>| {
+        problems.extend(stamped.clone());
+        problems
+    };
     if problems.is_empty() {
-        problems.extend(lock_order_problem(opts, &applied, &files, d));
+        problems.extend(lock_order_problem(opts, &applied[..applied.len() - ahead.len()], &files, d));
     }
     // Nothing is recorded without running but what a cut-off run of Reylo's own left (below).
     let records: Vec<Migration> = Vec::new();
@@ -3149,9 +3262,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     };
     if unread && !resumed && server.is_none() {
         let problem = Problem::new("fingerprint-cut-off", format!("A run was cut off after {} applied, before it stored this database's fingerprint", applied.last().map(|r| r.name.as_str()).unwrap_or_default()))
-            .note("So nothing shows that its schema is as that migration left it.")
-            .fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"])
-            .fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]);
+            .note("So nothing shows that its schema is as that migration left it.");
+        let problem = match ahead.is_empty() {
+            true => problem.fix("See whether it is as its migrations make it", &["reylo migrate deploy --dry-run"]).fix("Then store its fingerprint, running nothing", &["reylo migrate history push"]),
+            false => ahead_note(problem, &ahead),
+        };
         return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
     }
     let resumed = resumed.then(|| applied.last().map(|r| r.name.clone())).flatten();
@@ -3181,10 +3296,13 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 added = excludable(&came, &gone, db.dialect());
                 problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
-            let mut problem = problem
-                .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
-                .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
-                .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]);
+            let mut problem = match ahead.is_empty() {
+                true => problem
+                    .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
+                    .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
+                    .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]),
+                false => ahead_note(problem, &ahead),
+            };
             if added {
                 problem = left_out_fix(problem);
             }
@@ -3197,7 +3315,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 .fix("Where they don't, start the project's migrations from it", &["reylo migrate init"]);
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
-        return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ..Plan::default() });
+        return Ok(Plan { problems: with_stamp(vec![]), pending, unchanged, resumed, leftovers, ran: applied_files.clone(), ahead, ..Plan::default() });
     };
     // Without the `cli` feature there is no server to make shadows on.
     #[cfg(not(feature = "cli"))]
@@ -3210,11 +3328,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // which, and one that landed is recorded, as the row it started says it ran.
         let started: Vec<String> = history.iter().filter(|r| !r.applied).map(|r| r.name.clone()).collect();
         let deploys = pending.clone();
-        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: shown(&opts.schema), applied_files: &applied_files, records, pending, started, landed: vec![], d };
+        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead })
     }
 }
 
@@ -3280,7 +3398,7 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
 async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String], schema_sql: &str, schema: &str) -> Result<Vec<Problem>, Error> {
     let mut problems = Vec::new();
     let a_lane = shadows.lane();
-    shadows.push(a_lane, [Step::script("schema.sql", schema_sql)]);
+    shadows.push(a_lane, [Step::script(schema, schema_sql)]);
     let a = match shadows.lines(a_lane).await? {
         Ok(lines) => lines,
         Err((_, error)) => {
@@ -3675,13 +3793,13 @@ async fn lane_plan(shadows: &mut Shadows<'_>, from: usize, to: usize, declared: 
 /// Whether the project's own SQL sets default privileges, so that shadows must not take the target's.
 fn sets_default_privileges(opts: &Options) -> bool {
     static PRIVILEGES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\balter\s+default\s+privileges\b").expect("a valid pattern"));
-    let schema = opts.schema_text().unwrap_or_default();
+    let schema = opts.schema_text().ok().flatten().unwrap_or_default();
     PRIVILEGES.is_match(&schema) || opts.migrations().map(|(files, _)| files.iter().any(|f| PRIVILEGES.is_match(&f.sql))).unwrap_or(false)
 }
 
 /// The extensions the project's own files create, which its shadows leave to them.
 fn created_extensions(opts: &Options) -> Vec<String> {
-    let mut texts = vec![opts.schema_text().unwrap_or_default()];
+    let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
     texts.iter().flat_map(|t| extensions_in(t)).collect()
 }
@@ -3689,7 +3807,7 @@ fn created_extensions(opts: &Options) -> Vec<String> {
 /// The schemas the project's own files create.
 fn created_schemas(opts: &Options) -> Vec<String> {
     static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?"?([A-Za-z0-9_$-]+)"?"#).expect("a valid pattern"));
-    let mut texts = vec![opts.schema_text().unwrap_or_default()];
+    let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
     texts
         .iter()
@@ -3705,7 +3823,7 @@ fn created_schemas(opts: &Options) -> Vec<String> {
 /// its shadows leave all of it to them.
 fn creates_platform_publication(opts: &Options) -> bool {
     let files = opts.migrations().map(|(files, _)| run_order(opts, &files)).unwrap_or_default();
-    let texts: Vec<String> = files.into_iter().map(|f| f.sql).chain(opts.schema_text()).collect();
+    let texts: Vec<String> = files.into_iter().map(|f| f.sql).chain(opts.schema_text().ok().flatten()).collect();
     platform_publication_created_first(&texts.iter().map(String::as_str).collect::<Vec<_>>()) == Some(true)
 }
 
@@ -3957,7 +4075,7 @@ async fn api_began_replaying(server: &mut Server, opts: &Options, order: &[Migra
             }
             if let Some(sql) = schema_sql {
                 let declared = shadows.lane();
-                shadows.push(declared, [Step::script("schema.sql", sql)]);
+                shadows.push(declared, [Step::script(&opts.schema_shown(), sql)]);
                 if !matches!(shadows.lines(declared).await?, Ok(lines) if lines == end) {
                     return Ok(None);
                 }
@@ -4329,6 +4447,19 @@ fn missing_dir(opts: &Options, history: &[HistoryRow]) -> Option<Problem> {
     })
 }
 
+/// What a deploy says of a database ahead of the files ([`Plan::ahead`]), running nothing.
+fn ahead_line(ahead: &[Migration]) -> String {
+    let (one, many) = ("a migration these files don't have", format!("{} migrations these files don't have", ahead.len()));
+    format!("{} This database ran {}, so nothing here runs: {}", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+/// A refusal of a database ahead of the files, with the one fix that holds: the usual ones, run from
+/// these files, would record this database's history without the migrations it ran beyond them.
+fn ahead_note(problem: Problem, ahead: &[Migration]) -> Problem {
+    let it = if ahead.len() == 1 { "it" } else { "them" };
+    problem.note(format!("This database also ran {}, which these files don't have.", ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))).fix(format!("From the code that has {it}, see how to fix this"), &["reylo migrate deploy --dry-run"])
+}
+
 /// A migration a database ran whose file is gone: the text it ran is the way back.
 fn missing_problem(name: &str, ran: &str, dir: &str) -> Problem {
     Problem::new("applied-migration-missing", format!("This database applied {name}, which isn't in {dir}"))
@@ -4461,7 +4592,7 @@ fn stamp(opts: &Options, schema_sql: Option<&str>) -> Stamp {
 /// The refusal of a schema.sql whose text isn't the one the lock's checksum is of.
 fn stamp_problem(opts: &Options) -> Problem {
     Problem::new("schema-sql-changed", "The schema changed since the lock was written")
-        .note(format!("The lock holds a checksum of {} from when the migrations last matched it.", shown(&opts.schema)))
+        .note(format!("The lock holds a checksum of {} from when the migrations last matched it.", opts.schema_shown()))
         .fix("If the schema changed, write its migration and run it", &["reylo migrate new <name>", "reylo migrate dev"])
         .fix("If only formatting or comments changed, check it again", &["reylo migrate dev"])
 }
@@ -4470,11 +4601,11 @@ fn stamp_problem(opts: &Options) -> Problem {
 fn stamp_line(opts: &Options, stamped: Stamp) -> String {
     match stamped {
         Stamp::NoSchema => schema_line(opts),
-        Stamp::Proven => format!("{} The migrations match {}", paint("green", "✓"), shown(&opts.schema)),
+        Stamp::Proven => format!("{} The migrations match {}", paint("green", "✓"), opts.schema_shown()),
         Stamp::Changed => then(note("The schema changed since the lock was written"), &[("To write the changes to a migration file and run it", &["reylo migrate new <name>", "reylo migrate dev"])]),
-        Stamp::NoLock => then(note(format!("With no lock to hold its checksum, {} is checked against the migrations by a dry run", shown(&opts.schema))), &[("To check it", &["reylo migrate deploy --dry-run"])]),
-        Stamp::Unreadable => note(format!("Once the lock agrees with the files, {} is checked against it", shown(&opts.schema))),
-        Stamp::Unproven => then(note(format!("The lock holds no checksum of {} yet", shown(&opts.schema))), &[("To write one, once the migrations match it", &["reylo migrate dev"])]),
+        Stamp::NoLock => then(note(format!("With no lock to hold its checksum, {} is checked against the migrations by a dry run", opts.schema_shown())), &[("To check it", &["reylo migrate deploy --dry-run"])]),
+        Stamp::Unreadable => note(format!("Once the lock agrees with the files, {} is checked against it", opts.schema_shown())),
+        Stamp::Unproven => then(note(format!("The lock holds no checksum of {} yet", opts.schema_shown())), &[("To write one, once the migrations match it", &["reylo migrate dev"])]),
     }
 }
 
@@ -4482,9 +4613,9 @@ fn stamp_line(opts: &Options, stamped: Stamp) -> String {
 /// has none, that its migrations are its schema.
 fn schema_line(opts: &Options) -> String {
     if opts.schema_exists() {
-        format!("{} The migrations match {}", paint("green", "✓"), shown(&opts.schema))
+        format!("{} The migrations match {}", paint("green", "✓"), opts.schema_shown())
     } else {
-        note(format!("With no {}, the migrations are the schema", shown(&opts.schema)))
+        note(format!("With no {}, the migrations are the schema", opts.schema_shown()))
     }
 }
 
@@ -4672,6 +4803,11 @@ async fn ready_run(db: &mut Db, opts: &Options, log: Log<'_>, applied: &[serde_j
         }
         // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
         Runs { unread: plan.resumed.clone(), ..Runs::new() }.finish(db).await;
+        if !plan.ahead.is_empty() {
+            log(&ahead_line(&plan.ahead));
+            set_result(serde_json::json!({ "migrations": applied, "ahead": plan.ahead.iter().map(|m| &m.name).collect::<Vec<_>>() }));
+            return Ok(Ready::Done(0));
+        }
         if !applied.is_empty() {
             set_result(serde_json::json!({ "migrations": applied }));
         }
@@ -5172,6 +5308,25 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
     (out, json)
 }
 
+/// The lock-free `do` pre-check in `sql` that raised `b`, if `b` came from one.
+fn pg_precheck_match(sql: &str, b: &Breach) -> Option<crate::sql::CheckPrecheck> {
+    split_statements(sql, Dialect::Postgres).into_iter().find_map(|s| {
+        let p = crate::sql::parse_check_precheck(&s.text)?;
+        let table = match &p.schema {
+            Some(schema) => format!("{}.{}", crate::db::pg_quoted(schema), crate::db::pg_quoted(&p.table)),
+            None => crate::db::pg_quoted(&p.table),
+        };
+        if table != b.table {
+            return None;
+        }
+        match b.kind {
+            Breaks::Check if p.constraint.as_deref() == Some(b.name.as_str()) && p.expr.is_some() => Some(p),
+            Breaks::NotNull if p.column.is_some() && p.column == b.column => Some(p),
+            _ => None,
+        }
+    })
+}
+
 /// A migration that failed on rows the table already held, which break the constraint or unique
 /// index it adds or checks: said so, with what of its change is in place, the query that lists the
 /// rows, and the two ways on. Fixing the rows lets the same migration run; changing the constraint
@@ -5181,7 +5336,8 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
 async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, ran: &[String], pending: &[Migration]) -> Option<Problem> {
     let d = db.dialect();
     let b = f.breach.as_ref()?;
-    if !f.undone || !writes_rows(&m.sql, d).is_empty() || alters_rows(&m.sql, d) {
+    let precheck = if d == Dialect::Postgres && f.error.message.starts_with("existing rows in ") { pg_precheck_match(&m.sql, b) } else { None };
+    if !f.undone || !writes_rows(&m.sql, d).is_empty() || (precheck.is_none() && alters_rows(&m.sql, d)) {
         return None;
     }
     // The table as Postgres writes it in a query on this database: schema-qualified only off the
@@ -5197,7 +5353,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     // Any it makes, rather than one by the name the server gave, which the server folds by its own
     // rules (an unquoted `État` is `état` on a Latin-1 database).
     let made = !dropped_and_made(&m.sql, d).1.is_empty();
-    let catalog = if d == Dialect::Postgres && !made { pg_constraint_rows(db, b).await } else { None };
+    let catalog = if d == Dialect::Postgres && precheck.is_none() && !made { pg_constraint_rows(db, b).await } else { None };
+    let from = if precheck.as_ref().is_some_and(|p| p.only) { format!("only {table}") } else { table.clone() };
     let (query, unchecked, column) = match d {
         Dialect::Postgres => match catalog {
             Some(c) => (c.query.or_else(|| b.rows.clone()), c.unchecked, c.column.or_else(|| b.column.clone())),
@@ -5207,9 +5364,19 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
                     Some(c) => db.rows(&format!("select quote_ident({}) as q", crate::db::literal(c))).await.ok().and_then(|rows| rows.first().map(|r| r.text("q").to_string())),
                     None => None,
                 };
-                (column.as_ref().map(|c| format!("select * from {table} where {c} is null;")), false, column)
+                (column.as_ref().map(|c| format!("select * from {from} where {c} is null;")), false, column)
             }
-            None => (b.rows.clone(), false, None),
+            None => (
+                precheck
+                    .and_then(|p| p.expr)
+                    .map(|e| {
+                        let nl = if crate::sql::has_trailing_line_comment(&e) { "\n" } else { "" };
+                        format!("select * from {from} where not ({e}{nl});")
+                    })
+                    .or_else(|| b.rows.clone()),
+                false,
+                None,
+            ),
         },
         Dialect::Mysql => (mysql_rows_query(&m.sql, b), false, None),
         Dialect::Sqlite => return None,
@@ -5264,7 +5431,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     let replaced: Vec<String> = std::iter::once(m.name.clone()).chain(after).collect();
     let (them, files) = if replaced.len() == 1 { ("it", replaced[0].clone()) } else { ("them", replaced.join(" and ")) };
     let lead = if opts.schema_exists() {
-        format!("If the rows are right and only development ran {files}, change {what} in {} and delete {them}, then take {them} off development and write the replacement", shown(&opts.schema))
+        format!("If the rows are right and only development ran {files}, change {what} in {} and delete {them}, then take {them} off development and write the replacement", opts.schema_shown())
     } else {
         format!("If the rows are right and only development ran {files}, delete {them}, then take {them} off development and write the replacement")
     };
@@ -5447,6 +5614,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         Some(_) if opts.shadow_url.is_some() => server_version(&mut db).await.ok(),
         _ => None,
     };
+    // A database ahead of the files was held to its fingerprint alone, never to a replay of its
+    // history, so the build's shadow is held to its schema.
+    let live = match (command, &result) {
+        (Some(_), Ok(plan)) if !plan.ahead.is_empty() => Some(catalog(&mut db).await?.into_iter().filter(|l| !plan.leftovers.iter().any(|x| l.starts_with(&x.line))).collect::<Vec<_>>()),
+        _ => None,
+    };
     db.close().await;
     let plan = match (result, unmodeled) {
         (Ok(plan), Ok(unmodeled)) => {
@@ -5461,7 +5634,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     let mut plan = plan;
     // A deploy refuses a schema.sql that changed since the lock was written, which a dry run holds
     // to the migrations instead: the command after it would build for a deploy that never runs.
-    if command.is_some() && stamp(opts, opts.schema_text().as_deref()) == Stamp::Changed {
+    if command.is_some() && stamp(opts, opts.schema_text()?.as_deref()) == Stamp::Changed {
         plan.problems.push(stamp_problem(opts));
     }
     if !plan.ok() {
@@ -5469,7 +5642,9 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         print_problems(&plan.problems, log);
         return Ok(1);
     }
-    if !plan.ran.is_empty() {
+    if !plan.ahead.is_empty() {
+        log(&ahead_line(&plan.ahead));
+    } else if !plan.ran.is_empty() {
         log(&format!("{} This database is as its migrations left it", paint("green", "✓")));
     }
     if plan.unchanged == Some(false) {
@@ -5520,7 +5695,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for path in made.drain(..) {
                 let _ = std::fs::remove_file(path);
             }
-            build_on_shadow(&mut server, opts, &plan, version.as_deref(), command, log).await
+            build_on_shadow(&mut server, opts, &plan, live.as_deref(), version.as_deref(), command, log).await
         }
     };
     server.close().await;
@@ -5530,14 +5705,17 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
 /// `command` run with a shadow of what the deploy leaves as the database its analysis reads, and the
 /// shadow dropped after, whatever the command's exit. The shadow starts from the replay cache where
 /// it holds a prefix, and its end is kept there for the next build, before the command can touch it.
-/// `version` is the target's server version, where the shadows are on another server.
+/// `version` is the target's server version, where the shadows are on another server. `live` is
+/// the target's schema, where no check has held it to a replay of its history.
 #[cfg(feature = "cli")]
-async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, version: Option<&str>, command: &[String], log: Log<'_>) -> Result<i32, Error> {
+async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live: Option<&[String]>, version: Option<&str>, command: &[String], log: Log<'_>) -> Result<i32, Error> {
     // A cut-off run whose change landed is in the shadow as run. A deploy with no fingerprint to
     // hold it to runs it again, over what it left: so does the shadow, which fails where that would.
     // It runs it in its place among the pending ones, as the deploy runs them, from the texts the check read.
+    // A database ahead of the files keeps what it ran beyond them, which the shadow replays from the
+    // texts its history kept.
     let deployed: &[Migration] = if plan.unchanged == Some(true) || plan.landed.is_empty() { &plan.pending } else { &plan.deploys };
-    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.records).chain(deployed).collect();
+    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(&plan.records).chain(deployed).collect();
     let texts: Vec<&str> = steps.iter().map(|m| m.sql.as_str()).collect();
     // What tells a build's caches that this run's shadow is another database from any before it, as
     // its URL may not, and which holds no credential: one key a run. The same migrations can type
@@ -5550,14 +5728,26 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
     // A SQLite shadow is in memory, and the command reads a copy: a file this run makes, by a name no other run takes.
     let file = std::env::temp_dir().join(format!("{}.db", crate::db::random_name()));
     let mut made_file = false;
-    let opened: Result<Result<String, String>, Error> = async {
+    let opened: Result<Result<String, Unbuilt>, Error> = async {
         if let Err((name, e)) = shadows.open(lane).await? {
-            return Ok(Err(format!("{name} failed on the shadow database: {e}")));
+            return Ok(Err(Unbuilt::Said(format!("{name} failed on the shadow database: {e}"))));
         }
         if let Some(target) = version {
             let shadow = server_version(shadows.db(lane)).await?;
             if shadow != target {
-                return Ok(Err(format!("The shadow server is {shadow}, and this database's is {target}: set shadow_url in .reylo.yaml to a server of {target}, so the build is typed as this database types it")));
+                return Ok(Err(Unbuilt::Said(format!("The shadow server is {shadow}, and this database's is {target}: set shadow_url in .reylo.yaml to a server of {target}, so the build is typed as this database types it"))));
+            }
+        }
+        // A migration can make another schema on the shadow than it made on the database, as one
+        // does that takes another branch on the rows the database held: nothing is built on that
+        // shadow. Read from the shadow the command would read, never from a cache of one like it.
+        if let Some(live) = live {
+            let lines = catalog(shadows.db(lane)).await?;
+            if !crate::catalog::same_schema(live, &lines) {
+                let problem = Problem::new("ahead-replay-differs", "This database's migrations make another schema on a shadow database")
+                    .lines(changed_lines(&lines, live, shadows.server.dialect()))
+                    .note("So no shadow has the schema this deploy leaves, and the command didn't run.");
+                return Ok(Err(Unbuilt::Refused(ahead_note(problem, &plan.ahead))));
             }
         }
         if shadows.server.dialect() == Dialect::Sqlite {
@@ -5595,8 +5785,12 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
                 Err(e) => Err(Error::new(format!("cannot run {}: {e}", command[0]))),
             }
         }
-        Ok(Err(why)) => {
+        Ok(Err(Unbuilt::Said(why))) => {
             log(&format!("{} {why}", paint("red", "✗")));
+            Ok(1)
+        }
+        Ok(Err(Unbuilt::Refused(problem))) => {
+            print_problems(&[problem], log);
             Ok(1)
         }
         Err(e) => Err(e),
@@ -5608,6 +5802,13 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
         }
     }
     code
+}
+
+/// Why a build's shadow wasn't handed to its command: a line, or a refusal.
+#[cfg(feature = "cli")]
+enum Unbuilt {
+    Said(String),
+    Refused(Problem),
 }
 
 /// The signals this run passes on to the command it runs, listened for from before the command
@@ -6141,7 +6342,8 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
             lost.push(id.clone());
         }
     }
-    (lost, plan.narrowings)
+    // A conversion through text is the plan's own: the migration wrote its own.
+    (lost, plan.narrowings.into_iter().filter(|(_, why)| !why.ends_with(crate::diff::NO_CAST) && !why.ends_with(crate::diff::THROUGH_TEXT)).collect())
 }
 
 /// A table as a statement names it: its schema where it says one, and its name, each as the
@@ -7127,9 +7329,10 @@ async fn data_writes(db: &mut Db, m: &Migration, d: Dialect) -> Vec<Write> {
     let statements = split_statements(&m.sql, d);
     // The catalog is read after the migration ran: a function, trigger, rule or foreign key it makes
     // or drops may have written when its data changed, which the catalog no longer shows.
-    let fluid = statements.iter().any(|s| {
+    let routine_ddl = statements.iter().any(|s| ROUTINE_DDL.is_match(&crate::sql::head(s, 8)));
+    let fluid = routine_ddl || statements.iter().any(|s| {
         let head = crate::sql::head(s, 8);
-        ROUTINE_DDL.is_match(&head) || (head.starts_with("ALTER TABLE") && CONSTRAINT_DDL.is_match(&crate::sql::head(s, s.tokens.len())))
+        head.starts_with("ALTER TABLE") && CONSTRAINT_DDL.is_match(&crate::sql::head(s, s.tokens.len()))
     });
     let mut out = Vec::new();
     for s in statements {
@@ -7142,6 +7345,20 @@ async fn data_writes(db: &mut Db, m: &Migration, d: Dialect) -> Vec<Write> {
             continue;
         }
         if !changes_data(&s, d) {
+            // A pre-check `do` block is read-only unless its check expression calls a volatile
+            // user-defined function that may write rows.
+            if d == Dialect::Postgres {
+                if let Some(expr) = crate::sql::parse_check_precheck(&s.text).and_then(|p| p.expr) {
+                    let tokens = crate::sql::tokenize(&expr, d);
+                    let calls: Vec<String> = (0..tokens.len())
+                        .filter(|&k| matches!(tokens[k].kind, crate::sql::TokenKind::Word | crate::sql::TokenKind::Quoted) && tokens.get(k + 1).is_some_and(|n| n.kind == crate::sql::TokenKind::Symbol && n.text == "("))
+                        .map(|k| folded(&unquoted(&tokens[k].text, d), d))
+                        .collect();
+                    if !calls.is_empty() && (routine_ddl || may_write(db, &calls).await) {
+                        out.push(Write { by: m.name.clone(), table: None, oid: None, columns: None, retyped: false, reads: true });
+                    }
+                }
+            }
             continue;
         }
         let (tables, reads) = match written(&s, d) {
@@ -7476,7 +7693,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
     let before_rows = read_history(db).await?;
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), d);
     problems.extend(unreadable_grants(db, opts, &files, None).await?);
     problems.extend(missing_dir(opts, &before_rows));
@@ -7526,7 +7743,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     shadows.push(all, order.iter().map(Step::of));
     let agreement = match shadows.lines(all).await {
         Ok(Ok(made)) => match schema_sql.as_deref() {
-            Some(sql) => schema_problems(&mut shadows, all, &made, sql, &shown(&opts.schema)).await,
+            Some(sql) => schema_problems(&mut shadows, all, &made, sql, &opts.schema_shown()).await,
             None => Ok(vec![]),
         },
         Ok(Err((m, error))) => Ok(vec![Problem::new("replay-fails", format!("Replaying {m} in a shadow database fails")).note(error)]),
@@ -7700,7 +7917,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             return Ok(refuse(&[problem], log));
         }
         let mut problem = match schema_sql {
-            Some(_) => problem.fix(format!("To keep it, write it into {}, then its migration", shown(&opts.schema)), &["reylo migrate new <name>"]),
+            Some(_) => problem.fix(format!("To keep it, write it into {}, then its migration", opts.schema_shown()), &["reylo migrate new <name>"]),
             None => problem.fix("To keep it, write it as a migration", &["reylo migrate new <name>"]),
         };
         if k == 0 {
@@ -7925,7 +8142,7 @@ pub async fn status(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
 async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     // A row marked started on MySQL while another run holds the migration lock may be a deploy's
     // now: asked before the history is read.
     let running = deploy_running(db).await;
@@ -8066,7 +8283,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     problems.extend(misordered);
     match stamped {
         // A draft written from schema.sql makes the change the checksum doesn't hold yet, until development locks it.
-        Stamp::Changed if drafts => said.push(then(note(format!("Until the drafts are locked, {} isn't held to the lock", shown(&opts.schema))), &[("To lock them", &["reylo migrate dev"])])),
+        Stamp::Changed if drafts => said.push(then(note(format!("Until the drafts are locked, {} isn't held to the lock", opts.schema_shown())), &[("To lock them", &["reylo migrate dev"])])),
         Stamp::Changed => problems.push(stamp_problem(opts)),
         Stamp::Unproven => problems.push(unproven_problem(opts)),
         _ => said.push(stamp_line(opts, stamped)),
@@ -8083,7 +8300,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     set_result(serde_json::json!({ "migrations": listed, "database": database, "changes": changes, "lock": lock_state, "schema_sql": schema, "partway": partway_json }));
     // A project with nothing in it yet has nothing to say but how to start.
     if names.is_empty() && problems.is_empty() {
-        let lead = if schema_sql.is_some() { format!("To write the first, once {} declares tables", shown(&opts.schema)) } else { "To write the first from this database".to_string() };
+        let lead = if schema_sql.is_some() { format!("To write the first, once {} declares tables", opts.schema_shown()) } else { "To write the first from this database".to_string() };
         log(&then(note("There are no migrations yet"), &[(lead.as_str(), &["reylo migrate new <name>"])]));
         return Ok(0);
     }
@@ -8108,8 +8325,8 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
 
 /// The refusal of a lock that holds no checksum of schema.sql: written while the migrations didn't make it.
 fn unproven_problem(opts: &Options) -> Problem {
-    Problem::new("schema-sql-unproven", format!("The lock holds no checksum of {}", shown(&opts.schema)))
-        .note(format!("The migrations didn't match {} when the lock was written.", shown(&opts.schema)))
+    Problem::new("schema-sql-unproven", format!("The lock holds no checksum of {}", opts.schema_shown()))
+        .note(format!("The migrations didn't match {} when the lock was written.", opts.schema_shown()))
         .fix("Write what they don't make as a migration, and run it in development, which writes the checksum", &["reylo migrate new <name>", "reylo migrate dev"])
 }
 
@@ -8179,7 +8396,7 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
     let _held = lock(db, opts).await?;
     let (files, _) = opts.migrations()?;
     let history = if has_history(db).await? { read_history(db).await? } else { vec![] };
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     let mut problems = applied_unlike(opts, &history, &files, d);
     if let Some(r) = history.iter().find(|r| !r.applied) {
         // On MySQL and Aurora DSQL, dev would run it again whether or not its change is in place.
@@ -8241,8 +8458,8 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     // What dev checks before it changes anything, over the history the reset leaves it, which is none;
     // and a migrations directory that is gone, which this database ran migrations from.
     let (files, strays) = opts.migrations()?;
-    let mut problems = file_problems(opts, &files, &strays, opts.schema_text().as_deref(), db.dialect());
-    problems.extend(unreadable_grants(db, opts, &files, opts.schema_text().as_deref()).await?);
+    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.dialect());
+    problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     problems.extend(missing_dir(opts, &read_history(db).await?));
     if problems.is_empty() {
         problems.extend(dev_lock_notes(opts, &files, &[]).err());
@@ -8395,7 +8612,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
         None => problem.lines(changed_lines(&made, &live, db.dialect())),
     };
     let problem = problem.note("Files written from its history wouldn't make it either.");
-    let schema = opts.schema_exists().then(|| shown(&opts.schema));
+    let schema = opts.schema_exists().then(|| opts.schema_shown());
     let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
     Ok((history, vec![if excludable(&only_live, &only_history, db.dialect()) { left_out_fix(problem) } else { problem }]))
 }
@@ -8413,6 +8630,8 @@ pub struct Choices {
     /// Whether the migration may hold a lock that blocks writes to a table with rows while it reads
     /// them all, a table copied by a change of type among them (`--blocking`).
     pub blocking: bool,
+    /// Override for `migrate.strict_checks` (`--strict-checks` / `--no-strict-checks`).
+    pub strict_checks: Option<bool>,
 }
 
 #[cfg(feature = "cli")]
@@ -8445,7 +8664,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     // Before any of them reaches a shadow: what reaches past one, a role, is made on its server. The
     // text checked is the one replayed.
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     let problems = replay_problems(opts, &files, schema_sql.as_deref(), Dialect::of_url(&opts.url)?);
     if !problems.is_empty() {
         return Ok(refuse(&problems, log));
@@ -8462,10 +8681,10 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
             if !problems.is_empty() {
                 return Ok(refuse(&problems, log));
             }
-            (sql, shown(&opts.schema), vec![])
+            (sql, opts.schema_shown(), vec![])
         }
         None => match as_its_migrations_leave_it(opts, &files).await? {
-            Ok((sql, added)) => (sql, "this database".to_string(), added),
+            Ok((sql, added)) => (sql, THIS_DATABASE.to_string(), added),
             Err(problems) => return Ok(refuse(&problems, log)),
         },
     };
@@ -8489,7 +8708,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     match written.as_slice() {
         // With schema.sql, any schema change goes there, so an empty migration is for data; with
         // none, it is as much for a schema change written by hand.
-        [one] if drafted.empty && drafted.target.ends_with(".sql") => {
+        [one] if drafted.empty && drafted.target != THIS_DATABASE => {
             log(&format!("{} Wrote {one}", paint("green", "✓")));
             log(&note(format!("Empty: {} has nothing new, so it's for a change to data", drafted.target)));
         }
@@ -8544,7 +8763,7 @@ async fn as_its_migrations_leave_it(opts: &Options, files: &[Migration]) -> Resu
             let one = pending.len() == 1;
             problems.push(
                 Problem::new("migrations-unapplied", format!("This database hasn't applied {}", pending.join(", ")))
-                    .note(format!("With no {}, a migration is what this database has beyond the migrations, so it must have run them all.", shown(&opts.schema)))
+                    .note(format!("With no {}, a migration is what this database has beyond the migrations, so it must have run them all.", opts.schema_shown()))
                     .fix(format!("Run {} first", if one { "it" } else { "them" }), &["reylo migrate dev"]),
             );
         }
@@ -8688,7 +8907,7 @@ fn applied_unlike(opts: &Options, history: &[HistoryRow], files: &[Migration], d
 
 /// The refusal of a target that doesn't replay: schema.sql, or the database's schema as SQL.
 fn fails_problem(target_name: &str, error: String) -> Problem {
-    let title = if target_name.ends_with(".sql") { format!("On an empty database, {target_name} fails") } else { "This database's schema doesn't replay on an empty database".to_string() };
+    let title = if target_name != THIS_DATABASE { format!("On an empty database, {target_name} fails") } else { "This database's schema doesn't replay on an empty database".to_string() };
     Problem::new("schema-sql-fails", title).note(error)
 }
 
@@ -8985,7 +9204,7 @@ fn reading(choices: &Choices, more_drops: &[String], renames: &[(String, String)
             drop.push(name.clone());
         }
     }
-    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking }
+    Choices { drop, rename: choices.rename.iter().chain(renames).cloned().collect(), blocking: choices.blocking, strict_checks: choices.strict_checks }
 }
 
 /// A table a plan drops to create it again under its name, since the server can't change it in
@@ -9150,6 +9369,11 @@ fn command_line(asked: &Asked, choices: &Choices, more_drops: &[String], renames
     flags.extend(choices.rename.iter().chain(renames).map(|(old, new)| format!("--rename {}={}", shell_word(old), shell_word(new))));
     if choices.blocking {
         flags.push("--blocking".to_string());
+    }
+    match choices.strict_checks {
+        Some(true) => flags.push("--strict-checks".to_string()),
+        Some(false) => flags.push("--no-strict-checks".to_string()),
+        None => {}
     }
     if force {
         flags.push("--force".to_string());
@@ -9446,7 +9670,7 @@ fn drop_problems(lost: &[String], shown: &[String], narrowed: &[(String, String,
     let mut problems = drop_problems_of(lost, shown, narrowed, guesses, owner, candidates, remade, choices, asked);
     // Where --force can accept them all, the last says so, once nothing but what it accepts is left.
     if asked.offers_force && !problems.is_empty() && problems.iter().all(|p| DESTRUCTIVE.contains(&p.code)) {
-        let stated = Choices { drop: vec![], rename: choices.rename.clone(), ..Default::default() };
+        let stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
         let last = problems.pop().expect("a problem");
         problems.push(last.fix("To accept every destructive change", &[&command_line(asked, &stated, &[], &[], true)]));
     }
@@ -9461,7 +9685,7 @@ fn drop_problems_of(lost: &[String], shown: &[String], narrowed: &[(String, Stri
     let mut named: Vec<String> = Vec::new();
     // What --drop states that holds, which a suggested command keeps. It names what is dropped, and
     // a column whose change of type loses what its values hold.
-    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), ..Default::default() };
+    let mut stated = Choices { drop: vec![], rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() };
     let all: Vec<String> = lost.iter().cloned().chain(narrowed.iter().map(|(id, _, _)| id.clone())).collect();
     for w in &choices.drop {
         match resolve(&all, w) {
@@ -9796,7 +10020,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
                 target.schema.objects.iter().filter(|(new, o)| o.kind == gone.kind && !current.objects.contains_key(*new) && !claimed.contains(*new) && (table || (o.owner.is_some() && o.owner == gone.owner)) && !o.extra.iter().any(|l| l.strip_prefix("partition of ").and_then(|p| p.split_once(' ')).is_some_and(|(p, _)| current.objects.contains_key(&format!("table {p}"))))).map(|(new, _)| shown_name(new)).collect()
             };
             let remade = remade_tables(&lost, &current, &target.schema, &stated);
-            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), ..Default::default() }, asked);
+            let mut problems = drop_problems(&lost, &shown, &narrowed, &guesses, &guess_owner, &candidates, &remade, &Choices { drop: columns.drop.clone(), rename: choices.rename.clone(), strict_checks: choices.strict_checks, ..Default::default() }, asked);
             if force {
                 problems.retain(|p| !DESTRUCTIVE.contains(&p.code));
             }
@@ -10084,7 +10308,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
     let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
     let result = async {
         let a = shadows.lane();
-        shadows.push(a, [Step::script("schema.sql", schema_sql)]);
+        shadows.push(a, [Step::script(&opts.schema_shown(), schema_sql)]);
         if let Err((_, e)) = shadows.open(a).await? {
             return Ok(Err(vec![fails_problem(target_name, e)]));
         }
@@ -10152,7 +10376,8 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         // DSQL takes no lock, and runs one DDL statement in a transaction: each is a file of its own.
         let dsql = matches!(shadows.server, Server::Dsql { .. });
         let existing = if d == Dialect::Postgres && !dsql { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
-        let mut split = if dsql { None } else { crate::locks::lock_safe(&plan, &existing) };
+        let strict_checks = choices.strict_checks.unwrap_or(opts.strict_checks) && moves.is_empty();
+        let mut split = if dsql { None } else { crate::locks::lock_safe_with(&plan, &existing, strict_checks) };
         let commits = plan.statements.iter().filter(|s| *s == crate::diff::COMMIT).count();
         // The plan runs on the replay as `deploy` will run its files: one file in one transaction (on
         // SQLite with foreign keys off until it is checked), on MySQL a file per statement, and the
@@ -10198,7 +10423,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         // (a statement that needs a constraint validated, or a column not null, before the last file).
         let mut notes = Vec::new();
         if split.is_some() && (failed.is_some() || reached != wanted) {
-            let dropping_first = crate::locks::lock_safe_dropping_first(&plan, &existing).filter(|f| Some(f) != split.as_ref());
+            let dropping_first = crate::locks::lock_safe_dropping_first_with(&plan, &existing, strict_checks).filter(|f| Some(f) != split.as_ref());
             let mut tries = vec![None];
             if dropping_first.is_some() {
                 tries.insert(0, dropping_first);
@@ -10340,7 +10565,7 @@ async fn stated_grants(server: &mut Server, opts: &Options, files: &[Migration],
     let mut shadows = Shadows::new(server, &opts.url, &opts.root, &opts.cache, &all).await;
     let result = async {
         let a = shadows.lane();
-        shadows.push(a, [Step::script("schema.sql", schema_sql)]);
+        shadows.push(a, [Step::script(&opts.schema_shown(), schema_sql)]);
         if let Err((m, e)) = shadows.open(a).await? {
             return Ok(Err(format!("{m} fails without default privileges: {e}")));
         }
@@ -11409,7 +11634,8 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     if let Some(code) = refuse_lock_file(opts, log) {
         return Ok(code);
     }
-    let started = if opts.schema_exists() { Some(shown(&opts.schema)) } else if !opts.migrations()?.0.is_empty() { Some(shown(&opts.dir)) } else { None };
+    // A schema `migrate.schema` declares is the project's to keep: init writes no schema.sql beside it.
+    let started = if opts.declared.is_none() && opts.schema_exists() { Some(opts.schema_shown()) } else if !opts.migrations()?.0.is_empty() { Some(shown(&opts.dir)) } else { None };
     if let Some(what) = started {
         let problem = Problem::new("project-started", format!("This project has started already ({what} {})", if what.ends_with(".sql") { "exists" } else { "holds migrations" }))
             .fix("To see this database's schema as SQL", &["reylo db introspect"]);
@@ -11465,11 +11691,21 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     if !holds_sql(&lines?, &new) {
         drop(spinning);
         std::fs::create_dir_all(&opts.dir)?;
-        std::fs::write(&opts.schema, "")?;
-        lock::write(&opts.lock, &lock::Lock { schema: Some(lock::schema_sum("", "")), entries: vec![] })?;
+        // The lock holds the checksum of the schema no migration has reached yet only where it is
+        // the empty schema.sql written here; `migrate dev` stamps a declared one once they reach it.
+        let schema = match opts.declared {
+            Some(_) => None,
+            None => {
+                std::fs::write(&opts.schema, "")?;
+                Some(lock::schema_sum("", ""))
+            }
+        };
+        lock::write(&opts.lock, &lock::Lock { schema, entries: vec![] })?;
         log(&format!("{} Started {home} for an empty database", paint("green", "✓")));
         log(&format!("  {home}"));
-        log(&entry(branch(false), &file_name(&opts.schema), "empty: declare your tables here"));
+        if opts.declared.is_none() {
+            log(&entry(branch(false), &file_name(&opts.schema), "empty: declare your tables here"));
+        }
         log(&entry(branch(false), &dir_name, ""));
         log(&entry(branch(true), &file_name(&opts.lock), ""));
         log(&then(note("There are no migrations yet"), &[("To write the first", &["reylo migrate new <name>"])]));
@@ -11483,7 +11719,9 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
         Err(problem) => return Ok(refuse(&[problem], log)),
     };
     std::fs::create_dir_all(&opts.dir)?;
-    std::fs::write(&opts.schema, &sql)?;
+    if opts.declared.is_none() {
+        std::fs::write(&opts.schema, &sql)?;
+    }
     let init = opts.dir.join(INIT);
     std::fs::write(&init, &sql)?;
     // The history is the lock's: init.sql is its first line, and reaches schema.sql.
@@ -11491,7 +11729,8 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     // Locked as every check reads the file back: `canonical` keeps the rest after a `#` as written,
     // its last newline included.
     let entries = lock::chain([(INIT, normalized(&sql).as_str())]);
-    let schema = Some(lock::schema_sum(&entries[0].sum, &sql));
+    // A declared schema is held to init.sql by the history push below, and stamped by `migrate dev`.
+    let schema = opts.declared.is_none().then(|| lock::schema_sum(&entries[0].sum, &sql));
     lock::write(&opts.lock, &lock::Lock { schema, entries })?;
     // init.sql is recorded as run, which the tree says. One that can't start (no shadow database can
     // be made) or is refused (init.sql doesn't replay, or doesn't make this schema) leaves no project
@@ -11499,7 +11738,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     let mut said: Vec<String> = Vec::new();
     let recorded = history_push_as(opts, true, &mut |l: &str| said.push(l.to_string())).await;
     if !matches!(recorded, Ok(0)) {
-        for file in [&opts.schema, &init, &opts.lock] {
+        for file in [&opts.schema, &init, &opts.lock].into_iter().filter(|f| opts.declared.is_none() || **f != opts.schema) {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -11521,10 +11760,17 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     };
     log(&format!("{} Started {home} from {}", paint("green", "✓"), shown_url(&opts.url)));
     log(&format!("  {home}"));
-    log(&entry(branch(false), &file_name(&opts.schema), "this database's schema"));
+    if opts.declared.is_none() {
+        log(&entry(branch(false), &file_name(&opts.schema), "this database's schema"));
+    }
     log(&entry(branch(false), &dir_name, ""));
     log(&entry(&format!("│   {}", branch(true)), INIT, "the same, recorded as run here"));
     log(&entry(branch(true), &file_name(&opts.lock), "the order the migrations run in"));
+    // The schema the project file declares wasn't read: a project adopting a database often
+    // declares more than it has yet.
+    if opts.declared.is_some() {
+        log(&then(note(format!("{DECLARED} isn't held to {INIT} yet")), &[("To write what it declares beyond this database, then lock the migrations to it", &["reylo migrate new <name>", "reylo migrate dev"])]));
+    }
     if !roles.is_empty() {
         let named = if roles.len() == 1 { format!("the role {}", roles[0]) } else { format!("the roles {}", and_list(&roles)) };
         log(&note(format!("{INIT} names {named}: make {} on each new server before it runs there, since a migration may not", if roles.len() == 1 { "it" } else { "them" })));
@@ -11750,7 +11996,7 @@ async fn unreadable_grants(db: &mut Db, opts: &Options, files: &[Migration], sch
     if db.dialect() != Dialect::Mysql {
         return Ok(None);
     }
-    let schema_name = opts.schema.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "schema.sql".into());
+    let schema_name = if opts.declared.is_some() { DECLARED.to_string() } else { opts.schema.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "schema.sql".into()) };
     let Some(name) = files.iter().map(|f| (f.name.as_str(), f.sql.as_str())).chain(schema_sql.map(|s| (schema_name.as_str(), s))).find(|(_, sql)| crate::sql::grants_on_objects(sql)).map(|(n, _)| n.to_string()) else { return Ok(None) };
     if crate::catalog::mysql_grants(db).await?.is_some() {
         return Ok(None);
@@ -11897,7 +12143,7 @@ fn stray_renames(files: &[Migration], strays: &[String], now: i64) -> Vec<String
 /// run atomically, and a text (a migration's, or schema.sql's) a shadow can't replay.
 fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
     let mut problems = Vec::new();
-    for (path, sql) in files.iter().map(|f| (shown(&f.path), f.sql.as_str())).chain(schema_sql.map(|s| (shown(&opts.schema), s))) {
+    for (path, sql) in files.iter().map(|f| (shown(&f.path), f.sql.as_str())).chain(schema_sql.map(|s| (opts.schema_shown(), s))) {
         if lock::conflicted(sql) {
             problems.push(Problem::new("merge-conflict-markers", format!("A merge's conflict markers are still in {path}")).note("Resolve the conflict first."));
         }
@@ -11917,10 +12163,10 @@ fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_
 /// what reaches past it: a role made there is made for the whole server.
 fn replay_problems(opts: &Options, files: &[Migration], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
     let mut problems: Vec<Problem> = files.iter().filter_map(|f| replay_problem(&format!("Migration {}", f.name), &f.sql, d)).collect();
-    problems.extend(schema_sql.and_then(|sql| replay_problem(&shown(&opts.schema), sql, d)));
+    problems.extend(schema_sql.and_then(|sql| replay_problem(&opts.schema_shown(), sql, d)));
     if d == Dialect::Postgres && crate::db::names_dsql(&opts.url) {
         problems.extend(files.iter().flat_map(|f| dsql_problem(&format!("Migration {}", f.name), &f.sql)));
-        problems.extend(schema_sql.map(|sql| dsql_problem(&shown(&opts.schema), sql)).unwrap_or_default());
+        problems.extend(schema_sql.map(|sql| dsql_problem(&opts.schema_shown(), sql)).unwrap_or_default());
     }
     problems
 }
@@ -11984,8 +12230,8 @@ async fn dev_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Options, 
     let _held = lock(db, opts).await?;
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
-    let mut problems = file_problems(opts, &files, &strays, opts.schema_text().as_deref(), d);
-    problems.extend(unreadable_grants(db, opts, &files, opts.schema_text().as_deref()).await?);
+    let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), d);
+    problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     let history = read_history(db).await?;
     problems.extend(missing_dir(opts, &history));
     // A migration edited or deleted since it ran is rewound in a shadow as it ran.
@@ -12020,7 +12266,7 @@ async fn dev_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Options, 
         applied.iter().zip(&files).take_while(|(r, f)| r.name == f.name && same_statements(&f.sql, &r.sql, d)).count()
     };
     let live = catalog(db).await?;
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     if left.is_empty() && !history.iter().any(|r| !r.applied) && agree == applied.len() {
         if let Some(code) = dev_without_shadows(db, opts, &files, &applied, schema_sql.as_deref(), &live, heading, log).await? {
             return Ok(code);
@@ -12162,7 +12408,7 @@ fn dev_lock_notes(opts: &Options, files: &[Migration], history: &[HistoryRow]) -
 #[cfg(feature = "cli")]
 async fn relock(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, files: &[Migration], schema_sql: Option<&str>, notes: &[String], whole: bool, log: Log<'_>) -> Result<(), Error> {
     let (next, reach) = locked(shadows, db, opts, files, schema_sql).await?;
-    let schema = shown(&opts.schema);
+    let schema = opts.schema_shown();
     // What schema.sql is against the migrations, after a run that finished.
     match reach.filter(|_| whole) {
         Some(Reach::SchemaAhead) => log(&then(note("The schema is ahead of the migrations"), &[("To write the changes to a migration file", &["reylo migrate new <name>"])])),
@@ -12269,7 +12515,7 @@ async fn locked(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, files: &
         let ours = shadows.lane();
         shadows.push(ours, ran.iter().map(|m| Step::of(m)));
         let theirs = shadows.lane();
-        shadows.push(theirs, [Step::script("schema.sql", sql)]);
+        shadows.push(theirs, [Step::script(&opts.schema_shown(), sql)]);
         let reach = match (shadows.lines(ours).await?, shadows.lines(theirs).await?) {
             (Ok(a), Ok(b)) if a == b => Reach::Same,
             // A database that has schema.sql and not what its migrations make (db push made it) has
@@ -12318,12 +12564,12 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
     if extra.is_empty() && missing.is_empty() {
         return Ok(None);
     }
-    // What schema.sql declares, where the project has one.
+    // What the schema declares, where the project has one.
     let mut explainers: Vec<usize> = Vec::new();
-    let declared = match std::fs::read_to_string(&opts.schema) {
-        Ok(sql) => {
+    let declared = match opts.schema_text()? {
+        Some(sql) => {
             let lane = shadows.lane();
-            shadows.push(lane, [Step::script("schema.sql", &sql)]);
+            shadows.push(lane, [Step::script(&opts.schema_shown(), &sql)]);
             match shadows.lines(lane).await? {
                 Ok(lines) => {
                     explainers.push(lane);
@@ -12332,7 +12578,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
                 Err(_) => None,
             }
         }
-        Err(_) => None,
+        None => None,
     };
     // What the pending migrations make: all of them, or where one fails, those before it. One that
     // changes data too explains a change it makes: it can't be recorded as in place, so what was made
@@ -12357,7 +12603,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
     }
     // What the refused change is: something this database has, something it lost, or both.
     let (adds_some, removes_some) = (!extra.iter().all(explained_extra), !missing.iter().all(explained_missing));
-    let schema = shown(&opts.schema);
+    let schema = opts.schema_shown();
     let title = if declared.is_some() { format!("This database was changed outside {schema} and its migrations") } else { "This database has a change no migration makes yet".to_string() };
     let mut problem = Problem::new("unexplained-change", title);
     // The change refused, as SQL, and the statements that undo it and nothing else: not what schema.sql
@@ -12729,8 +12975,16 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
     if in_ci {
         return Ok(refused_in_ci("reylo db push --watch", log));
     }
+    // A declared schema is read again for each run, from the project file as it then reads; one a
+    // command writes may come from any file of the project, so all of them are watched for it, and
+    // so is schema.sql, which every read refuses beside it.
+    let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
     let snapshot = || -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
-        let mut paths = vec![opts.schema.clone()];
+        let mut paths = match &opts.declared {
+            Some(d) if d.runs_now() => [vec![d.file.clone(), opts.schema.clone()], project_files(&opts.root)].concat(),
+            Some(d) => vec![d.file.clone(), opts.schema.clone()],
+            None => vec![opts.schema.clone()],
+        };
         if let Ok(entries) = std::fs::read_dir(&opts.dir) {
             let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sql")).collect();
             files.sort();
@@ -12742,14 +12996,21 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
             (p, at, len)
         }).collect()
     };
-    log(&paint("dim", &format!("Watching {} and {}: each save pushes again (Ctrl-C stops)", shown(&opts.schema), shown(&opts.dir))));
+    let migrations = |snap: &[(PathBuf, Option<std::time::SystemTime>, u64)]| snap.iter().filter(|(p, ..)| p.starts_with(&opts.dir)).cloned().collect::<Vec<_>>();
+    let watched = if scans() { format!("the project's files, for {DECLARED}'s command,") } else { opts.schema_shown() };
+    log(&paint("dim", &format!("Watching {watched} and {}: each save pushes again (Ctrl-C stops)", shown(&opts.dir))));
     let mut made = 0;
     let mut last = Vec::new();
+    let mut before = snapshot();
     loop {
-        let before = snapshot();
         let mut lines: Vec<String> = Vec::new();
         // A database that went away (restarting) is waited out like a refusal: said, then watched.
-        let code = match db_push_as(opts, false, push, &Asked::push(true), &mut |l: &str| lines.push(l.to_string())).await {
+        let fresh = Options { declared: opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), ..opts.clone() };
+        // Read before the database is opened, as each command reads it; a refusal is the push's own.
+        if let Some(d) = &fresh.declared {
+            let _ = d.read();
+        }
+        let code = match db_push_as(&fresh, false, push, &Asked::push(true), &mut |l: &str| lines.push(l.to_string())).await {
             Ok(code) => code,
             Err(e) => {
                 lines.push(format!("{} {e}", paint("bold red", "✗")));
@@ -12774,15 +13035,63 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         if runs.is_some_and(|n| made >= n) {
             return Ok(code);
         }
-        // Until a file changes, and a moment longer, so an editor's save of several files is one run.
+        // A save during the run is pushed at once. A schema's command may write files of the
+        // project itself, which are no reason to run again: there a change pushes again only where
+        // the schema now reads otherwise than the run pushed, or a migration changed.
+        let after = snapshot();
+        if after != before {
+            let again = !scans() || migrations(&after) != migrations(&before) || {
+                let now = Options { declared: opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), ..opts.clone() };
+                now.schema_text().ok().flatten() != fresh.schema_text().ok().flatten()
+            };
+            if again {
+                before = after;
+                continue;
+            }
+            // What the comparison's own run of the command left is no reason to run again either.
+            before = snapshot();
+        } else {
+            before = after;
+        }
+        // Until a file changes, and a moment longer, so an editor's save of several files is one run;
+        // a scan of the whole project, less often.
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(if scans() { 1000 } else { 300 })).await;
             if snapshot() != before {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 break;
             }
         }
+        before = snapshot();
     }
+}
+
+/// The project's files under `root`: those git tracks or would add, which `git ls-files` lists, or
+/// outside a repository every file but those in hidden directories, `node_modules` and `target`.
+#[cfg(feature = "cli")]
+fn project_files(root: &Path) -> Vec<PathBuf> {
+    let listed = std::process::Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(root).stderr(std::process::Stdio::null()).output();
+    let mut files: Vec<PathBuf> = match listed {
+        Ok(out) if out.status.success() => out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| root.join(String::from_utf8_lossy(p).as_ref())).collect(),
+        _ => {
+            let mut found = Vec::new();
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+                    let name = entry.file_name();
+                    let skipped = name.to_string_lossy().starts_with('.') || name == "node_modules" || name == "target";
+                    match entry.file_type() {
+                        Ok(t) if t.is_dir() && !skipped => dirs.push(entry.path()),
+                        Ok(t) if t.is_file() => found.push(entry.path()),
+                        _ => {}
+                    }
+                }
+            }
+            found
+        }
+    };
+    files.sort();
+    files
 }
 
 #[cfg(feature = "cli")]
@@ -12791,18 +13100,18 @@ async fn db_push_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Optio
     let _held = lock(db, opts).await?;
     let d = db.dialect();
     let (files, strays) = opts.migrations()?;
-    let schema_sql = opts.schema_text();
+    let schema_sql = opts.schema_text()?;
     let mut problems = file_problems(opts, &files, &strays, schema_sql.as_deref(), d);
     problems.extend(unreadable_grants(db, opts, &files, schema_sql.as_deref()).await?);
     if schema_sql.as_deref().is_some_and(|sql| crate::sql::is_blank(sql, d)) {
         problems.push(
-            Problem::new("schema-sql-empty", format!("Nothing is declared in {}", shown(&opts.schema)))
+            Problem::new("schema-sql-empty", format!("Nothing is declared in {}", opts.schema_shown()))
                 .note("Synchronizing this database with it would drop every table, with its rows.")
                 .fix("To rebuild this database from its migrations instead", &["reylo db reset"]),
         );
     }
     if schema_sql.is_none() {
-        problems.push(Problem::new("schema-sql-missing", format!("There's no {} to push", shown(&opts.schema))).note("This project keeps its schema in its migrations.").fix("Run them", &["reylo migrate dev"]));
+        problems.push(Problem::new("schema-sql-missing", format!("There's no {} to push", opts.schema_shown())).note("This project keeps its schema in its migrations.").fix("Run them", &["reylo migrate dev"]));
     }
     // The database is at its migrations, as `dev` leaves it: every migration applied, each
     // with the text on disk, and nothing else.
@@ -12869,9 +13178,9 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
         Ok(refuse(&[problem], log))
     };
     let s_lane = shadows.lane();
-    shadows.push(s_lane, [Step::script("schema.sql", schema_sql)]);
+    shadows.push(s_lane, [Step::script(&opts.schema_shown(), schema_sql)]);
     match shadows.open(s_lane).await? {
-        Err((_, e)) => return fail(&format!("On an empty database, {} fails", shown(&opts.schema)), e, log),
+        Err((_, e)) => return fail(&format!("On an empty database, {} fails", opts.schema_shown()), e, log),
         Ok(()) => shadows.taint(s_lane),
     }
     let wanted = catalog(shadows.db(s_lane)).await?;
@@ -12884,7 +13193,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
-                let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
+                let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", opts.schema_shown())).lines(describe_diff("this database", &now, &opts.schema_shown(), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
                 if !commits {
                     return Ok(refuse(&[problem], log));
                 }
@@ -12893,7 +13202,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             }
             Ok(Ok(done)) => done,
         };
-        log(&format!("Pushing {} to {}", shown(&opts.schema), shown_url(&opts.url)));
+        log(&format!("Pushing {} to {}", opts.schema_shown(), shown_url(&opts.url)));
         for statement in renames.iter().chain(&plan.statements) {
             statement_row(statement, log);
         }
@@ -12918,7 +13227,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             }
         }
     }
-    let schema = shown(&opts.schema);
+    let schema = opts.schema_shown();
     if made {
         log(&format!("{} This database matches {schema} and its migrations", paint("green", "✓")));
     } else {
