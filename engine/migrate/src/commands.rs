@@ -1891,6 +1891,18 @@ fn left_out_fix(problem: Problem) -> Problem {
     problem.fix("If another tool made it, leave it out in .reylo.yaml under migrate.exclude", &["https://reylo.dev/docs/configuration#migrateexclude"])
 }
 
+/// Whether `added`, catalog lines a database has that its migrations don't make, hold an object
+/// `migrate.exclude` can leave out on `d`: a column or an index is its table's, which the list would
+/// leave out whole, and SQLite keeps every trigger in the migrations.
+fn excludable(added: &[String], d: Dialect) -> bool {
+    let kinds: &[&str] = match d {
+        Dialect::Postgres => &["schema ", "table ", "view ", "materialized view ", "foreign table ", "sequence ", "function ", "trigger ", "publication ", "event trigger "],
+        Dialect::Mysql => &["table ", "view ", "function ", "procedure ", "trigger ", "event "],
+        Dialect::Sqlite => &["table ", "view "],
+    };
+    added.iter().any(|l| !l.starts_with("table options ") && kinds.iter().any(|k| l.starts_with(k)))
+}
+
 /// One thing a check refuses: its heading, and the lines under it, the SQL first and what to run last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -3017,7 +3029,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
                 None => None,
             } {
                 let now = fingerprinted(&live, db.dialect());
-                added = !difference(&stored, &now).1.is_empty();
+                added = excludable(&difference(&stored, &now).1, db.dialect());
                 problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
             let mut problem = problem
@@ -3201,7 +3213,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         problem = problem.fix(format!("Migration {it} makes exactly this change: record it here, running nothing, and deploy runs {rest} after it"), &["reylo migrate history push"]);
     } else {
         problem = keep_fixes(problem, run.schema_sql.is_some().then_some(run.schema.as_str()), only_live.is_empty(), only_history.is_empty());
-        if !only_live.is_empty() {
+        if excludable(&only_live, run.d) {
             problem = left_out_fix(problem);
         }
     }
@@ -7755,7 +7767,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                     if let Some(last) = history.iter().rfind(|r| r.applied) {
                         if let Some(stored) = stored_catalog(db, &last.name).await? {
                             let now = fingerprinted(&now_lines, db.dialect());
-                            added = !difference(&stored, &now).1.is_empty();
+                            added = excludable(&difference(&stored, &now).1, db.dialect());
                             let lines = changed_lines(&stored, &now, db.dialect());
                             changes = lines.iter().map(|l| l.trim().to_string()).collect();
                             problem = problem.lines(lines);
@@ -8130,7 +8142,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
     let problem = problem.note("Files written from its history wouldn't make it either.");
     let schema = opts.schema_exists().then(|| shown(&opts.schema));
     let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
-    Ok((history, vec![if only_live.is_empty() { problem } else { left_out_fix(problem) }]))
+    Ok((history, vec![if excludable(&only_live, db.dialect()) { left_out_fix(problem) } else { problem }]))
 }
 
 /// `reylo migrate new <name>`: a migration named with the current UTC time, refused while any
@@ -12135,6 +12147,10 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         Some(statements) => problem.fix("To undo it", &[&format!("reylo run {}", shell_word(&statements.join(" ")))]),
         None => problem.note("To undo it, change it back by hand."),
     };
+    let unexplained: Vec<String> = extra.iter().filter(|l| !explained_extra(l)).cloned().collect();
+    if excludable(&unexplained, d) {
+        problem = left_out_fix(problem);
+    }
     Ok(Some(problem.fix("To rebuild this database from the migrations, losing its rows", &["reylo db reset"])))
 }
 
