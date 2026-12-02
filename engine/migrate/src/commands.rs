@@ -2061,7 +2061,8 @@ pub struct Plan {
     pub deploys: Vec<Migration>,
     /// Migrations the database ran after every one of the files, which the files don't have, as
     /// where the code was rolled back past a migration a newer build ran ([`check`]): nothing runs.
-    pub ahead: Vec<String>,
+    /// Each holds the text the history kept of it, which is all there is of it here.
+    pub ahead: Vec<Migration>,
 }
 
 /// An index a lone `create index concurrently` (or `reindex concurrently`) left invalid when it was
@@ -2960,14 +2961,14 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // before one they have is refused, as before: its history and the files went separate ways. So
     // is one that shares none of them: those files aren't its migrations.
     let known = applied.iter().position(|r| by_name(&r.name).is_none()).unwrap_or(applied.len());
-    let ahead: Vec<String> = if known > 0 && applied[known..].iter().all(|r| by_name(&r.name).is_none()) && applied[..known].iter().map(|r| r.name.as_str()).eq(files.iter().map(|f| f.name.as_str())) {
-        applied[known..].iter().map(|r| r.name.clone()).collect()
+    let ahead: Vec<Migration> = if known > 0 && applied[known..].iter().all(|r| by_name(&r.name).is_none()) && applied[..known].iter().map(|r| r.name.as_str()).eq(files.iter().map(|f| f.name.as_str())) {
+        applied[known..].iter().map(|r| Migration { name: r.name.clone(), time: String::new(), path: PathBuf::new(), sql: r.sql.clone() }).collect()
     } else {
         vec![]
     };
     for r in &applied {
         match by_name(&r.name) {
-            None if ahead.contains(&r.name) => {}
+            None if ahead.iter().any(|m| m.name == r.name) => {}
             None => problems.push(missing_problem(&r.name, &r.sql, &dir)),
             // An edit to comments or spacing alone changes nothing that ran.
             Some(f) if !same_statements(&f.sql, &r.sql, d) => problems.push(edited_problem(&r.name, &r.sql, &f.sql)),
@@ -2975,8 +2976,9 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         }
     }
     let applied_files: Vec<Migration> = applied.iter().filter_map(|r| by_name(&r.name).cloned()).collect();
-    // No shadow replays what a database ahead of the files ran beyond them, so a dry run checks it as
-    // the deploy does: its fingerprint, and a run cut off on it.
+    // The files and schema.sql describe the schema from before what a database ahead of them ran
+    // beyond them, so the shadows' checks don't hold for it: a dry run checks it as the deploy does,
+    // by its fingerprint, and a run cut off on it.
     let server = if ahead.is_empty() { server } else { None };
     // At deploy, and in a dry run of a database ahead of the files, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
     // the same), after whatever else deploy refuses.
@@ -4241,16 +4243,16 @@ fn missing_dir(opts: &Options, history: &[HistoryRow]) -> Option<Problem> {
 }
 
 /// What a deploy says of a database ahead of the files ([`Plan::ahead`]), running nothing.
-fn ahead_line(ahead: &[String]) -> String {
+fn ahead_line(ahead: &[Migration]) -> String {
     let (one, many) = ("a migration these files don't have", format!("{} migrations these files don't have", ahead.len()));
-    format!("{} This database ran {}, so nothing here runs: {}", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.join(", "))
+    format!("{} This database ran {}, so nothing here runs: {}", paint("yellow", "!"), if ahead.len() == 1 { one.to_string() } else { many }, ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 /// A refusal of a database ahead of the files, with the one fix that holds: the usual ones, run from
 /// these files, would record this database's history without the migrations it ran beyond them.
-fn ahead_note(problem: Problem, ahead: &[String]) -> Problem {
+fn ahead_note(problem: Problem, ahead: &[Migration]) -> Problem {
     let it = if ahead.len() == 1 { "it" } else { "them" };
-    problem.note(format!("This database also ran {}, which these files don't have.", ahead.join(", "))).fix(format!("From the code that has {it}, see how to fix this"), &["reylo migrate deploy --dry-run"])
+    problem.note(format!("This database also ran {}, which these files don't have.", ahead.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))).fix(format!("From the code that has {it}, see how to fix this"), &["reylo migrate deploy --dry-run"])
 }
 
 /// A migration a database ran whose file is gone: the text it ran is the way back.
@@ -4468,7 +4470,7 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             log(&format!("{} Up to date", paint("green", "✓")));
         } else {
             log(&ahead_line(&plan.ahead));
-            set_result(serde_json::json!({ "migrations": [], "ahead": plan.ahead }));
+            set_result(serde_json::json!({ "migrations": [], "ahead": plan.ahead.iter().map(|m| &m.name).collect::<Vec<_>>() }));
         }
         return Ok(0);
     }
@@ -5362,8 +5364,10 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
     // A cut-off run whose change landed is in the shadow as run. A deploy with no fingerprint to
     // hold it to runs it again, over what it left: so does the shadow, which fails where that would.
     // It runs it in its place among the pending ones, as the deploy runs them, from the texts the check read.
+    // A database ahead of the files keeps what it ran beyond them, which the shadow replays from the
+    // texts its history kept.
     let deployed: &[Migration] = if plan.unchanged == Some(true) || plan.landed.is_empty() { &plan.pending } else { &plan.deploys };
-    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.records).chain(deployed).collect();
+    let steps: Vec<&Migration> = plan.ran.iter().chain(&plan.ahead).chain(&plan.records).chain(deployed).collect();
     let texts: Vec<&str> = steps.iter().map(|m| m.sql.as_str()).collect();
     // What tells a build's caches that this run's shadow is another database from any before it, as
     // its URL may not, and which holds no credential: one key a run. The same migrations can type

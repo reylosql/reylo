@@ -1098,41 +1098,51 @@ async fn a_database_ahead_of_its_migrations_runs_nothing_and_says_so(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
     p.linear();
     p.file("20261201100000_users.sql", &format!("create table users (id {id}, name {text});"));
-    p.file("20261201110000_bio.sql", &format!("alter table users add column bio {text};"));
-    p.lock(&["20261201100000_users.sql", "20261201110000_bio.sql"]);
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql"]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    // The code before bio, as a rollback deploys it.
-    std::fs::remove_file(p.dir.join("migrations/20261201110000_bio.sql")).unwrap();
+    // The code before display_name, as a rollback deploys it.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
     p.lock(&["20261201100000_users.sql"]);
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_bio\.sql");
-    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_bio.sql"]);
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql"]);
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_bio\.sql");
+    assert_has!(p.output(), r"! This database ran a migration these files don't have, so nothing here runs: 20261201110000_display_name\.sql");
     assert_ne!(p.status().await, 0, "status reports a database ahead of its files");
+    // A build before the deploy types against what the deploy leaves: the column as renamed, from the text the history kept.
+    let dir = p.dir.display().to_string();
+    let script = format!(r#"case "$REYLO_ANALYSIS_URL" in sqlite:*) cp "${{REYLO_ANALYSIS_URL#sqlite:}}" '{dir}/seen.db';; esac"#);
+    assert_eq!(dry_run_then(&mut p, &script).await, 0, "{}", p.peek());
+    if p.d == Dialect::Sqlite {
+        let mut seen = Db::connect(&format!("sqlite:{dir}/seen.db"), &p.dir).await.unwrap();
+        let columns: Vec<String> = seen.rows("select name from pragma_table_info('users')").await.unwrap().iter().map(|r| r.text("name").to_string()).collect();
+        seen.close().await;
+        assert_eq!(columns, ["id", "display_name"]);
+    }
     // Changed by hand as well: the dry run refuses it as the deploy does, and says what it ran beyond the files.
     p.exec(&format!("alter table users add column hotfix {text}")).await;
     p.output();
     assert_eq!(p.dry_run().await, 1);
-    assert_has!(p.output(), r"This database also ran 20261201110000_bio\.sql, which these files don't have");
+    assert_has!(p.output(), r"This database also ran 20261201110000_display_name\.sql, which these files don't have");
     assert_eq!(p.migrate().await, 1);
     p.exec("alter table users drop column hotfix").await;
     p.output();
-    // Rolled forward, with a migration after bio: it runs.
-    p.file("20261201110000_bio.sql", &format!("alter table users add column bio {text};"));
+    // Rolled forward, with a migration after display_name: it runs.
+    p.file("20261201110000_display_name.sql", "alter table users rename column name to display_name;");
     p.file("20261201120000_age.sql", &format!("alter table users add column age {text};"));
-    p.lock(&["20261201100000_users.sql", "20261201110000_bio.sql", "20261201120000_age.sql"]);
+    p.lock(&["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_bio.sql", "20261201120000_age.sql"]);
-    // Code with a migration of its own in bio's place: the histories split, and the deploy refuses.
-    std::fs::remove_file(p.dir.join("migrations/20261201110000_bio.sql")).unwrap();
+    assert_eq!(p.history().await, ["20261201100000_users.sql", "20261201110000_display_name.sql", "20261201120000_age.sql"]);
+    // Code with a migration of its own in display_name's place: the histories split, and the deploy refuses.
+    std::fs::remove_file(p.dir.join("migrations/20261201110000_display_name.sql")).unwrap();
     std::fs::remove_file(p.dir.join("migrations/20261201120000_age.sql")).unwrap();
     p.file("20261201110500_about.sql", &format!("alter table users add column about {text};"));
     p.lock(&["20261201100000_users.sql", "20261201110500_about.sql"]);
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"This database applied 20261201110000_bio\.sql, which isn't in");
+    assert_has!(p.output(), r"This database applied 20261201110000_display_name\.sql, which isn't in");
 }
 
 async fn applies_pending_migrations_once(mut p: P) {
