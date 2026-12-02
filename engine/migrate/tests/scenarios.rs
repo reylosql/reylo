@@ -4604,6 +4604,8 @@ on!(
     a_partitioned_table_is_renamed_with_its_partitions,
     a_table_renamed_onto_a_views_name_drops_the_view_first,
     partitions_made_at_run_time_are_data,
+    a_database_whose_partitions_were_made_or_dropped_at_run_time_is_recorded,
+    the_dry_run_tries_pending_migrations_on_the_databases_own_partitions,
     the_fingerprint_leaves_out_only_what_is_a_childs,
     a_comment_above_a_cut_off_build_is_read_past,
     table_guesses_name_their_schema,
@@ -9177,6 +9179,54 @@ mod adversarial {
         assert_eq!(p.rows("select * from metrics_c2").await.len(), 1);
         // A partition a migration made, dropped at run time (a retention job's), is data too.
         p.exec("drop table events_2024").await;
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_database_whose_partitions_were_made_or_dropped_at_run_time_is_recorded(mut p: P) {
+        // An index on the table alone, which a replay makes valid, with no partition yet.
+        let schema = "create table events (id int, at date) partition by range (at); create index events_id on only events (id); create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01');";
+        p.schema(schema);
+        p.file("20261027100000_events.sql", schema);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let valid = async |p: &P| p.rows("select indisvalid::text as v from pg_index where indexrelid = 'events_id'::regclass").await[0].text("v").to_string();
+        assert_eq!(valid(&p).await, "true");
+        // Retention drops the oldest partition, the app makes next year's, and the index is made
+        // again on the table alone after it, so that it stays invalid until each partition has one:
+        // its validity follows from the partitions there are, which are data.
+        p.exec("drop table events_2024; create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); drop index events_id; create index events_id on only events (id)").await;
+        assert_eq!(valid(&p).await, "false");
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"^✓ Up to date$");
+        // Recorded again from nothing, as a database begun on another day is.
+        p.exec("drop table __reylo_migrations").await;
+        p.output();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"20261027100000_events\.sql\s+recorded: already in place");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    }
+
+    pub async fn the_dry_run_tries_pending_migrations_on_the_databases_own_partitions(mut p: P) {
+        let schema = "create table events (id int, at date) partition by range (at); create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01');";
+        p.schema(schema);
+        p.file("20261027100000_events.sql", schema);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("drop table events_2024; create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01')").await;
+        // One that names the partition retention dropped fails as the deploy would.
+        p.file("20261027110000_more.sql", "create index events_2024_id on events_2024 (id);");
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r#"Migration 20261027110000_more\.sql fails on this database's partitions[\s\S]*relation "events_2024" does not exist"#);
+        // So does one whose partition overlaps one the app made.
+        p.file("20261027110000_more.sql", "create table events_mid_2025 partition of events for values from ('2025-06-01') to ('2025-07-01');");
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"fails on this database's partitions[\s\S]*overlap");
+        // And one that doesn't depend on them is tried and passes.
+        p.schema(&format!("{schema} create index events_at on events (at);"));
+        p.file("20261027110000_more.sql", "create index events_at on events (at);");
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());

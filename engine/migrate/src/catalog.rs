@@ -611,6 +611,11 @@ fn children(lines: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The names of the child tables the lines hold, as [`children`] finds them.
+pub fn child_tables(lines: &[String]) -> BTreeSet<String> {
+    children(lines).into_iter().map(|(name, _)| name).collect()
+}
+
 /// The qualified name `text` opens with, as `format('%I.%I')` writes it: quoted parts keep their
 /// spaces, and a comma outside quotes ends it, as in a list of the tables a child inherits from.
 pub(crate) fn name_at(text: &str) -> &str {
@@ -725,13 +730,20 @@ pub fn without_missing_children(reference: &[String], live: &[String]) -> Vec<St
     reference.iter().filter(|l| !gone.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
-/// Whether the live database has what `reference` lists: comments, and children made or dropped at
-/// run time, aside.
-pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+/// A live database's catalog and `reference`, what files make, each as the other is compared with:
+/// with what is data aside on both sides, the children one has and the other lacks (made or
+/// dropped at run time), and comments. Every comparison of a live database with what its files make
+/// reads it through this, so that each command holds a database to one rule.
+pub fn comparable(live: &[String], reference: &[String]) -> (Vec<String>, Vec<String>) {
     let (live, reference) = grants_comparable(live, reference);
-    let live = &live[..];
-    let reference = without_missing_children(&reference, live);
-    without_comments(&without_extra_children(live, &reference)) == without_comments(&reference)
+    let reference = without_missing_children(&reference, &live);
+    (without_comments(&without_extra_children(&live, &reference)), without_comments(&reference))
+}
+
+/// Whether the live database has what `reference` lists, as [`comparable`] reads them.
+pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+    let (live, reference) = comparable(live, reference);
+    live == reference
 }
 
 /// The line of a MySQL catalog read by an account that may not read the privilege tables.
@@ -1642,7 +1654,7 @@ async fn postgres_lines(db: &mut Db, reads: &mut Reads, version: i64) -> Result<
     let index_def = index_def(db).await;
     for r in reads
         .rows(format!(
-            "select {index_def} as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
+            "select {index_def} as def, i.indisvalid or t.relkind = 'p' as valid, i.indisready as ready, i.indisclustered as clustered,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid
@@ -1653,6 +1665,9 @@ async fn postgres_lines(db: &mut Db, reads: &mut Reads, version: i64) -> Result<
             pg_not_history("t")
         ))?
     {
+        // A partitioned table's index is valid once every partition has an index attached to it, so
+        // its validity is a fact about which partitions there are, which is data: it is read from
+        // each partition's own index, attached or not, and never from the partitioned table's.
         // A partition's index attached to its table's, as every partition's must be for that one to be valid.
         let attached = r.get("parent").map(|p| format!(" attached to {p}")).unwrap_or_default();
         // How closely the planner samples an expression column of it, where set.

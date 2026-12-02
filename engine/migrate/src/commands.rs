@@ -3213,6 +3213,9 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     if !crate::catalog::same_schema(run.live, &checkpoint) {
         return drift(shadows, target, run, &checkpoint).await;
     }
+    if let Some(problem) = fails_on_children(shadows, target, run, &checkpoint).await? {
+        return Ok(vec![problem]);
+    }
     shadows.push(b_lane, run.pending.iter().map(Step::of));
     let b = match shadows.lines(b_lane).await? {
         Ok(lines) => lines,
@@ -3221,6 +3224,45 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
 
     let Some(schema_sql) = run.schema_sql else { return Ok(vec![]) };
     schema_problems(shadows, b_lane, &b, schema_sql, &run.schema).await
+}
+
+/// The first pending migration that fails on this database's own children (partitions and
+/// inheriting children), where they differ from those its history makes, as an app makes and drops
+/// them at run time: they are data, so the replay of the history has the migrations' children, and
+/// the pending migrations are tried again on it given this database's, as a deploy meets them. A
+/// statement that names a partition this database lacks fails there, and so does one whose new
+/// partition overlaps one the app made. None where the children are alike, which the replay tries,
+/// and where this database's children can't be made on a shadow, which leaves the replay's try.
+#[cfg(feature = "cli")]
+async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Option<Problem>, Error> {
+    if run.pending.is_empty() || crate::catalog::child_tables(checkpoint) == crate::catalog::child_tables(run.live) {
+        return Ok(None);
+    }
+    let lane = shadows.lane();
+    shadows.push(lane, run.applied_files.iter().chain(&run.records).map(Step::of));
+    if shadows.open(lane).await?.is_err() {
+        return Ok(None);
+    }
+    shadows.taint(lane);
+    let made = crate::diff::read(shadows.db(lane)).await?;
+    let given = crate::diff::with_children_of(&made, &crate::diff::read(target).await?);
+    let alterer = crate::diff::alterer(shadows.db(lane)).await?;
+    for statement in crate::diff::plan(&made, &given, alterer.as_ref()).statements.iter().filter(|s| !s.starts_with("--")) {
+        if shadows.db(lane).script(&format!("{};", statement.trim_end().trim_end_matches(';'))).await.is_err() {
+            return Ok(None);
+        }
+    }
+    for m in &run.pending {
+        if let Err(e) = shadows.run(lane, m).await {
+            return Ok(Some(
+                Problem::new("pending-fails-here", format!("Migration {} fails on this database's partitions", m.name))
+                    .note(e.message)
+                    .note("Its partitions differ from those the migrations make, as partitions made or dropped at run time do, and the migration was tried on them, as a deploy would run it.")
+                    .fix("Change the migration where no database has run it yet, then try again", &["reylo migrate dev", "reylo migrate deploy --dry-run"]),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// schema.sql held against `b`, what the migrations in `b_lane` make: where they differ, the SQL that
@@ -3257,8 +3299,7 @@ async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String],
 #[cfg(feature = "cli")]
 async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Vec<Problem>, Error> {
     // Partitions made at run time are data, and comments aren't compared: no part of what differs.
-    let checkpoint = crate::catalog::without_comments(&crate::catalog::without_missing_children(checkpoint, run.live));
-    let live = crate::catalog::without_comments(&crate::catalog::without_extra_children(run.live, &checkpoint));
+    let (live, checkpoint) = crate::catalog::comparable(run.live, checkpoint);
     let (only_history, only_live) = difference(&checkpoint, &live);
     if !run.records.is_empty() {
         let names = run.records.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -3328,8 +3369,7 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().chain([&pending[j]]).map(Step::of));
         if let Ok(lines) = shadows.lines(lane).await? {
-            let made = crate::catalog::without_comments(&lines);
-            if crate::catalog::without_extra_children(live, &made) == made {
+            if crate::catalog::same_schema(live, &lines) {
                 return Ok(Some(j));
             }
         }
@@ -3414,7 +3454,13 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
     if stages.len() <= order.len() {
         return Ok(None);
     }
-    let apart: Vec<(Vec<String>, Vec<String>)> = stages.iter().map(|stage| difference(stage, &crate::catalog::without_extra_children(live, stage))).collect();
+    let apart: Vec<(Vec<String>, Vec<String>)> = stages
+        .iter()
+        .map(|stage| {
+            let (live, stage) = crate::catalog::comparable(live, stage);
+            difference(&stage, &live)
+        })
+        .collect();
     // How much of the difference at its best later prefix a migration's change accounts for.
     let share = |k: usize| -> f64 {
         let (gone, came) = difference(&stages[k], &stages[k + 1]);
@@ -3435,8 +3481,7 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
         for m in k + 1..order.len() {
             shadows.push(lane, [Step::of(&order[m])]);
             let Ok(lines) = shadows.lines(lane).await? else { break };
-            let made = crate::catalog::without_comments(&lines);
-            if crate::catalog::without_extra_children(live, &made) == made {
+            if crate::catalog::same_schema(live, &lines) {
                 hits.push(m + 1);
             }
         }
@@ -3575,9 +3620,9 @@ async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option
     if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
         crate::diff::postgres::declare(to, &mut target, sql).await.ok()?;
     }
-    let current = crate::diff::read(from).await.ok()?;
-    // Partitions the database made at run time are data, not a difference.
-    crate::diff::without_extra_children(&mut target, &current);
+    let mut current = crate::diff::read(from).await.ok()?;
+    // Partitions the database made or dropped at run time are data, not a difference.
+    crate::diff::comparable(&mut current, &mut target);
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
     style(from, &mut plan, &target).await.ok()?;
@@ -3896,8 +3941,7 @@ async fn api_began_replaying(server: &mut Server, opts: &Options, order: &[Migra
             let mut end = Vec::new();
             for k in 0..=order.len() {
                 end = catalog(shadows.db(lane)).await?;
-                let now = crate::catalog::without_comments(&end);
-                if first.is_none() && crate::catalog::without_extra_children(live, &now) == now {
+                if first.is_none() && crate::catalog::same_schema(live, &end) {
                     first = Some(k);
                 }
                 if k < order.len() && shadows.run(lane, &order[k]).await.is_err() {
@@ -7511,10 +7555,11 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         for k in 0..=order.len() {
             let now = crate::catalog::without_comments(&catalog(shadows.db(lane)).await?);
             stages.push(now.clone());
-            if crate::catalog::without_extra_children(&live, &now) == now {
+            if crate::catalog::same_schema(&live, &now) {
                 matches.push(k);
             } else {
-                let (a, b) = difference(&now, &live);
+                let (here, now) = crate::catalog::comparable(&live, &now);
+                let (a, b) = difference(&now, &here);
                 if Some(k) == history_run {
                     at_history = Some((a.len() + b.len(), now.clone()));
                 }
@@ -8335,8 +8380,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
         sql = plan_text(shadows.db(lane), db, None).await;
     }
     shadows.finish().await;
-    let made = crate::catalog::without_comments(&crate::catalog::without_missing_children(&made, &live));
-    let live = crate::catalog::without_comments(&crate::catalog::without_extra_children(&live, &made));
+    let (live, made) = crate::catalog::comparable(&live, &made);
     let (only_history, only_live) = difference(&made, &live);
     let problem = Problem::new("database-drift", CHANGED_OUTSIDE);
     let problem = match sql {
@@ -12262,8 +12306,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         // doesn't replay is everywhere.
         Err((m, e)) => return Ok(Some(Problem::new("history-replay-fails", format!("Replaying {m} in a shadow database, as this database ran it, fails")).note(e).note("So nothing can tell what else changed this database, and nothing is rewound.").fix("Rebuild this database from the migrations", &["reylo db reset"]))),
     };
-    let at_ran = crate::catalog::without_comments(&crate::catalog::without_missing_children(&at_ran, live));
-    let here = crate::catalog::without_comments(&crate::catalog::without_extra_children(live, &at_ran));
+    let (here, at_ran) = crate::catalog::comparable(live, &at_ran);
     let (extra, missing) = difference(&here, &at_ran);
     if extra.is_empty() && missing.is_empty() {
         return Ok(None);
