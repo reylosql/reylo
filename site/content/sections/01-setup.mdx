@@ -237,7 +237,7 @@ See the complete working project in [`examples/esbuild`](https://github.com/reyl
 </Tab>
 <Tab value="webpack" id="setup-webpack">
 
-Add Reylo's rule to your webpack config to load `.sql` files and bundle migrations for `migrate()`:
+Add Reylo's rule to your webpack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="webpack.config.mjs"
 import { rule } from "reylo/webpack";
@@ -259,7 +259,7 @@ See the complete working project in [`examples/webpack`](https://github.com/reyl
 </Tab>
 <Tab value="Rspack" id="setup-rspack">
 
-Add Reylo's webpack rule to your Rspack config to load `.sql` files and bundle migrations for `migrate()`:
+Add Reylo's webpack rule to your Rspack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="rspack.config.mjs"
 import { rule } from "reylo/webpack";
