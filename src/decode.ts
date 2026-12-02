@@ -27,7 +27,7 @@
 // those oids are arrays, cached in a WeakMap keyed by the app's object. A row value the module knows
 // the fields of has the kind of its column whatever its oid: `record` is one oid for every shape of
 // row, and a built-in catalog table's row type is below 10000 too.
-import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
+import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
@@ -204,15 +204,96 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
   // any for a query defined by hand with no columns: the catalog says, where `defineQuery` installed it.
   const unmet = created.filter(([f, i]) => !known.has(f.oid) && !declared[i]).map(([f]) => f.oid);
   if (unmet.length) await catalog?.(key, unmet, load);
+  // A declared row value of a type the database created, its fields in the live type's order.
+  const rows = created.filter(([, i]) => declared[i] !== undefined && isRowKind(declared[i]![1]));
+  const kinds: (Kind | undefined)[] = declared.map((c) => c?.[1]);
+  if (rows.length) {
+    const live = await postgresTypesFor(declared[rows[0]![1]]![1]).liveRowKinds(key, rows.map(([f, i]) => [declared[i]![1], f.oid] as const), load);
+    rows.forEach(([, i], at) => (kinds[i] = live[at]));
+  }
   return fields.map((f, i) => {
     const column = declared[i];
-    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(column[1], column[2]);
+    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2]);
     const b = builtinDecoder(f.oid);
     if (b) return b;
     const k = known.get(f.oid) ?? { kind: "text", delim: "," };
     return textDecoder(k.kind, k.delim);
   });
 }
+
+/**
+ * The fields of each type the database created that a module reads a row value of, on one client,
+ * by the type's oid and its array's: each field's name and type, in the order the live database
+ * gives a value's fields, or null for a type with none. A row value's text names no field, and the
+ * database a query was built against may order a table's columns, or a type's fields, otherwise.
+ */
+const fieldsOf = new WeakMap<object, Map<number, [string, number][] | null>>();
+/** A declared row value's kind as `liveRowKind` reads it, on one client, by its oid and the module's kind. */
+const liveKinds = new WeakMap<object, Map<string, Kind>>();
+
+/** Reads the live fields of the types among `oids` the client has not read yet, in one catalog query (`fieldsOf`). */
+async function liveFields(key: object, oids: readonly number[], load: Load): Promise<Map<number, [string, number][] | null>> {
+  let read = fieldsOf.get(key);
+  if (!read) fieldsOf.set(key, (read = new Map()));
+  const missing = [...new Set(oids)].filter((oid) => !read!.has(oid));
+  if (missing.length) {
+    for (const [array, , , , oid, , fields] of await load(catalogSql(missing))) {
+      if (!fields) continue;
+      const list = (JSON.parse(fields) as [string, number][]).map(([name, type]) => [name, Number(type)] as [string, number]);
+      read.set(Number(oid), list);
+      if (array && array !== "0") read.set(Number(array), list);
+    }
+    for (const oid of missing) if (!read.has(oid)) read.set(oid, null);
+  }
+  return read;
+}
+
+/**
+ * A declared row value's kind, or an array of them, with its fields in the order the live type has
+ * them: each field keeps the module's kind of its name, a row value's own fields ordered the same
+ * way. A type whose fields are not the module's (one a migration added a field to or dropped one
+ * from) is read by its type, as the catalog reads it, never by a guess at which field is which.
+ */
+async function liveRowKind(kind: Kind, oid: number, key: object, load: Load): Promise<Kind> {
+  const suffix = /(?:\[\])*$/.exec(kind)![0];
+  const row = kind.slice(0, kind.length - suffix.length);
+  if (!isRowKind(row) || oid < FIRST_USER_OID) return kind;
+  let cache = liveKinds.get(key);
+  if (!cache) liveKinds.set(key, (cache = new Map()));
+  const id = `${oid} ${kind}`;
+  const cached = cache.get(id);
+  if (cached !== undefined) return cached;
+  const live = (await liveFields(key, [oid], load)).get(oid);
+  let out = kind;
+  if (live) {
+    const declared = rowFields(row);
+    const byName = new Map(declared.map((f) => [f[0], f] as const));
+    if (live.length === declared.length && byName.size === declared.length && live.every(([name]) => byName.has(name))) {
+      const parts: string[] = [];
+      for (const [name, type] of live) {
+        const f = byName.get(name)!;
+        const k = await liveRowKind(f[1], type, key, load);
+        parts.push(JSON.stringify(f[2] === undefined ? [name, k] : [name, k, f[2]]));
+      }
+      out = `(${parts.join(",")})${suffix}`;
+    } else {
+      await learn(key, [oid], load);
+      out = learnedOf(key).get(oid)?.kind ?? "text";
+    }
+  }
+  cache.set(id, out);
+  return out;
+}
+
+/** The live order of declared row values' fields, which `postgresTypes` carries, so that only an app with a statement that reads a row value bundles the catalog's reading. */
+export const postgresRowOrder = {
+  async liveRowKinds(key: object, rows: readonly (readonly [Kind, number])[], load: Load): Promise<Kind[]> {
+    await liveFields(key, rows.map(([, oid]) => oid), load);
+    const out: Kind[] = [];
+    for (const [kind, oid] of rows) out.push(await liveRowKind(kind, oid, key, load));
+    return out;
+  },
+};
 
 /**
  * The module's column each of a result's fields is, where its type is the column's (`fits`), else

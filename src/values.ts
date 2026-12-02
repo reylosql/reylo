@@ -1534,6 +1534,8 @@ export type PostgresTypes = {
   readonly hstoreText: (v: object, fail: (message: string) => never) => string;
   /** The check that a session writes a `money` in the C locale's form, before a statement with a `money` parameter, `name`, runs. */
   readonly checkMoney: (c: AnyClient, query: QueryModule<"postgres">, name: string) => Promise<void>;
+  /** Each declared row value's kind, `[kind, oid]`, with its fields in the order the live type has them, by one catalog query per client (src/decode.ts, `liveRowKind`). */
+  readonly liveRowKinds: (key: object, rows: readonly (readonly [Kind, number])[], load: (sql: string) => Promise<(string | null)[][]>) => Promise<Kind[]>;
 };
 
 let installed: PostgresTypes | undefined;
