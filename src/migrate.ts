@@ -167,7 +167,7 @@ const isConnection = (v: unknown): v is MigrationConnection => typeof v === "obj
  * object hasn't run yet, in the order `reylo migrate deploy` runs them, each in a transaction with its
  * row in `__reylo_migrations`. Returns the names it ran. Call it in the object's constructor.
  *
- * Reylo's Vite or esbuild plugin puts the locked migrations in the bundle. Before it runs any, it
+ * Reylo's bundler plugin puts the locked migrations in the bundle. Before it runs any, it
  * throws, running nothing, where the object ran a migration the bundle lacks, has edited or orders
  * differently.
  */
@@ -186,7 +186,7 @@ export function migrate(storage: MigrationStorage): string[];
  * deploy, and on Turso's engine a migration that turns foreign keys on. The connection's foreign keys
  * are as the app had them once it ends.
  *
- * The migrations are those in the bundle, where Reylo's Vite or esbuild plugin built it, else the
+ * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's, from the working directory.
  */
 export function migrate(db: MigrationConnection): Promise<string[]>;
@@ -203,7 +203,7 @@ export function migrate(db: MigrationConnection): Promise<string[]>;
  * lock doesn't list, one edited since the database ran it, a database changed by hand since the
  * last deploy, and a connection through a transaction pooler, which can't hold the lock.
  *
- * The migrations are those in the bundle, where Reylo's Vite or esbuild plugin built it, else the
+ * The migrations are those in the bundle, where Reylo's bundler plugin built it, else the
  * project's, from the working directory.
  */
 export function migrate(client: ServerClient): Promise<string[]>;
@@ -216,7 +216,7 @@ export function migrate(client: ServerClient): Promise<string[]>;
 export function migrate(options?: MigrateOptions): Promise<string[]>;
 export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions): string[] | Promise<string[]> {
   if (isStorage(arg)) {
-    if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with reylo/vite or reylo/esbuild, in a project whose migrations are in reylo/migrations");
+    if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with Reylo's bundler plugin (reylo/vite, reylo/esbuild, or rule() from reylo/webpack), in a project whose migrations are in reylo/migrations");
     if ("error" in embedded) throw new Error(`reylo: ${embedded.error}`);
     return runMigrations(arg, embedded as readonly Migration[]);
   }
