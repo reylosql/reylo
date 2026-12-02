@@ -143,8 +143,8 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
   return { ...(schema !== undefined && { schema }), entries };
 }
 
-/** A merge's conflict markers, by the rule of `conflicted` in engine/migrate/src/lock.rs: a line of seven or more `<`, `=` or `>` alone or before a space, which git and jj lengthen past a line in the file that starts like one. */
-const CONFLICT = /^(<{7,}|={7,}|>{7,})( |\r?$)/m;
+/** A merge's conflict markers, by the rule of `conflicted` in engine/migrate/src/lock.rs: a line of seven or more `<` or `>` alone or before a space, which git and jj lengthen past a line in the file that starts like one. */
+const CONFLICT = /^(<{7,}|>{7,})( |\r?$)/m;
 
 /** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
 // The engine's `\d` is Unicode's decimal digits, so a name with those is a migration there too.

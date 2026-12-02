@@ -123,12 +123,13 @@ impl<'de> Deserialize<'de> for EntryFile {
     }
 }
 
-/// Whether `text` holds a merge's conflict markers: a line of seven or more `<`, `=` or `>` alone or
-/// before a space. Git and jj write seven, and more where the file already holds a line that starts
-/// like one, as a SQL comment of dashes does in jj. The bundlers read a lock by the same rule
-/// (`CONFLICT` in src/embedded-module.ts).
+/// Whether `text` holds a merge's conflict markers: a line of seven or more `<` or `>` alone or before
+/// a space, which opens and closes every conflict git and jj write. They write seven, and more where
+/// the file already holds a line that starts like a marker, as a SQL comment of dashes does in jj. A
+/// line of `=` alone isn't one, since a SQL string can hold it. The bundlers read a lock by the same
+/// rule (`CONFLICT` in src/embedded-module.ts).
 pub fn conflicted(text: &str) -> bool {
-    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<{7,}|={7,}|>{7,})( |\r?$)").expect("a valid pattern"));
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<{7,}|>{7,})( |\r?$)").expect("a valid pattern"));
     MARKER.is_match(text)
 }
 
@@ -411,10 +412,10 @@ pub(crate) mod tests {
     #[test]
     fn conflict_markers_of_git_and_jj() {
         // Git's, jj's in each of its styles, and jj's lengthened past a line of dashes.
-        for text in ["<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n", "<<<<<<< conflict 1 of 1\n%%%%%%% diff from base\n+a\n+++++++ side #2\nb\n>>>>>>> conflict 1 of 1 ends\n", "--------------------\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n++++++++++++++++++++++++ side #1\na\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n", "a\r\n=======\r\nb\r\n"] {
+        for text in ["<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n", "<<<<<<< conflict 1 of 1\n%%%%%%% diff from base\n+a\n+++++++ side #2\nb\n>>>>>>> conflict 1 of 1 ends\n", "--------------------\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n++++++++++++++++++++++++ side #1\na\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n", "<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> main\r\n"] {
             assert!(conflicted(text), "{text}");
         }
-        for text in ["-- <<<<<<< not a marker\n", "select 1 <<<<<< 2\n", "<<<<<<<x\n", "--------------------\n"] {
+        for text in ["-- <<<<<<< not a marker\n", "select 1 <<<<<< 2\n", "<<<<<<<x\n", "--------------------\n", "insert into notes values ('Subject\n============\nBody');\n"] {
             assert!(!conflicted(text), "{text}");
         }
     }

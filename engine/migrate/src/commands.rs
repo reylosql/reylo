@@ -2648,7 +2648,7 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
         // No lock: the history isn't linear, and the migrations run in name order.
         lock::State::Missing => Ok(lock::Lock::default()),
         lock::State::Conflicted => Err(Problem::new("lock-conflict", "The lock has a merge conflict: another branch added migrations too".to_string())
-            .note("Keep main's lines and delete this branch's: git checkout --theirs while merging main in, --ours while rebasing, or jj resolve --tool :ours after jj rebase onto main.")
+            .note(format!("Keep main's lines and delete this branch's: git checkout --theirs {path} while merging main in, --ours while rebasing, or jj resolve --tool :ours {path} after jj rebase onto main."))
             .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"])),
         lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from what a database applied", &["reylo migrate history pull"])),
         lock::State::Unreadable(why) => Err(unreadable_lock_problem(opts, &why)),
