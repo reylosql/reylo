@@ -53,13 +53,19 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 async fn lint_all(target: &Target) -> i32 {
+    // ClickHouse's one index is the sort key its parts are stored in, and an analytic query reads
+    // every part of a table as its ordinary plan, so there is nothing to check.
+    if target.dialect == "clickhouse" {
+        eprintln!("reylo lint: ClickHouse isn't checked: its one index is the sort key, and reading every part of a table is its ordinary plan");
+        return 0;
+    }
     let mut session = match target.open().await {
         Ok(session) => session,
         Err(message) => return fail(&message),
     };
     let (dialect, total) = (target.dialect, target.inputs.len());
     let version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
-    let (mut scanning, mut unread) = (0, 0);
+    let (mut scanning, mut unread, mut partial) = (0, 0, 0);
     for input in &target.inputs {
         let at = |failure: &Failure| match &input.file {
             Some(file) => format!("{file}: {failure}"),
@@ -80,15 +86,19 @@ async fn lint_all(target: &Target) -> i32 {
             print_diagnostics(input.file.as_deref(), &input.sql, &analysis.descriptor(&input.sql, version.clone()).diagnostics);
             continue;
         }
-        let scans = match session.scans(&input.sql, &analysis).await {
-            Ok(scans) => scans,
+        let planned = match session.scans(&input.sql, &analysis).await {
+            Ok(planned) => planned,
             Err(failure) => return fail(&at(&failure)),
         };
-        if !scans.is_empty() {
+        if !planned.scans.is_empty() {
             scanning += 1;
         }
-        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &scans, false) {
+        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false) {
             println!("{line}");
+        }
+        if let Some(why) = planned.unchecked {
+            partial += 1;
+            println!("{}", paint("dim", &format!("» {} stopped planning {} {why}", crate::scans::database_name(dialect), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
     let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };
@@ -103,8 +113,9 @@ async fn lint_all(target: &Target) -> i32 {
         let (has, their) = if unread == 1 { ("has", "its plan wasn't") } else { ("have", "their plans weren't") };
         println!("{} {} {has} a diagnostic, so {their} read", paint("red", "✗"), statements(unread));
     }
-    if scanning + unread == 0 {
-        println!("{} An index serves every filter and join in {}", paint("green", "✓"), statements(total));
+    // A statement MySQL planned only in part is no statement every filter of which an index serves.
+    if scanning + unread == 0 && total > partial {
+        println!("{} An index serves every filter and join in {}", paint("green", "✓"), statements(total - partial));
     }
     i32::from(scanning + unread > 0)
 }

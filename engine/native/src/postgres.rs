@@ -200,30 +200,37 @@ impl Connection {
     /// The tables the statement `sql` reads every row of where an index could narrow the read
     /// ([`crate::scans::postgres`]), from the plan Postgres makes for any values of the parameters
     /// (a generic plan, which `explain execute` of a prepared statement gives on every version)
-    /// with sequential scans off, in a transaction rolled back. `analysis` is the statement's, whose
-    /// rewritten text is the one Postgres prepares. A statement Postgres won't plan so reports none.
+    /// with sequential scans and partition pruning off, held to the catalog's indexes. `analysis`
+    /// is the statement's, whose rewritten text is the one Postgres prepares. The whole plan is one
+    /// batch inside a transaction it ends itself, so a transaction pooler keeps it on one session
+    /// and nothing of it outlives the batch. A statement Postgres won't plan so reports none.
     async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Value> {
         self.ready().await?;
         let client = &self.client;
         let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
-        let planned = async {
-            client.batch_execute(&format!("begin; set local enable_seqscan = off; set local plan_cache_mode = force_generic_plan; prepare reylo_scans as {}", analysis.rewritten.sql)).await?;
-            client.simple_query(&format!("explain (format json, costs off) execute reylo_scans{values}")).await
+        // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
+        let batch = format!("begin; set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare reylo_scans as {}\n; explain (verbose, format json, costs off) execute reylo_scans{values}; deallocate reylo_scans; rollback", analysis.rewritten.sql);
+        let planned = client.simple_query(&batch).await;
+        if planned.is_err() && !client.is_closed() {
+            // The batch stopped at its error inside its transaction: end that, then let go of the
+            // statement if it was prepared, which a rollback leaves.
+            let _ = client.batch_execute("rollback").await;
+            let _ = client.batch_execute("deallocate reylo_scans").await;
         }
-        .await;
-        // A prepared statement outlives its transaction, so it is let go of after it.
-        let _ = client.batch_execute("rollback").await;
-        let _ = client.batch_execute("deallocate reylo_scans").await;
         let rows = match planned {
             Ok(rows) => rows,
             Err(e) if client.is_closed() => return Err(lost(&e.to_string())),
             Err(_) => return Ok(Vec::new()),
         };
-        let plan = rows.iter().find_map(|m| match m {
+        let Some(plan) = rows.iter().find_map(|m| match m {
             tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()),
             _ => None,
-        });
-        Ok(plan.map(|plan| crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten))).unwrap_or_default())
+        }) else {
+            return Ok(Vec::new());
+        };
+        // Without the catalog no candidate is confirmed, so none is reported.
+        let Ok(catalog) = scan_catalog(client, &crate::scans::postgres_relations(&plan)).await else { return Ok(Vec::new()) };
+        Ok(crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog))
     }
 }
 
@@ -357,6 +364,44 @@ fn server_version(reported: &str) -> String {
     reported.split_whitespace().next().unwrap_or_default().to_string()
 }
 
+/// The catalog's word on the relations a plan reads ([`crate::scans::PgCatalog`]): each one's
+/// partitioned table, and the first column of each index on it, by schema and name.
+async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<crate::scans::PgCatalog, tokio_postgres::Error> {
+    let mut catalog = crate::scans::PgCatalog::default();
+    if relations.is_empty() {
+        return Ok(catalog);
+    }
+    let (schemas, names): (Vec<String>, Vec<String>) = relations.iter().cloned().unzip();
+    let rows = client
+        .query(
+            "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text \
+             from pg_catalog.pg_class c \
+             join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
+             left join pg_catalog.pg_namespace rn on rn.oid OPERATOR(pg_catalog.=) r.relnamespace \
+             left join pg_catalog.pg_index x on x.indrelid OPERATOR(pg_catalog.=) c.oid \
+             left join pg_catalog.pg_class i on i.oid OPERATOR(pg_catalog.=) x.indexrelid \
+             left join pg_catalog.pg_attribute a on a.attrelid OPERATOR(pg_catalog.=) c.oid and a.attnum OPERATOR(pg_catalog.=) x.indkey[0] \
+             where (n.nspname::pg_catalog.text, c.relname::pg_catalog.text) in (select * from rows from (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])))",
+            &[&schemas, &names],
+        )
+        .await?;
+    for row in rows {
+        let key = (row.get::<_, String>(0), row.get::<_, String>(1));
+        if let (Some(schema), Some(root)) = (row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3)) {
+            catalog.roots.insert(key.clone(), (schema, root));
+        }
+        let leading = catalog.leading.entry(key.clone()).or_default();
+        if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
+            if !leading.contains(&column) {
+                leading.push(column.clone());
+            }
+            catalog.index_leading.insert((key.0.clone(), index), column);
+        }
+    }
+    Ok(catalog)
+}
+
 /// The statements of one command line's run, analyzed over one connection, which keeps the engine's
 /// answers between them.
 pub struct Session {
@@ -394,8 +439,9 @@ impl Session {
 
     /// The tables the statement `sql` reads every row of where an index could narrow the read
     /// ([`Connection::scans`]).
-    pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
-        self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
+    pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
+        let scans = self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))?;
+        Ok(crate::scans::Planned { scans, unchecked: None })
     }
 }
 
@@ -434,10 +480,10 @@ impl Program for Postgres {
                 Some(c) => match c.analyze(sql).await {
                     Ok(mut analysis) => {
                         // A table read whole is a note of the analysis, for the type check's hover.
+                        // A plan that fails says nothing, and fails nothing.
                         if analysis.diagnostics.is_empty() {
-                            match c.scans(sql, &analysis).await {
-                                Ok(scans) => crate::scans::note(&mut analysis, &scans, "Postgres"),
-                                Err(failure) => return Some(failure),
+                            if let Ok(scans) = c.scans(sql, &analysis).await {
+                                crate::scans::note(&mut analysis, &scans, "Postgres");
                             }
                         }
                         json!({ "status": "analysis", "analysis": analysis })

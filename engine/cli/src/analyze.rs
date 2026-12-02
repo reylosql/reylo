@@ -132,12 +132,12 @@ impl Session {
     /// could narrow the read ([`reylo_engine::scans`]). ClickHouse reports none: its one index is
     /// the sort key a table's parts are stored in, and reading every part is the ordinary plan of an
     /// analytic query there, not a missing index.
-    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<Vec<reylo_engine::scans::Scan>, Failure> {
+    pub(crate) async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<reylo_engine::scans::Planned, Failure> {
         match self {
             Session::Postgres(s) => s.scans(sql, analysis).await,
             Session::Mysql(s) => s.scans(analysis).await,
             Session::Sqlite(s) => s.scans(analysis),
-            Session::Clickhouse(_) => Ok(Vec::new()),
+            Session::Clickhouse(_) => Ok(Default::default()),
         }
     }
 }
@@ -306,14 +306,13 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 }
                 // A table the statement reads whole, where an index could narrow the read, is a
                 // warning on standard error, which fails nothing (`reylo lint` fails on it).
+                // A plan that fails says nothing, and stops nothing: the next analysis finds a lost
+                // connection.
                 if descriptor.diagnostics.is_empty() {
-                    match session.scans(&input.sql, &analysis).await {
-                        Ok(scans) => {
-                            for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &scans, true) {
-                                eprintln!("{line}");
-                            }
+                    if let Ok(planned) = session.scans(&input.sql, &analysis).await {
+                        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
+                            eprintln!("{line}");
                         }
-                        Err(failure) => return fail(&failure.to_string()),
                     }
                 }
                 if matches!(format, Format::TypeScript | Format::Rust) {

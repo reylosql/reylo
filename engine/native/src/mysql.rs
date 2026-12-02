@@ -57,19 +57,19 @@ impl Connection {
     /// comparison false and the plan empty). A statement MySQL won't plan so reports none; one
     /// whose plan ends at a key lookup that finds no row (`no matching row in const table`) reports
     /// none of the tables joined after it.
-    async fn scans(&mut self, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
+    async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         let conn = &mut self.conn;
         let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().map(|name| analysis.params.iter().find(|p| p.name == *name).map_or(mysql_async::Value::from("0"), |p| example(&p.ty.kind))).collect();
         let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
         let plan = match explained {
             Ok(Some(text)) => text,
-            Ok(None) => return Ok(Vec::new()),
+            Ok(None) => return Ok(Default::default()),
             // Only a connection lost is a failure: a statement the server or the driver won't
             // explain (one whose text the driver reads a `:name` in) has no plan to read.
             Err(e @ mysql_async::Error::Io(_)) => return Err(Failure::Unreachable(e.to_string())),
-            Err(_) => return Ok(Vec::new()),
+            Err(_) => return Ok(Default::default()),
         };
-        let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Vec::new()) };
+        let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
         let lost = |e: mysql_async::Error| Failure::Unreachable(e.to_string());
         // The statement as MySQL rewrote it, which names each alias's table.
         let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(lost)?;
@@ -173,7 +173,7 @@ impl Session {
 
     /// The tables the statement reads every row of where an index could narrow the read
     /// ([`Connection::scans`]).
-    pub async fn scans(&mut self, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
+    pub async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(analysis).await
     }
 }
@@ -238,10 +238,10 @@ impl Program for Mysql {
                 Some(c) => match c.analyze(sql).await {
                     Ok(mut analysis) => {
                         // A table read whole is a note of the analysis, for the type check's hover.
+                        // A plan that fails says nothing, and fails nothing.
                         if analysis.diagnostics.is_empty() {
-                            match c.scans(&analysis).await {
-                                Ok(scans) => crate::scans::note(&mut analysis, &scans, "MySQL"),
-                                Err(failure) => return Some(json!({ "status": "unreachable", "message": failure.to_string() })),
+                            if let Ok(planned) = c.scans(&analysis).await {
+                                crate::scans::note(&mut analysis, &planned.scans, "MySQL");
                             }
                         }
                         json!({ "status": "analysis", "analysis": analysis })

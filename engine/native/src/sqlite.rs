@@ -72,36 +72,60 @@ impl Session {
     /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
     /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls
     /// a function only the app's driver has) reports none.
-    pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<Vec<crate::scans::Scan>, crate::Failure> {
+    pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
-        Ok(sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default())
+        Ok(crate::scans::Planned { scans: sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default(), unchecked: None })
     }
 }
 
 /// [`Session::scans`] over an open database.
 fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>> {
-    let mut explain = db.prepare(&format!("explain {sql}"))?;
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
-    let nulls = rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, explain.parameter_count()));
+    let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
+    let mut explain = db.prepare(&format!("explain {sql}"))?;
     let ops = explain
-        .query_map(nulls, |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
+        .query_map(nulls(&explain), |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // What each database's root page holds: a table, or an index and its table.
-    let mut roots: HashMap<(i64, i64), crate::scans::Btree> = HashMap::new();
+    let mut plan = db.prepare(&format!("explain query plan {sql}"))?;
+    let details: Vec<String> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
+    Ok(crate::scans::sqlite(&ops, &crate::scans::sqlite_automatic(&details), &scan_catalog(db)?))
+}
+
+/// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
+/// the order its records keep them: an index's as `pragma_index_xinfo` lists them; a table's in
+/// their order but for the columns it computes on read (`VIRTUAL`), which no record holds, and a
+/// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first.
+fn scan_catalog(db: &Db) -> rusqlite::Result<crate::scans::SqliteCatalog> {
+    let mut catalog = crate::scans::SqliteCatalog::default();
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    for (seq, name) in databases {
-        let schema = format!("\"{}\"", name.replace('"', "\"\""));
-        let objects: Vec<(String, String, String, i64)> = db.prepare(&format!("select type, name, tbl_name, rootpage from {schema}.sqlite_schema where rootpage > 0"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
+    for (seq, schema) in databases {
+        let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+        let objects: Vec<(String, String, String, i64)> = db.prepare(&format!("select type, name, tbl_name, rootpage from {quoted}.sqlite_schema where rootpage > 0"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         for (kind, object, table, root) in objects {
             let columns: Vec<String> = if kind == "index" {
-                db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([&object, &name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+                let columns = index_columns(&object, &schema)?;
+                if let Some(first) = columns.first().filter(|c| !c.is_empty()) {
+                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
+                }
+                columns
             } else {
-                db.prepare("select name from pragma_table_xinfo(?1, ?2) order by cid")?.query_map([&table, &name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+                let pk: Option<String> = db.prepare("select name from pragma_index_list(?1, ?2) where origin = 'pk'")?.query_map([&table, &schema], |r| r.get(0))?.next().transpose()?;
+                let without_rowid: bool = db.prepare("select coalesce((select wr from pragma_table_list(?1) where schema = ?2), 0)")?.query_row([&table, &schema], |r| r.get(0))?;
+                let table_columns: Vec<(String, i64, i64)> = db.prepare("select name, hidden, pk from pragma_table_xinfo(?1, ?2) order by cid")?.query_map([&table, &schema], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+                // An INTEGER PRIMARY KEY, or a WITHOUT ROWID table's key, serves a filter on its column.
+                if let Some((first, _, _)) = table_columns.iter().filter(|(_, _, pk)| *pk == 1).next() {
+                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
+                }
+                match pk.filter(|_| without_rowid) {
+                    Some(index) => index_columns(&index, &schema)?,
+                    None => table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect(),
+                }
             };
-            roots.insert((seq, root), crate::scans::Btree { table, columns });
+            catalog.roots.insert((seq, root), crate::scans::Btree { table, columns });
         }
     }
-    Ok(crate::scans::sqlite(&ops, |db, root| roots.get(&(db, root)).cloned()))
+    Ok(catalog)
 }
 
 /// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
