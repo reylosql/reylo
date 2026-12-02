@@ -158,7 +158,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       UNION SELECT d.attrelid, d.attnum, t.oid FROM domains d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
     tree(root, rel) AS (SELECT r.oid, r.oid FROM rels r UNION SELECT t.root, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel), \
-    generated(root, expressions) AS (SELECT r.oid, ARRAY(SELECT DISTINCT pg_catalog.pg_get_expr(e.adbin, e.adrelid, true) FROM tree t \
+    generated(root, expressions) AS MATERIALIZED (SELECT r.oid, ARRAY(SELECT DISTINCT pg_catalog.pg_get_expr(e.adbin, e.adrelid, true) FROM tree t \
         JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
         JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
           AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
@@ -179,7 +179,9 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
       c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), \
-      (SELECT g.expressions FROM generated g WHERE g.root OPERATOR(pg_catalog.=) c.oid) \
+      CASE WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute m WHERE m.attrelid OPERATOR(pg_catalog.=) c.oid AND m.attnum OPERATOR(pg_catalog.>) 0 \
+          AND m.attnum OPERATOR(pg_catalog.<) a.attnum AND NOT m.attisdropped) \
+        THEN (SELECT g.expressions FROM generated g WHERE g.root OPERATOR(pg_catalog.=) c.oid) END \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
 ) } }
@@ -189,7 +191,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
 /// read the column, the CHECKs of every domain of its type, whether the relation is a view, and the
 /// expressions of the NOT NULL generated columns of every relation a write to it may put a row in,
-/// the same on each of its rows)`, each CHECK and expression as the server prints it.
+/// on the relation's first column's row alone)`, each CHECK and expression as the server prints it.
 /// A CHECK refuses null where it tests the column `IS NOT NULL` among its conjuncts
 /// ([`refuses_null`]); a NOT VALID one still checks every row written. A NOT NULL generated column
 /// refuses null in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
