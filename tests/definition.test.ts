@@ -65,6 +65,9 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
     const statementBlock = "```sql\nselect id, title, body\nfrom posts\nwhere id > :after\n```";
     const imported = await hoverAt(at("posts from", 0));
     assert.ok(imported.endsWith(`\nevery post after one\n\n${statementBlock}`), imported);
+    // The query is declared under its file's name, which the hover over the import and over a use of it shows.
+    assert.ok(imported.startsWith("```typescript\n(alias) const posts: Query<{\n    after: number;\n}, {"), imported);
+    assert.ok((await hoverAt(at("= posts", 2))).startsWith("```typescript\n(alias) const posts: Query<"));
     const sent = await hoverAt(at("posts.sql;", 7));
     assert.match(sent, /^\(property\) sql: "\\n-- every post after one\\nselect id, title, body\\nfrom posts\\nwhere id > \?"$/m);
     assert.ok(!sent.includes("```sql"), sent);
@@ -75,6 +78,7 @@ test("go-to-definition on a query, its Row and a column opens the .sql file at i
       added = await hoverAt(at("addPost from", 0));
     }
     assert.ok(added.endsWith("\n```sql\ninsert into posts (title, body)\nvalues (\n  @title,\n  @body\n)\n```"), added);
+    assert.ok(added.startsWith("```typescript\n(alias) const addPost: Query<"), added);
 
     // A file URI read back as its path: on Windows the server writes the drive in lowercase with its
     // colon encoded (`file:///c%3A/…`), and the system matches a path's letters without regard to case.
