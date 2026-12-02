@@ -316,32 +316,41 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
             use crate::seed::SqliteDb;
             use rusqlite::types::Value as V;
             let query = if target.libsql { "SELECT name, narg FROM pragma_function_list WHERE type = 's' AND narg BETWEEN -1 AND 3 ORDER BY 1, 2" } else { "SELECT name, narg FROM pragma_function_list WHERE builtin AND type = 's' AND narg BETWEEN -1 AND 3 ORDER BY 1, 2" };
+            let file = std::env::temp_dir().join(format!("reylo-oracle-sweep-catalog-{}.db", std::process::id()));
+            let db: Box<dyn SqliteDb> = if target.libsql { Box::new(crate::libsql::Connection::open(&file).map_err(|e| e.to_string())?) } else { Box::new(rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?) };
             let mut rows: Vec<(String, i64)> = Vec::new();
-            let mut each = |r: &[V]| {
+            let listed = db.each_row(query, &[], &mut |r: &[V]| {
                 if let [V::Text(name), V::Integer(narg)] = r {
                     rows.push((name.clone(), *narg));
                 }
-            };
-            if target.libsql {
-                let file = std::env::temp_dir().join(format!("reylo-oracle-sweep-catalog-{}.db", std::process::id()));
-                let db = crate::libsql::Connection::open(&file).map_err(|e| e.to_string())?;
-                let listed = db.each_row(query, &[], &mut each).map_err(|e| e.to_string());
-                drop(db);
-                let _ = std::fs::remove_file(&file);
-                listed?;
-            } else {
-                let db = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
-                db.each_row(query, &[], &mut each).map_err(|e| e.to_string())?;
-            }
+            });
             rows.dedup();
             let refused = ["load_extension", "fts3_tokenizer"];
             let mut out = Vec::new();
             let typed: Vec<usize> = (0..types.len()).collect();
-            for (name, narg) in rows {
+            for (name, narg) in &rows {
                 if refused.contains(&name.as_str()) {
                     continue;
                 }
-                let arities: Vec<usize> = if narg < 0 { vec![1, 2, 3] } else { vec![narg as usize] };
+                // A function that takes any number of arguments is tried with one, two and three,
+                // each where the engine takes that many: some check their count only as they run,
+                // so each is called once with NULLs, and a count it refuses as it runs is left out.
+                let arities: Vec<usize> = if *narg < 0 {
+                    (1..=3usize)
+                        .filter(|&n| {
+                            let call = format!("SELECT {name}({})", vec!["NULL"; n].join(", "));
+                            match db.each_row(&call, &[], &mut |_| {}) {
+                                Err(e) => {
+                                    let e = e.to_string().to_lowercase();
+                                    !(e.contains("argument") || e.contains("parameter"))
+                                }
+                                Ok(()) => true,
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![*narg as usize]
+                };
                 for n in arities {
                     let template = format!("{name}({})", (0..n).map(|i| format!("{{{i}}}")).collect::<Vec<_>>().join(", "));
                     for args in type_combinations(&typed, n) {
@@ -349,6 +358,9 @@ async fn catalog(servers: &mut Servers, target: Target, types: &[SweepType]) -> 
                     }
                 }
             }
+            drop(db);
+            let _ = std::fs::remove_file(&file);
+            listed.map_err(|e| e.to_string())?;
             Ok(out)
         }
         Dialect::Mysql => {
@@ -489,7 +501,6 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
             break;
         }
         let Some(batch) = batches.get(k) else { continue };
-        let before = failures.len();
         let Some(empty_only) = sweep_batch(servers, o, &setup, k, false, batch, &mut sums, &mut failures).await else { return ExitCode::from(2) };
         // A statement whose every run on the seeded tables failed was checked on empty tables
         // alone: it is run again with each argument read from a nullable table reading only its
@@ -507,11 +518,6 @@ pub(super) async fn run(servers: &mut Servers, o: &Options) -> ExitCode {
         if !again.is_empty() {
             let Some(still) = sweep_batch(servers, o, &setup, k, true, &again, &mut sums, &mut failures).await else { return ExitCode::from(2) };
             sums.empty_only += still.len();
-        }
-        // Every failure so far in one case, written as it is found, so that a run stopped before
-        // its end keeps it.
-        if failures.len() > before {
-            save(o, target, &setup, &failures);
         }
         println!("case {k}: {} statement(s) checked, {} again on their NULL rows alone, {} failure(s) so far", batch.len(), again.len(), failures.len());
     }
@@ -573,6 +579,7 @@ async fn sweep_batch(servers: &mut Servers, o: &Options, setup: &str, k: usize, 
         eprintln!("{e}");
         return None;
     }
+    let before = failures.len();
     let checked = match servers.check(target, &dir, &files, o.timeout_ms).await {
         Ok(c) => c,
         Err(e) => {
@@ -639,12 +646,17 @@ async fn sweep_batch(servers: &mut Servers, o: &Options, setup: &str, k: usize, 
         failures.push(Failure { shown: shown.clone(), sql: sql.clone(), problem, witness });
     }
     let _ = std::fs::remove_dir_all(&dir);
+    // The case's failures written as soon as it is checked, each case to a directory of its own,
+    // so that a run stopped later keeps them.
+    if failures.len() > before {
+        save(o, target, setup, &format!("sweep_{}_{k}{}", target.name(), if nulls { "_nulls" } else { "" }), &failures[before..]);
+    }
     Some(empty_only)
 }
 
-/// Every failure in one case, ready for the fix's pull request, written over the last.
-fn save(o: &Options, target: Target, setup: &str, failures: &[Failure]) {
-    let out = o.out.join(format!("sweep_{}", target.name()));
+/// A case's failures, ready for the fix's pull request.
+fn save(o: &Options, target: Target, setup: &str, name: &str, failures: &[Failure]) {
+    let out = o.out.join(name);
     let files: Vec<(String, String)> = failures.iter().enumerate().map(|(i, f)| (format!("f{i:03}.sql"), f.sql.clone())).collect();
     let header = format!("-- Statements the NULL sweep (reylo-oracle --sweep {}) found failing:\n{}", target.name(), failures.iter().enumerate().map(|(i, f)| format!("-- f{i:03}.sql: {}: {}{}\n", f.shown, f.problem, f.witness.as_ref().map(|w| format!(", NULL from {w}")).unwrap_or_default())).collect::<String>());
     match write_case(&out, target, &format!("{header}{setup}"), &files) {
