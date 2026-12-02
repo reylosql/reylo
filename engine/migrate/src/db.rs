@@ -554,18 +554,33 @@ async fn pg_rows_each(client: &tokio_postgres::Client, sqls: &[String]) -> Resul
     Ok(out)
 }
 
-/// The rows of each of `sqls` on MySQL, in their order, as one query of them all: they wait on the
-/// network once, where one at a time they would wait once each. The server stops at a statement
-/// that fails, whose error is its own, and the rest go again as one query after it. A first statement
-/// that fails may be the server refusing statements together (a proxy's), so the rest go one by one.
+/// How many of `sqls`, from the first, go in one MySQL query: as many as its text holds within
+/// `budget` bytes, each on lines of its own, and at least one.
 #[cfg(feature = "cli")]
-async fn mysql_rows_each(conn: &mut mysql_async::Conn, sqls: &[String]) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+pub(crate) fn together(sqls: &[String], budget: usize) -> usize {
+    let mut length = 0;
+    let n = sqls.iter().take_while(|sql| {
+        length += sql.len() + 3;
+        length <= budget
+    });
+    n.count().max(1)
+}
+
+/// The rows of each of `sqls` on MySQL, in their order, as few queries of them as hold within
+/// `budget` bytes each, which a server that takes no larger packet closes the connection on: they
+/// wait on the network once each, where one at a time they would wait once per statement. The
+/// server stops at a statement that fails, whose error is its own, and the rest go again together
+/// after it. A first statement that fails may be the server refusing statements together (a
+/// proxy's), so the rest go one by one.
+#[cfg(feature = "cli")]
+async fn mysql_rows_each(conn: &mut mysql_async::Conn, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
     use mysql_async::prelude::Queryable;
     let mut out: Vec<Result<Vec<Row>, Error>> = Vec::with_capacity(sqls.len());
-    let mut together = true;
+    let mut allowed = true;
     while out.len() < sqls.len() {
         let rest = &sqls[out.len()..];
-        if !together || rest.len() == 1 {
+        let rest = &rest[..together(rest, budget)];
+        if !allowed || rest.len() == 1 {
             out.push(conn.query::<mysql_async::Row, _>(rest[0].as_str()).await.map(|rows| rows.iter().map(mysql_row).collect()).map_err(mysql_error));
             continue;
         }
@@ -588,7 +603,7 @@ async fn mysql_rows_each(conn: &mut mysql_async::Conn, sqls: &[String]) -> Resul
             }
         };
         match failed {
-            Some(_) if out.len() == start => together = false,
+            Some(_) if out.len() == start => allowed = false,
             Some(e) => out.push(Err(e)),
             None => {}
         }
@@ -786,13 +801,17 @@ impl Db {
     /// The rows of each of `sqls`, in their order, each as [`Db::rows`] would read it alone, a
     /// failure included. On Postgres and MySQL they are sent at once and wait on the network once: a
     /// read of the catalog is dozens of statements, and a server across the internet answers each a
-    /// round trip later. The `Err` is a connection lost before they were sent.
-    pub async fn rows_each(&mut self, sqls: &[String]) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+    /// round trip later. On MySQL they go as one query of as many as hold within `budget` bytes, the
+    /// server's largest packet. The `Err` is a connection lost before they were sent.
+    pub async fn rows_each(&mut self, sqls: &[String], budget: usize) -> Result<Vec<Result<Vec<Row>, Error>>, Error> {
+        // A host's session, the one there is without the command line's clients, reads one at a time.
+        #[cfg(not(feature = "cli"))]
+        let _ = budget;
         match self {
             #[cfg(feature = "cli")]
             Db::Postgres(client, _) => return pg_rows_each(client, sqls).await,
             #[cfg(feature = "cli")]
-            Db::Mysql(conn) => return mysql_rows_each(conn, sqls).await,
+            Db::Mysql(conn) => return mysql_rows_each(conn, sqls, budget).await,
             _ => {}
         }
         let mut out = Vec::with_capacity(sqls.len());

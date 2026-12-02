@@ -86,7 +86,7 @@ pub(crate) async fn mysql_tool_tables(db: &mut Db) -> Result<Vec<String>, Error>
     if db.dialect() != Dialect::Mysql {
         return Ok(Vec::new());
     }
-    in_flights(db, &[], &[], mysql_tool_tables_in).await
+    in_flights(db, &[], &[], MYSQL_LEAST_PACKET, mysql_tool_tables_in).await
 }
 
 /// [`mysql_tool_tables`], over a catalog's reads.
@@ -1177,7 +1177,7 @@ async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
     let set = |values: &mut dyn Iterator<Item = (&str, String)>| format!("select {}", values.map(|(name, value)| format!("set_config({}, {}, false)", literal(name), literal(&value))).collect::<Vec<_>>().join(", "));
     let pin = set(&mut pinned.iter().map(|(name, value)| (*name, value.to_string())));
     let restore = set(&mut pinned.iter().enumerate().map(|(i, (name, _))| (*name, now.as_ref().and_then(|r| r.get(&format!("s{i}"))).unwrap_or_default().to_string())));
-    let lines = in_flights(db, &[pin], &[restore], |reads| postgres_lines(reads, version, dsql)).await?;
+    let lines = in_flights(db, &[pin], &[restore], usize::MAX, |reads| postgres_lines(reads, version, dsql)).await?;
     // A comment's line holds its text as JSON, which is no SQL.
     Ok(lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
 }
@@ -1188,16 +1188,28 @@ async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
 pub(crate) struct Reads {
     answers: HashMap<String, Result<Vec<Row>, Error>>,
     asked: Vec<String>,
+    last: Vec<String>,
 }
 
 impl Reads {
     pub(crate) fn rows(&mut self, sql: impl Into<String>) -> Result<Vec<Row>, Error> {
-        let sql = sql.into();
+        self.ask(sql.into(), false)
+    }
+
+    /// A read the server may refuse, as one of MySQL's privilege tables is to an account that may
+    /// not read it: it goes last in its flight, after the session is put back, so that its refusal
+    /// stops no other read.
+    pub(crate) fn rows_last(&mut self, sql: impl Into<String>) -> Result<Vec<Row>, Error> {
+        self.ask(sql.into(), true)
+    }
+
+    fn ask(&mut self, sql: String, last: bool) -> Result<Vec<Row>, Error> {
         match self.answers.get(&sql) {
             Some(answer) => answer.clone(),
             None => {
-                if !self.asked.contains(&sql) {
-                    self.asked.push(sql);
+                let asked = if last { &mut self.last } else { &mut self.asked };
+                if !asked.contains(&sql) {
+                    asked.push(sql);
                 }
                 Ok(Vec::new())
             }
@@ -1210,26 +1222,28 @@ impl Reads {
 const FLIGHTS: usize = 8;
 
 /// `read` over the answers to its reads, which go to the server together: every read a pass asks that
-/// no flight answered goes in the next flight, one wait on the network for them all, between `pin`
-/// and `restore`, which set the session for them and put it back. Its result is the first pass's
-/// that asks nothing new, which every pass of the same answers is.
-pub(crate) async fn in_flights<T>(db: &mut Db, pin: &[String], restore: &[String], mut read: impl FnMut(&mut Reads) -> Result<T, Error>) -> Result<T, Error> {
+/// no flight answered goes in the next flight, one wait on the network for them all (on MySQL, as
+/// many queries as `budget`, the server's largest packet, takes), between `pin` and `restore`, which
+/// set the session for them and put it back. Its result is the first pass's that asks nothing new,
+/// which every pass of the same answers is.
+pub(crate) async fn in_flights<T>(db: &mut Db, pin: &[String], restore: &[String], budget: usize, mut read: impl FnMut(&mut Reads) -> Result<T, Error>) -> Result<T, Error> {
     let mut reads = Reads::default();
     for _ in 0..FLIGHTS {
         // A pass that fails on a read not answered yet may only have read no rows for it.
         let result = read(&mut reads);
-        if reads.asked.is_empty() {
+        if reads.asked.is_empty() && reads.last.is_empty() {
             return result;
         }
-        let asked = std::mem::take(&mut reads.asked);
-        let flight: Vec<String> = pin.iter().chain(&asked).chain(restore).cloned().collect();
-        let mut answers = db.rows_each(&flight).await?;
+        let (asked, last) = (std::mem::take(&mut reads.asked), std::mem::take(&mut reads.last));
+        let flight: Vec<String> = pin.iter().chain(&asked).chain(restore).chain(&last).cloned().collect();
+        let mut answers = db.rows_each(&flight, budget).await?;
+        let lasts = answers.split_off(pin.len() + asked.len() + restore.len());
         let restored = answers.split_off(pin.len() + asked.len());
         let answered = answers.split_off(pin.len());
         for answer in answers.into_iter().chain(restored) {
             answer?;
         }
-        reads.answers.extend(asked.into_iter().zip(answered));
+        reads.answers.extend(asked.into_iter().zip(answered).chain(last.into_iter().zip(lasts)));
     }
     Err(Error::new("the catalog's reads kept asking for more after each answer".into()))
 }
@@ -2252,9 +2266,16 @@ pub(crate) fn owned_objects() -> String {
 async fn mysql(db: &mut Db) -> Result<Vec<String>, Error> {
     // SHOW CREATE TABLE and SHOW CREATE VIEW quote names by the session's settings, in double quotes
     // under ANSI_QUOTES and not at all where sql_quote_show_create is off, so the schema is read
-    // without the one and with the other, and the session's own are put back on every path.
-    let session = db.rows("select @@session.sql_mode as mode, @@session.sql_quote_show_create as quote").await?;
+    // without the one and with the other, and the session's own are put back on every path. They are
+    // read with the server's largest packet, which bounds a query of many reads, and the tables left
+    // out, which every read after names, in one wait on the network.
+    let (session, tools) = in_flights(db, &[], &[], MYSQL_LEAST_PACKET, |reads| {
+        let session = reads.rows("select @@session.sql_mode as mode, @@session.sql_quote_show_create as quote, @@max_allowed_packet as packet")?;
+        Ok((session, mysql_tool_tables_in(reads)?))
+    })
+    .await?;
     let (mode, quote) = session.first().map(|r| (r.text("mode").to_string(), r.flag("quote"))).unwrap_or_default();
+    let packet = session.first().and_then(|r| r.text("packet").parse::<usize>().ok()).unwrap_or(MYSQL_LEAST_PACKET);
     let plain: Vec<&str> = mode.split(',').filter(|m| !m.is_empty() && !matches!(*m, "ANSI_QUOTES" | "ANSI")).collect();
     let unquoted = plain.len() != mode.split(',').filter(|m| !m.is_empty()).count();
     let (mut pin, mut restore) = (Vec::new(), Vec::new());
@@ -2266,15 +2287,19 @@ async fn mysql(db: &mut Db) -> Result<Vec<String>, Error> {
         pin.push("set session sql_quote_show_create = 1".to_string());
         restore.push("set session sql_quote_show_create = 0".to_string());
     }
-    in_flights(db, &pin, &restore, mysql_lines).await
+    // Half the packet, for the protocol's own bytes around the text.
+    in_flights(db, &pin, &restore, (packet / 2).max(MYSQL_LEAST_PACKET), |reads| mysql_lines(reads, &tools)).await
 }
 
+/// The smallest packet a MySQL server may be set to take, and so the most a query of several reads
+/// holds before the server's own limit is read.
+const MYSQL_LEAST_PACKET: usize = 1024;
+
 /// The catalog lines of a MySQL schema, read in a session whose quoting [`mysql`] has set.
-fn mysql_lines(reads: &mut Reads) -> Result<Vec<String>, Error> {
+fn mysql_lines(reads: &mut Reads, tools: &[String]) -> Result<Vec<String>, Error> {
     let name = reads.rows("select database() as name")?.first().map(|r| r.text("name").to_string()).unwrap_or_default();
     let strip = |s: &str| s.replace(&format!("`{name}`."), "").replace(&format!("{name}."), "");
-    let tools = mysql_tool_tables_in(reads)?;
-    let kept = mysql_project("table_name", &tools);
+    let kept = mysql_project("table_name", tools);
     let mut lines = Vec::new();
 
     for r in reads
@@ -2392,7 +2417,7 @@ fn mysql_lines(reads: &mut Reads) -> Result<Vec<String>, Error> {
     // A view's body is read as its own statement writes it, which MySQL writes alike however the
     // view was written: `view_definition` keeps a comma join as `from a join b`, where the same view
     // made from its statement reads `from (a join b)`.
-    lines.extend(mysql_views(reads, &strip)?);
+    lines.extend(mysql_views(reads, tools, &strip)?);
 
     // Each routine's parameters are read in a query of their own and joined here, not in a
     // subquery correlated with the routines: Vitess, which PlanetScale's MySQL runs behind, plans
@@ -2505,7 +2530,7 @@ fn mysql_lines(reads: &mut Reads) -> Result<Vec<String>, Error> {
     }
     // Each privilege on a table, a view, a column or a routine, as `grant <its name> …` lines read;
     // where the account may not read them, a line that says so.
-    let grants = mysql_grants_in(reads)?;
+    let grants = mysql_grants_in(reads, tools)?;
     if grants.is_none() {
         lines.push(GRANTS_UNREAD.to_string());
     }
@@ -2556,27 +2581,28 @@ impl MysqlGrant {
 /// tables. A table's grant option is a privilege of its own, which a grant on one of its columns
 /// may give.
 pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>, Error> {
-    in_flights(db, &[], &[], mysql_grants_in).await
+    in_flights(db, &[], &[], MYSQL_LEAST_PACKET, |reads| {
+        let tools = mysql_tool_tables_in(reads)?;
+        mysql_grants_in(reads, &tools)
+    })
+    .await
 }
 
 /// [`mysql_grants`], over a catalog's reads.
-fn mysql_grants_in(reads: &mut Reads) -> Result<Option<Vec<MysqlGrant>>, Error> {
-    let queries = [
-        "select user as u, host as h, 'table' as k, table_name as n, null as c, table_priv as p from mysql.tables_priv where db = database()",
-        "select user as u, host as h, 'table' as k, table_name as n, column_name as c, column_priv as p from mysql.columns_priv where db = database()",
-        "select user as u, host as h, lower(routine_type) as k, routine_name as n, null as c, proc_priv as p from mysql.procs_priv where db = database()",
-    ];
-    let mut rows = Vec::new();
-    for q in queries {
-        match reads.rows(q) {
-            Ok(r) => rows.extend(r),
-            Err(_) => return Ok(None),
-        }
-    }
+fn mysql_grants_in(reads: &mut Reads, tools: &[String]) -> Result<Option<Vec<MysqlGrant>>, Error> {
+    // One read of the three tables: where the account may read none of them, or only some, they go
+    // unread alike. Each text is cast to the session's character set, since the tables' collations
+    // differ (a routine's name compares without case, a table's with it), which a union refuses.
+    let Ok(rows) = reads.rows_last(
+        "select cast(user as char) as u, cast(host as char) as h, 'table' as k, cast(table_name as char) as n, null as c, cast(table_priv as char) as p from mysql.tables_priv where db = database()
+        union all select cast(user as char), cast(host as char), 'table', cast(table_name as char), cast(column_name as char), cast(column_priv as char) from mysql.columns_priv where db = database()
+        union all select cast(user as char), cast(host as char), cast(lower(routine_type) as char), cast(routine_name as char), null, cast(proc_priv as char) from mysql.procs_priv where db = database()",
+    ) else {
+        return Ok(None);
+    };
     let me = reads.rows("select current_user() as u")?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let (my_user, my_host) = me.rsplit_once('@').unwrap_or((me.as_str(), ""));
     // A left-out table's privileges, and a left-out routine's, go with it.
-    let tools = mysql_tool_tables_in(reads)?;
     let fold = tools.is_empty() || reads.rows("select @@lower_case_table_names as l").ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
     let exclude = crate::exclude::current();
     let mut out = Vec::new();
@@ -2844,11 +2870,10 @@ fn fold_names(expression: &str) -> String {
 /// Each view of a MySQL database as a catalog line: its body as `SHOW CREATE VIEW` writes it, past
 /// its name and its column list, with `strip` taking the database's own name out, and what
 /// `information_schema.views` says of its check option and security.
-fn mysql_views(reads: &mut Reads, strip: &(dyn Fn(&str) -> String + Sync)) -> Result<Vec<String>, Error> {
+fn mysql_views(reads: &mut Reads, tools: &[String], strip: &(dyn Fn(&str) -> String + Sync)) -> Result<Vec<String>, Error> {
     // A view's algorithm is in its own statement alone.
     static ALGORITHM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^CREATE ALGORITHM=(\w+)").expect("a valid pattern"));
     let mut lines = Vec::new();
-    let tools = mysql_tool_tables_in(reads)?;
     for r in reads.rows(format!("select table_name as n, view_definition as def, check_option as opt, security_type as sec from information_schema.views where table_schema = database() and {}", mysql_project("table_name", &tools)))? {
         let text = reads.rows(format!("show create view `{}`", r.text("n").replace('`', "``")))?.first().map(|v| v.text("Create View").to_string()).unwrap_or_default();
         let algorithm = ALGORITHM.captures(&text).map(|c| c[1].to_string()).unwrap_or_default();
@@ -2991,10 +3016,12 @@ mod tests {
     }
 
     /// A MySQL catalog waits on the network three times whatever the schema holds: once for the
-    /// session's settings, once for its reads, and once for each table's and view's own statement,
-    /// which wait on the list of them. Through a proxy that counts the client's queries, each a round
-    /// trip, on the server `REYLO_TEST_MYSQL` names, and skipped without it. The session's quoting is
-    /// as it was after it, and the lines are a direct connection's.
+    /// session's settings and the tables left out, once for its reads, and once for each table's and
+    /// view's own statement, which wait on the list of them; with a table left out (a gh-ost
+    /// changelog), read by an account that may not read the privilege tables. Through a proxy that
+    /// counts the client's queries, each a round trip, on the server `REYLO_TEST_MYSQL` names, and
+    /// skipped without it. The session's quoting is as it was after it, and the lines are a direct
+    /// connection's.
     #[cfg(feature = "cli")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_mysql_catalog_takes_three_round_trips() {
@@ -3004,14 +3031,21 @@ mod tests {
         let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
         let url = url.split_once('?').map_or(url.as_str(), |(u, _)| u).trim_end_matches('/').to_string();
         let server = url.split_once("//").unwrap().1.split('/').next().unwrap().to_string();
-        let (credentials, upstream) = server.rsplit_once('@').map(|(c, h)| (format!("{c}@"), h.to_string())).unwrap_or((String::new(), server.clone()));
+        let upstream = server.rsplit_once('@').map_or(server.clone(), |(_, h)| h.to_string());
         let name = format!("reylo_catalog_trips_{}", std::process::id());
         let base = if url.matches('/').count() > 2 { url.rsplit_once('/').unwrap().0.to_string() } else { url.clone() };
         let mut admin = Db::Mysql(crate::db::open_mysql(&format!("{base}/mysql")).await.unwrap());
         admin.exec(&format!("drop database if exists {name}")).await.unwrap();
         admin.exec(&format!("create database {name}")).await.unwrap();
         let mut db = Db::Mysql(crate::db::open_mysql(&format!("{base}/{name}")).await.unwrap());
-        db.exec("create table t (id int primary key, note varchar(20) check (note <> ''), key (note)) comment 'kept'; create table u (id int primary key, t_id int references t (id)); create view v as select id from t").await.unwrap();
+        db.exec("create table t (id int primary key, note varchar(20) check (note <> ''), key (note)) comment 'kept'; create table u (id int primary key, t_id int references t (id)); create view v as select id from t; create table _t_ghc (id int primary key) comment 'gh-ost changelog'").await.unwrap();
+        db.close().await;
+        // An account of the schema alone, which the privilege tables refuse.
+        let user = format!("reylo_trips_{}", std::process::id());
+        admin.exec(&format!("drop user if exists '{user}'@'%'")).await.unwrap();
+        admin.exec(&format!("create user '{user}'@'%' identified by 'trips'")).await.unwrap();
+        admin.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}:trips@{upstream}/{name}")).await.unwrap());
         let expected = catalog(&mut db).await.unwrap();
         db.close().await;
         // The proxy: every byte passes as it is, and each command packet the client starts (a
@@ -3050,7 +3084,7 @@ mod tests {
                 }
             }
         });
-        let mut db = Db::Mysql(crate::db::open_mysql(&format!("mysql://{credentials}127.0.0.1:{port}/{name}")).await.unwrap());
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}:trips@127.0.0.1:{port}/{name}")).await.unwrap());
         db.exec("set session sql_mode = 'ANSI_QUOTES,STRICT_TRANS_TABLES'").await.unwrap();
         db.exec("set session sql_quote_show_create = 0").await.unwrap();
         let before = queries.load(Ordering::SeqCst);
@@ -3059,8 +3093,10 @@ mod tests {
         let settings = db.rows("select @@session.sql_mode as m, @@session.sql_quote_show_create as q").await.unwrap();
         db.close().await;
         admin.exec(&format!("drop database {name}")).await.unwrap();
+        admin.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
         admin.close().await;
         assert_eq!(lines, expected);
+        assert!(lines.iter().any(|l| l == GRANTS_UNREAD) && !lines.iter().any(|l| l.contains("_t_ghc")), "{lines:?}");
         assert_eq!(taken, 3, "the catalog's reads took {taken} round trips");
         assert_eq!((settings[0].text("m"), settings[0].text("q")), ("ANSI_QUOTES,STRICT_TRANS_TABLES", "0"));
     }
@@ -3076,10 +3112,22 @@ mod tests {
         let base = if url.matches('/').count() > 2 { url.rsplit_once('/').unwrap().0.to_string() } else { url.clone() };
         let mut db = Db::Mysql(crate::db::open_mysql(&format!("{base}/mysql")).await.unwrap());
         let sqls: Vec<String> = ["select 1 as a", "set @reylo_together = 2", "select 1 as a from dual where false", "select no_such_column from dual", "select @reylo_together as b -- after a failure", "select 3 as c"].map(String::from).to_vec();
-        let answers = db.rows_each(&sqls).await.unwrap();
+        let answers = db.rows_each(&sqls, usize::MAX).await.unwrap();
         db.close().await;
         let shown: Vec<Result<Vec<Option<String>>, bool>> = answers.into_iter().map(|a| a.map(|rows| rows.iter().map(|r| r.first().map(String::from)).collect()).map_err(|e| e.message.contains("no_such_column"))).collect();
         assert_eq!(shown, vec![Ok(vec![Some("1".into())]), Ok(vec![]), Ok(vec![]), Err(true), Ok(vec![Some("2".into())]), Ok(vec![Some("3".into())])]);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn statements_go_together_within_the_servers_packet() {
+        let sqls: Vec<String> = ["select 1", "select 22", "select 333"].map(String::from).to_vec();
+        // Each takes its text and the three bytes of the separator's lines.
+        assert_eq!(crate::db::together(&sqls, 11), 1);
+        assert_eq!(crate::db::together(&sqls, 23), 2);
+        assert_eq!(crate::db::together(&sqls, 1 << 20), 3);
+        // One larger than the packet still goes, alone, as it did before statements went together.
+        assert_eq!(crate::db::together(&sqls, 1), 1);
     }
 
     #[test]
