@@ -1080,6 +1080,8 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
 async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>) -> Result<Watched, Error> {
     let options = mysql_reading(db).await?;
     let engines = mysql_engines(db).await?;
+    // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own.
+    let old_alter = db.rows("select cast(@@session.old_alter_table as char) as o").await.ok().and_then(|rows| rows.first().map(|r| matches!(r.text("o"), "1" | "ON"))).unwrap_or(false);
     // A name no table or view of the database has.
     let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !engines.contains_key(c)).expect("a free name");
     // Each table's engine, and whether it has a primary key of its own: without one, InnoDB takes its
@@ -1148,6 +1150,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
+            Some(Asks::Try(_)) if old_alter && !read.algorithm => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
                     faithful = copied.faithful;
@@ -1169,6 +1172,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             None => match read_text(&s.text, &copy, options) {
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
+                Some(Text::Try(..)) if old_alter && !read.algorithm => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                     Ok(copied) => {
                         faithful = copied.faithful;
@@ -1620,6 +1624,8 @@ struct Read {
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
     neutral: bool,
+    /// Whether it names an algorithm of its own.
+    algorithm: bool,
     asks: Option<Asks>,
 }
 
@@ -1742,7 +1748,7 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let words = words_of(&crate::sql::tokenize(statement, Dialect::Mysql));
         // A name the server's version may not read is the tree's, and else the text's.
         let table = table.filter(|_| !crate::sql::gates(statement, Dialect::Mysql).is_empty());
-        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, asks: None };
+        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, algorithm: words.iter().any(|w| w == "ALGORITHM"), asks: None };
     }
     let string = |leaf: &str| !leaf.starts_with('`') && (leaf.contains('\'') || leaf.contains('"') && !options.ansi_quotes);
     let plain = written(tree.root, &|leaf| if string(tree.slice(leaf)) { "''".into() } else { tree.slice(leaf).to_string() });
@@ -1798,7 +1804,9 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         };
         leaves.get(at).map(|&leaf| unquote(tree.slice(leaf)))
     };
-    let table_option = |id: u32| matches!(words(id)[0].as_str(), "ENGINE" | "ROW_FORMAT" | "KEY_BLOCK_SIZE" | "CONVERT");
+    // A table option, as its engine, row format or default character set, which a later change of a
+    // column may take after.
+    let table_option = |id: u32| words(id)[0] == "CONVERT" || of("TableOption").into_iter().any(|o| tree.node(o).start >= tree.node(id).start && tree.node(o).end <= tree.node(id).end);
     let plain_replay = |clause: String| Replay { clause, only_if: None, adds: false, primary: false, column: false, drops: None, index: None, check: None, partition: false, keeps: true };
     let mut indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
         [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, drops: None, index: Some((unquote(tree.slice(name)), None)), check: Some((unquote(tree.slice(name)), CheckOp::Drop)), partition: false, keeps: false }),
@@ -1827,7 +1835,8 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     if let Some(id) = single.filter(|&id| matches!(words(id)[0].as_str(), "PARTITION" | "REMOVE")) {
         indexes.push(Replay { partition: true, ..plain_replay(text(id)) });
     }
-    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
+    let algorithm_named = !of("AlgorithmClause").is_empty();
+    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, algorithm: algorithm_named, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
     if clauses.is_empty() && single.is_none() || clauses.iter().copied().chain(single).any(|id| of_partition(id, PARTITION_ADMIN)) {
         return read(Asks::Unknown, false);
@@ -2914,6 +2923,15 @@ mod tests {
             let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
         }
+        // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm.
+        db.exec("create table aged (id int not null, v int, primary key (id))").await.unwrap();
+        db.exec("set session old_alter_table = on").await.unwrap();
+        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", "")] {
+            let file = Migration { name: "aged".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+            let found = run_watched(&mut db, &file).await.unwrap();
+            assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
+        }
+        db.exec("set session old_alter_table = off").await.unwrap();
         assert!(mysql_reading(&mut db).await.unwrap().backslash_escapes);
         db.exec("set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')").await.unwrap();
         assert!(!mysql_reading(&mut db).await.unwrap().backslash_escapes);
