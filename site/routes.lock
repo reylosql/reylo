@@ -23,6 +23,7 @@
 /docs/configuration
 /docs/d1
 /docs/deployment
+/docs/drizzle
 /docs/durable-objects
 /docs/faq
 /docs/fly
@@ -41,6 +42,7 @@
 /docs/prisma
 /docs/railway
 /docs/render
+/docs/reylo/cli
 /docs/rust
 /docs/sqlite
 /docs/supabase
@@ -48,6 +50,7 @@
 /docs/typedefs
 /docs/typescript
 /docs/vercel
+/drizzle
 /duckdb
 /durable-objects
 /faq
