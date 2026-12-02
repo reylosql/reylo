@@ -1,1 +1,1 @@
-insert into cased (id, a, b, c) values (:id, :a, :b, :c)
+insert into cased (id, a, b, c, d) values (:id, :a, :b, :c, :d)

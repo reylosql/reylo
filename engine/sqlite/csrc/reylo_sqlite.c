@@ -784,6 +784,12 @@ static int refusesNull(Expr *p, Table *pTab, int iCol){
 ** sign, a NOT, a cast) has among its operands. A function counts for nothing: SQLite keeps no
 ** record of which ones answer NULL for NULL. A generated column marked for the first time goes on
 ** aStack, so that its own expression is read in turn. */
+/* Whether p is a NULL as written, cast or not. */
+static int isNullLiteral(Expr *p){
+  while( p && (p->op==TK_CAST || p->op==TK_COLLATE || p->op==TK_SPAN || p->op==TK_UPLUS) ) p = p->pLeft;
+  return p!=0 && p->op==TK_NULL;
+}
+
 static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnStack){
   int i;
   if( p==0 ) return;
@@ -815,7 +821,7 @@ static void strictInputs(Expr *p, Table *pTab, u8 *aMark, int *aStack, int *pnSt
         for(j=0; j<pList->nExpr; j++){
           Expr *pResult = pList->a[j].pExpr;
           if( (j&1)==0 && j+1<pList->nExpr ) continue;
-          if( pResult==0 || pResult->op==TK_NULL ) continue;
+          if( pResult==0 || isNullLiteral(pResult) ) continue;
           memset(aOne, 0, pTab->nCol);
           nSkip = 0;
           strictInputs(pResult, pTab, aOne, aSkip, &nSkip);
