@@ -895,7 +895,9 @@ async fn status_shows_what_ran_what_is_pending_and_what_changed(mut p: P) {
     // A change by hand shows; status changes nothing, and exits 1.
     p.exec(&format!("alter table a add column note {text}")).await;
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n  \+ column a\.note");
+    let out = p.output();
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ column a\.note");
+    assert_has!(&out, r"If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude");
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027110000_b.sql"]);
 }
 
@@ -1134,11 +1136,12 @@ async fn refuses_drift(mut p: P) {
     p.file("20261027110000_nick.sql", &format!("alter table users add column nick {};", p.t.text));
     // deploy sees that it changed; check says how.
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n  \+ column users\.hotfix [^\n]+\n[\s\S]*reylo migrate deploy --dry-run\n\nNothing was changed\.$");
+    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n  \+ column users\.hotfix [^\n]+\n[\s\S]*reylo migrate deploy --dry-run\n  If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.$");
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ This database was changed outside its migrations\n    alter table users add column hotfix [^\n]+;\n");
     assert_has!(&out, r"To keep it, add it to \S*schema\.sql and write its migration in development:\n    reylo migrate new <name>\n    reylo migrate dev\n  Then record it here, running nothing:\n    reylo migrate history push");
+    assert_has!(&out, r"reylo migrate history push\n  If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude");
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
 }
 
@@ -3929,7 +3932,7 @@ async fn deploy_builds_no_shadow_database_and_trusts_the_fingerprint(mut p: P) {
     p.exec(&format!("create table stray (id {int})")).await;
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here, running nothing:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  To see which migrations it matches:\n    reylo migrate deploy --dry-run\n\nNothing was changed\.");
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n  \+ table stray[^\n]*\n      id [^\n]+\n  If a migration makes this change, record it here, running nothing:\n    reylo migrate history push\n  If none does, write one and run it in development, then record it here:\n    reylo migrate new <name>\n    reylo migrate dev\n    reylo migrate history push\n  To see which migrations it matches:\n    reylo migrate deploy --dry-run\n  If another tool made it, leave it out in \.reylo\.yaml under migrate\.exclude:\n    https://reylo\.dev/docs/configuration#migrateexclude\n\nNothing was changed\.");
     p.schema(&format!("create table users (id {id}); create table tags (id {int});"));
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), "This database was changed outside its migrations");
@@ -4823,7 +4826,10 @@ async fn a_view_mysqldump_wrote_in_executable_comments_runs() {
     p.output();
     p.exec("drop view v").await;
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"✗ This database was changed outside its migrations\n[\s\S]*\n  - view v as select `t`\.`id` AS `id` from `t`");
+    let out = p.output();
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n[\s\S]*\n  - view v as select `t`\.`id` AS `id` from `t`");
+    // A change that only takes something away is no other tool's.
+    assert!(!has(&out, "migrate.exclude"), "{out}");
 }
 
 /// A COMMIT behind a comment gated above the server's version runs on that server, which skips the

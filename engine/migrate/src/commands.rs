@@ -1885,6 +1885,12 @@ fn refuse(problems: &[Problem], log: Log<'_>) -> i32 {
 /// What every command calls a database changed by hand since its last migration.
 const CHANGED_OUTSIDE: &str = "This database was changed outside its migrations";
 
+/// The fix for a change outside the migrations that holds what they don't make, which another tool
+/// may have made: a sync tool's table, the trigger it puts on the project's, its functions.
+fn left_out_fix(problem: Problem) -> Problem {
+    problem.fix("If another tool made it, leave it out in .reylo.yaml under migrate.exclude", &["https://reylo.dev/docs/configuration#migrateexclude"])
+}
+
 /// One thing a check refuses: its heading, and the lines under it, the SQL first and what to run last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -3004,16 +3010,23 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // No replay: the fingerprint says whether the database is as Reylo's last run left it.
         if unchanged == Some(false) {
             let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+            // Unknown where no catalog was stored: then it may hold something new.
+            let mut added = true;
             if let Some(stored) = match applied.last() {
                 Some(last) => stored_catalog(db, &last.name).await?,
                 None => None,
             } {
-                problem = problem.lines(changed_lines(&stored, &fingerprinted(&live, db.dialect()), db.dialect()));
+                let now = fingerprinted(&live, db.dialect());
+                added = !difference(&stored, &now).1.is_empty();
+                problem = problem.lines(changed_lines(&stored, &now, db.dialect()));
             }
-            let problem = problem
+            let mut problem = problem
                 .fix("If a migration makes this change, record it here, running nothing", &["reylo migrate history push"])
                 .fix("If none does, write one and run it in development, then record it here", &["reylo migrate new <name>", "reylo migrate dev", "reylo migrate history push"])
                 .fix("To see which migrations it matches", &["reylo migrate deploy --dry-run"]);
+            if added {
+                problem = left_out_fix(problem);
+            }
             return Ok(Plan { problems: with_stamp(vec![problem]), ..Plan::default() });
         }
         // A first run is on an empty database: there is no history to say what else this one holds.
@@ -3188,6 +3201,9 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
         problem = problem.fix(format!("Migration {it} makes exactly this change: record it here, running nothing, and deploy runs {rest} after it"), &["reylo migrate history push"]);
     } else {
         problem = keep_fixes(problem, run.schema_sql.is_some().then_some(run.schema.as_str()), only_live.is_empty(), only_history.is_empty());
+        if !only_live.is_empty() {
+            problem = left_out_fix(problem);
+        }
     }
     Ok(vec![problem])
 }
@@ -7735,18 +7751,20 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
                 } else {
                     database = "changed";
                     let mut problem = Problem::new("database-changed", CHANGED_OUTSIDE);
+                    let mut added = true;
                     if let Some(last) = history.iter().rfind(|r| r.applied) {
                         if let Some(stored) = stored_catalog(db, &last.name).await? {
-                            let lines = changed_lines(&stored, &fingerprinted(&now_lines, db.dialect()), db.dialect());
+                            let now = fingerprinted(&now_lines, db.dialect());
+                            added = !difference(&stored, &now).1.is_empty();
+                            let lines = changed_lines(&stored, &now, db.dialect());
                             changes = lines.iter().map(|l| l.trim().to_string()).collect();
                             problem = problem.lines(lines);
                         }
                     }
-                    problems.push(
-                        problem
-                            .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
-                            .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]),
-                    );
+                    let problem = problem
+                        .fix("On a development database, see how to keep it or undo it", &["reylo migrate dev"])
+                        .fix("Elsewhere, see which migrations make it", &["reylo migrate deploy --dry-run"]);
+                    problems.push(if added { left_out_fix(problem) } else { problem });
                 }
             }
             None => said.push(uncompared_line()),
@@ -8111,7 +8129,8 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
     };
     let problem = problem.note("Files written from its history wouldn't make it either.");
     let schema = opts.schema_exists().then(|| shown(&opts.schema));
-    Ok((history, vec![keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty())]))
+    let problem = keep_fixes(problem, schema.as_deref(), only_live.is_empty(), only_history.is_empty());
+    Ok((history, vec![if only_live.is_empty() { problem } else { left_out_fix(problem) }]))
 }
 
 /// `reylo migrate new <name>`: a migration named with the current UTC time, refused while any
