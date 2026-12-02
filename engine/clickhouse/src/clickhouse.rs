@@ -871,6 +871,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         (Some(resolved), Some(written)) => Some(resolved.iter().zip(&written).map(|(a, b)| *a || *b).collect()),
         (one, other) => one.or(other),
     };
+    // A column a CAST at its top converts has the type the statement names, whatever the subquery
+    // found ([`crate::tree::conversions`]).
+    let converted = crate::tree::conversions(&lines).filter(|converted| converted.len() == columns.len()).unwrap_or_default();
+    let folded = folded.map(|folded| folded.iter().enumerate().map(|(c, f)| *f && !converted.get(c).copied().unwrap_or(false)).collect::<Vec<bool>>());
     if let Some(folded) = folded {
         for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {
             let Some(described) = column.described.as_deref().and_then(types::parse) else { continue };

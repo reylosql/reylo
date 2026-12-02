@@ -185,12 +185,15 @@ pub fn rows(lines: &[&str]) -> Rows {
     let grouped = root.iter().any(|(key, _)| key.starts_with("is_group_by") || *key == "group_by_type") || section("GROUP BY").is_some();
     let dropped = ["HAVING", "QUALIFY", "OFFSET", "LIMIT BY", "LIMIT BY LIMIT"].iter().any(|s| section(s).is_some());
     let filled = nodes.iter().any(|&i| tree.filled(i));
-    // An aggregate makes the row only where no constant folds it away: not inside what the server
-    // already folded into a constant, a result of a choice (`if`, `multiIf`, `CASE`), which a
-    // condition read as a constant drops, an argument of `and` or `or`, or one past the first of
-    // `coalesce` or `ifNull`, which a constant beside it decides. A parameter is such a constant
-    // when the statement runs, whatever stand-in this tree shows for it.
+    // An aggregate makes the row only where no constant folds it away. In a query that aggregates
+    // with no GROUP BY, what is no aggregate's is a constant, a parameter among them when the
+    // statement runs, whatever stand-in this tree shows for it: so an aggregate is dropped where it
+    // stands in a choice's result (`if`, `multiIf`, `CASE`) one of whose conditions holds no
+    // aggregate, in an argument of `and` or `or` beside one that holds none, or in one past an
+    // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
+    // into a constant.
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
+    let holds_aggregate = |j: usize| (j..tree.end(j)).any(|k| !tree.names[k] && function(tree.nodes[k].1).is_some_and(|(_, kind)| kind == Some("aggregate")));
     let unconditional = |i: usize| {
         let mut child = i;
         loop {
@@ -202,9 +205,18 @@ pub fn rows(lines: &[&str]) -> Rows {
             }
             let Some(arguments) = parent(up).filter(|&a| tree.nodes[a].1 == "ARGUMENTS") else { return true };
             let Some(call) = parent(arguments) else { return true };
-            let place = tree.children(up).iter().position(|&a| a == child).unwrap_or(0);
+            let siblings = tree.children(up);
+            let place = siblings.iter().position(|&a| a == child).unwrap_or(0);
             let name = function(tree.nodes[call].1).map_or("", |(name, _)| name);
-            if tree.results(call).is_some_and(|results| results.contains(&child)) || matches!(name, "and" | "or") || (matches!(name, "coalesce" | "ifNull") && place > 0) {
+            let dropped = match tree.results(call) {
+                Some(results) if results.contains(&child) => siblings.iter().filter(|a| !results.contains(a)).any(|&condition| !holds_aggregate(condition)),
+                _ => match name {
+                    "and" | "or" => siblings.iter().any(|&other| other != child && !holds_aggregate(other)),
+                    "coalesce" | "ifNull" => siblings[..place].iter().any(|&before| !holds_aggregate(before)),
+                    _ => false,
+                },
+            };
+            if dropped {
                 return false;
             }
             child = call;
@@ -1427,6 +1439,9 @@ mod tests {
         for (call, places, at, makes_the_row) in [("multiIf", 3, 1, false), ("multiIf", 3, 0, true), ("if", 3, 2, false), ("and", 2, 1, false), ("coalesce", 2, 1, false), ("coalesce", 2, 0, true), ("plus", 2, 1, true)] {
             assert_eq!(read(&around(call, places, at)).aggregate, makes_the_row, "{call} at {at}");
         }
+        // Where every other argument holds an aggregate too, no constant settles the call: `count() > 0 AND sum(n) > 0`.
+        let both = around("and", 2, 1).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64");
+        assert_eq!(read(&both).aggregate, true);
         let folded = AGGREGATE.replace("      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64", "      CONSTANT id: 2, constant_value: NULL, constant_value_type: Nullable(Nothing)\n        EXPRESSION\n          FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64");
         assert_eq!(read(&folded).aggregate, false);
     }
