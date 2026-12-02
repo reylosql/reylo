@@ -210,6 +210,20 @@ test("a schema migrate.schema declares takes schema.sql's place, its commands ru
   assert.match(blank.err + blank.out, /"migrate\.schema" declares no SQL/);
 });
 
+test("a deploy holds a migrate.schema of plain SQL to the lock, as it holds schema.sql", () => {
+  const root = project();
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: create table users (id integer primary key, name text not null);\n");
+  for (const args of [["migrate", "init"], ["migrate", "dev"]]) {
+    const r = reylo(root, args);
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.err}${r.out}`);
+  }
+  // A table added to the schema with no migration is refused, as an edit to schema.sql is.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: |\n    create table users (id integer primary key, name text not null);\n    create table posts (id integer primary key);\n");
+  const deploy = reylo(root, ["migrate", "deploy"]);
+  assert.equal(deploy.status, 1, deploy.err + deploy.out);
+  assert.match(deploy.out, /The schema changed since the lock was written/);
+});
+
 /** Every command that reads or writes the lock. */
 const LOCK_COMMANDS = [["migrate", "init"], ["migrate", "new", "x"], ["migrate", "status"], ["migrate", "dev"], ["migrate", "deploy"], ["migrate", "deploy", "--dry-run"], ["migrate", "lock"], ["migrate", "history", "push"], ["migrate", "history", "pull"], ["db", "push"], ["db", "reset"]];
 

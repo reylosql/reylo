@@ -65,17 +65,30 @@ pub struct Declared {
     /// Whether reading it runs a command.
     pub runs: bool,
     read: Option<std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
+    /// Whether the project file, as it reads now, has the schema run a command.
+    probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     text: std::sync::OnceLock<Result<String, String>>,
 }
 
 impl Declared {
     pub fn new(file: PathBuf, runs: bool, read: impl Fn() -> Result<String, String> + Send + Sync + 'static) -> Declared {
-        Declared { file, runs, read: Some(std::sync::Arc::new(read)), text: std::sync::OnceLock::new() }
+        Declared { file, runs, read: Some(std::sync::Arc::new(read)), probe: None, text: std::sync::OnceLock::new() }
+    }
+
+    /// The same, with `probe` saying whether the project file, as it reads now, has the schema run a
+    /// command, which `db push --watch` asks as the file changes.
+    pub fn probed(self, probe: impl Fn() -> bool + Send + Sync + 'static) -> Declared {
+        Declared { probe: Some(std::sync::Arc::new(probe)), ..self }
+    }
+
+    /// Whether the schema runs a command, as the project file reads now.
+    fn runs_now(&self) -> bool {
+        self.probe.as_ref().map_or(self.runs, |probe| probe())
     }
 
     /// The declaration as a command that doesn't read the schema holds it.
     pub fn unread(file: PathBuf, runs: bool) -> Declared {
-        Declared { file, runs, read: None, text: std::sync::OnceLock::new() }
+        Declared { file, runs, read: None, probe: None, text: std::sync::OnceLock::new() }
     }
 
     /// Reads it now, before the command opens a database: a SQLite project's engine is chosen by
@@ -91,7 +104,7 @@ impl Declared {
 
     /// The same declaration, unread, for a command that reads it again (`db push --watch`).
     fn fresh(&self) -> Declared {
-        Declared { file: self.file.clone(), runs: self.runs, read: self.read.clone(), text: std::sync::OnceLock::new() }
+        Declared { file: self.file.clone(), runs: self.runs, read: self.read.clone(), probe: self.probe.clone(), text: std::sync::OnceLock::new() }
     }
 }
 
@@ -12609,12 +12622,13 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         return Ok(refused_in_ci("reylo db push --watch", log));
     }
     // A declared schema is read again for each run, from the project file as it then reads; one a
-    // command writes may come from any file, so every file git doesn't ignore is watched for it.
-    let scans = opts.declared.as_ref().is_some_and(|d| d.runs);
+    // command writes may come from any file of the project, so all of them are watched for it, and
+    // so is schema.sql, which every read refuses beside it.
+    let scans = || opts.declared.as_ref().is_some_and(|d| d.runs_now());
     let snapshot = || -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
         let mut paths = match &opts.declared {
-            Some(d) if d.runs => [vec![d.file.clone()], unignored_files(&opts.root)].concat(),
-            Some(d) => vec![d.file.clone()],
+            Some(d) if d.runs_now() => [vec![d.file.clone(), opts.schema.clone()], project_files(&opts.root)].concat(),
+            Some(d) => vec![d.file.clone(), opts.schema.clone()],
             None => vec![opts.schema.clone()],
         };
         if let Ok(entries) = std::fs::read_dir(&opts.dir) {
@@ -12628,10 +12642,12 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
             (p, at, len)
         }).collect()
     };
-    let watched = if scans { format!("the files git doesn't ignore, for {DECLARED}'s command,") } else { opts.schema_shown() };
+    let migrations = |snap: &[(PathBuf, Option<std::time::SystemTime>, u64)]| snap.iter().filter(|(p, ..)| p.starts_with(&opts.dir)).cloned().collect::<Vec<_>>();
+    let watched = if scans() { format!("the project's files, for {DECLARED}'s command,") } else { opts.schema_shown() };
     log(&paint("dim", &format!("Watching {watched} and {}: each save pushes again (Ctrl-C stops)", shown(&opts.dir))));
     let mut made = 0;
     let mut last = Vec::new();
+    let mut before = snapshot();
     loop {
         let mut lines: Vec<String> = Vec::new();
         // A database that went away (restarting) is waited out like a refusal: said, then watched.
@@ -12665,30 +12681,58 @@ pub async fn db_push_watch(opts: &Options, in_ci: bool, push: &Push, runs: Optio
         if runs.is_some_and(|n| made >= n) {
             return Ok(code);
         }
-        // What the files are once the run is over: a schema's command may itself write files git
-        // doesn't ignore, which are no reason to run again.
-        let before = snapshot();
+        // A save during the run is pushed at once. A schema's command may write files of the
+        // project itself, which are no reason to run again: there a change pushes again only where
+        // the schema now reads otherwise than the run pushed, or a migration changed.
+        let after = snapshot();
+        if after != before {
+            let again = !scans() || migrations(&after) != migrations(&before) || {
+                let now = Options { declared: opts.declared.as_ref().map(|d| std::sync::Arc::new(d.fresh())), ..opts.clone() };
+                now.schema_text().ok().flatten() != fresh.schema_text().ok().flatten()
+            };
+            if again {
+                before = after;
+                continue;
+            }
+        }
+        before = after;
         // Until a file changes, and a moment longer, so an editor's save of several files is one run;
         // a scan of the whole project, less often.
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(if scans { 1000 } else { 300 })).await;
+            tokio::time::sleep(std::time::Duration::from_millis(if scans() { 1000 } else { 300 })).await;
             if snapshot() != before {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 break;
             }
         }
+        before = snapshot();
     }
 }
 
-/// The files under `root` that git tracks or would add, which `git ls-files` lists; none outside a
-/// repository, or without git.
+/// The project's files under `root`: those git tracks or would add, which `git ls-files` lists, or
+/// outside a repository every file but those in hidden directories, `node_modules` and `target`.
 #[cfg(feature = "cli")]
-fn unignored_files(root: &Path) -> Vec<PathBuf> {
-    let Ok(out) = std::process::Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(root).stderr(std::process::Stdio::null()).output() else { return vec![] };
-    if !out.status.success() {
-        return vec![];
-    }
-    let mut files: Vec<PathBuf> = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| root.join(String::from_utf8_lossy(p).as_ref())).collect();
+fn project_files(root: &Path) -> Vec<PathBuf> {
+    let listed = std::process::Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(root).stderr(std::process::Stdio::null()).output();
+    let mut files: Vec<PathBuf> = match listed {
+        Ok(out) if out.status.success() => out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| root.join(String::from_utf8_lossy(p).as_ref())).collect(),
+        _ => {
+            let mut found = Vec::new();
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+                    let name = entry.file_name();
+                    let skipped = name.to_string_lossy().starts_with('.') || name == "node_modules" || name == "target";
+                    match entry.file_type() {
+                        Ok(t) if t.is_dir() && !skipped => dirs.push(entry.path()),
+                        Ok(t) if t.is_file() => found.push(entry.path()),
+                        _ => {}
+                    }
+                }
+            }
+            found
+        }
+    };
     files.sort();
     files
 }
