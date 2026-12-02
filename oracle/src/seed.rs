@@ -1813,12 +1813,16 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     // end holds none of them. A row returned before an error or the timeout was
                     // returned all the same, and a value in it that contradicts a type is reported.
                     let mut found = Vec::new();
+                    let mut float_nulls: Vec<usize> = Vec::new();
                     let (returned, outcome) = run_sqlite_statement(db, &text, &bound, timeout_ms, |row| {
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
                             match row.get(i) {
                                 Some(rusqlite::types::Value::Null) if !col["nullable"].as_bool().unwrap_or(false) => {
                                     found.push(format!("{file}: column {name} typed non-null is NULL with ({shown})"));
+                                    if col["type"]["kind"] == "float" {
+                                        float_nulls.push(i);
+                                    }
                                 }
                                 // A truth value SQLite computes is 1 or 0; a column declared
                                 // BOOLEAN holds what was stored, which the run time refuses unless
@@ -1888,6 +1892,36 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                         again += 1;
                     } else {
                         db.run_batch("ROLLBACK TO q; RELEASE q").map_err(|e| e.to_string())?;
+                    }
+                    // SQLite answers NULL for a NaN, which a value of extreme magnitude makes where it
+                    // overflows to an infinity and meets a zero or another infinity (`1e308 * -2.5 *
+                    // 0.0`), a limit the docs name. A NULL in a column typed real and non-null, in a run
+                    // that bound such a value, is one where the run with each such value made moderate
+                    // returns no NULL there.
+                    float_nulls.sort_unstable();
+                    float_nulls.dedup();
+                    let extreme = |v: &rusqlite::types::Value| matches!(v, rusqlite::types::Value::Real(f) if !f.is_finite() || f.abs() >= 1e300);
+                    if !float_nulls.is_empty() && bound.iter().any(extreme) {
+                        let moderate: Vec<rusqlite::types::Value> = bound.iter().map(|v| if extreme(v) { rusqlite::types::Value::Real(1.5) } else { v.clone() }).collect();
+                        let mut still: Vec<usize> = Vec::new();
+                        db.run_batch("SAVEPOINT m").map_err(|e| e.to_string())?;
+                        let (_, moderated) = run_sqlite_statement(db, &text, &moderate, timeout_ms, |row| still.extend(float_nulls.iter().filter(|&&i| row.get(i) == Some(&rusqlite::types::Value::Null))));
+                        if db.in_autocommit() {
+                            begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
+                            again += 1;
+                        } else {
+                            db.run_batch("ROLLBACK TO m; RELEASE m").map_err(|e| e.to_string())?;
+                        }
+                        if moderated.is_ok() {
+                            let nan: Vec<String> = float_nulls.iter().filter(|i| !still.contains(i)).filter_map(|&i| columns.get(i).and_then(|c| c["name"].as_str())).map(|name| format!("column {name} typed non-null is NULL")).collect();
+                            found.retain(|f| {
+                                let moved = nan.iter().any(|m| f.contains(m.as_str()));
+                                if moved {
+                                    notes.push(format!("{f}: a NaN, which SQLite answers NULL for, from a value of extreme magnitude"));
+                                }
+                                !moved
+                            });
+                        }
                     }
                     found.sort();
                     found.dedup();
