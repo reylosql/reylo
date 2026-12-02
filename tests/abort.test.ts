@@ -12,6 +12,8 @@ import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, pgLi
 // so they run as written.
 
 const sleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: "postgres", sql: "select pg_sleep($1)::text", params: ["s"], value: true });
+// The same statement as the engine marks one that writes nothing, which a driver whose cancel rejects before the database answers takes a signal for.
+const readSleep = defineQuery<{ s: number }, string, "many", "postgres">({ dialect: "postgres", sql: "select pg_sleep($1)::text", params: ["s"], value: true, readOnly: true });
 const one = defineQuery<Record<never, never>, number, "one", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "one", value: true });
 
 /** A client that fails the test if anything reaches it. */
@@ -99,6 +101,15 @@ async function timed<T>(run: () => Promise<T>): Promise<{ ms: number; value?: T;
   }
 }
 
+/** A statement a 100 ms signal never reached: it ran to its end and resolved. */
+async function runsToItsEnd<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const signal = AbortSignal.timeout(100);
+  const value = await run(signal);
+  assert.equal(signal.aborted, true);
+  assert.equal(listeners(signal), 0);
+  return value;
+}
+
 /** A statement of five seconds a 150 ms signal cancelled on the server: rejected with the signal's reason well before it would have ended. */
 async function cancels(run: (signal: AbortSignal) => Promise<unknown>) {
   const signal = AbortSignal.timeout(150);
@@ -154,13 +165,51 @@ test("pg: a statement waiting behind another on the same client is never sent on
     assert.deepEqual(await first, [""]);
     await queued;
     assert.equal(await one.run(client), 1);
+    // The aborted statement leaves the queue at once, rather than once the one ahead of it ends.
+    const ahead = sleep.run(client, { s: 1 });
+    const behind = new AbortController();
+    const left = timed(() => sleep.run(client, { s: 5 }, { signal: behind.signal }));
+    setTimeout(() => behind.abort(), 50);
+    const { ms, error } = await left;
+    assert.equal(error, behind.signal.reason);
+    assert.ok(ms < 500, `took ${ms} ms`);
+    assert.deepEqual(await ahead, [""]);
   } finally {
     await client.end();
   }
 });
 
-test("postgres.js, from 3 and on 4.2, and Drizzle's Postgres driver: a running statement is cancelled on the server, inside a transaction too", { skip: pgLive }, async () => {
-  for (const name of ["postgres", "postgres-3"]) {
+test("pg: a cancel reaches no statement but its own: one queued behind it runs it to its end, and one sent while the cancel is on its way waits for it", { skip: pgLive || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
+  const pg = driver("pg");
+  const client = new pg.Client(PG);
+  await client.connect();
+  try {
+    // Another caller's statement waits behind it, which a late cancel could reach: it is not cancelled.
+    const [mine, theirs] = await Promise.all([runsToItsEnd((signal) => sleep.run(client, { s: 0.3 }, { signal })), sleep.run(client, { s: 0.1 })]);
+    assert.deepEqual([mine, theirs], [[""], [""]]);
+    // A statement sent the moment the signal aborts goes once the cancel has landed, and is not cancelled.
+    const controller = new AbortController();
+    const cancelled = sleep.run(client, { s: 5 }, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    controller.abort();
+    const next = sleep.run(client, { s: 0.1 });
+    await assert.rejects(cancelled, (e) => e === controller.signal.reason);
+    assert.deepEqual(await next, [""]);
+    assert.equal(await one.run(client), 1);
+  } finally {
+    await client.end();
+  }
+});
+
+test("postgres.js 4.2 and Drizzle's Postgres driver: a running statement is cancelled on the server, inside a transaction too; on postgres.js 3 it runs to its end", { skip: pgLive }, async () => {
+  const v3 = driver("postgres-3")(PG!, { max: 1, onnotice: () => {} });
+  try {
+    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(v3, { s: 0.3 }, { signal })), [""]);
+    await assert.rejects(sleep.run(v3, { s: 1 }, { signal: AbortSignal.abort() }), { name: "AbortError" });
+  } finally {
+    await v3.end();
+  }
+  for (const name of ["postgres"]) {
     const sql = driver(name)(PG!, { max: 1, onnotice: () => {} });
     try {
       await cancels((signal) => sleep.run(sql, { s: 5 }, { signal }));
@@ -178,11 +227,13 @@ test("postgres.js, from 3 and on 4.2, and Drizzle's Postgres driver: a running s
       await sql.end();
     }
   }
+  // Drizzle's driver rejects the moment its signal aborts, before the cancel lands, so a statement that may write runs to its end.
   const { createPool } = driver("drizzle-orm/postgres/client");
   const pool = createPool(PG);
   try {
-    await cancels((signal) => sleep.run(pool, { s: 5 }, { signal }));
+    await cancels((signal) => readSleep.run(pool, { s: 5 }, { signal }));
     assert.equal(await one.run(pool), 1);
+    assert.deepEqual(await runsToItsEnd((signal) => sleep.run(pool, { s: 0.3 }, { signal })), [""]);
   } finally {
     await pool.end();
   }
@@ -225,76 +276,59 @@ async function sleeping(admin: { query(sql: string): Promise<[unknown[], unknown
   return Number((rows[0] as { n: number }).n);
 }
 
-test("mysql2: a running statement is killed on the server, on a Pool, a Connection, a PoolConnection and the callback API, and the connection runs the next one", { skip: mysqlLive }, async () => {
+test("mysql2: a running statement on a Pool is killed on the server, on the connection checked out for it, and the pool runs the next one", { skip: mysqlLive }, async () => {
   const mysql = driver("mysql2/promise");
-  const callbackApi = driver("mysql2");
   const pool = mysql.createPool({ uri: MYSQL, connectionLimit: 1 });
-  const conn = await mysql.createConnection(MYSQL);
-  const callbackConn = callbackApi.createConnection(MYSQL);
+  // A callback pool runs through its promise() wrapper, on the same connections.
+  const callbackPool = driver("mysql2").createPool({ uri: MYSQL, connectionLimit: 1 });
   try {
     await cancels((signal) => mysqlSleep.run(pool, { s: 5 }, { signal }));
     assert.equal(await mysqlOne.run(pool), 1n);
-    await cancels((signal) => mysqlSleep.run(conn, { s: 5 }, { signal }));
-    assert.equal(await mysqlOne.run(conn), 1n);
-    await cancels((signal) => mysqlSleep.try(conn, { s: 5 }, { signal }));
-    await cancels((signal) => mysqlSleep.run(callbackConn, { s: 5 }, { signal }));
-    assert.equal(await mysqlOne.run(callbackConn), 1n);
+    await cancels((signal) => mysqlSleep.try(pool, { s: 5 }, { signal }));
+    await cancels((signal) => mysqlSleep.with(callbackPool)({ s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(callbackPool), 1n);
+    const [conn] = [await pool.getConnection()];
+    try {
+      assert.equal(await sleeping(conn), 0);
+    } finally {
+      conn.release();
+    }
+    // A statement the database finishes first resolves.
+    const late = AbortSignal.timeout(3000);
+    assert.deepEqual(await mysqlSleep.run(pool, { s: 0 }, { signal: late }), [0n, 0n]);
+    assert.equal(listeners(late), 0);
+  } finally {
+    await pool.end();
+    await new Promise((resolve) => callbackPool.end(resolve));
+  }
+});
+
+test("MySQL: a statement on a connection the app holds runs to its end, since a KILL could reach another caller's statement there: mysql2's Connection and PoolConnection, mariadb's Pool and Connection, Knex", { skip: mysqlLive || (!existsSync(join(DRIVERS, "mariadb")) && "lab/drivers is not installed") }, async () => {
+  const mysql = driver("mysql2/promise");
+  const conn = await mysql.createConnection(MYSQL);
+  const pool = mysql.createPool({ uri: MYSQL, connectionLimit: 1 });
+  const url = new URL(MYSQL!);
+  const mariadb = driver("mariadb");
+  const options = { host: url.hostname, port: Number(url.port), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password) };
+  const mariaPool = mariadb.createPool({ ...options, connectionLimit: 1 });
+  const mariaConn = await mariadb.createConnection(options);
+  const knex = driver("knex")({ client: "mysql2", connection: MYSQL, pool: { min: 0, max: 1 } });
+  try {
+    for (const client of [conn, mariaPool, mariaConn, knex]) {
+      assert.deepEqual(await runsToItsEnd((signal) => mysqlSleep.run(client, { s: 0.15 }, { signal })), [0n, 0n]);
+      await assert.rejects(mysqlOne.run(client, {}, { signal: AbortSignal.abort() }), { name: "AbortError" });
+    }
     const checkedOut = await pool.getConnection();
     try {
-      await cancels((signal) => mysqlSleep.with(checkedOut)({ s: 5 }, { signal }));
-      assert.equal(await mysqlOne.run(checkedOut), 1n);
+      assert.deepEqual(await runsToItsEnd((signal) => mysqlSleep.run(checkedOut, { s: 0.15 }, { signal })), [0n, 0n]);
     } finally {
       checkedOut.release();
     }
-    assert.equal(await sleeping(conn), 0);
-    // A statement the database finishes first resolves.
-    const late = AbortSignal.timeout(3000);
-    assert.deepEqual(await mysqlSleep.run(conn, { s: 0 }, { signal: late }), [0n, 0n]);
-    assert.equal(listeners(late), 0);
   } finally {
     await conn.end();
     await pool.end();
-    await new Promise((resolve) => callbackConn.end(resolve));
-  }
-});
-
-test("mysql2: a statement sent behind another caller's on the same connection is never killed, so the kill can't reach the other's", { skip: mysqlLive }, async () => {
-  const conn = await driver("mysql2/promise").createConnection(MYSQL);
-  try {
-    const first = mysqlSleep.run(conn, { s: 0.3 });
-    const signal = AbortSignal.timeout(100);
-    const second = mysqlSleep.run(conn, { s: 0.3 }, { signal });
-    assert.deepEqual(await first, [0n, 0n]);
-    assert.deepEqual(await second, [0n, 0n]);
-  } finally {
-    await conn.end();
-  }
-});
-
-test("mariadb: a running statement on a Pool is killed on the server with the connection it was checked out on, and the pool runs the next one", { skip: mysqlLive || (!existsSync(join(DRIVERS, "mariadb")) && "lab/drivers is not installed") }, async () => {
-  const mariadb = driver("mariadb");
-  const url = new URL(MYSQL!);
-  const pool = mariadb.createPool({ host: url.hostname, port: Number(url.port), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), connectionLimit: 1 });
-  try {
-    await cancels((signal) => mysqlSleep.run(pool, { s: 5 }, { signal }));
-    assert.equal(await mysqlOne.run(pool), 1n);
-    const admin = await driver("mysql2/promise").createConnection(MYSQL);
-    try {
-      assert.equal(await sleeping(admin), 0);
-    } finally {
-      await admin.end();
-    }
-  } finally {
-    await pool.end();
-  }
-});
-
-test("Knex over mysql2: the statement on the connection Knex lends is killed, and the connection goes back to the pool", { skip: mysqlLive || (!existsSync(join(DRIVERS, "knex")) && "lab/drivers is not installed") }, async () => {
-  const knex = driver("knex")({ client: "mysql2", connection: MYSQL, pool: { min: 0, max: 1 } });
-  try {
-    await cancels((signal) => mysqlSleep.run(knex, { s: 5 }, { signal }));
-    assert.equal(await mysqlOne.run(knex), 1n);
-  } finally {
+    await mariaPool.end();
+    await mariaConn.end();
     await knex.destroy();
   }
 });

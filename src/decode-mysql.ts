@@ -28,7 +28,7 @@ import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { driversOf, knexDriver, vectorParameter, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, knexDriver, mysql2KillConnection, vectorParameter, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -356,7 +356,7 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
 export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal): Promise<unknown[]> {
-  if (signal !== undefined) return await mysql2WithSignal(m, signal, (on) => mysql2(on, text, values, columns, marks, built));
+  if (signal !== undefined) return await mysql2WithSignal(m, text, signal, (on) => mysql2(on, text, values, columns, marks, built));
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
@@ -402,55 +402,73 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
 const MYSQL2_READ_ONLY = new Set([1290, 1792, 1836]);
 
 /**
- * A statement on mysql2 that `signal` cancels on the server: `KILL QUERY` for the connection's
- * thread, from a sibling connection, while the connection runs nothing of anyone else's. On a Pool
- * it runs on a connection checked out for it, given back as mysql2's own Pool.execute gives one
- * back, and only once the KILL has answered: MySQL ignores a KILL QUERY on an idle connection and
- * clears one that came late as the next statement starts, so it never reaches the next statement.
+ * A statement on mysql2 that `signal` cancels on the server, where it runs on a connection Reylo
+ * holds alone: on a Pool, a connection checked out for it, given back as mysql2's own Pool.execute
+ * gives one back. Aborted while it runs, it gets `KILL QUERY` for the connection's thread from a
+ * connection of its own (`mysql2KillConnection`), once the thread is found still running it on the
+ * server that connection reached, and the connection is given back only once the KILL has answered:
+ * MySQL ignores a KILL QUERY on an idle connection and clears one that came late as the next
+ * statement starts. A KILL that has not answered in five seconds may still land, so the connection
+ * is destroyed. A connection the app holds may run another caller's statement as the KILL lands, so
+ * its statement runs to its end, the signal checked before it was sent.
  */
-async function mysql2WithSignal(m: AnyClient, signal: AbortSignal, run: (on: AnyClient) => Promise<unknown[]>): Promise<unknown[]> {
-  if (typeof m.getConnection === "function" && typeof m.release !== "function") {
-    const conn = await m.getConnection();
-    let readOnly = false;
-    try {
-      if (signal.aborted) throw signal.reason;
-      return await mysql2WithSignal(conn, signal, run).catch((error: { errno?: unknown }) => {
-        readOnly = MYSQL2_READ_ONLY.has(error?.errno as number);
-        throw error;
-      });
-    } finally {
-      if (readOnly) conn.destroy();
-      else conn.release();
-    }
+async function mysql2WithSignal(m: AnyClient, text: string, signal: AbortSignal, run: (on: AnyClient) => Promise<unknown[]>): Promise<unknown[]> {
+  if (typeof m.getConnection !== "function" || typeof m.release === "function") return await run(m);
+  const conn = await m.getConnection();
+  let destroy = false;
+  try {
+    if (signal.aborted) throw signal.reason;
+    const core: AnyClient = conn.connection ?? conn;
+    return await whileRunning(run(conn), signal, () => killMysql2Query(core, text).then((unsure) => void (destroy ||= unsure))).catch((error: { errno?: unknown }) => {
+      destroy ||= MYSQL2_READ_ONLY.has(error?.errno as number);
+      throw error;
+    });
+  } finally {
+    if (destroy) conn.destroy();
+    else conn.release();
   }
-  const core: AnyClient = m.connection ?? m;
-  // A connection running or holding another caller's command when the statement was sent may still
-  // run it when the signal aborts, so it is never killed.
-  const busy = () => core._command != null && (core._commands?.length ?? 0) > 0;
-  const alone = core._command == null && !busy();
-  return await whileRunning(run(m), signal, () => (alone && core._command != null && !busy() ? killMysql2Query(core) : undefined));
 }
 
 /**
- * `KILL QUERY` for a mysql2 connection's thread, from a sibling it opens with the connection's own
- * class and a copy of its config, as mysql2's Pool copies its own for each connection: a PoolConnection's
- * class is its parent, Connection. A connection whose config holds a stream rather than a function to
- * open one has no sibling.
+ * `KILL QUERY` for a mysql2 connection's thread, sent only where the server the KILL reaches has
+ * that thread running, as the same user, a statement that opens as `text` does up to its first
+ * placeholder: a host whose name reaches several servers (a cluster's reader endpoint) may connect
+ * the KILL to another, whose thread of that number is a stranger's. Resolves true where the KILL
+ * was sent and has not answered in five seconds.
  */
-function killMysql2Query(core: AnyClient): Promise<void> | undefined {
+function killMysql2Query(core: AnyClient, text: string): Promise<boolean> {
+  const clock = globalThis as unknown as { setTimeout(f: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
   const id = core.threadId;
-  const config = core.config;
-  if (!Number.isInteger(id) || config == null || (config.stream != null && typeof config.stream !== "function")) return undefined;
-  const Connection = (Object.hasOwn(core, "_pool") ? Object.getPrototypeOf(core.constructor) : core.constructor) as new (options: { config: unknown }) => AnyClient;
-  const sibling = new Connection({ config: Object.create(Object.getPrototypeOf(config), Object.getOwnPropertyDescriptors(config)) });
-  sibling.on("error", () => {});
-  return new Promise((resolve) =>
-    sibling.query(`KILL QUERY ${id}`, () => {
-      sibling.destroy();
-      resolve();
-    }),
-  );
+  if (!Number.isInteger(id)) return Promise.resolve(false);
+  const opening = text.slice(0, text.indexOf("?") === -1 ? text.length : text.indexOf("?"));
+  return new Promise((resolve) => {
+    let killing = false;
+    let kill: AnyClient | undefined;
+    const done = (unsure: boolean) => {
+      clock.clearTimeout(timer);
+      try {
+        kill?.destroy();
+      } catch {}
+      resolve(unsure);
+    };
+    const timer = clock.setTimeout(() => done(killing), 5000);
+    try {
+      kill = mysql2KillConnection(core);
+      kill.on("error", () => done(false));
+      // The thread's number and the text with no values, which an app's queryFormat would rewrite.
+      kill.query(`select 1 from information_schema.processlist where id = ${Number(id)} and user = substring_index(current_user(), '@', 1) and left(info, ${opening.length}) = ${mysqlString(opening)}`, (error: unknown, rows: unknown[]) => {
+        if (error || !Array.isArray(rows) || !rows.length) return done(false);
+        killing = true;
+        kill!.query(`KILL QUERY ${Number(id)}`, () => done(false));
+      });
+    } catch {
+      done(false);
+    }
+  });
 }
+
+/** A string as a MySQL literal, which reads the same whatever the session's sql_mode: its quotes doubled, and its backslashes written as CHAR(92). */
+const mysqlString = (s: string): string => `concat(${s.split("\\").map((part) => `'${part.replace(/'/g, "''")}'`).join(", char(92), ")})`;
 
 // ---------------------------------------------------------------------------------------------
 // mariadb
@@ -667,22 +685,7 @@ function timeOfScale(text: string, digits: number): string {
  * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
  * (asWritten).
  */
-export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, signal?: AbortSignal): Promise<unknown[]> {
-  // On a Pool, the statement runs on a connection checked out for it, which `signal` destroys: the
-  // driver kills its thread on the server from a connection of its own, and the pool makes another.
-  // A connection the app holds is its own to keep, and its statement runs to its end once sent.
-  if (signal !== undefined && typeof c.getConnection === "function" && typeof c.release !== "function") {
-    const conn: AnyClient = await new Promise((resolve, reject) => {
-      const returned = c.getConnection((error: Error | null, conn?: AnyClient) => (error ? reject(error) : resolve(conn!)));
-      if (typeof returned?.then === "function") returned.then(resolve, reject);
-    });
-    try {
-      if (signal.aborted) throw signal.reason;
-      return await whileRunning(mariadb(conn, text, values, columns, built, marks), signal, () => conn.destroy());
-    } finally {
-      conn.release();
-    }
-  }
+export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
   const options = { sql: text, ...MARIADB_OPTIONS, rowsAsArray: Boolean(columns?.length), ...(columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry")) ? { typeCast: mariadbGeometry } : {}) };
   // The promise API resolves to the rows with their `meta`; the callback API hands the meta over as a third argument.
@@ -963,7 +966,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, bound.signal);
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
   },
 };
 

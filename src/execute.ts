@@ -228,6 +228,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly ordered?: boolean | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
+  /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`, which lets a driver whose cancel rejects before the database answers take a signal. */
+  readonly readOnly?: boolean | undefined;
   /** Whether the result is its one column's values, a column the statement gives no name, so that whatever name the database makes up for it says nothing. */
   readonly value?: boolean | undefined;
   /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts). */
@@ -365,6 +367,22 @@ export type RunOptions = {
    */
   readonly signal?: AbortSignal | undefined;
 };
+
+/** A connection mysql2 opens to send a `KILL QUERY` (`mysql2KillConnection`). */
+export type KillConnection = { on(event: "error", listener: () => void): unknown; query(sql: string, callback: (error: unknown, rows: any) => void): unknown; destroy(): void };
+
+/**
+ * A connection of its own to the server a mysql2 connection reaches, as mysql2 would make one, for a
+ * `KILL QUERY` that a pool with no free slot could not run: mysql2's `Connection`, which a pool's
+ * `PoolConnection` extends, on a copy of its pool's config, else of its own. Effect's MySQL client
+ * (src/effect.ts) and a signal on a mysql2 Pool (src/decode-mysql.ts) both kill through it.
+ */
+export function mysql2KillConnection(connection: unknown): KillConnection {
+  const c = connection as { constructor: Function; config: object; _pool?: { _createConnectionConfig?: () => object } | null };
+  const Connection = (Object.hasOwn(c, "_pool") ? Object.getPrototypeOf(c.constructor) : c.constructor) as new (options: { config: object }) => KillConnection;
+  const config = c._pool?._createConnectionConfig?.() ?? Object.create(Object.getPrototypeOf(c.config), Object.getOwnPropertyDescriptors(c.config));
+  return new Connection({ config });
+}
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {

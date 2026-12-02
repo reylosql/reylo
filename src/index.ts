@@ -308,6 +308,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     ordered: def.ordered,
     cardinality,
     value: def.value,
+    readOnly: def.readOnly,
     codecs: def.codecs,
     libraries: def.libraries,
     codecRuntime: def.codecRuntime,
