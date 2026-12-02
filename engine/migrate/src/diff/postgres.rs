@@ -4784,8 +4784,9 @@ impl Alterer for PostgresAlterer {
         let why = self.loss(&a, &b);
         // Through text, a new base type reads the old one's text with its own input, which needn't
         // take it (money's `$12.34` as numeric) or mean the same.
-        let base = |t: &str, target: bool| unmodified(&self.underlying(t, target).0);
-        let why_in_text = why.clone().or_else(|| (base(&a, false) != base(&b, true)).then(|| super::THROUGH_TEXT.to_string()));
+        // One enum's labels still go to another's.
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
+        let why_in_text = why.clone().or_else(|| (unmodified(&x) != unmodified(&y) && !(x_enum && y_enum)).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
             let Some(why) = why else { continue };
@@ -6196,6 +6197,10 @@ mod tests {
         // Even one the server assigns: the composite's text is what converts.
         d_to.extra[b] = "base bigint".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bigint with its domain public.d, which converts each value through its text".to_string())]);
+        // Nor from one enum to another, by their labels.
+        d_from.extra[b] = "base public.a".into();
+        d_to.extra[b] = "base public.b".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
         // A new modifier alone keeps the type's own input.
         d_from.extra[b] = "base numeric(10,2)".into();
         d_to.extra[b] = "base numeric(12,2)".into();
