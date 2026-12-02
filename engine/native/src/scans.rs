@@ -102,6 +102,9 @@ pub struct PgCatalog {
     pub roots: HashMap<(String, String), (String, String)>,
     pub leading: HashMap<(String, String), Vec<String>>,
     pub index_leading: HashMap<(String, String), String>,
+    /// The columns, by schema, relation and name, whose type is text already, so that a cast of
+    /// one to `text` still reads through its index.
+    pub textual: std::collections::HashSet<(String, String, String)>,
 }
 
 /// The relations a Postgres plan reads, by schema and name, which [`PgCatalog`] is read for.
@@ -141,7 +144,7 @@ fn postgres_node(node: &Value, placeholders: &HashMap<String, String>, catalog: 
     // A table read whole to filter it, or through an index whose first column its condition
     // leaves out, which reads the whole index.
     if whole(node, catalog) {
-        if let Some(condition) = ["Filter", "Index Cond", "Recheck Cond"].iter().find_map(|k| node[*k].as_str()) {
+        for condition in ["Filter", "Index Cond", "Recheck Cond"].iter().filter_map(|k| node[*k].as_str()) {
             if let Some(scan) = postgres_scan(node, condition, None, placeholders, catalog) {
                 out.push(scan);
             }
@@ -150,8 +153,16 @@ fn postgres_node(node: &Value, placeholders: &HashMap<String, String>, catalog: 
     let kind = node["Node Type"].as_str().unwrap_or_default();
     if (kind.ends_with("Join") || kind == "Nested Loop") && children.len() == 2 {
         if let Some(condition) = ["Hash Cond", "Merge Cond", "Join Filter"].iter().find_map(|k| node[*k].as_str()) {
-            for (side, other) in [(&children[0], &children[1]), (&children[1], &children[0])] {
-                if let Some(scan) = beneath(side, catalog).filter(|s| s["Filter"].is_null()) {
+            // A side whose every row the join keeps (an outer join's preserved side) is read whole
+            // by the statement's own ask.
+            let sides: &[(usize, usize)] = match node["Join Type"].as_str().unwrap_or("Inner") {
+                "Left" | "Anti" => &[(1, 0)],
+                "Right" | "Right Anti" => &[(0, 1)],
+                "Full" => &[],
+                _ => &[(0, 1), (1, 0)],
+            };
+            for (side, other) in sides.iter().map(|&(s, o)| (&children[s], &children[o])) {
+                if let Some(scan) = beneath(side, catalog) {
                     if narrowed(other) {
                         if let Some(found) = postgres_scan(scan, condition, Some(true), placeholders, catalog) {
                             out.push(found);
@@ -185,12 +196,9 @@ fn postgres_scan(node: &Value, condition: &str, join: Option<bool>, placeholders
     }
     let key = (schema.to_string(), relation.to_string());
     let leading = catalog.leading.get(&key).map(Vec::as_slice).unwrap_or_default();
-    // Served where every branch of an OR that reads the table compares a column an index starts
-    // with, as a bitmap scan of each would; a branch that reads no column of it (`$1 IS NULL`, an
-    // optional filter) is the generic plan's, and a known value drops it.
-    let branches = or_branches(&tokens);
-    let reading: Vec<&[Tok]> = branches.iter().copied().filter(|b| column_refs(b).iter().any(|(a, _)| a.as_deref().is_none_or(|a| a == alias))).collect();
-    if !reading.is_empty() && reading.iter().all(|b| compared(b).iter().any(|c| mine(c) && c.bare && leading.contains(&c.column))) {
+    let indexed = |c: &Compared| mine(c) && c.bare && leading.contains(&c.column) && (!c.cast || catalog.textual.contains(&(key.0.clone(), key.1.clone(), c.column.clone())));
+    let reads = |t: &[Tok]| column_refs(t).iter().any(|(a, _)| a.as_deref().is_none_or(|a| a == alias));
+    if served(&tokens, &reads, &|t: &[Tok]| compared(t).iter().any(&indexed)) {
         return None;
     }
     let join = join.unwrap_or_else(|| column_refs(&tokens).iter().any(|(a, _)| a.as_deref().is_some_and(|a| a != alias)));
@@ -412,10 +420,26 @@ const INDEXABLE: [&str; 6] = ["=", "<", ">", "<=", ">=", "IS"];
 /// `char` column compared as `text`.
 const SAME_INDEX: [&str; 6] = ["text", "character", "varchar", "bpchar", "name", "citext"];
 
-/// A condition's branches at its top level: its OR's, or the condition itself.
-fn or_branches(tokens: &[Tok]) -> Vec<&[Tok]> {
-    let mut tokens = tokens;
-    // Parentheses around the whole condition.
+/// Whether an index serves a condition, read as its AND's and OR's nest: an AND where an index
+/// serves any of its terms, an OR where one serves every branch that reads the table (as a bitmap
+/// scan of each would; a branch that reads none of it, as `$1 IS NULL` of an optional filter, is
+/// the generic plan's, and a known value drops it), and a comparison where `leaf` says so.
+fn served(tokens: &[Tok], reads: &dyn Fn(&[Tok]) -> bool, leaf: &dyn Fn(&[Tok]) -> bool) -> bool {
+    let tokens = unwrapped(tokens);
+    let ors = split_at(tokens, "OR");
+    if ors.len() > 1 {
+        let reading: Vec<&[Tok]> = ors.into_iter().filter(|b| reads(b)).collect();
+        return !reading.is_empty() && reading.iter().all(|b| served(b, reads, leaf));
+    }
+    let ands = split_at(tokens, "AND");
+    if ands.len() > 1 {
+        return ands.iter().any(|t| served(t, reads, leaf));
+    }
+    leaf(tokens)
+}
+
+/// A condition without the parentheses around the whole of it.
+fn unwrapped(mut tokens: &[Tok]) -> &[Tok] {
     while tokens.first() == Some(&Tok::Open) && tokens.last() == Some(&Tok::Close) && {
         let mut depth = 0;
         tokens.iter().enumerate().all(|(i, t)| {
@@ -429,13 +453,18 @@ fn or_branches(tokens: &[Tok]) -> Vec<&[Tok]> {
     } {
         tokens = &tokens[1..tokens.len() - 1];
     }
+    tokens
+}
+
+/// A condition's parts at its top level, split at a word (`OR`, `AND`).
+fn split_at<'t>(tokens: &'t [Tok], word: &str) -> Vec<&'t [Tok]> {
     let mut out = Vec::new();
     let (mut depth, mut from) = (0, 0);
     for (i, t) in tokens.iter().enumerate() {
         match t {
             Tok::Open => depth += 1,
             Tok::Close => depth -= 1,
-            Tok::Name(w) if depth == 0 && w == "OR" => {
+            Tok::Name(w) if depth == 0 && w == word => {
                 out.push(&tokens[from..i]);
                 from = i + 1;
             }
@@ -454,6 +483,9 @@ struct Compared {
     alias: Option<String>,
     column: String,
     bare: bool,
+    /// Whether the bare column is cast to a text type, which reads through its index only where
+    /// the column is text already ([`PgCatalog::textual`]).
+    cast: bool,
 }
 
 /// Each column reference of a condition: a name not followed by `(` (a function) or `.` (its
@@ -564,7 +596,8 @@ fn operand(tokens: &[Tok], at: usize, right: bool) -> Vec<Compared> {
     };
     let side = &tokens[start..end];
     let refs: Vec<(Option<String>, String, usize, usize)> = (0..side.len()).filter_map(|i| column_at(side, i).map(|(a, c, past)| (a, c, i, past))).collect();
-    // Bare: one column, and around it only parentheses and casts to a type.
+    // Bare: one column, and around it only parentheses and casts to a text type.
+    let mut cast = false;
     let bare = refs.len() == 1 && {
         let (_, _, begin, past) = &refs[0];
         side[..*begin].iter().all(|t| *t == Tok::Open) && {
@@ -574,6 +607,7 @@ fn operand(tokens: &[Tok], at: usize, right: bool) -> Vec<Compared> {
                 match (&side[k], side.get(k + 1)) {
                     (Tok::Close, _) => k += 1,
                     (Tok::Cast, Some(Tok::Name(name))) if SAME_INDEX.contains(&name.as_str()) => {
+                        cast = true;
                         k += 2;
                         // A type of more than one word, or an array of it.
                         while matches!(side.get(k), Some(Tok::Name(_)) | Some(Tok::Op(_))) && !matches!(side.get(k), Some(Tok::Op(o)) if o != "[" && o != "]") {
@@ -589,7 +623,7 @@ fn operand(tokens: &[Tok], at: usize, right: bool) -> Vec<Compared> {
             ok
         }
     };
-    refs.into_iter().map(|(alias, column, _, _)| Compared { alias, column, bare }).collect()
+    refs.into_iter().map(|(alias, column, _, _)| Compared { alias, column, bare, cast: bare && cast }).collect()
 }
 
 /// Each `$n` of a Postgres statement's rewritten text, and the placeholder the statement wrote
@@ -675,11 +709,15 @@ pub struct SqliteCatalog {
 }
 
 /// The tests that skip a row unless a comparison an index serves holds: `Ne` skips the rows not
-/// equal, as `=` compiles, and the order tests a range. Not `Eq`, which skips the equal rows, as
-/// `<>` compiles; nor a null test, which a join's lookup makes before it looks a row up; nor a
+/// equal, as `=` compiles, the order tests a range, and `NotNull` the rows `is null` doesn't keep.
+/// Not `Eq`, which skips the equal rows, as `<>` compiles; nor `IsNull`, which a join's lookup
+/// makes before it looks a row up; nor a
 /// truth test of an expression (`like`, a function's result); nor a lookup in a temporary table,
 /// as `distinct` makes.
-const TESTS: [&str; 5] = ["Ne", "Lt", "Le", "Gt", "Ge"];
+const TESTS: [&str; 6] = ["Ne", "Lt", "Le", "Gt", "Ge", "NotNull"];
+
+/// The tests an OR's earlier branches make, each jumping into the loop's body when it holds.
+const BRANCHES: [&str; 6] = ["Eq", "Lt", "Le", "Gt", "Ge", "IsNull"];
 
 /// The scans of a SQLite program, `explain`'s answer. SQLite's `explain query plan` writes `SCAN
 /// calls` for a table it reads whole whether it filters the rows or not, so the program is read
@@ -719,10 +757,18 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
             continue;
         }
         let Some(read) = opened.get(&cursor).filter(|r| !r.table.starts_with("sqlite_")) else { continue };
-        let (mut columns, mut bare, mut join) = (Vec::new(), Vec::new(), false);
-        for test in ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to) {
-            for reg in [test.p1, test.p3] {
-                // The column a register holds, read bare or as a function's first argument.
+        // The tests that skip a row, and, where the condition is an OR, the earlier branches'
+        // tests, which jump forward into the body when they hold.
+        let skips: Vec<&Op> = ops.iter().filter(own).filter(|o| TESTS.contains(&o.opcode.as_str()) && o.p2 == to).collect();
+        let Some(last) = skips.iter().map(|o| o.addr).max() else { continue };
+        let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
+        // Each test's columns of this table, read bare or through a function, and whether it reads
+        // another table's.
+        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool) {
+            let mut mine = Vec::new();
+            let mut other = false;
+            let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
+            for &reg in regs {
                 let (column, is_bare) = match writer(reg, test.addr) {
                     Some(w) if w.opcode == "Column" => (Some(w), true),
                     Some(w) if w.opcode == "Function" || w.opcode == "PureFunc" => (writer(w.p2, w.addr).filter(|c| c.opcode == "Column"), false),
@@ -732,18 +778,30 @@ pub fn sqlite(ops: &[Op], automatic: &[Vec<String>], catalog: &SqliteCatalog) ->
                 let Some(b) = opened.get(&c.p1) else { continue };
                 let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
                 if b.table == read.table {
-                    columns.push(name.clone());
-                    if is_bare {
-                        bare.push(name.clone());
-                    }
+                    mine.push((name.clone(), is_bare));
                 } else {
-                    join = true;
+                    other = true;
                 }
             }
+            // Two columns of one row, compared with each other, which no index on either narrows.
+            if mine.len() == 2 {
+                mine.clear();
+            }
+            (mine, other)
+        };
+        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+        let served = |cols: &[(String, bool)]| cols.iter().any(|(c, bare)| *bare && leading.contains(c));
+        let (mut columns, mut join) = (Vec::new(), false);
+        let tested: Vec<(Vec<(String, bool)>, bool)> = skips.iter().chain(&branches).map(|t| read_test(t)).collect();
+        for (cols, other) in &tested {
+            columns.extend(cols.iter().map(|(c, _)| c.clone()));
+            join |= *other;
         }
         let columns = unique(columns);
-        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        if columns.is_empty() || bare.iter().any(|c| leading.contains(c)) {
+        let reading: Vec<&Vec<(String, bool)>> = tested.iter().map(|(cols, _)| cols).filter(|cols| !cols.is_empty()).collect();
+        // An AND is served by an index on any of its columns; an OR only by one on each branch.
+        let is_served = if branches.is_empty() { reading.iter().any(|cols| served(cols)) } else { reading.iter().all(|cols| served(cols)) };
+        if columns.is_empty() || is_served {
             continue;
         }
         out.push(Scan { table: read.table.clone(), alias: None, join, condition: None, columns });
@@ -791,14 +849,14 @@ pub fn sqlite_automatic(details: &[String]) -> Vec<Vec<String>> {
 /// says). `tables` maps each name the plan gives a table to the table, and `leading` each table's
 /// indexes to their first column. A plan MySQL cut short at a key lookup that found no row says
 /// nothing of the tables after it, which `unchecked` says.
-pub fn mysql(plan: &Value, tables: &HashMap<String, String>, leading: &HashMap<String, HashMap<String, String>>) -> Planned {
+pub fn mysql(plan: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>) -> Planned {
     let mut out = Vec::new();
     let mut unchecked = None;
     mysql_node(plan, tables, leading, &mut out, &mut unchecked);
     Planned { scans: distinct(out), unchecked }
 }
 
-fn mysql_node(node: &Value, tables: &HashMap<String, String>, leading: &HashMap<String, HashMap<String, String>>, out: &mut Vec<Scan>, unchecked: &mut Option<String>) {
+fn mysql_node(node: &Value, tables: &HashMap<String, (String, String)>, leading: &HashMap<(String, String), HashMap<String, String>>, out: &mut Vec<Scan>, unchecked: &mut Option<String>) {
     match node {
         Value::Array(items) => items.iter().for_each(|v| mysql_node(v, tables, leading, out, unchecked)),
         Value::Object(fields) => {
@@ -808,16 +866,17 @@ fn mysql_node(node: &Value, tables: &HashMap<String, String>, leading: &HashMap<
                 }
             }
             if let (Some(name), Some(access), Some(condition)) = (node["table_name"].as_str(), node["access_type"].as_str(), node["attached_condition"].as_str()) {
-                let table = tables.get(name).cloned().unwrap_or_else(|| name.to_string());
-                if (access == "ALL" || access == "index") && !node["materialized_from_subquery"].is_object() {
-                    let firsts: Vec<&String> = leading.get(&table).map(|keys| keys.values().collect()).unwrap_or_default();
+                // A table the rewritten statement doesn't name (a derived table) has no indexes to read.
+                let key = tables.get(name).cloned();
+                let system = key.as_ref().is_some_and(|(db, _)| ["mysql", "information_schema", "performance_schema", "sys"].contains(&db.as_str()));
+                if (access == "ALL" || access == "index") && !system && key.is_some() {
+                    let key = key.unwrap_or_default();
+                    let table = key.1.clone();
+                    let firsts: Vec<&String> = leading.get(&key).map(|keys| keys.values().collect()).unwrap_or_default();
                     let refs = mysql_columns(condition);
                     let mine: Vec<&(String, String, bool)> = refs.iter().filter(|(t, _, indexable)| t == name && *indexable).collect();
-                    // Served where every branch of an OR that compares a column of the table
-                    // compares one an index starts with.
-                    let branches: Vec<Vec<(String, String, bool)>> = or_split(condition).iter().map(|b| mysql_columns(b)).collect();
-                    let reading: Vec<&Vec<(String, String, bool)>> = branches.iter().filter(|b| b.iter().any(|(t, _, i)| t == name && *i)).collect();
-                    let served = reading.iter().all(|b| b.iter().any(|(t, c, i)| t == name && *i && firsts.contains(&c)));
+                    // Served as the condition's AND's and OR's nest ([`mysql_served`]).
+                    let served = mysql_served(condition, name, &firsts);
                     if !mine.is_empty() && !served {
                         let columns = unique(mine.iter().map(|(_, c, _)| c.clone()).collect());
                         let alias = Some(name.to_string()).filter(|n| *n != table);
@@ -831,31 +890,53 @@ fn mysql_node(node: &Value, tables: &HashMap<String, String>, leading: &HashMap<
     }
 }
 
-/// A MySQL condition's branches at its top level, its parentheses dropped: its `or`'s, or itself.
-fn or_split(condition: &str) -> Vec<&str> {
+/// Whether an index serves a MySQL condition, read as its `and`'s and `or`'s nest, as [`served`]
+/// reads Postgres's: an `and` where one serves any term, an `or` where one serves every branch that
+/// compares a column of the table, a comparison where an index starts with its column.
+fn mysql_served(condition: &str, table: &str, firsts: &[&String]) -> bool {
+    let ors = mysql_split(condition, " or ");
+    if ors.len() > 1 {
+        let reading: Vec<&str> = ors.into_iter().filter(|b| mysql_columns(b).iter().any(|(t, _, i)| t == table && *i)).collect();
+        return !reading.is_empty() && reading.iter().all(|b| mysql_served(b, table, firsts));
+    }
+    let ands = mysql_split(condition, " and ");
+    if ands.len() > 1 {
+        return ands.iter().any(|t| mysql_served(t, table, firsts));
+    }
+    mysql_columns(condition).iter().any(|(t, c, i)| t == table && *i && firsts.contains(&c))
+}
+
+/// A MySQL condition's parts at its top level, its parentheses dropped, split at a word (` or `).
+fn mysql_split<'c>(condition: &'c str, word: &str) -> Vec<&'c str> {
     let mut text = condition.trim();
     while text.starts_with('(') && text.ends_with(')') && balanced(&text[1..text.len() - 1]) {
         text = &text[1..text.len() - 1];
     }
     let (mut out, mut depth, mut from, mut quoted) = (Vec::new(), 0i32, 0, None::<char>);
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match quoted {
+            // A quote written twice, or after a backslash in a string, is the quote itself.
+            Some(q) if c == q && chars.peek().map(|&(_, d)| d) == Some(q) => {
+                chars.next();
+            }
+            Some('\'') if c == '\\' => {
+                chars.next();
+            }
             Some(q) if c == q => quoted = None,
             Some(_) => {}
             None if c == '\'' || c == '`' => quoted = Some(c),
             None if c == '(' => depth += 1,
             None if c == ')' => depth -= 1,
-            None if depth == 0 && text[i..].starts_with(" or ") => {
+            None if depth == 0 && text[i..].starts_with(word) => {
                 out.push(&text[from..i]);
-                from = i + 4;
-                i += 3;
+                from = i + word.len();
+                for _ in 1..word.chars().count() {
+                    chars.next();
+                }
             }
             None => {}
         }
-        i += 1;
     }
     out.push(&text[from..]);
     out
@@ -863,7 +944,7 @@ fn or_split(condition: &str) -> Vec<&str> {
 
 /// The comparisons beside a column that an index serves: equality, order, a range and a list, the
 /// column on either side. Not `<>`, `like` or a function of the column.
-const MYSQL_AFTER: [&str; 8] = [" = ", " < ", " > ", " <= ", " >= ", " <=> ", " between ", " in ("];
+const MYSQL_AFTER: [&str; 9] = [" = ", " < ", " > ", " <= ", " >= ", " <=> ", " between ", " in (", " is null"];
 const MYSQL_BEFORE: [&str; 6] = [" = ", " < ", " > ", " <= ", " >= ", " <=> "];
 
 /// The columns a MySQL condition reads, each with the name of its table and whether it is compared
@@ -871,6 +952,7 @@ const MYSQL_BEFORE: [&str; 6] = [" = ", " < ", " > ", " <= ", " >= ", " <=> "];
 /// MySQL writes without the database. A column MySQL tests only `is not null`, which it adds itself
 /// to a join's columns, is none of the statement's conditions.
 fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut began = 0;
@@ -904,6 +986,7 @@ fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
                 let before = &condition[..began];
                 let indexable = MYSQL_AFTER.iter().any(|op| condition[end..].starts_with(op)) || MYSQL_BEFORE.iter().any(|op| before.ends_with(op));
                 out.push((names[names.len() - 2].clone(), names[names.len() - 1].clone(), indexable));
+                spans.push((began, end));
             }
             names.clear();
         } else if c == '\'' {
@@ -924,13 +1007,22 @@ fn mysql_columns(condition: &str) -> Vec<(String, String, bool)> {
             names.clear();
         }
     }
+    // Two columns of one row, compared with each other, which no index on either narrows.
+    for k in 1..out.len() {
+        let between = condition[spans[k - 1].1..spans[k].0].trim();
+        if out[k - 1].0 == out[k].0 && MYSQL_BEFORE.iter().any(|op| op.trim() == between) {
+            out[k - 1].2 = false;
+            out[k].2 = false;
+        }
+    }
     out
 }
 
-/// The tables a MySQL statement names, each by the name the plan gives it, read off the statement
-/// as MySQL rewrote it (the note `explain` leaves), where each table is written
-/// `` `database`.`table` ``, and then its alias where it has one.
-pub fn mysql_aliases(rewritten: &str, database: &str) -> HashMap<String, String> {
+/// The tables a MySQL statement names, each by the name the plan gives it, with its database, read
+/// off the statement as MySQL rewrote it (the note `explain` leaves), where each table follows
+/// `from`, `join`, `update`, `into` or a comma as `` `database`.`table` ``, and then its alias
+/// where it has one.
+pub fn mysql_aliases(rewritten: &str) -> HashMap<String, (String, String)> {
     // The text as names between backquotes and what comes between them.
     let mut pieces: Vec<(bool, String)> = Vec::new();
     let mut chars = rewritten.chars().peekable();
@@ -957,19 +1049,20 @@ pub fn mysql_aliases(rewritten: &str, database: &str) -> HashMap<String, String>
     }
     pieces.push((false, text));
     let mut out = HashMap::new();
-    for i in 0..pieces.len() {
-        // `database` `.` `table`, not itself the start of `database`.`table`.`column`.
+    for i in 1..pieces.len() {
         let at = |k: usize| pieces.get(i + k);
         let (Some((true, db)), Some((false, dot)), Some((true, table))) = (at(0), at(1), at(2)) else { continue };
-        if db != database || dot != "." || at(3).is_some_and(|(_, t)| t.starts_with('.')) || (i > 0 && pieces[i - 1].1.ends_with('.')) {
+        let before = pieces[i - 1].1.trim_end().to_ascii_lowercase();
+        let after_table = ["from", "join", "update", "into", ","].iter().any(|w| before.ends_with(w));
+        if dot != "." || !after_table || at(3).is_some_and(|(_, t)| t.starts_with('.')) {
             continue;
         }
         let alias = match (at(3), at(4), at(5)) {
             (Some((false, space)), Some((true, alias)), next) if space == " " && !next.is_some_and(|(_, t)| t.starts_with('.')) => alias.clone(),
             _ => table.clone(),
         };
-        out.insert(alias, table.clone());
-        out.entry(table.clone()).or_insert_with(|| table.clone());
+        out.insert(alias, (db.clone(), table.clone()));
+        out.entry(table.clone()).or_insert_with(|| (db.clone(), table.clone()));
     }
     out
 }
@@ -991,6 +1084,7 @@ mod tests {
             roots: HashMap::new(),
             leading: [("calls", vec!["id", "workspace_id"]), ("models", vec!["name"]), ("workspaces", vec!["id"])].into_iter().map(|(t, c)| (key(t), c.into_iter().map(String::from).collect())).collect(),
             index_leading: [("calls_pkey", "id"), ("calls_workspace_id_at_idx", "workspace_id"), ("models_pkey", "name"), ("workspaces_pkey", "id")].into_iter().map(|(i, c)| (key(i), c.to_string())).collect(),
+            textual: Default::default(),
         }
     }
 
@@ -1063,6 +1157,9 @@ mod tests {
         let seq = |filter: &str| json!([{"Plan": {"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "calls", "Filter": filter}}]);
         assert_eq!(found(&seq("((calls.workspace_id = $1) OR (calls.status = $2))"), &["w", "s"]), ["Postgres reads every row of calls: no index serves its filter (workspace_id = :w) OR (status = :s)"]);
         assert_eq!(found(&seq("((calls.workspace_id = $1) OR (calls.id = $2))"), &["w", "i"]), Vec::<String>::new());
+        // An OR nested in an AND, one of whose branches no index serves, and an AND one term of which an index serves.
+        assert_eq!(found(&seq("(((calls.workspace_id = $1) OR (calls.status = $2)) AND (calls.at > $3))"), &["w", "s", "a"]).len(), 1);
+        assert_eq!(found(&seq("(((calls.workspace_id = $1) OR (calls.status = $2)) AND (calls.id = $3))"), &["w", "s", "i"]), Vec::<String>::new());
     }
 
     #[test]
@@ -1075,7 +1172,27 @@ mod tests {
         let mut catalog = catalog();
         catalog.leading.get_mut(&("public".to_string(), "calls".to_string())).unwrap().push("at".into());
         assert_eq!(postgres(&seq("((calls.at)::date = $1)"), &placeholders(&["day"]), &catalog).len(), 1);
+        // A timestamp cast to text isn't the text its index orders; a varchar column cast to text is.
+        assert_eq!(postgres(&seq("((calls.at)::text = $1)"), &placeholders(&["day"]), &catalog).len(), 1);
+        catalog.textual.insert(("public".into(), "calls".into(), "at".into()));
         assert_eq!(postgres(&seq("((calls.at)::text = $1)"), &placeholders(&["day"]), &catalog), []);
+    }
+
+    #[test]
+    fn an_outer_joins_preserved_side_is_no_finding_and_a_filter_hides_no_join() {
+        let catalog = catalog();
+        // `parents p left join children c on c.parent_id = p.id and c.label = $1`.
+        let left = json!([{"Plan": {"Node Type": "Hash Join", "Join Type": "Left", "Hash Cond": "(c.model = m.name)", "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "c"},
+            {"Node Type": "Hash", "Plans": [{"Node Type": "Seq Scan", "Relation Name": "models", "Schema": "public", "Alias": "m", "Filter": "(m.provider = $1)"}]}
+        ]}}]);
+        assert_eq!(postgres(&left, &placeholders(&["p"]), &catalog).iter().map(|s| s.message("Postgres")).collect::<Vec<_>>(), ["Postgres reads every row of models: no index serves its filter provider = :p"]);
+        // A scan whose own filter no index could serve is still read whole for its join.
+        let inner = json!([{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Hash Cond": "(c.model = m.name)", "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "calls", "Schema": "public", "Alias": "c", "Filter": "(c.status <> $2)"},
+            {"Node Type": "Hash", "Plans": [{"Node Type": "Index Scan", "Index Name": "models_pkey", "Relation Name": "models", "Schema": "public", "Alias": "m", "Index Cond": "(m.name <= $1)"}]}
+        ]}}]);
+        assert_eq!(postgres(&inner, &placeholders(&["a", "b"]), &catalog).iter().map(|s| s.message("Postgres")).collect::<Vec<_>>(), ["Postgres reads every row of calls: no index serves its join on c.model = m.name"]);
     }
 
     #[test]
@@ -1143,6 +1260,20 @@ mod tests {
         // `select id from calls where model <> ?1`: an Eq that skips the equal rows, which no index serves.
         let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 8, 0), op(3, "Column", 0, 2, 1), op(4, "Eq", 2, 7, 1), op(5, "Rowid", 0, 3, 0), op(6, "ResultRow", 3, 1, 0), op(7, "Next", 0, 3, 0)];
         assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+        // `select id from calls where at < created`: two columns of one row.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 9, 0), op(3, "Column", 0, 4, 1), op(4, "Column", 0, 1, 2), op(5, "Ge", 2, 8, 1), op(6, "Rowid", 0, 3, 0), op(7, "ResultRow", 3, 1, 0), op(8, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[])), []);
+    }
+
+    #[test]
+    fn a_sqlite_or_needs_an_index_on_each_branch_and_is_null_is_a_filter() {
+        // `select id from calls where workspace_id = ?1 or status = ?2`: the first branch jumps into the body.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 11, 0), op(3, "Column", 0, 1, 1), op(4, "Eq", 2, 8, 1), op(5, "Column", 0, 3, 3), op(6, "Ne", 4, 10, 3), op(8, "Rowid", 0, 5, 0), op(9, "ResultRow", 5, 1, 0), op(10, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id"])]))[0].columns, ["status", "workspace_id"]);
+        assert_eq!(sqlite(&ops, &[], &sample(&[("calls", &["workspace_id", "status"])])), []);
+        // `select id from calls where status is null`.
+        let ops = [op(1, "OpenRead", 0, 5, 0), op(2, "Rewind", 0, 7, 0), op(3, "Column", 0, 3, 1), op(4, "NotNull", 1, 6, 0), op(5, "ResultRow", 1, 1, 0), op(6, "Next", 0, 3, 0)];
+        assert_eq!(sqlite(&ops, &[], &sample(&[]))[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on status");
     }
 
     #[test]
@@ -1155,8 +1286,8 @@ mod tests {
 
     #[test]
     fn a_mysql_full_scan_is_reported_unless_an_index_starts_with_the_condition_and_an_implied_null_test_is_none() {
-        let tables: HashMap<String, String> = [("m", "models"), ("c", "calls"), ("calls", "calls"), ("models", "models")].into_iter().map(|(a, t)| (a.into(), t.into())).collect();
-        let leading: HashMap<String, HashMap<String, String>> = [("models", vec![("PRIMARY", "name")]), ("calls", vec![("PRIMARY", "id"), ("workspace_id", "workspace_id")])].into_iter().map(|(t, ks)| (t.to_string(), ks.into_iter().map(|(k, c)| (k.to_string(), c.to_string())).collect())).collect();
+        let tables: HashMap<String, (String, String)> = [("m", "models"), ("c", "calls"), ("calls", "calls"), ("models", "models")].into_iter().map(|(a, t)| (a.into(), ("sample".into(), t.into()))).collect();
+        let leading: HashMap<(String, String), HashMap<String, String>> = [("models", vec![("PRIMARY", "name")]), ("calls", vec![("PRIMARY", "id"), ("workspace_id", "workspace_id")])].into_iter().map(|(t, ks)| (("sample".to_string(), t.to_string()), ks.into_iter().map(|(k, c)| (k.to_string(), c.to_string())).collect())).collect();
         let plan = json!({"query_block": {"nested_loop": [
             {"table": {"table_name": "m", "access_type": "ALL", "possible_keys": ["PRIMARY"], "attached_condition": "(`sample`.`m`.`provider` = 'a')"}},
             {"table": {"table_name": "c", "access_type": "ALL", "attached_condition": "(`sample`.`c`.`model` = `sample`.`m`.`name`)"}}
@@ -1171,21 +1302,32 @@ mod tests {
         // An OR one of whose branches no index serves, and a comparison no index serves.
         let or = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "((`sample`.`calls`.`workspace_id` = 1) or (`sample`.`calls`.`status` = 'a'))"}}});
         assert_eq!(mysql(&or, &tables, &leading).scans[0].columns, ["workspace_id", "status"]);
-        for condition in ["(`sample`.`calls`.`status` <> 'a')", "(lower(`sample`.`calls`.`status`) like 'a%')"] {
+        for condition in ["(`sample`.`calls`.`status` <> 'a')", "(lower(`sample`.`calls`.`status`) like 'a%')", "(`sample`.`calls`.`at` < `sample`.`calls`.`created`)", "((`sample`.`calls`.`status` = 'l''été') and (`sample`.`calls`.`id` = 1))"] {
             let plan = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": condition}}});
             assert_eq!(mysql(&plan, &tables, &leading), Planned::default(), "{condition}");
         }
+        let null = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`sample`.`calls`.`deleted_at` is null)"}}});
+        assert_eq!(mysql(&null, &tables, &leading).scans[0].columns, ["deleted_at"]);
+        // A table of another database is held to that database's indexes, which here are none.
+        let mut elsewhere = tables.clone();
+        elsewhere.insert("calls".into(), ("archive".into(), "calls".into()));
+        let served = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(`archive`.`calls`.`workspace_id` = 1)"}}});
+        assert_eq!(mysql(&served, &elsewhere, &leading).scans.len(), 1);
+        assert_eq!(mysql_split("((`t`.`a` = 'l''été or x') or (`t`.`b` = 1))", " or "), ["(`t`.`a` = 'l''été or x')", "(`t`.`b` = 1)"]);
+        // An OR nested in an AND needs an index on each of its branches.
+        let nested = json!({"query_block": {"table": {"table_name": "calls", "access_type": "ALL", "attached_condition": "(((`sample`.`calls`.`workspace_id` = 1) or (`sample`.`calls`.`status` = 'a')) and (`sample`.`calls`.`at` > '2000-01-01'))"}}});
+        assert_eq!(mysql(&nested, &tables, &leading).scans.len(), 1);
         let cut = json!({"query_block": {"select_id": 1, "message": "no matching row in const table"}});
         assert!(mysql(&cut, &tables, &leading).unchecked.is_some());
     }
 
     #[test]
     fn mysqls_rewritten_statement_names_each_alias() {
-        let aliases = mysql_aliases("/* select#1 */ select `m`.`provider` AS `provider`,count(0) AS `count(*)` from `sample`.`models` `m` join `sample`.`calls` `c` where ((`c`.`model` = `m`.`name`) and (`m`.`provider` = '0')) group by `m`.`provider`", "sample");
-        assert_eq!(aliases.get("m").map(String::as_str), Some("models"));
-        assert_eq!(aliases.get("c").map(String::as_str), Some("calls"));
-        let bare = mysql_aliases("/* select#1 */ select `sample`.`calls`.`id` AS `id` from `sample`.`calls` where (`sample`.`calls`.`status` = '0')", "sample");
+        let aliases = mysql_aliases("/* select#1 */ select `m`.`provider` AS `provider`,count(0) AS `count(*)` from `sample`.`models` `m` join `archive`.`calls` `c` where ((`c`.`model` = `m`.`name`) and (`m`.`provider` = '0')) group by `m`.`provider`");
+        assert_eq!(aliases.get("m"), Some(&("sample".to_string(), "models".to_string())));
+        assert_eq!(aliases.get("c"), Some(&("archive".to_string(), "calls".to_string())));
+        let bare = mysql_aliases("/* select#1 */ select `sample`.`calls`.`id` AS `id` from `sample`.`calls` where (`sample`.`calls`.`status` = '0')");
         assert_eq!(bare.len(), 1);
-        assert_eq!(bare.get("calls").map(String::as_str), Some("calls"));
+        assert_eq!(bare.get("calls"), Some(&("sample".to_string(), "calls".to_string())));
     }
 }

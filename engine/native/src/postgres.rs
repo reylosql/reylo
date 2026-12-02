@@ -382,7 +382,8 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
     let rows = client
         .query(
             "select n.nspname::pg_catalog.text, c.relname::pg_catalog.text, rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, i.relname::pg_catalog.text, a.attname::pg_catalog.text, \
-             coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false) \
+             coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
+             coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -404,6 +405,9 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
         if let (Some(index), Some(column)) = (row.get::<_, Option<String>>(4), row.get::<_, Option<String>>(5)) {
             if row.get::<_, bool>(6) && !leading.contains(&column) {
                 leading.push(column.clone());
+            }
+            if row.get::<_, bool>(7) {
+                catalog.textual.insert((key.0.clone(), key.1.clone(), column.clone()));
             }
             catalog.index_leading.insert((key.0.clone(), index), column);
         }

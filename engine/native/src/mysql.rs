@@ -76,15 +76,23 @@ impl Connection {
         // The statement as MySQL rewrote it, which names each alias's table.
         let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(lost)?;
         let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
-        // None where the URL names no database, and the statement names each table's.
-        let database: Option<Option<String>> = conn.query_first("select database()").await.map_err(lost)?;
-        // The indexes read are the database's the URL names; with none, nothing is confirmed.
-        let Some(database) = database.flatten() else { return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some("with no database in the URL to read its indexes from".to_string()) }) };
-        let tables = crate::scans::mysql_aliases(rewritten, &database);
-        let mut leading: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let first: Vec<(String, String, String)> = conn.query("select table_name, index_name, column_name from information_schema.statistics where table_schema = database() and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'").await.map_err(lost)?;
-        for (table, index, column) in first {
-            leading.entry(table).or_default().insert(index, column);
+        // Each table with its database, as the rewritten statement names it, and the first column of
+        // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
+        // invisible one), from each of those databases.
+        let tables = crate::scans::mysql_aliases(rewritten);
+        let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
+        databases.sort();
+        databases.dedup();
+        let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+        if !databases.is_empty() {
+            let marks = vec!["?"; databases.len()].join(", ");
+            let first: Vec<(String, String, String, String)> = conn
+                .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
+                .await
+                .map_err(lost)?;
+            for (db, table, index, column) in first {
+                leading.entry((db, table)).or_default().insert(index, column);
+            }
         }
         Ok(crate::scans::mysql(&plan, &tables, &leading))
     }
