@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportName, generate, sqlFiles } from "../src/generate.ts";
+import { exportName, gather, generate } from "../src/generate.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -62,23 +62,15 @@ test("an export is named after its file in camelCase", () => {
   assert.equal(exportName("__"), undefined);
 });
 
-test("the files a path names: a file, a directory searched, or a glob", () => {
-  const root = project({ "src/a.sql": "", "src/users/get.sql": "", "src/posts/list.SQL": "", "src/users/notes.md": "", "src/target/skip.sql": "", "src/.hidden/skip.sql": "", "src/.server/kept.sql": "", "other/x.sql": "" });
-  const names = (found: string[] | string) => (typeof found === "string" ? found : found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")));
-  assert.deepEqual(names(sqlFiles("src", root)), ["src/.server/kept.sql", "src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  // A glob's wildcard matches no hidden directory, as a shell's does.
-  assert.deepEqual(names(sqlFiles("src/**/*.sql", root)), ["src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("src/u*", root)), ["src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("other/x.sql", root)), ["other/x.sql"]);
-  assert.equal(sqlFiles("nowhere", root), "nowhere does not exist");
-  // A glob the Rust generator would refuse is refused, rather than matching nothing.
-  assert.equal(sqlFiles("src/[bad", root), "src/[bad is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[!]", root), "src/[!] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[a/*.sql]", root), "src/[a/*.sql] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/***/*.sql", root), "src/***/*.sql is not a glob Reylo reads: wildcards are either regular `*` or recursive `**`");
-  assert.equal(sqlFiles("src/a**.sql", root), "src/a**.sql is not a glob Reylo reads: recursive wildcards must form a single path component");
-  assert.deepEqual(names(sqlFiles("src/[a]*.sql", root)), ["src/a.sql"]);
-  assert.deepEqual(names(sqlFiles("**/x.sql", root)), ["other/x.sql"]);
+test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
+  const table: { tree: string[]; gitignore: string; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] } = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
+  const root = project({ ...Object.fromEntries(table.tree.map((file) => [file, "select 1"])), ".gitignore": table.gitignore });
+  assert.equal(spawnSync("git", ["-C", root, "init", "-q"]).status, 0, "git init");
+  for (const { case: name, paths, ...want } of table.cases) {
+    const found = gather(paths, root);
+    const got = Array.isArray(found) ? { files: found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")) } : { error: found.errors };
+    assert.deepEqual(got, want, name);
+  }
 });
 
 test("reylo generate typescript writes one module that type-checks with no content mapper and runs with no build step", async () => {
