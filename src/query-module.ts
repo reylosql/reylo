@@ -66,6 +66,8 @@ export type QueryModule = {
   dialect: string;
   /** The module's `QueryError`. */
   queryError: string;
+  /** The error the query's `.try()` gives, where it is not the module's `QueryError`, as in a module written where nothing analyzed the file, which exports every dialect's error and declares a query on Postgres. */
+  queryErrorOfQuery?: string;
   /** The query's doc comment, written (src/doc-comment.ts), or empty. */
   doc: string;
   /** The module's `sql`, `raw` and `params`; a module written where nothing analyzed the file declares none. */
@@ -101,7 +103,7 @@ export function queryModule(m: QueryModule): string {
   const standard = standardMember(m.columns, m.ordered);
   // The literal types go in the Query type directly rather than through the aliases, so a hover
   // shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`.
-  const query = `${m.doc}declare const ${name}: Query<${m.params}, ${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, QueryError>`;
+  const query = `${m.doc}declare const ${name}: Query<${m.params}, ${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
   return [
     reyloImport(m.params, m.row, m.columns ?? ""),
     `export type Params = ${m.params};`,
