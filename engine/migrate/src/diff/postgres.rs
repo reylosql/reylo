@@ -4647,7 +4647,8 @@ impl PostgresAlterer {
     /// with no meaning to keep, what that loses, as `narrows` says it. One enum's labels go to
     /// another's: a value with no label there fails the change.
     fn no_cast(&self, from: &str, to: &str) -> Option<String> {
-        let enums = self.underlying(from, false).1 && self.underlying(to, true).1;
+        let ((x, x_enum), (y, y_enum)) = (self.underlying(from, false), self.underlying(to, true));
+        let enums = x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]");
         (self.conversion(from, to) == Conversion::Text && !enums).then(|| super::NO_CAST.to_string())
     }
 
@@ -4786,7 +4787,7 @@ impl Alterer for PostgresAlterer {
         // take it (money's `$12.34` as numeric) or mean the same.
         // One enum's labels still go to another's.
         let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
-        let why_in_text = why.clone().or_else(|| (unmodified(&x) != unmodified(&y) && !(x_enum && y_enum)).then(|| super::THROUGH_TEXT.to_string()));
+        let why_in_text = why.clone().or_else(|| (unmodified(&x) != unmodified(&y) && !(x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]"))).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
             let Some(why) = why else { continue };
@@ -6201,6 +6202,9 @@ mod tests {
         d_from.extra[b] = "base public.a".into();
         d_to.extra[b] = "base public.b".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not from one enum to an array of another.
+        d_to.extra[b] = "base public.b[]".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 3);
         // A new modifier alone keeps the type's own input.
         d_from.extra[b] = "base numeric(10,2)".into();
         d_to.extra[b] = "base numeric(12,2)".into();
