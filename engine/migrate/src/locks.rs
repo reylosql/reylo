@@ -1301,6 +1301,8 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     let mut faithful = known;
+    // The columns whose drops the copy was left without, by every statement so far.
+    let mut dropped: Vec<String> = Vec::new();
     for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses = Vec::new();
         for replay in change {
@@ -1328,9 +1330,10 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 last = kept.len();
                 if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
                     took = true;
-                    // A column whose drop is left off takes with it the indexes on it alone, which the
-                    // table has lost; MySQL keeps one on other columns too, without it.
-                    let dropped: Vec<String> = clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
+                    // A column whose drop is left off takes with it the indexes on it alone, or on it and
+                    // others dropped so, which the table has lost; MySQL keeps one on other columns too,
+                    // without it.
+                    dropped.extend(clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase));
                     if dropped.iter().any(|column| column.contains('\\')) {
                         return strip(db, copy).await;
                     }
