@@ -363,7 +363,9 @@ export type RunOptions = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
    * aborted while the statement runs, the driver cancels it where it can, and a statement that then
-   * fails rejects with `signal.reason`. One the database finished first resolves as it would have.
+   * fails rejects with `signal.reason`. One the database finished first resolves as it would have,
+   * except on Drizzle's Postgres driver and Neon's HTTP, which reject the moment the signal aborts,
+   * and so take it only for a statement that writes nothing (`readOnly`).
    */
   readonly signal?: AbortSignal | undefined;
 };

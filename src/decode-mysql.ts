@@ -441,6 +441,8 @@ function killMysql2Query(core: AnyClient, text: string): Promise<boolean> {
   const id = core.threadId;
   if (!Number.isInteger(id)) return Promise.resolve(false);
   const opening = text.slice(0, text.indexOf("?") === -1 ? text.length : text.indexOf("?"));
+  // MySQL's left() counts characters, where a JavaScript string counts UTF-16 units.
+  const characters = [...opening].length;
   return new Promise((resolve) => {
     let killing = false;
     let kill: AnyClient | undefined;
@@ -454,17 +456,25 @@ function killMysql2Query(core: AnyClient, text: string): Promise<boolean> {
     const timer = clock.setTimeout(() => done(killing), 5000);
     try {
       kill = mysql2KillConnection(core);
-      kill.on("error", () => done(false));
+      kill.on("error", () => done(killing));
       // The thread's number and the text with no values, which an app's queryFormat would rewrite.
-      kill.query(`select 1 from information_schema.processlist where id = ${Number(id)} and user = substring_index(current_user(), '@', 1) and left(info, ${opening.length}) = ${mysqlString(opening)}`, (error: unknown, rows: unknown[]) => {
-        if (error || !Array.isArray(rows) || !rows.length) return done(false);
+      kill.query(`select 1 from information_schema.processlist where id = ${Number(id)} and user = substring_index(current_user(), '@', 1) and left(info, ${characters}) = ${mysqlString(opening)}`, (error: unknown, rows: unknown[]) => {
+        if (error || !Array.isArray(rows) || !rows.length || !sameServer(core, kill!)) return done(false);
         killing = true;
-        kill!.query(`KILL QUERY ${Number(id)}`, () => done(false));
+        // An error the server sent says it read the KILL; one of the connection's own may have come after it did.
+        kill!.query(`KILL QUERY ${Number(id)}`, (error: unknown) => done(error != null && typeof (error as { errno?: unknown }).errno !== "number"));
       });
     } catch {
       done(false);
     }
   });
+}
+
+/** Whether two mysql2 connections reach the same address and port, where both are on TCP: a name that resolves to several servers may have given them different ones. */
+function sameServer(a: AnyClient, b: AnyClient): boolean {
+  const x = a.stream as { remoteAddress?: string; remotePort?: number } | undefined;
+  const y = b.stream as { remoteAddress?: string; remotePort?: number } | undefined;
+  return x?.remoteAddress === undefined || y?.remoteAddress === undefined || (x.remoteAddress === y.remoteAddress && x.remotePort === y.remotePort);
 }
 
 /** A string as a MySQL literal, which reads the same whatever the session's sql_mode: its quotes doubled, and its backslashes written as CHAR(92). */

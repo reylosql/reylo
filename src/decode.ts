@@ -653,10 +653,12 @@ function onPgClient(client: AnyClient, config: PgConfig, signal: AbortSignal, ca
     } finally {
       if (sent === undefined) release();
     }
-    return sent?.then((unsure) => {
-      cancel.unsure = unsure;
-      release();
-    });
+    return sent
+      ?.then(
+        (unsure) => void (cancel.unsure = unsure),
+        () => {},
+      )
+      .finally(release);
   });
 }
 
