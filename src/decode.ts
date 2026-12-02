@@ -276,19 +276,24 @@ const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
  * migration added under `select *`, is none of them.
  */
 function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): Retyped[] {
-  const matched = matchedColumn(fields, columns, rename);
-  // A name the module has twice says nothing of which of its columns a field is.
-  const twice = new Set((columns ?? []).map(([name]) => name).filter((name, i, names) => names.indexOf(name) !== i));
-  const out: Retyped[] = [];
-  fields.forEach((f, i) => {
-    const c = matched(f, i);
-    if (c !== undefined && twice.has(c[0])) return;
-    // Matched by position, a field of another name is no retype of the column but another column in
-    // its place (one a migration dropped, another it added), which is not named.
-    if (c === undefined || f.name !== (rename ? rename(c[0]) : c[0])) return;
-    if (!fits(f, c) && !out.some(([name]) => name === c[0])) out.push([c[0], c[1], builtin(f.oid)!.kind]);
-  });
-  return out;
+  if (!columns?.length) return [];
+  const named = (c: Columns[number]) => (rename ? rename(c[0]) : c[0]);
+  let pairs: (readonly [Field, Columns[number]])[];
+  if (columns.length === fields.length && fields.every((f, i) => f.name === named(columns[i]!))) {
+    // Each field in its column's place under its name, a name the statement repeats included: of
+    // those, the last, whose value the row keeps.
+    const last = new Map(fields.map((f, i) => [f.name, i]));
+    pairs = fields.flatMap((f, i) => (last.get(f.name) === i ? [[f, columns[i]!] as const] : []));
+  } else {
+    // A migration dropped, added or moved a column under `select *`: a field is the column of its
+    // name where the result and the module each have one of that name, and no other is named.
+    const count = (names: readonly string[]) => names.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map<string, number>());
+    const inFields = count(fields.map((f) => f.name));
+    const inColumns = count(columns.map(named));
+    const byName = new Map(columns.map((c) => [named(c), c] as const));
+    pairs = fields.flatMap((f) => (inFields.get(f.name) === 1 && inColumns.get(f.name) === 1 ? [[f, byName.get(f.name)!] as const] : []));
+  }
+  return pairs.filter(([f, c]) => !fits(f, c)).map(([f, c]): Retyped => [c[0], c[1], builtin(f.oid)!.kind]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -603,7 +608,8 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
   // A `transform.column` renames the result's columns, and the module's names are matched under it.
   const rename = (c.options as { transform?: { column?: { from?: unknown } } } | undefined)?.transform?.column?.from;
-  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined);
+  // A transaction or reserved connection keeps no options, so its renaming, if any, is out of reach.
+  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined, false, c.options !== undefined);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -638,7 +644,7 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
  * (postgres.js's from 4.2): each value by its column's decoder, the text the server wrote, or for
  * the columns `binary` names their binary form, which Reylo writes as that text first.
  */
-async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false): Promise<unknown[]> {
+async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false, named = true): Promise<unknown[]> {
   const fields: Field[] = (raw.columns ?? []).map((f) => ({ name: f.name, oid: f.type }));
   const changed = retypedColumns(fields, columns, rename);
   if (!raw.length) return markRetyped([], changed);
@@ -651,9 +657,11 @@ async function rawRows(raw: unknown[] & { columns?: { name: string; type: number
     if (text) return decode;
     return binary?.(f.oid) ? binaryDecoder(f.oid, decode, f.name) : (v: BufferLike) => decode(textOf(v));
   });
-  // The module's names, which a `transform.column` of the app's does not rename; a query defined by
-  // hand has the server's.
-  const byColumns = columns !== undefined && columns.length === fields.length;
+  // The module's names, which a `transform.column` of the app's does not rename, where each field is
+  // its column in its place; a query defined by hand, or a result a migration under `select *`
+  // changed, has the server's, so that no value goes under another column's name. Where the fields'
+  // names went through a renaming Reylo can't reach (`named` false), the count alone says.
+  const byColumns = columns !== undefined && columns.length === fields.length && (!named || fields.every((f, i) => f.name === (rename ? rename(columns[i]![0]) : columns[i]![0])));
   const build = byColumns && row ? row : rowOf(byColumns ? columns.map(([name]) => name) : fields.map((f) => f.name));
   const n = fields.length;
   // Each row's values, decoded into one array the builder copies from.
