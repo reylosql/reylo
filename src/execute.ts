@@ -342,8 +342,60 @@ export type Runtime<D extends Dialect = Dialect> = {
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
 export type Marks = readonly (readonly [number, number])[];
 
-/** The statement as Reylo sends it, its values in binding order, the parameter each binds, and each placeholder's place in the text sent, where the module carries them. */
-export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined };
+/** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on (`whileRunning`). */
+export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined };
+
+/** What `.run()` and `.try()` take after the parameters. */
+export type RunOptions = {
+  /**
+   * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
+   * aborted while the statement runs, the driver cancels it where it can, and a statement that then
+   * fails rejects with `signal.reason`. One the database finished first resolves as it would have.
+   */
+  readonly signal?: AbortSignal | undefined;
+};
+
+/** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
+export function signalOf(options: unknown): AbortSignal | undefined {
+  if (options === undefined) return undefined;
+  if (options === null || typeof options !== "object" || isSignal(options)) throw new TypeError(`The options after the parameters are an object, { signal }; got ${isSignal(options) ? "an AbortSignal itself: pass { signal }" : String(options)}.`);
+  for (const key of Object.keys(options)) if (key !== "signal") throw new TypeError(`The options after the parameters take signal alone; got ${JSON.stringify(key)}.`);
+  const { signal } = options as RunOptions;
+  if (signal === undefined || isSignal(signal)) return signal;
+  throw new TypeError(`The option signal takes an AbortSignal; got ${signal === null ? "null" : typeof signal}.`);
+}
+
+const isSignal = (s: unknown): s is AbortSignal => s !== null && typeof s === "object" && typeof (s as AbortSignal).aborted === "boolean" && typeof (s as AbortSignal).addEventListener === "function" && typeof (s as AbortSignal).removeEventListener === "function";
+
+/**
+ * `running`, with `cancel` run once if `signal` aborts before it settles: the driver's own way of
+ * cancelling the statement it sent. The listener is removed once `running` settles, so a signal
+ * that outlives many statements holds none of them, and the result waits for a cancel that
+ * started to finish, so that it never reaches the next statement on the connection.
+ */
+export function whileRunning<T>(running: Promise<T>, signal: AbortSignal | undefined, cancel: () => unknown): Promise<T> {
+  if (signal === undefined) return running;
+  let cancelling: Promise<unknown> | undefined;
+  const abort = () => {
+    try {
+      // A cancel that fails leaves the statement to finish as it would have.
+      cancelling = Promise.resolve(cancel()).catch(() => {});
+    } catch {}
+  };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  const settle = () => {
+    signal.removeEventListener("abort", abort);
+    return cancelling;
+  };
+  return running.then(
+    async (value) => (await settle(), value),
+    async (error) => {
+      await settle();
+      throw error;
+    },
+  );
+}
 
 /**
  * Each parameter by name: `type` is the engine's type for it. The run time reads it where a
@@ -401,13 +453,14 @@ export function execute<D extends Dialect>(
   client: ClientFor<D>,
   query: QueryModule<D>,
   params: ParamsInput = {},
+  signal?: AbortSignal,
 ): unknown[] | Promise<unknown[]> {
   const { runtime } = query;
   const c = unwrapped(query, client as AnyClient);
-  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params));
+  const onConnection = lent(query, c, (connection) => execute(connection as ClientFor<D>, query, params, signal));
   if (onConnection) return onConnection;
   if (runtime.answersAtOnce?.(c, query)) return withCodecs(query, syncRows(c, query, params));
-  const rows = executeAsync(c, query, params);
+  const rows = executeAsync(c, query, params, signal);
   const plans = jsonPlans(query);
   const after = runtime.after;
   const codecs = query.codecs !== undefined && Object.keys(query.codecs).length > 0;
@@ -550,7 +603,7 @@ export function isDurableObjectSql(c: AnyClient | null | undefined): boolean {
   return c != null && typeof c.exec === "function" && typeof c.prepare !== "function" && typeof c.all !== "function" && "databaseSize" in c;
 }
 
-async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput): Promise<unknown[]> {
+async function executeAsync(c: AnyClient | null | undefined, query: QueryModule, params: ParamsInput, signal: AbortSignal | undefined): Promise<unknown[]> {
   if (c == null || (typeof c !== "object" && typeof c !== "function")) throw unsupported(c, query);
   // Effect SQL's client has an unsafe() whose statement is an Effect, which an await never runs:
   // taken for Bun.sql's on SQLite, a read gave no rows and a write ran nothing. Effect 4 brands
@@ -559,7 +612,13 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   checkParams(query, params);
   // Only a database with a check to make awaits one, so that a driver is handed the statement before anything else is awaited where none is made.
   if (query.runtime.before) await query.runtime.before(c, query);
-  const rows = await query.runtime.run(c, query, statement(query, params));
+  const bound = statement(query, params);
+  // A signal that aborted while a check or a wrapper's connection was awaited sends nothing.
+  if (signal !== undefined) {
+    if (signal.aborted) throw signal.reason;
+    bound.signal = signal;
+  }
+  const rows = await query.runtime.run(c, query, bound);
   if (rows === undefined) throw unsupported(c, query);
   return rows;
 }

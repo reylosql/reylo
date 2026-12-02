@@ -36,7 +36,7 @@ import { DecodeError, describe, ParameterError, type Columns, type Kind } from "
 import { decimalOf, integerOf, parseType, plain, sameColumnType, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
-import type { AnyClient as Client, Bound, Marks, QueryModule, Runtime } from "./execute.ts";
+import { whileRunning, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 
 type AnyClient = Record<string, any>;
 
@@ -767,21 +767,24 @@ async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound:
   const { text, names } = bound;
   const settings: Record<string, string> = { default_format: FORMAT };
   texts(query, bound).forEach((value, i) => (settings[`param_${names[i]}`] = value));
-  let response: { stream?: unknown; response_headers?: unknown } | undefined;
+  let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
+  // A signal kills the statement by its id on the server, which fails its response, and has
+  // nothing to kill once the statement finished.
+  const id = bound.signal !== undefined ? globalThis.crypto?.randomUUID?.() : undefined;
   try {
-    response = await c.exec({ query: text, clickhouse_settings: settings });
+    const running = c.exec({ query: text, clickhouse_settings: settings, ...(id !== undefined ? { query_id: id } : {}) });
+    response = await whileRunning(Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => ({ ...r, read: await bytesOf(r?.stream) })), id === undefined ? undefined : bound.signal, () => c.command({ query: "KILL QUERY WHERE query_id = {id:String} SYNC", query_params: { id } }));
   } catch (error) {
     throw tooLong(error, names, settings) ?? error;
   }
-  const headers = response?.response_headers as Record<string, unknown> | undefined;
+  const headers = response.response_headers as Record<string, unknown> | undefined;
   const tag = headers?.["x-clickhouse-exception-tag"];
   // A statement's own SETTINGS clause outranks the request's, and a format it names is the result's.
   const format = headers?.["x-clickhouse-format"];
   if (typeof format === "string" && format !== "" && format !== FORMAT) {
-    await bytesOf(response?.stream);
     throw new DecodeError(`${query.source ?? "The statement"} returned its result in the format ${format}, and Reylo reads ${FORMAT}: take the format out of the statement's SETTINGS (default_format).`);
   }
-  const { bytes, error } = await bytesOf(response?.stream);
+  const { bytes, error } = response.read;
   const tagged = typeof tag === "string" && tag !== "";
   const failed = tagged ? midStreamError(bytes, tag) : undefined;
   if (failed) throw failed;
