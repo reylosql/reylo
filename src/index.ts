@@ -19,6 +19,10 @@ import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
 import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
+import { CLAUSE, columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
+
+export { count, orderBy, skip, sql, take, where } from "./clauses.ts";
+export type { Clause, Column, Fragment } from "./clauses.ts";
 
 export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
@@ -99,8 +103,8 @@ export type TryResult<Value, E> = { readonly value: Value; readonly error?: unde
 export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>>
   extends StandardTypedV1<Params, Materialize<Row, C>>, StandardQueryV1<Params, Materialize<Row, C>, D> {
   readonly dialect: D;
-  // `sql` and `raw` carry no doc comment: each module declares them as their own text, which a
-  // hover shows. `sql` is the base text: a structured parameter (`::rows`, `::row`, src/rows.ts) in a
+  // `sql` and `raw` carry no doc comment: each module declares `raw` as its own text, which a
+  // hover shows, and `sql` a string, which a query with clauses (`.with`) writes again. `sql` is the base text: a structured parameter (`::rows`, `::row`, src/rows.ts) in a
   // MySQL insert has its column lists written again for the keys each call carries, and the
   // statement Reylo sends ends with the comment naming its file, which `sql` leaves out.
   readonly sql: string;
@@ -142,9 +146,31 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   try(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
+  /**
+   * Each column of the query's rows, by name, for the `sql` tag: `sql\`${query.columns.title} ilike ${pattern}\``.
+   *
+   * @preview A new release may change it.
+   */
+  readonly columns: QueryColumns<Row>;
+  /**
+   * The query with clauses, a new query that leaves this one as it is: `posts = posts.with(where(sql\`${columns.points} > ${7}\`))`.
+   * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
+   * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
+   * takes a query that returns any number of rows, and refuses one that sorts, pages or locks its
+   * rows itself.
+   *
+   * @preview A new release may change it.
+   */
+  with<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
+
+/** What a query with clauses returns, by its last clause: one number after a count, each where it may be either. */
+type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
+
+/** A query's columns, by name, for the `sql` tag. */
+export type QueryColumns<Row> = Row extends object ? { readonly [K in keyof Row & string]: Column<K, Row[K]> } : {};
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
@@ -178,6 +204,8 @@ export type QueryDefinition = {
   key?: readonly string[];
   /** Whether the statement's ORDER BY orders its rows totally, so the order is the same on every run, where the analysis proves it. A build step puts it in the module; the query's Standard Query `ordered` (src/standard-query.ts). */
   ordered?: boolean;
+  /** For a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.with`'s clauses refuse (src/clauses.ts): a build step puts it in the module of every statement the engine read as a query, `{}` for one with none of them. A query defined by hand passes it to take clauses. */
+  outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number };
   /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts): a build step writes them where there are any. */
   codecs?: Readonly<Record<string, Plan>>;
   /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library), which a build step's module imports from the app's install where a codec needs one. */
@@ -281,8 +309,6 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   const dialect = runtime.dialect;
   if (def.postgresTypes) installPostgresTypes(def.postgresTypes);
   const cardinality = (def.cardinality ?? "many") as C;
-  // Reylo's own errors about the query start with its file.
-  const where = def.source ? `${def.source}: ` : "";
   // What the run time reads, kept off the query object, whose `sql` is the compiled statement.
   const module: QueryModule<D> = {
     dialect,
@@ -299,6 +325,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     row: def.row,
     key: def.key,
     ordered: def.ordered,
+    outer: def.outer,
     cardinality,
     value: def.value,
     codecs: def.codecs,
@@ -315,6 +342,20 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     valueChecks: def.valueChecks,
     dimensions: def.dimensions,
   };
+  return queryOf<Params, Row, C, D>(module, def.readOnly ?? false);
+}
+
+/** The key of each query's module, which its clauses are assembled over (src/clauses.ts): a registered symbol, so that a query another copy of reylo built has one too. */
+const MODULE: unique symbol = Symbol.for("reylo.module") as never;
+
+/** The query object of a module: `define`'s, and one with clauses. */
+function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>, readOnly: boolean): Query<Params, Row, C, D> {
+  const { dialect, runtime } = module;
+  const cardinality = (module.cardinality ?? "many") as C;
+  // Reylo's own errors about the query start with its file.
+  const where = module.source ? `${module.source}: ` : "";
+  const def = { sql: module.sql, params: module.params, source: module.source, readOnly, value: module.value };
+  let columns: QueryColumns<Row> | undefined;
   const query: Query<Params, Row, C, D> = {
     dialect,
     sql: compile(module).text,
@@ -361,7 +402,12 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) => (params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["with"],
+    // A clause is a query with it; any other argument is a client to run on. The clauses assemble the
+    // query themselves (src/clauses.ts), so a query holds nothing of them.
+    with: ((first: unknown, ...rest: Clause[]) => (isClause(first) ? queryOf(first[CLAUSE].assemble(module, [first, ...rest]), readOnly) : (params?: Params) => run(first as ClientFor<D>, params ?? ({} as Params)))) as unknown as Query<Params, Row, C, D>["with"],
+    get columns() {
+      return (columns ??= columnsOf(module) as QueryColumns<Row>);
+    },
   };
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
@@ -414,5 +460,6 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         return (rows.length ? element(rows[0]) : null) as Materialize<Row, C>;
     }
   }
+  Object.defineProperty(query, MODULE, { value: module });
   return query;
 }
