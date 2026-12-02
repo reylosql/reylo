@@ -2591,12 +2591,13 @@ pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>,
 /// [`mysql_grants`], over a catalog's reads.
 fn mysql_grants_in(reads: &mut Reads, tools: &[String]) -> Result<Option<Vec<MysqlGrant>>, Error> {
     // One read of the three tables: where the account may read none of them, or only some, they go
-    // unread alike. Each text is cast to the session's character set, since the tables' collations
-    // differ (a routine's name compares without case, a table's with it), which a union refuses.
+    // unread alike. Each text is cast to one character set, since the tables' collations differ (a
+    // routine's name compares without case, a table's with it), which a union refuses: utf8mb4,
+    // which holds every name, where the session's own (`character_set_connection`) may not.
     let Ok(rows) = reads.rows_last(
-        "select cast(user as char) as u, cast(host as char) as h, 'table' as k, cast(table_name as char) as n, null as c, cast(table_priv as char) as p from mysql.tables_priv where db = database()
-        union all select cast(user as char), cast(host as char), 'table', cast(table_name as char), cast(column_name as char), cast(column_priv as char) from mysql.columns_priv where db = database()
-        union all select cast(user as char), cast(host as char), cast(lower(routine_type) as char), cast(routine_name as char), null, cast(proc_priv as char) from mysql.procs_priv where db = database()",
+        "select cast(user as char character set utf8mb4) as u, cast(host as char character set utf8mb4) as h, 'table' as k, cast(table_name as char character set utf8mb4) as n, null as c, cast(table_priv as char character set utf8mb4) as p from mysql.tables_priv where db = database()
+        union all select cast(user as char character set utf8mb4), cast(host as char character set utf8mb4), 'table', cast(table_name as char character set utf8mb4), cast(column_name as char character set utf8mb4), cast(column_priv as char character set utf8mb4) from mysql.columns_priv where db = database()
+        union all select cast(user as char character set utf8mb4), cast(host as char character set utf8mb4), cast(lower(routine_type) as char character set utf8mb4), cast(routine_name as char character set utf8mb4), null, cast(proc_priv as char character set utf8mb4) from mysql.procs_priv where db = database()",
     ) else {
         return Ok(None);
     };
