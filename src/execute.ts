@@ -406,8 +406,8 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | und
 
 /**
  * The call's signal, for a driver that hands it to its own cancellation, which marks it taken: a
- * statement that then fails rejects with the signal's reason, where on any other driver the
- * database's own error stands. `readOnly` alone: where the driver's cancel can leave a write behind
+ * statement that then fails with the cancellation's own error (`cancellation`) rejects with the
+ * signal's reason, where on any other driver, or with any other error, the statement's own stands. `readOnly` alone: where the driver's cancel can leave a write behind
  * it, one that rejects the moment its signal aborts, before the database has answered (Neon's HTTP,
  * Drizzle's driver, mysql2), and ClickHouse, which keeps what a killed write wrote, a statement that
  * may write takes none, so that a write the database made is never reported as cancelled.
@@ -416,6 +416,24 @@ export function takeSignal(query: QueryModule, bound: Bound, readOnly: boolean):
   if (bound.signal === undefined || (readOnly && query.readOnly !== true)) return undefined;
   bound.taken = true;
   return bound.signal;
+}
+
+/**
+ * Whether `error` is the cancellation's own, which a statement its driver cancelled on the signal
+ * fails with: the signal's reason, an AbortError, either as what the driver's error wraps
+ * (`cause`, or Neon's `sourceError`), or the database's own error for a statement it cancelled
+ * (Postgres's query_canceled, ClickHouse's QUERY_WAS_CANCELLED). Any other error, a unique
+ * violation or a lost connection, is the statement's own, and the call rejects with it.
+ */
+async function cancellation(query: QueryModule, error: unknown, signal: AbortSignal): Promise<boolean> {
+  let e: unknown = error;
+  for (let depth = 0; e !== null && typeof e === "object" && depth < 4; depth++) {
+    if (e === signal.reason || (e as { name?: unknown }).name === "AbortError") return true;
+    e = (e as { cause?: unknown; sourceError?: unknown }).cause ?? (e as { sourceError?: unknown }).sourceError;
+  }
+  if (error === signal.reason) return true;
+  const read = (await query.runtime.readError(error)) as { code?: unknown; number?: unknown } | undefined;
+  return read?.code === "57014" || read?.number === 394;
 }
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
@@ -689,8 +707,7 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
   try {
     rows = await query.runtime.run(c, query, bound);
   } catch (error) {
-    // A statement the driver cancelled on the signal fails with its own error for the cancellation.
-    if (bound.taken && signal?.aborted) throw signal.reason;
+    if (bound.taken && signal?.aborted && (await cancellation(query, error, signal))) throw signal.reason;
     throw error;
   }
   if (rows === undefined) throw unsupported(c, query);

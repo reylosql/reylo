@@ -36,7 +36,7 @@ import { DecodeError, describe, ParameterError, type Columns, type Kind } from "
 import { decimalOf, integerOf, parseType, plain, sameColumnType, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
-import { takeSignal, whileRunning, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { takeSignal, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 
 type AnyClient = Record<string, any>;
 
@@ -762,20 +762,51 @@ function texts(query: QueryModule<"clickhouse">, { text, values, names, marks }:
 }
 
 /** A ClickHouse statement's rows on an `@clickhouse/client` client, or undefined on any other client. */
+/** What a ClickHouse statement's cancel holds: Reylo's own controller of the request, whose abort the client takes until the response's headers arrive, and the response's stream once they have. */
+type Cancel = { readonly controller: { readonly signal: unknown; abort(): void }; stream?: unknown };
+
+/**
+ * A statement's rows on a ClickHouse client, which a signal cancels where the statement writes
+ * nothing: ClickHouse keeps what a killed write wrote, so one that may write has none
+ * (`takeSignal`). It aborts the request, through a controller of the call's own, so that the app's
+ * signal is never handed to the client, and the response's stream, which the client no longer
+ * watches the controller for once its headers have come, either of which frees the request's
+ * socket, and kills the statement by its id on the server, which has nothing to kill once the
+ * statement finished. Every failure of a request Reylo aborted is the cancellation's own, so the
+ * call rejects with the signal's reason.
+ */
 async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound: Bound): Promise<unknown[] | undefined> {
   if (!isClient(c)) return undefined;
+  const scope = globalThis as { crypto?: { randomUUID?(): string }; AbortController?: new () => Cancel["controller"] };
+  const id = bound.signal !== undefined && query.readOnly === true && scope.AbortController !== undefined ? scope.crypto?.randomUUID?.() : undefined;
+  const signal = id !== undefined ? takeSignal(query, bound, true) : undefined;
+  const cancel: Cancel | undefined = signal !== undefined ? { controller: new scope.AbortController!() } : undefined;
+  try {
+    return await clickhouseRows(c, query, bound, id, signal, cancel);
+  } catch (error) {
+    if (cancel !== undefined && signal?.aborted) throw signal.reason;
+    throw error;
+  }
+}
+
+async function clickhouseRows(c: Client, query: QueryModule<"clickhouse">, bound: Bound, id: string | undefined, signal: AbortSignal | undefined, cancel: Cancel | undefined): Promise<unknown[]> {
   const { text, names } = bound;
   const settings: Record<string, string> = { default_format: FORMAT };
   texts(query, bound).forEach((value, i) => (settings[`param_${names[i]}`] = value));
   let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
-  // A signal aborts the request, which frees its socket, and kills the statement by its id on the
-  // server, which has nothing to kill once the statement finished. ClickHouse keeps what a killed
-  // write wrote, so a statement that may write has none (`takeSignal`).
-  const id = bound.signal !== undefined && query.readOnly === true ? (globalThis as { crypto?: { randomUUID?(): string } }).crypto?.randomUUID?.() : undefined;
-  const signal = id !== undefined ? takeSignal(query, bound, true) : undefined;
   try {
-    const running = c.exec({ query: text, clickhouse_settings: settings, ...(id !== undefined ? { query_id: id, abort_signal: signal } : {}) });
-    response = await whileRunning(Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => ({ ...r, read: await bytesOf(r?.stream) })), id === undefined ? undefined : signal, () => c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } }));
+    const running = c.exec({ query: text, clickhouse_settings: settings, ...(cancel !== undefined ? { query_id: id, abort_signal: cancel.controller.signal } : {}) });
+    const read = Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => {
+      if (cancel !== undefined) cancel.stream = r?.stream;
+      return { ...r, read: await bytesOf(r?.stream) };
+    });
+    response = await whileRunning(read, signal, () => {
+      cancel!.controller.abort();
+      const stream = cancel!.stream as { destroy?(): unknown; cancel?(): Promise<unknown> } | undefined;
+      if (typeof stream?.destroy === "function") stream.destroy();
+      else stream?.cancel?.().catch(() => {});
+      return c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } });
+    });
   } catch (error) {
     throw tooLong(error, names, settings) ?? error;
   }

@@ -112,9 +112,9 @@ async function runsToItsEnd<T>(run: (signal: AbortSignal) => Promise<T>): Promis
   return value;
 }
 
-/** A statement of five seconds a 150 ms signal cancelled on the server: rejected with the signal's reason well before it would have ended. */
-async function cancels(run: (signal: AbortSignal) => Promise<unknown>) {
-  const signal = AbortSignal.timeout(150);
+/** A statement of five seconds a signal of `after` ms (150 by default) cancelled on the server: rejected with the signal's reason well before it would have ended. */
+async function cancels(run: (signal: AbortSignal) => Promise<unknown>, after = 150) {
+  const signal = AbortSignal.timeout(after);
   const { ms, error } = await timed(() => run(signal));
   assert.equal(error, signal.reason, `rejected with ${String(error)}`);
   assert.ok(ms < 3000, `took ${ms} ms`);
@@ -214,10 +214,11 @@ test("ClickHouse: a running statement that writes nothing is killed on the serve
   try {
     await cancels((signal) => slow.run(client, {}, { signal }));
     await cancels((signal) => slow.try(client, {}, { signal }));
-    // On a client with one socket, which the statement holds, the abort frees it for the KILL.
+    // On a client with one socket, which the statement holds, the abort frees it for the KILL, before the response has begun and once its rows are streaming.
     const single = createClient({ url: CLICKHOUSE, log: { level: 127 }, max_open_connections: 1 });
     try {
       await cancels((signal) => slow.run(single, {}, { signal }));
+      await cancels((signal) => slow.run(single, {}, { signal }), 1200);
       assert.equal(await once.run(single), 1);
     } finally {
       await single.close();
