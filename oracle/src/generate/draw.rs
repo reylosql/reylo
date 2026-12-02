@@ -119,59 +119,40 @@ impl Draw {
 
 /// The tapes a failing tape shrinks to, simplest first: runs of choices removed, then runs zeroed,
 /// then each choice made smaller. The caller replays each and keeps the first that still fails.
-pub fn candidates(tape: &[u64]) -> Vec<Vec<u64>> {
-    let mut out: Vec<Vec<u64>> = Vec::new();
-    let push = |t: Vec<u64>, out: &mut Vec<Vec<u64>>| {
-        if t.as_slice() != tape && !out.contains(&t) {
-            out.push(t);
-        }
-    };
+/// Each is made only when it is asked for, so a long tape costs a copy per candidate tried rather
+/// than one per candidate there is; a candidate made before is skipped, by its hash.
+pub fn candidates(tape: &[u64]) -> impl Iterator<Item = Vec<u64>> + '_ {
+    let n = tape.len();
     // The tail cut off, by halves: a generator reads a tape left to right, so its end is the
     // last things drawn.
-    let mut keep = tape.len() / 2;
-    while keep > 0 {
-        push(tape[..keep].to_vec(), &mut out);
-        keep /= 2;
-    }
-    for size in [8usize, 4, 2, 1] {
-        if size > tape.len() {
-            continue;
-        }
-        let mut at = tape.len() - size;
-        loop {
+    let halves = std::iter::successors(Some(n / 2), |k| Some(k / 2)).take_while(|&k| k > 0).map(move |keep| tape[..keep].to_vec());
+    let removed = [8usize, 4, 2, 1].into_iter().filter(move |&size| size <= n).flat_map(move |size| {
+        (0..=n - size).rev().map(move |at| {
             let mut t = tape.to_vec();
             t.drain(at..at + size);
-            push(t, &mut out);
-            if at == 0 {
-                break;
-            }
-            at -= 1;
-        }
-    }
-    for size in [8usize, 4, 2] {
-        if size > tape.len() {
-            continue;
-        }
-        for at in 0..=tape.len() - size {
-            if tape[at..at + size].iter().all(|&v| v == 0) {
-                continue;
-            }
+            t
+        })
+    });
+    let zeroed = [8usize, 4, 2].into_iter().filter(move |&size| size <= n).flat_map(move |size| {
+        (0..=n - size).filter(move |&at| tape[at..at + size].iter().any(|&v| v != 0)).map(move |at| {
             let mut t = tape.to_vec();
             t[at..at + size].iter_mut().for_each(|v| *v = 0);
-            push(t, &mut out);
-        }
-    }
-    for at in 0..tape.len() {
+            t
+        })
+    });
+    let smaller = (0..n).flat_map(move |at| {
         let v = tape[at];
-        for smaller in [0, v / 2, v.saturating_sub(1)] {
-            if smaller < v {
-                let mut t = tape.to_vec();
-                t[at] = smaller;
-                push(t, &mut out);
-            }
-        }
-    }
-    out
+        [0, v / 2, v.saturating_sub(1)].into_iter().filter(move |&s| s < v).map(move |s| {
+            let mut t = tape.to_vec();
+            t[at] = s;
+            t
+        })
+    });
+    let mut seen = std::collections::HashSet::new();
+    halves.chain(removed).chain(zeroed).chain(smaller).filter(move |t| {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        t.as_slice() != tape && seen.insert(BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(t))
+    })
 }
 
 #[cfg(test)]
@@ -205,7 +186,7 @@ mod tests {
     #[test]
     fn candidates_are_simpler() {
         let tape = vec![3, 0, 5, 1];
-        let all = candidates(&tape);
+        let all: Vec<Vec<u64>> = candidates(&tape).collect();
         assert!(all.iter().all(|t| t.len() < tape.len() || t.iter().sum::<u64>() < tape.iter().sum::<u64>()));
         assert!(all.contains(&vec![3, 0, 5]) && all.contains(&vec![0, 0, 5, 1]));
     }
