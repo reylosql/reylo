@@ -4782,7 +4782,10 @@ impl Alterer for PostgresAlterer {
         let attributes = carried(to, ATTRIBUTE);
         let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
         let why = self.loss(&a, &b);
-        let why_in_text = why.clone().or_else(|| (self.conversion(&a, &b) == Conversion::Cast).then(|| super::THROUGH_TEXT.to_string()));
+        // Through text, a new base type reads the old one's text with its own input, which needn't
+        // take it (money's `$12.34` as numeric) or mean the same.
+        let base = |t: &str, target: bool| unmodified(&self.underlying(t, target).0);
+        let why_in_text = why.clone().or_else(|| (base(&a, false) != base(&b, true)).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
             let Some(why) = why else { continue };
@@ -6190,5 +6193,12 @@ mod tests {
         let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
         d_to.extra[b] = "base bytea".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
+        // Even one the server assigns: the composite's text is what converts.
+        d_to.extra[b] = "base bigint".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bigint with its domain public.d, which converts each value through its text".to_string())]);
+        // A new modifier alone keeps the type's own input.
+        d_from.extra[b] = "base numeric(10,2)".into();
+        d_to.extra[b] = "base numeric(12,2)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
     }
 }
