@@ -193,7 +193,22 @@ pub fn rows(lines: &[&str]) -> Rows {
     // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
     // into a constant.
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-    let holds_aggregate = |j: usize| (j..tree.end(j)).any(|k| !tree.names[k] && function(tree.nodes[k].1).is_some_and(|(_, kind)| kind == Some("aggregate")));
+    // An aggregate of this query's own: one in a subquery is that query's, and one the server
+    // folded into a constant is a constant.
+    let holds_aggregate = |j: usize| {
+        let mut k = j;
+        while k < tree.end(j) {
+            if matches!(tree.kind(k), "QUERY" | "UNION") || tree.nodes[k].1 == "EXPRESSION" {
+                k = tree.end(k);
+                continue;
+            }
+            if !tree.names[k] && function(tree.nodes[k].1).is_some_and(|(_, kind)| kind == Some("aggregate")) {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    };
     let unconditional = |i: usize| {
         let mut child = i;
         loop {
@@ -1442,6 +1457,10 @@ mod tests {
         // Where every other argument holds an aggregate too, no constant settles the call: `count() > 0 AND sum(n) > 0`.
         let both = around("and", 2, 1).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64");
         assert_eq!(read(&both).aggregate, true);
+        // An aggregate of a subquery the server folded is no aggregate of this query's: with it the
+        // condition is a constant, `if((SELECT count() FROM t) = {p:UInt8}, NULL, avg(n))`.
+        let subquery = around("if", 3, 2).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8\n              EXPRESSION\n                QUERY id: 30, is_subquery: 1\n                  PROJECTION COLUMNS\n                    count() UInt64\n                  PROJECTION\n                    LIST id: 31, nodes: 1\n                      FUNCTION id: 32, function_name: count, function_type: aggregate, result_type: UInt64\n                  JOIN TREE\n                    TABLE id: 33, table_name: app.t");
+        assert_eq!(read(&subquery).aggregate, false);
         let folded = AGGREGATE.replace("      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64", "      CONSTANT id: 2, constant_value: NULL, constant_value_type: Nullable(Nothing)\n        EXPRESSION\n          FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64");
         assert_eq!(read(&folded).aggregate, false);
     }
