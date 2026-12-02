@@ -61,6 +61,7 @@ jobs:
     outputs:
       engine: ${{ steps.scope.outputs.engine }}
       tests: ${{ steps.scope.outputs.tests }}
+      engine_parts: ${{ steps.scope.outputs.engine_parts }}
       shards: ${{ steps.scope.outputs.shards }}
       playground: ${{ steps.scope.outputs.playground }}
       postgres19: ${{ steps.scope.outputs.postgres19 }}
@@ -83,7 +84,8 @@ jobs:
           # the docs claim.
           everything() {
             echo engine=true
-            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine -p reylo-migrate -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo 'tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite'
+            echo 'engine_parts=["crates","migrate","scenarios"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\"${1-}]"
             echo playground=true
             echo postgres19=true
@@ -129,14 +131,16 @@ jobs:
           $sqlite && { tests="$tests -p reylo-engine-sqlite"; shards="$shards,\"sqlite\""; }
           $mysql && { tests="$tests -p reylo-engine-mysql"; shards="$shards,\"mysql-1\",\"mysql-2\",\"mysql-slow\""; }
           $clickhouse && { tests="$tests -p reylo-engine-clickhouse"; shards="$shards,\"clickhouse\""; }
-          # The binary's own crates, the migrations and the command line, which link every database.
-          $binary && tests="$tests -p reylo-migrate -p reylo-cli"
+          # The binary's own crates, the migrations and the command line, which link every database; the
+          # migrations' tests run in parts of their own.
+          parts='["crates"]'
+          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
           $rust && tests="$tests -p reylo-build -p reylo --features reylo/mysql,reylo/sqlite,reylo-build/mysql,reylo-build/sqlite"
           if [ -z "$tests" ]; then
             { echo engine=false; echo tests=; echo 'shards=[]'; } >> "$GITHUB_OUTPUT"
           else
-            { echo engine=true; echo "tests=$tests"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
+            { echo engine=true; echo "tests=$tests"; echo "engine_parts=$parts"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
           fi
           # The playground's engine is Postgres's alone, and the Postgres 19 job runs Postgres's engine and the migrations.
           echo "playground=$postgres" >> "$GITHUB_OUTPUT"
@@ -304,16 +308,24 @@ jobs:
   # with no warning, and the tests of the crates the change reaches run. sccache keeps each crate's and
   # each C file's object between runs, SQLite's included, which rust-cache does not keep, since they
   # are the workspace's own.
+  # In three parts side by side, each on a runner of its own: the crates' tests, the build with no warning and
+  # the demos; the migrations' tests (engine/migrate/tests) but their scenarios; and the scenarios, which take
+  # as long as the rest of the migrations' together. Each part takes about ten minutes where a change reaches
+  # every crate.
   engine:
     needs: scope
     if: ${{ !github.event.repository.private && needs.scope.outputs.engine == 'true' }}
-    name: Build and test the engine
+    name: Build and test the engine (${{ matrix.part }})
     runs-on: ubuntu-latest
-    # Its tests take 28 to 40 minutes where a change reaches every crate, half again as long on a slow runner.
-    timeout-minutes: 60
-    # The migrations' tests (engine/migrate/tests) build schemas on these and skip each database whose URL is
-    # unset, and the Rust demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the sqld that REYLO_TEST_SQLD names.
-    # The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on the ClickHouse, and is skipped without one.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.scope.outputs.engine_parts) }}
+    # The migrations' tests build schemas on these and skip each database whose URL is unset, and the Rust
+    # demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the
+    # sqld that REYLO_TEST_SQLD names. The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on
+    # the ClickHouse, which only the crates' part starts.
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -338,7 +350,7 @@ jobs:
           --health-timeout 5s
           --health-retries 60
       clickhouse:
-        image: clickhouse/clickhouse-server:26.8
+        image: ${{ matrix.part == 'crates' && 'clickhouse/clickhouse-server:26.8' || '' }}
         env:
           CLICKHOUSE_PASSWORD: reylo
         ports:
@@ -362,6 +374,8 @@ jobs:
           persist-credentials: false
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.part }}
       # The servers are throwaway: a sync to disk keeps nothing, and the migrations' corpora, which build
       # databases side by side, would wait on each.
       - name: Turn off the servers' syncs to disk
@@ -374,6 +388,7 @@ jobs:
       # The SQLite amalgamation: cargo resolves nothing without it.
       - run: engine/build.sh --prepare
       - name: Build the workspace, with no warning
+        if: matrix.part == 'crates'
         run: |
           set -o pipefail
           cargo build --workspace --all-targets 2>&1 | tee "$RUNNER_TEMP/build.log"
@@ -392,6 +407,7 @@ jobs:
       # pg_cron makes itself only in the database cron.database_name names, which no shadow is, and a server
       # loads it only at start: a cluster of its own, for the migrations' pg_cron scenario.
       - name: Start a Postgres 18 that loads pg_cron
+        if: matrix.part == 'scenarios'
         run: |
           # The package would make and start a cluster of its own too.
           echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
@@ -402,6 +418,7 @@ jobs:
           /usr/lib/postgresql/18/bin/pg_ctl -D "$dir" -l "$dir/log" -w start
           echo "REYLO_TEST_PG_CRON=postgres://postgres@127.0.0.1:25435/postgres" >> "$GITHUB_ENV"
       - name: Install sqld, libSQL's server
+        if: matrix.part == 'scenarios'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/sqld.tar.xz" https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
           echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  $RUNNER_TEMP/sqld.tar.xz" | sha256sum -c
@@ -409,10 +426,28 @@ jobs:
           sqld=$(find "$RUNNER_TEMP" -name sqld -type f | head -1)
           "$sqld" --version
           echo "REYLO_TEST_SQLD=$sqld" >> "$GITHUB_ENV"
-      - run: cargo test ${{ needs.scope.outputs.tests }}
+      - name: Test the crates the change reaches
+        if: matrix.part == 'crates'
+        run: cargo test ${{ needs.scope.outputs.tests }}
+      # Every target of the migrations' crate but the scenarios, which run beside it; its tests are listed
+      # here from their directory, so a new one runs with no change to this.
+      - name: Test the migrations, but their scenarios
+        if: matrix.part == 'migrate'
+        run: |
+          targets=()
+          for file in engine/migrate/tests/*.rs; do
+            name=${file##*/}
+            [ "$name" = scenarios.rs ] || targets+=(--test "${name%.rs}")
+          done
+          cargo test -p reylo-migrate --lib "${targets[@]}"
+          cargo test -p reylo-migrate --doc
+      - name: Test the migrations' scenarios
+        if: matrix.part == 'scenarios'
+        run: cargo test -p reylo-migrate --test scenarios
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos
+        if: matrix.part == 'crates'
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: .github/scripts/rust-demos.sh
