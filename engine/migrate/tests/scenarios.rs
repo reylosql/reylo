@@ -8106,6 +8106,21 @@ mod adversarial {
         );
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "fresh_and_index", &Default::default(), log).await).await, 0, "{}", p.peek());
         assert!(!p.output().contains("Backfill existing rows"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A new column added alongside its check on an existing table also emits the backfill note.
+        p.schema(
+            "create table users (id int primary key, n int not null constraint n_pos check (n > 0), code text, email text constraint users_email_key unique, score int default 0 constraint users_score_pos check (score > 0));
+            create index users_code_idx on users (code);
+            create index users_email_idx on users (email);
+            create table fresh (id int primary key, m int check (m > 0));",
+        );
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "add_score", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"» Backfill existing rows before add constraint … not valid:");
+        let score_files = written(&p, "add_score");
+        assert_eq!(score_files.len(), 2, "{score_files:?}");
+        assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
+        assert!(score_files[1].contains("validate constraint users_score_pos"), "{}", score_files[1]);
     }
 
     /// The files `reylo migrate new <name>` wrote, in order, each as its text.
