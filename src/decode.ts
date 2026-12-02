@@ -32,6 +32,7 @@ import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
 import { readPostgresError } from "./query-error.ts";
+import { markRetyped, readingRetyped, type Retyped } from "./trace.ts";
 
 type AnyClient = Record<string, any>;
 type Field = { name: string; oid: number };
@@ -190,29 +191,21 @@ export function installPostgresCatalog(c: typeof postgresCatalog): void {
 
 /**
  * The decoder of each field a result named: a row value's by the module's column, a built-in type's
- * by its oid, a created type's by the module's column (when the module's columns match the result's)
- * or by what the catalog said.
+ * by its oid, a created type's by what the catalog said or by the module's column (`declaredColumn`).
+ * A module's kind is its column's, so it is read off each result's own fields and never kept by
+ * oid: on a database whose columns differ from the ones the query was built against (in another
+ * order, or one a migration added of the same type), it would decode another column's values.
  */
-async function fieldDecoders(fields: Field[], columns: Columns | undefined, key: object, load: Load, rename?: (name: string) => string): Promise<Decoder[]> {
-  const declared = declaredColumn(fields, columns, rename);
+async function fieldDecoders(fields: Field[], columns: Columns | undefined, key: object, load: Load, rename?: (name: string) => string, named = true): Promise<Decoder[]> {
+  const declared = declaredColumn(fields, columns, rename, named);
   const created = fields.map((f, i) => [f, i] as const).filter(([f]) => f.oid >= FIRST_USER_OID);
   const known = learnedOf(key);
-  // Where the result has the module's columns, each created type's kind is learned for the client;
-  // a kind matched by name after a migration holds for this result alone, so that a wrong match
-  // never reaches another query.
-  const positional = columns !== undefined && columns.length === fields.length;
-  if (positional) {
-    for (const [f, i] of created) {
-      const column = declared(f, i);
-      if (column && !known.has(f.oid)) known.set(f.oid, { kind: column[1], delim: column[2] ?? "," });
-    }
-  }
   // A created type no column of the module's declares (one a migration added under `select *`), or
   // any for a query defined by hand with no columns: the catalog says, where `defineQuery` installed it.
-  const unmet = created.filter(([f, i]) => !known.has(f.oid) && (positional || !declared(f, i))).map(([f]) => f.oid);
+  const unmet = created.filter(([f, i]) => !known.has(f.oid) && !declared[i]).map(([f]) => f.oid);
   if (unmet.length) await catalog?.(key, unmet, load);
   return fields.map((f, i) => {
-    const column = declared(f, i);
+    const column = declared[i];
     if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(column[1], column[2]);
     const b = builtinDecoder(f.oid);
     if (b) return b;
@@ -222,41 +215,76 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
 }
 
 /**
- * The module's column a result's field is: by position where the result has the module's count of
- * columns, else, after a migration under `select *` added or dropped one, by name, the last column of
- * each name, as a row holds it, for a field whose name no other field of the result has.
- * `rename` is a driver's own renaming of a result's names (postgres.js's `transform.column` before
- * 4.2), which the module's names are matched under; where it isn't reachable (a transaction or
- * reserved connection of such a version keeps no options), a renamed field matches nothing. A field no declaration
- * matches is read by its type where the catalog says it, else as its text, never by a guess: a
- * name that only looks like a declared one may be a column a migration added beside it.
+ * The module's column each of a result's fields is, where its type is the column's (`fits`), else
+ * undefined: such a field, or one no column matches, is read by its type where the catalog says it,
+ * else as its text, never by a guess.
  */
-function declaredColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): (f: Field, i: number) => Columns[number] | undefined {
-  if (!columns?.length) return () => undefined;
-  // A field of a built-in type whose kind is not the declared one (a column a migration retyped or
-  // replaced) is read by its type. Postgres gives an array of every rank one oid, so an array's kind
-  // is compared without its rank. A row type's oid (`record`, a shared catalog's) says nothing of its
-  // fields, and the declaration does.
-  const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
-  const fits = (f: Field, c: Columns[number] | undefined) => {
-    if (c === undefined) return undefined;
-    const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
-    return b === undefined || rankless(b.kind) === rankless(c[1]) ? c : undefined;
-  };
-  if (columns.length === fields.length) return (f, i) => fits(f, columns[i]);
-  const byName = new Map(lastOfEach(columns).map((c) => [rename ? rename(c[0]) : c[0], c] as const));
-  // A name more than one field has (a column a migration added under a name the statement gives
-  // another, or one a renaming makes the same) says nothing of which field a declaration is: none of
-  // them takes a declared kind, and each is read by its type, or as its text, never by a guess.
-  const count = new Map<string, number>();
-  for (const f of fields) count.set(f.name, (count.get(f.name) ?? 0) + 1);
-  return (f) => fits(f, count.get(f.name) === 1 ? byName.get(f.name) : undefined);
+function declaredColumn(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): (Columns[number] | undefined)[] {
+  return pairedColumns(fields, columns, rename, named).columns.map((c, i) => (c !== undefined && fits(fields[i]!, c) ? c : undefined));
+}
+
+/**
+ * The module's column each of a result's fields stands for, whatever its type. In their places where
+ * each field has its column's name, a name the statement repeats included: Postgres names a result's
+ * columns, and the module has the names it gave them. Else a database whose table differs from the
+ * one the query was built against under `select *` (a column a migration added, dropped, renamed or
+ * moved, a table whose columns are in another order) has each field by name, where the result and the
+ * module each have one column of it: a name more than one has (`select a.id, b.id`, or a column a
+ * migration added under a name the statement gives another) says nothing of which field a
+ * declaration is, and none of them takes one. `rename` is a driver's own renaming of a result's names
+ * (postgres.js's `transform.column` before 4.2), which the module's names are matched under. Where a
+ * renaming may have gone unseen (`named` false: a transaction or reserved connection of such a
+ * version keeps no options), a result whose every field pairs by name is paired so, and one whose
+ * names the module doesn't have, which a renaming gave them, is in its places where it is as wide.
+ */
+function pairedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): { inPlace: boolean; columns: (Columns[number] | undefined)[] } {
+  if (!columns?.length) return { inPlace: false, columns: fields.map(() => undefined) };
+  const declared = columns.map(([name]) => (rename ? rename(name) : name));
+  const result = fields.map((f) => f.name);
+  const inPlace = { inPlace: true, columns: [...columns] };
+  if (columns.length === fields.length && result.every((name, i) => name === declared[i])) return inPlace;
+  const count = (names: readonly string[]) => names.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map<string, number>());
+  const inFields = count(result);
+  const inColumns = count(declared);
+  const byName = new Map(columns.map((c, i) => [declared[i]!, c] as const));
+  const paired = result.map((name) => (inFields.get(name) === 1 && inColumns.get(name) === 1 ? byName.get(name) : undefined));
+  if (!named && columns.length === fields.length && !paired.every((c) => c !== undefined)) return inPlace;
+  return { inPlace: false, columns: paired };
+}
+
+/**
+ * Whether a field's type is the module's column's kind. A field of a built-in type whose kind is not
+ * the declared one (a column a migration retyped or replaced) is read by its type. Postgres gives an
+ * array of every rank one oid, so an array's kind is compared without its rank. A row type's oid
+ * (`record`, a shared catalog's) says nothing of its fields, and the declaration does; nor does a
+ * type the database created, which the declaration names.
+ */
+function fits(f: Field, c: Columns[number]): boolean {
+  const b = ROW_OIDS.has(f.oid) ? undefined : builtin(f.oid);
+  return b === undefined || rankless(b.kind) === rankless(c[1]);
+}
+
+const rankless = (kind: Kind) => kind.replace(/(?:\[\])+$/, "[]");
+
+/**
+ * The module's columns the result has under another built-in type than the one the query was built
+ * against (`fits`): a column a migration retyped since the build. A column the result adds, as one a
+ * migration added under `select *`, is none of them.
+ */
+function retypedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): Retyped[] {
+  const paired = pairedColumns(fields, columns, rename, named).columns;
+  // Of the fields a name repeats, the last, whose value the row keeps.
+  const last = new Map(fields.map((f, i) => [f.name, i]));
+  return fields.flatMap((f, i) => {
+    const c = paired[i];
+    return c !== undefined && last.get(f.name) === i && !fits(f, c) ? [[c[0], c[1], builtin(f.oid)!.kind] as Retyped] : [];
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
 // pg and everything built on it: a per-query table that answers every oid.
 
-/** The text of a value whose type the database created and Reylo had not met; decoded before `run` returns. */
+/** The text of a value whose type the database created and the catalog has not given; decoded by its field before `run` returns. */
 class Pending {
   readonly oid: number;
   readonly text: string;
@@ -321,56 +349,63 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
   // Where the result names its fields, each is the module's column only as `declaredColumn` matches it
   // (a column a migration retyped is read by its type).
   const resultFields = !Array.isArray(result) && result.fields ? result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID })) : undefined;
-  const declared = resultFields && declaredColumn(resultFields, columns);
-  const moduleColumns = resultFields && declared
-    ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
-        const c = declared(resultFields[i]!, i);
-        return c && byModule(c[1]) ? [[resultFields[i]!.name, c[1], c[2]] as const] : [];
-      })
-    : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
-  if (moduleColumns?.length) {
-    const decoders = moduleColumns.map(([name, kind, delim]) => [name, textDecoder(kind, delim)] as const);
-    for (const row of rows) {
-      for (const [name, decode] of decoders) {
-        const v = row[name];
-        if (typeof v === "string") row[name] = decode(v);
+  const changed = resultFields && retypedColumns(resultFields, columns);
+  markRetyped(rows, changed);
+  // What decoding the rows throws carries the columns a migration retyped, which are often why.
+  try {
+    const declared = resultFields && declaredColumn(resultFields, columns);
+    const moduleColumns = resultFields && declared
+      ? lastOfEach(resultFields.map((f, i) => [f.name, i] as const)).flatMap(([, i]) => {
+          const c = declared[i];
+          return c && byModule(c[1]) ? [[resultFields[i]!.name, c[1], c[2]] as const] : [];
+        })
+      : columns && lastOfEach(columns).filter(([, kind]) => byModule(kind));
+    if (moduleColumns?.length) {
+      const decoders = moduleColumns.map(([name, kind, delim]) => [name, textDecoder(kind, delim)] as const);
+      for (const row of rows) {
+        for (const [name, decode] of decoders) {
+          const v = row[name];
+          if (typeof v === "string") row[name] = decode(v);
+        }
       }
     }
-  }
-  if (!types.sawPending()) return rows;
-  // Each field's decoder, by the module's columns (`fieldDecoders`), for the last field of each name,
-  // the one a row holds. A result with no fields (a pg-promise object's query() hands back the rows
-  // alone) reads each value by the module's column of its name, for this result alone.
-  const byField = new Map<string, Decoder>();
-  if (result.fields && !Array.isArray(result)) {
-    const fields = result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID }));
-    const decoders = await fieldDecoders(fields, columns, key, load);
-    fields.forEach((f, i) => byField.set(f.name, decoders[i]!));
-  } else {
+    if (!types.sawPending()) return rows;
+    // Each field's decoder, by the module's columns (`fieldDecoders`), for the last field of each name,
+    // the one a row holds. A result with no fields (a pg-promise object's query() hands back the rows
+    // alone) reads each value by the module's column of its name, for this result alone.
+    const byField = new Map<string, Decoder>();
+    if (result.fields && !Array.isArray(result)) {
+      const fields = result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID }));
+      const decoders = await fieldDecoders(fields, columns, key, load);
+      fields.forEach((f, i) => byField.set(f.name, decoders[i]!));
+    } else {
+      const known = learnedOf(key);
+      const byName = new Map(lastOfEach(columns ?? []).map((c) => [c[0], c] as const));
+      const unmet = new Set<number>();
+      for (const row of rows) for (const name in row) if (row[name] instanceof Pending && !known.has((row[name] as Pending).oid) && !byName.has(name)) unmet.add((row[name] as Pending).oid);
+      if (unmet.size) await catalog?.(key, unmet, load);
+      for (const row of rows) {
+        for (const name in row) {
+          const v = row[name];
+          if (!(v instanceof Pending) || byField.has(name)) continue;
+          const k = known.get(v.oid);
+          const column = byName.get(name);
+          byField.set(name, k ? textDecoder(k.kind, k.delim) : column ? textDecoder(column[1], column[2]) : textDecoder("text"));
+        }
+      }
+    }
+    // A key no field has (a pg-promise `receive` that renamed the row, refused after): by its type, or as its text.
     const known = learnedOf(key);
-    const byName = new Map(lastOfEach(columns ?? []).map((c) => [c[0], c] as const));
-    const unmet = new Set<number>();
-    for (const row of rows) for (const name in row) if (row[name] instanceof Pending && !known.has((row[name] as Pending).oid) && !byName.has(name)) unmet.add((row[name] as Pending).oid);
-    if (unmet.size) await catalog?.(key, unmet, load);
     for (const row of rows) {
       for (const name in row) {
         const v = row[name];
-        if (!(v instanceof Pending) || byField.has(name)) continue;
-        const k = known.get(v.oid);
-        const column = byName.get(name);
-        byField.set(name, k ? textDecoder(k.kind, k.delim) : column ? textDecoder(column[1], column[2]) : textDecoder("text"));
+        if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim))(v.text);
       }
     }
+    return rows;
+  } catch (error) {
+    throw markRetyped(error, changed);
   }
-  // A key no field has (a pg-promise `receive` that renamed the row, refused after): by its type, or as its text.
-  const known = learnedOf(key);
-  for (const row of rows) {
-    for (const name in row) {
-      const v = row[name];
-      if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim))(v.text);
-    }
-  }
-  return rows;
 }
 
 /**
@@ -505,27 +540,30 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
   const fields: Field[] = (result.fields ?? []).map((f: { name: string; dataTypeID: number }) => ({ name: f.name, oid: f.dataTypeID }));
   // Created types, which the table kept as text, an oid the table did not name, which went through
   // the instance's parser, and a row value, whose oid says nothing of its fields.
-  const byColumn = columns && columns.length === fields.length ? columns : undefined;
+  const paired = pairedColumns(fields, columns).columns;
+  const changed = retypedColumns(fields, columns);
   // A row holds the last column of each name, which only that column's kind decodes.
   const last = new Map(fields.map((f, i) => [f.name, i]));
-  const after = fields.map((f, i) => [f, i] as const).filter(([f, i]) => last.get(f.name) === i && (f.oid >= FIRST_USER_OID || !(f.oid in parsers) || (byColumn !== undefined && isRowKind(byColumn[i]![1]))));
+  const after = fields.map((f, i) => [f, i] as const).filter(([f, i]) => last.get(f.name) === i && (f.oid >= FIRST_USER_OID || !(f.oid in parsers) || (paired[i] !== undefined && isRowKind(paired[i]![1]))));
   if (after.length) {
     const load: Load = async (sql) => (await db.query(sql, [], { rowMode: "array", parsers: { 25: keepText } })).rows;
     const decoders = await fieldDecoders(fields, columns, db, load);
-    const kinds = fields.map((f, i) => byColumn?.[i]![1] ?? builtin(f.oid)?.kind ?? learnedOf(db).get(f.oid)?.kind ?? "text");
-    for (const [f, i] of after) {
-      const decode = decoders[i]!;
-      for (const row of rows) {
-        const v = row[f.name];
-        if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined);
+    const kinds = fields.map((f, i) => paired[i]?.[1] ?? builtin(f.oid)?.kind ?? learnedOf(db).get(f.oid)?.kind ?? "text");
+    readingRetyped(changed, () => {
+      for (const [f, i] of after) {
+        const decode = decoders[i]!;
+        for (const row of rows) {
+          const v = row[f.name];
+          if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined);
+        }
       }
-    }
+    });
   }
   if (!named || fields.some((f) => !named!.has(f.oid))) {
     if (pgliteOids.size >= PGLITE_STATEMENTS) pgliteOids.clear();
     pgliteOids.set(text, (named = new Set([...(named ?? []), ...fields.map((f) => f.oid)])));
   }
-  return rows;
+  return markRetyped(rows, changed);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,7 +599,8 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
   // A `transform.column` renames the result's columns, and the module's names are matched under it.
   const rename = (c.options as { transform?: { column?: { from?: unknown } } } | undefined)?.transform?.column?.from;
-  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined);
+  // A transaction or reserved connection keeps no options, so its renaming, if any, is out of reach.
+  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined, false, c.options !== undefined);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -596,35 +635,55 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
  * (postgres.js's from 4.2): each value by its column's decoder, the text the server wrote, or for
  * the columns `binary` names their binary form, which Reylo writes as that text first.
  */
-async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false): Promise<unknown[]> {
+async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false, named = true): Promise<unknown[]> {
   const fields: Field[] = (raw.columns ?? []).map((f) => ({ name: f.name, oid: f.type }));
-  if (!raw.length) return [];
+  const changed = retypedColumns(fields, columns, rename, named);
+  if (!raw.length) return markRetyped([], changed);
   for (const r of raw) {
     if (!Array.isArray(r) || r.length !== fields.length || !r.every((v) => v === null || (text ? typeof v === "string" : v instanceof Uint8Array))) throw new TypeError(transformed);
   }
-  const decoders = await fieldDecoders(fields, columns, key, load, rename);
+  const decoders = await fieldDecoders(fields, columns, key, load, rename, named);
   const read = fields.map((f, i): ((v: never) => unknown) => {
     const decode = decoders[i]!;
     if (text) return decode;
     return binary?.(f.oid) ? binaryDecoder(f.oid, decode, f.name) : (v: BufferLike) => decode(textOf(v));
   });
-  // The module's names, which a `transform.column` of the app's does not rename; a query defined by
-  // hand has the server's.
-  const byColumns = columns !== undefined && columns.length === fields.length;
-  const build = byColumns && row ? row : rowOf(byColumns ? columns.map(([name]) => name) : fields.map((f) => f.name));
+  // The module's names, which a `transform.column` of the app's does not rename, where each field is
+  // its column in its place; a query defined by hand, or a result a migration under `select *`
+  // changed, has the server's, so that no value goes under another column's name. Where the fields'
+  // names went through a renaming Reylo can't reach (`named` false), the count alone says.
+  const inPlace = columns !== undefined && pairedColumns(fields, columns, rename, named).inPlace;
+  const build = inPlace && row ? row : rowOf(inPlace ? columns.map(([name]) => name) : keysOf(fields, columns, rename));
   const n = fields.length;
   // Each row's values, decoded into one array the builder copies from.
   const decoded = new Array<unknown>(n);
   const out = new Array(raw.length);
-  for (let r = 0; r < raw.length; r++) {
-    const values = raw[r] as (BufferLike | string | null)[];
-    for (let i = 0; i < n; i++) {
-      const v = values[i];
-      decoded[i] = v === null || v === undefined ? null : read[i]!(v as never);
+  readingRetyped(changed, () => {
+    for (let r = 0; r < raw.length; r++) {
+      const values = raw[r] as (BufferLike | string | null)[];
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        decoded[i] = v === null || v === undefined ? null : read[i]!(v as never);
+      }
+      out[r] = build(decoded);
     }
-    out[r] = build(decoded);
-  }
-  return out;
+  });
+  return markRetyped(out, changed);
+}
+
+/**
+ * The keys of a result that is not the module's columns in their places: each field the module's
+ * column of its name goes under the module's name, which a renaming does not touch, where the result
+ * and the module each have one of that name; any other field, as one a migration added, under its own.
+ */
+function keysOf(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string): string[] {
+  if (!columns?.length || !rename) return fields.map((f) => f.name);
+  const count = (names: readonly string[]) => names.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map<string, number>());
+  const inFields = count(fields.map((f) => f.name));
+  const renamed = columns.map(([name]) => [rename(name), name] as const);
+  const inColumns = count(renamed.map(([to]) => to));
+  const declared = new Map(renamed);
+  return fields.map((f) => (inFields.get(f.name) === 1 && inColumns.get(f.name) === 1 ? declared.get(f.name)! : f.name));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -852,23 +911,29 @@ export const BUN_MYSQL: BunDatabase = { value: (kind, v, name) => coerce(kind, v
 export const BUN_POSTGRES: BunDatabase = { value: (kind, v, name, delim) => coercePostgres(kind, v, name, delim, "decoded"), oid: (oid) => builtin(oid) };
 
 export function bunRows(rows: unknown[], columns: Columns | undefined, db: BunDatabase): unknown[] {
+  // Only Postgres's columns name a type the module's kinds are compared with, by oid.
+  const fields = db.oid && Array.isArray(rows) ? described(rows) : undefined;
+  const changed = fields && retypedColumns(fields.map((f) => ({ name: f.name, oid: f.type })), columns);
+  markRetyped(rows, changed);
   if (!Array.isArray(rows) || !rows.length) return Array.isArray(rows) ? rows : [];
   const work = columns ? declaredWork(rows, columns, db) : describedWork(rows, db);
   if (!work.length) return rows;
-  for (const row of rows as Record<string, unknown>[]) {
-    for (const [name, kind, delim, type, digits] of work) {
-      const v = row[name];
-      if (v === null || v === undefined) continue;
-      row[name] = kind === "unknown" ? byType(v, name) : bunValue(db, kind, v, name, delim, type, digits);
+  readingRetyped(changed, () => {
+    for (const row of rows as Record<string, unknown>[]) {
+      for (const [name, kind, delim, type, digits] of work) {
+        const v = row[name];
+        if (v === null || v === undefined) continue;
+        row[name] = kind === "unknown" ? byType(v, name) : bunValue(db, kind, v, name, delim, type, digits);
+      }
     }
-  }
+  });
   return rows;
 }
 
-/** The columns Bun.sql describes, where it does and they are the module's (by count). */
-function described(rows: unknown[], count?: number): BunColumn[] | undefined {
+/** The columns Bun.sql describes, where it does. */
+function described(rows: unknown[]): BunColumn[] | undefined {
   const d = (rows as { columns?: unknown }).columns;
-  return Array.isArray(d) && (count === undefined || d.length === count) && d.every((c) => typeof c?.type === "number" && typeof c.name === "string") ? (d as BunColumn[]) : undefined;
+  return Array.isArray(d) && d.every((c) => typeof c?.type === "number" && typeof c.name === "string") ? (d as BunColumn[]) : undefined;
 }
 
 /**
@@ -880,9 +945,15 @@ function described(rows: unknown[], count?: number): BunColumn[] | undefined {
 function declaredWork(rows: unknown[], columns: Columns, db: BunDatabase): BunWork[] {
   const kept = lastOfEach(columns.map(([name, kind, delim], i) => [name, kind, delim, i] as const)).filter(([, kind]) => BUN_KINDS.test(kind));
   const needsType = (kind: Kind) => kind.split("|").some((k) => k === "int8" || k === "timestamp");
-  const meta = !db.oid && kept.some(([, kind]) => needsType(kind)) ? described(rows, columns.length) : undefined;
+  const meta = !db.oid && kept.some(([, kind]) => needsType(kind)) ? described(rows) : undefined;
+  // The result's column each of the module's is: in its place where the result is still the module's
+  // columns (`namesInResult`), else the one of its name, which a table whose columns are in another order moves.
+  const declared = columns.map(([name]) => name);
+  const inPlace = meta !== undefined && meta.length === columns.length && namesInResult(declared, meta.map((c) => c.name)) === declared;
+  const byName = new Map(meta?.map((c) => [c.name, c] as const));
+  const once = (name: string) => meta!.filter((c) => c.name === name).length === 1 && declared.filter((n) => n === name).length === 1;
   return kept.map(([name, kind, delim, i]) => {
-    const c = meta && needsType(kind) ? meta[i] : undefined;
+    const c = !meta || !needsType(kind) ? undefined : inPlace ? meta[i] : once(name) ? byName.get(name) : undefined;
     return c ? [name, kind, delim, c.type, fractionDigits(c)] : [name, kind, delim];
   });
 }
@@ -1046,6 +1117,8 @@ export async function slonik(c: AnyClient, text: string, marks: Marks | undefine
 
 /** Slonik's rows in Reylo's representation, by each column's kind, or for a query defined by hand by its type's oid. */
 function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined): unknown[] {
+  const changed = retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns);
+  markRetyped(rows, changed);
   if (!rows.length) return rows;
   const work: readonly (readonly [string, Kind, string?])[] =
     columns ??
@@ -1055,9 +1128,11 @@ function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dat
     });
   // The last column of each name, whose value the row holds: decoded once, by that column's kind.
   const kept = lastOfEach(work);
-  for (const row of rows) {
-    for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim);
-  }
+  readingRetyped(changed, () => {
+    for (const row of rows) {
+      for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim);
+    }
+  });
   return rows;
 }
 
