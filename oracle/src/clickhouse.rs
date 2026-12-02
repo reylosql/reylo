@@ -542,12 +542,12 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
             // Each run with its state's place: the seeded database is the first, the empty one the second.
             // A write runs once, or with each assignment where a read-back says what each one stored.
             let read = reads.get(file);
-            // A column's type or the row count that differs from the analysis on some runs, by the
-            // state and what differs, and those that another run on the same state held to: a
-            // parameter ClickHouse reads as a constant decides how it folds what it computes, so
-            // an edge value can give another type or drop an aggregate's row. Where another value
-            // gives the analysis's answer on the same rows, the result follows the parameter's
-            // value, which the analysis cannot follow for every value (a documented limit).
+            // A column's type that differs from the analysis on some runs, by the state and the
+            // column, and those another run on the same state held to: a parameter ClickHouse reads
+            // as a constant decides how it folds what it computes, so an edge value can give another
+            // type. Where another value gives the analysis's type on the same rows, the type follows
+            // the parameter's value, which the analysis cannot follow for every value (a documented
+            // limit). A row count follows the values as a WHERE's filter does, and stays checked.
             let mut differed: Vec<(usize, String, String)> = Vec::new();
             let mut held: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
             let runs: Vec<(usize, &Http, &Vec<String>)> = if writes { all.iter().take(if read.is_some() { all.len() } else { 1 }).map(|values| (0, &states[0], values)).collect() } else { states.iter().enumerate().flat_map(|(state, http)| all.iter().map(move |values| (state, http, values))).collect() };
@@ -608,11 +608,9 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     named.push(came);
                 }
                 match (cardinality, rows.len()) {
-                    ("one", n) if n != 1 => differed.push((state, "rows".into(), format!("{file}: returned {n} row(s), typed one (with {})", shown()))),
-                    ("at_most_one" | "maybeOne", n) if n > 1 => differed.push((state, "rows".into(), format!("{file}: returned {n} rows, typed at most one (with {})", shown()))),
-                    _ => {
-                        held.insert((state, "rows".into()));
-                    }
+                    ("one", n) if n != 1 => problems.push(format!("{file}: returned {n} row(s), typed one (with {})", shown())),
+                    ("at_most_one" | "maybeOne", n) if n > 1 => problems.push(format!("{file}: returned {n} rows, typed at most one (with {})", shown())),
+                    _ => {}
                 }
                 for row in &rows {
                     for ((value, column), came) in row.iter().zip(&columns).zip(&named) {
