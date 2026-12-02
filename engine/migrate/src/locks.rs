@@ -1301,11 +1301,9 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     let mut faithful = known;
-    // The columns whose drops the copy was left without, by every statement so far.
-    let mut dropped: Vec<String> = Vec::new();
+    // Each index's columns whose drops the copy was left without, by every statement so far.
+    let mut gone: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for change in changes.into_iter().flatten().filter(|_| known) {
-        // A column added again is the table's from then on, and so is an index on it.
-        dropped.retain(|column| !change.iter().filter_map(|r| r.makes.as_deref()).any(|made| made.eq_ignore_ascii_case(column)));
         let mut clauses = Vec::new();
         for replay in change {
             let has = match &replay.only_if {
@@ -1332,21 +1330,20 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 last = kept.len();
                 if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
                     took = true;
-                    // A column whose drop is left off takes with it the indexes on it alone, or on it and
-                    // others dropped so, which the table has lost; MySQL keeps one on other columns too,
-                    // without it.
-                    dropped.extend(clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase));
-                    if dropped.iter().any(|column| column.contains('\\')) {
-                        return strip(db, copy).await;
-                    }
+                    // A column whose drop is left off leaves each index the copy has on it without it,
+                    // which MySQL drops once it is on no other column, as the table has lost it.
+                    let dropped: Vec<String> = clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
                     if !dropped.is_empty() {
                         let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
                         for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await? {
-                            parts.entry(r.text("i").to_string()).or_default().push(r.text("c").to_lowercase());
+                            parts.entry(r.text("i").to_lowercase()).or_default().push(r.text("c").to_lowercase());
                         }
                         for (index, columns) in parts {
-                            if columns.iter().all(|c| dropped.contains(c)) {
+                            let without = gone.entry(index.clone()).or_default();
+                            without.extend(columns.iter().filter(|c| dropped.contains(c)).cloned());
+                            if columns.iter().all(|c| without.contains(c)) {
                                 let _ = db.exec(&format!("alter table {copy} drop index `{}`", index.replace('`', "``"))).await;
+                                gone.remove(&index);
                             }
                         }
                     }
@@ -1412,8 +1409,6 @@ struct Replay {
     column: bool,
     /// The column of the table's it drops.
     drops: Option<String>,
-    /// The column it adds.
-    makes: Option<String>,
 }
 
 /// An `alter table` under `lock tables`, as its grammar says it, or its text alone where the grammar
@@ -1599,15 +1594,14 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     // replaces one is there for a later statement; a foreign key doesn't, as the copy has none. Each
     // column's change goes on it, with what that does to the column's indexes.
     let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, drops: None, makes: None }),
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, drops: None }),
         _ => {
             let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
             let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
             let column = column(id);
             let at = if words(id).get(1).is_some_and(|w| w == "COLUMN") { 2 } else { 1 };
-            let named = |first: &str| (column && words(id)[0] == first).then(|| tree.leaves_of(id).nth(at).map(|leaf| unquote(tree.slice(leaf)))).flatten();
-            let (drops, makes) = (named("DROP"), named("ADD"));
-            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column, drops, makes })
+            let drops = (column && words(id)[0] == "DROP").then(|| tree.leaves_of(id).nth(at).map(|leaf| unquote(tree.slice(leaf)))).flatten();
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column, drops })
         }
     }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
