@@ -2648,7 +2648,7 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
         // No lock: the history isn't linear, and the migrations run in name order.
         lock::State::Missing => Ok(lock::Lock::default()),
         lock::State::Conflicted => Err(Problem::new("lock-conflict", "The lock has a merge conflict: another branch added migrations too".to_string())
-            .note(format!("Keep main's lines and delete this branch's: git checkout --theirs {path} while merging main in, --ours while rebasing, or jj resolve --tool :ours {path} after jj rebase onto main."))
+            .note(format!("Keep main's lines and delete this branch's: git checkout --theirs {} while merging main in, --ours while rebasing, or jj resolve --tool :ours {} after jj rebase onto main.", shell_word(&path), jj_file(&path)))
             .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"])),
         lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from what a database applied", &["reylo migrate history pull"])),
         lock::State::Unreadable(why) => Err(unreadable_lock_problem(opts, &why)),
@@ -2735,13 +2735,13 @@ fn old_lock(opts: &Options) -> Option<Problem> {
     Some(if locked {
         Problem::new("lock-old-name", format!("Both {was} and {is} are here"))
             .note(format!("{is} is the lock, and {was} its name before 0.8.0, which nothing reads."))
-            .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {was}")])
-            .fix("In jj, which records the deletion itself", &[&format!("rm {was}")])
+            .fix(format!("Keep {is} and delete {was}"), &[&format!("git rm {}", shell_word(&was))])
+            .fix("In jj, which records the deletion itself", &[&format!("rm {}", shell_word(&was))])
     } else {
         Problem::new("lock-old-name", format!("The lock's old name is {was}: it is {is} now"))
             .note("Nothing reads it under that name, and read as no lock, it would run the migrations in name order.")
-            .fix("Rename it", &[&format!("git mv {was} {is}")])
-            .fix("In jj, which records the rename itself", &[&format!("mv {was} {is}")])
+            .fix("Rename it", &[&format!("git mv {} {}", shell_word(&was), shell_word(&is))])
+            .fix("In jj, which records the rename itself", &[&format!("mv {} {}", shell_word(&was), shell_word(&is))])
     })
 }
 
@@ -8728,6 +8728,15 @@ fn shell_word(name: &str) -> String {
     format!("'{}'", name.replace('\'', "'\\''"))
 }
 
+/// A path as jj's commands are to be given it: as it is where the shell and jj's filesets both read
+/// it as one path, else a quoted `file:` pattern, which jj reads literally.
+fn jj_file(path: &str) -> String {
+    if shell_word(path) == path {
+        return path.to_string();
+    }
+    shell_word(&format!("file:\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
 /// The command a refusal of what a change drops speaks of: what it calls the change (`migration`,
 /// `push`), the command line its fixes repeat with their flags, and whether `--force` can accept
 /// every destructive change at once.
@@ -12909,6 +12918,14 @@ fn table_lines(table: &crate::db::Table) -> Vec<String> {
 mod tests {
     fn lines(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_path_for_jj_is_one_word_to_the_shell_and_literal_to_jj() {
+        assert_eq!(super::jj_file("reylo/reylo.lock"), "reylo/reylo.lock");
+        assert_eq!(super::jj_file("db project/reylo.lock"), r#"'file:"db project/reylo.lock"'"#);
+        assert_eq!(super::jj_file("it's/reylo.lock"), r#"'file:"it'\''s/reylo.lock"'"#);
     }
 
     #[test]
