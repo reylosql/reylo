@@ -4789,13 +4789,14 @@ impl Alterer for PostgresAlterer {
         // the widenings whose text the wider type reads exactly, which are the ones taken.
         let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
         let strings = ["text", "character varying"];
-        let widens = match (type_class(&x), type_class(&y)) {
+        // A length or a scale on the new type cuts what its input reads (`'abc '` as `varchar(3)`).
+        let widens = unmodified(&y) == y && match (type_class(&x), type_class(&y)) {
             (TypeClass::Int(p), TypeClass::Int(q)) => p <= q,
             (TypeClass::Int(_) | TypeClass::Numeric(_), TypeClass::Numeric(_)) => true,
             (TypeClass::Text, TypeClass::Text) => strings.contains(&unmodified(&x).as_str()) && strings.contains(&unmodified(&y).as_str()),
             _ => false,
         };
-        let keeps = unmodified(&x) == unmodified(&y) || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || widens;
+        let keeps = x == y || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || widens;
         let why_in_text = why.clone().or_else(|| (!keeps).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
@@ -6208,7 +6209,13 @@ mod tests {
         // A widening whose text the wider type reads exactly goes through text intact.
         d_to.extra[b] = "base bigint".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
-        // But a real's shortest decimal isn't the double it widens to.
+        // But not to a type with a length or a scale.
+        d_from.extra[b] = "base text".into();
+        d_to.extra[b] = "base character varying(3)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base character varying".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // And a real's shortest decimal isn't the double it widens to.
         d_from.extra[b] = "base real".into();
         d_to.extra[b] = "base double precision".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
@@ -6224,9 +6231,12 @@ mod tests {
         // But not from one enum to an array of another.
         d_to.extra[b] = "base public.b[]".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 3);
-        // A new modifier alone keeps the type's own input.
+        // A new modifier converts its own columns in assignment, but a composite's through text,
+        // which reads the old text with the new modifier's cuts (`12345` as `numeric(5,-2)`).
         d_from.extra[b] = "base numeric(10,2)".into();
         d_to.extra[b] = "base numeric(12,2)".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to).len(), 1);
+        d_to.extra[b] = "base numeric".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
     }
 }
