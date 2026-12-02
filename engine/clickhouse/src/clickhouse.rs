@@ -858,11 +858,20 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     };
     // A scalar subquery the server ran as it described the statement and folded in as a constant
     // gives what it computes the type of the answer it found: `String` where it found a row, and
-    // `Nullable(String)` where it found none ([`crate::tree::folded`]). Such a column is typed as
-    // a subquery that finds no row types it, and marked, so the run time takes it back without the
+    // `Nullable(String)` where it found none. The resolved tree shows each one the server folded,
+    // through the subqueries a column reads ([`crate::tree::folded`]); the tree as the statement is
+    // written shows one in a branch a parameter's value then folded away, whose answer typed the
+    // column all the same ([`crate::tree::written_subqueries`]). Such a column is typed as a
+    // subquery that finds no row types it, and marked, so the run time takes it back without the
     // `Nullable` too ([`types::without_null`]).
     let mut columns = columns;
-    if let Some(folded) = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len()) {
+    let resolved = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len());
+    let written = parsed.as_ref().ok().and_then(|rows| crate::tree::written_subqueries(&node_lines(rows))).filter(|written| written.len() == columns.len());
+    let folded: Option<Vec<bool>> = match (resolved, written) {
+        (Some(resolved), Some(written)) => Some(resolved.iter().zip(&written).map(|(a, b)| *a || *b).collect()),
+        (one, other) => one.or(other),
+    };
+    if let Some(folded) = folded {
         for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {
             let Some(described) = column.described.as_deref().and_then(types::parse) else { continue };
             match types::or_null(&described) {
