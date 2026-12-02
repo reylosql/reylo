@@ -5910,6 +5910,62 @@ async fn lock_tables_tries(base: &[String], tries: Vec<(String, String, String, 
     wrong
 }
 
+/// An instant change under `lock tables` of a table InnoDB holds the most row versions of, as the
+/// target's catalog says, which MySQL makes by rebuilding it; one a version short of them, one that adds
+/// none, and one after a rebuild, which MySQL makes instantly; and one after another migration changed
+/// the table, which may rebuild it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_table_at_its_row_versions_limit_is_rebuilt() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    // Each table's row versions.
+    let made = [("rv64", 64), ("rv63", 63), ("rvi", 64), ("rvx", 64)];
+    let tables = |more: &[(&str, &str)]| made.iter().map(|(name, _)| format!("create table {name} (id int not null, v int,{} primary key (id));\n", more.iter().find(|(t, _)| t == name).map_or("", |(_, m)| m))).collect::<String>();
+    p.schema(&tables(&[]));
+    // MySQL commits each DDL statement on its own, so each is a file of its own.
+    let files = |p: &P, time: u64, sql: &str| {
+        for (k, statement) in sql.lines().enumerate() {
+            p.file(&format!("{}_s.sql", time + k as u64), statement);
+        }
+    };
+    files(&p, 20260101000000, &tables(&[]));
+    p.relock();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    for (name, _) in made {
+        p.exec(&format!("insert into {name} (id, v) values (1, 1)")).await;
+    }
+    // Each column added or dropped instantly on a table with rows holds a row version of its own.
+    let versions = made.iter().map(|(name, n)| format!("alter table {name} add column x int;\nalter table {name} drop column x;\n").repeat(n / 2) + &if n % 2 == 1 { format!("alter table {name} add column y int;\n") } else { String::new() }).collect::<String>();
+    files(&p, 20260102000000, &versions);
+    p.schema(&tables(&[("rv63", " y int,")]));
+    p.relock();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let held = async |p: &P| p.rows("select name as n, cast(total_row_versions as char) as v from information_schema.innodb_tables where name like concat(database(), '/rv%') order by name").await.iter().map(|r| format!("{} {}", r.text("n").split('/').nth(1).unwrap_or_default(), r.text("v"))).collect::<Vec<_>>();
+    assert_eq!(held(&p).await, ["rv63 63", "rv64 64", "rvi 64", "rvx 64"]);
+    let pending = [
+        ("column", "alter table rvi add column z int;"),
+        ("locked63", "lock tables rv63 write;\nalter table rv63 add column g int as (v + 1) virtual;\nalter table rv63 add column n int;\nunlock tables;"),
+        ("copied", "lock tables rvx write;\nalter table rvx modify column v bigint;\nunlock tables;"),
+        ("locked", "lock tables rv64 write, rv63 write, rvi write, rvx write;\nalter table rv63 add column m int;\nalter table rv64 add column n int;\nalter table rv64 add column m int;\nalter table rvi add column n int;\nalter table rvx add column n int;\nunlock tables;"),
+    ];
+    for (k, (name, sql)) in pending.iter().enumerate() {
+        p.file(&format!("{}_{name}.sql", 20991231000000u64 + k as u64), sql);
+    }
+    p.schema(&tables(&[("rv64", " n int, m int,"), ("rv63", " y int, g int as (v + 1) virtual, n int, m int,"), ("rvi", " z int, n int,"), ("rvx", " n int,")]).replace("rvx (id int not null, v int,", "rvx (id int not null, v bigint,"));
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| l.starts_with("! It ") || l.starts_with("· ")).map(|l| l.trim_start_matches("· 2099123100000")).collect();
+    let rewrites = |table: &str| format!("! It rewrites {table}, copying every row while it blocks reads and writes to it");
+    let may = |table: &str| format!("! It may rewrite {table}, copying every row while it blocks reads and writes to it: InnoDB may hold the most row versions of it");
+    let expected = ["0_column.sql", "1_locked63.sql", "2_copied.sql", &rewrites("rvx"), "3_locked.sql", &rewrites("rv63"), &rewrites("rv64"), &may("rvi"), &may("rvx")];
+    assert_eq!(lines, expected, "{said}");
+    // As MySQL makes them: each table rebuilt where it was said to be, and a change after a rebuild, or
+    // one that adds no row version, made instantly.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(held(&p).await, ["rv63 0", "rv64 1", "rvi 1", "rvx 1"]);
+}
+
 /// What a file does under `lock tables`, as its dry run says it: each `alter table` as MySQL answers for
 /// it, whatever algorithm, lock or new name it gives, and one that can't be tried is said to be one.
 #[tokio::test(flavor = "current_thread")]

@@ -6088,12 +6088,18 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     // The columns a pending statement adds with what fills every row the table already has.
     let mut filled: Vec<(String, String)> = Vec::new();
     let mut timed = false;
+    // On MySQL, the tables of the target InnoDB may hold the most row versions of, which the replay's
+    // tables, having no rows, hold none of.
+    let mut versions = match d {
+        Dialect::Mysql => crate::locks::Versions::read(target, shadows.db(lane), pending).await,
+        _ => Default::default(),
+    };
     let mut out = Vec::new();
     for m in pending {
         let pg_cron = shadows.before(lane, &m.sql).await?;
         let watched = match crate::held::written(&m.sql, d) {
             Ok(()) => match crate::held::readable(shadows.db(lane)).await {
-                Ok(()) => crate::locks::run_watched(shadows.db(lane), m).await,
+                Ok(()) => crate::locks::run_watched(shadows.db(lane), m, &mut versions).await,
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
@@ -10393,7 +10399,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             let mut watched = crate::locks::Watched::default();
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
-                match crate::locks::run_watched(db, &file).await {
+                match crate::locks::run_watched(db, &file, &mut Default::default()).await {
                     Ok(found) => {
                         watched.hazards.extend(found.hazards);
                         watched.unknown.extend(found.unknown);
