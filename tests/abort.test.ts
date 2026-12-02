@@ -288,3 +288,13 @@ test("mariadb: a running statement on a Pool is killed on the server with the co
     await pool.end();
   }
 });
+
+test("Knex over mysql2: the statement on the connection Knex lends is killed, and the connection goes back to the pool", { skip: mysqlLive || (!existsSync(join(DRIVERS, "knex")) && "lab/drivers is not installed") }, async () => {
+  const knex = driver("knex")({ client: "mysql2", connection: MYSQL, pool: { min: 0, max: 1 } });
+  try {
+    await cancels((signal) => mysqlSleep.run(knex, { s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(knex), 1n);
+  } finally {
+    await knex.destroy();
+  }
+});
