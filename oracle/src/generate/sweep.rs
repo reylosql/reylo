@@ -574,7 +574,8 @@ struct Sums {
 async fn sweep_batch(servers: &mut Servers, o: &Options, setup: &str, k: usize, nulls: bool, batch: &[Swept], sums: &mut Sums, failures: &mut Vec<Failure>) -> Option<Vec<usize>> {
     let target = o.target;
     let files: Vec<(String, String)> = batch.iter().enumerate().map(|(i, s)| (format!("s{i:03}.sql"), s.sql.clone())).collect();
-    let dir = o.work.join(format!("sweep_{}_{k}{}", target.name(), if nulls { "_nulls" } else { "" }));
+    // A name no saved case has, so that a run whose --out is its scratch directory keeps them.
+    let dir = o.work.join(format!("swept_{}_{k}{}", target.name(), if nulls { "_nulls" } else { "" }));
     if let Err(e) = write_case(&dir, target, setup, &files) {
         eprintln!("{e}");
         return None;
