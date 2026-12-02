@@ -4784,10 +4784,13 @@ impl Alterer for PostgresAlterer {
         let in_text: Vec<String> = carried(from, ATTRIBUTE).iter().filter(|h| attributes.iter().any(|a| a.get(..2) == h.get(..2))).flat_map(|h| names(h.get(3..).unwrap_or_default())).collect();
         let why = self.loss(&a, &b);
         // Through text, a new base type reads the old one's text with its own input, which needn't
-        // take it (money's `$12.34` as numeric) or mean the same.
-        // One enum's labels still go to another's.
+        // take it (money's `$12.34` as numeric) or mean the same: it does for a pair the server
+        // assigns between the types whose changes `narrowing` judges (numbers, times, text, JSON),
+        // and from one enum's labels to another's.
         let ((x, x_enum), (y, y_enum)) = (self.underlying(&a, false), self.underlying(&b, true));
-        let why_in_text = why.clone().or_else(|| (unmodified(&x) != unmodified(&y) && !(x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]"))).then(|| super::THROUGH_TEXT.to_string()));
+        let known = |t: &str| type_class(t) != TypeClass::Other;
+        let keeps = unmodified(&x) == unmodified(&y) || (x_enum && y_enum && x.ends_with("[]") == y.ends_with("[]")) || (self.conversion(&x, &y) == Conversion::Assigned && known(&x) && known(&y));
+        let why_in_text = why.clone().or_else(|| (!keeps).then(|| super::THROUGH_TEXT.to_string()));
         let mut out: Vec<(String, String)> = Vec::new();
         for (columns, why) in [(converted, why), (in_text, why_in_text)] {
             let Some(why) = why else { continue };
@@ -6195,9 +6198,14 @@ mod tests {
         let b = d_to.extra.iter().position(|l| l.starts_with("base ")).unwrap();
         d_to.extra[b] = "base bytea".into();
         assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bytea with its domain public.d, which converts each value through its text".to_string())]);
-        // Even one the server assigns: the composite's text is what converts.
+        // A pair the server assigns between types the input reads alike goes through text intact.
         d_to.extra[b] = "base bigint".into();
-        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from integer to bigint with its domain public.d, which converts each value through its text".to_string())]);
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![]);
+        // But not one between types of their own text forms (PostGIS's geometry to geography).
+        d_from.extra[b] = "base public.geometry".into();
+        d_to.extra[b] = "base public.geography".into();
+        assert_eq!(alterer.narrows_columns(&d_from, &d_to), vec![("column public.q.j".to_string(), "changes from public.geometry to public.geography with its domain public.d, which converts each value through its text".to_string())]);
+        d_from.extra[b] = "base integer".into();
         // Nor from one enum to another, by their labels.
         d_from.extra[b] = "base public.a".into();
         d_to.extra[b] = "base public.b".into();
