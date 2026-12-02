@@ -4519,6 +4519,7 @@ on!(
     a_comment_a_migration_adds_is_the_migrations,
     a_temporary_tables_constraints_and_policies_are_no_drift,
     deploy_analyzes_the_columns_a_migration_retypes,
+    deploy_analyzes_a_retyped_column_under_forced_row_security,
 );
 on!(Mysql, a_migration_that_names_a_database_is_refused);
 on!(
@@ -7999,6 +8000,32 @@ mod adversarial {
         p.file("20261027120000_rewrite.sql", "alter table events alter column note type varchar(20) using upper(note);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(stats(&p).await, ["at", "id", "note", "tag"]);
+    }
+
+    /// A table whose row security applies to its owner hides its statistics from the owner in
+    /// `pg_stats`: deploy, run as that owner, still analyzes a column a migration retyped.
+    pub async fn deploy_analyzes_a_retyped_column_under_forced_row_security(mut p: P) {
+        p.exec("do $$ begin create role madv_rls login; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec(&format!("alter database {} owner to madv_rls", p.name)).await;
+        let admin = p.url.clone();
+        let owner = as_role(&p.url, "madv_rls");
+        let stats = async |p: &mut P| {
+            p.url = admin.clone();
+            let names = p.rows("select attname::text as a from pg_stats where schemaname = 'public' and tablename = 'events' order by attname").await.iter().map(|r| r.text("a").to_string()).collect::<Vec<_>>();
+            p.url = owner.clone();
+            names
+        };
+        p.url = owner.clone();
+        let table = |at: &str| format!("create table events (id int primary key, at {at} not null, owner_id int) with (autovacuum_enabled = false); alter table events enable row level security; alter table events force row level security; create policy own on events using (owner_id = 1);");
+        p.schema(&table("timestamp"));
+        p.file("20261027100000_events.sql", &table("timestamp"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into events select g, timestamp '2026-01-01' + g * interval '1 minute', 1 from generate_series(1, 1000) g; analyze events (id, at);").await;
+        assert_eq!(stats(&mut p).await, ["at", "id"]);
+        p.schema(&table("timestamptz"));
+        p.file("20261027110000_retype.sql", "alter table events alter column at type timestamptz;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(stats(&mut p).await, ["at", "id"]);
     }
 
     pub async fn a_temporary_tables_constraints_and_policies_are_no_drift(mut p: P) {
