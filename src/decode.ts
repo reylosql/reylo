@@ -1069,7 +1069,7 @@ function bunReadsRaw(): boolean {
  * reads, which a Date cannot hold. Undefined where Bun is older, or its client does not say whether
  * it prepares.
  */
-async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, signal?: AbortSignal): Promise<unknown[] | undefined> {
+async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row: RowBuilder | undefined): Promise<unknown[] | undefined> {
   const prepare = (c.options as { prepare?: unknown } | undefined)?.prepare;
   if (typeof prepare !== "boolean" || !bunReadsRaw()) return undefined;
   const pending = c.unsafe(text, params);
@@ -1077,16 +1077,11 @@ async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Co
   // A query without parameters runs as a simple query, whose results are text on every run: a
   // statement Bun prepared would come back in binary from its second run on its connection.
   if (params.length === 0 && typeof pending.simple === "function") pending.simple();
-  const raw: unknown[] & { columns?: { name: string; type: number }[] | null } = await bunQuery(pending.raw(), signal);
+  const raw = await pending.raw();
   if (!Array.isArray(raw.columns)) throw new TypeError("Reylo cannot read this Bun.sql client's rows: its .raw() result describes no columns, which Bun 1.4.4 and later do.");
   const binary = prepare && params.length > 0 ? (oid: number) => BUN_BINARY.has(oid) : undefined;
   const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
   return await rawRows(raw, columns, c, load, row, "Reylo cannot read this Bun.sql client's rows: they are not an array of each value's bytes.", binary);
-}
-
-/** A Bun.sql query, which runs once awaited, cancelled by its cancel() if `signal` aborts first (on Postgres, MySQL and SQLite alike). */
-export function bunQuery<T>(query: PromiseLike<T> & { cancel?: () => unknown }, signal: AbortSignal | undefined): Promise<T> {
-  return whileRunning(Promise.resolve(query), signal, () => query.cancel?.());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1523,7 +1518,7 @@ export const postgresJsDriver: PostgresDriver = {
  */
 export const bunPostgresDriver: PostgresDriver = {
   label: "unsafe(text, values) as on Bun.sql",
-  run(c, { query, text, names, values, signal }) {
+  run(c, { query, text, names, values }) {
     if (typeof c.query === "function" || typeof c.unsafe !== "function" || typeof c.commitDistributed !== "function") return undefined;
     const raw = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
     const bunJson = (v: unknown, i: number) => {
@@ -1533,7 +1528,7 @@ export const bunPostgresDriver: PostgresDriver = {
       return { toJSON: () => value };
     };
     const mapped = values.map((v, i) => (isJsonValue(query, names[i]!, v) ? bunJson(v, i) : v));
-    return bunRaw(c, text, mapped, query.columns, query.row, signal).then(async (rows) => rows ?? bunRows(await bunQuery(c.unsafe(text, mapped), signal), query.columns, BUN_POSTGRES));
+    return bunRaw(c, text, mapped, query.columns, query.row).then(async (rows) => rows ?? bunRows(await c.unsafe(text, mapped), query.columns, BUN_POSTGRES));
   },
 };
 

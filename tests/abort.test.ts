@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { defineQuery } from "../src/index.ts";
 import { whileRunning } from "../src/execute.ts";
-import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, PG, pgLive } from "./helpers.ts";
+import { CLICKHOUSE, clickhouseLive, DRIVERS, driver, MYSQL, mysqlLive, PG, pgLive } from "./helpers.ts";
 
 // What a signal does to a call: an aborted one sends nothing, a statement it cancels rejects with
 // its reason, and one the database finished first resolves. Statements here are defined by hand,
@@ -211,5 +211,80 @@ test("ClickHouse: a running statement is killed on the server by its query id, a
     assert.deepEqual(((await left.json()) as { n: string | number }[]).map(({ n }) => Number(n)), [0]);
   } finally {
     await client.close();
+  }
+});
+
+// MySQL's SLEEP() returns 1 when its statement is killed, so a statement that only sleeps would
+// succeed: sleeping on two rows, the second checks the kill and fails the statement.
+const mysqlSleep = defineQuery<{ s: number }, bigint, "many", "mysql">({ dialect: "mysql", sql: "select sleep(?) from (select 1 union all select 2) t", params: ["s"], value: true });
+const mysqlOne = defineQuery<Record<never, never>, bigint, "one", "mysql">({ dialect: "mysql", sql: "select 1", params: [], cardinality: "one", value: true });
+
+/** The statements of the test MySQL still sleeping, which a kill leaves none of. */
+async function sleeping(admin: { query(sql: string): Promise<[unknown[], unknown]> }) {
+  const [rows] = await admin.query("select count(*) as n from information_schema.processlist where info like 'select sleep(%'");
+  return Number((rows[0] as { n: number }).n);
+}
+
+test("mysql2: a running statement is killed on the server, on a Pool, a Connection, a PoolConnection and the callback API, and the connection runs the next one", { skip: mysqlLive }, async () => {
+  const mysql = driver("mysql2/promise");
+  const callbackApi = driver("mysql2");
+  const pool = mysql.createPool({ uri: MYSQL, connectionLimit: 1 });
+  const conn = await mysql.createConnection(MYSQL);
+  const callbackConn = callbackApi.createConnection(MYSQL);
+  try {
+    await cancels((signal) => mysqlSleep.run(pool, { s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(pool), 1n);
+    await cancels((signal) => mysqlSleep.run(conn, { s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(conn), 1n);
+    await cancels((signal) => mysqlSleep.try(conn, { s: 5 }, { signal }));
+    await cancels((signal) => mysqlSleep.run(callbackConn, { s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(callbackConn), 1n);
+    const checkedOut = await pool.getConnection();
+    try {
+      await cancels((signal) => mysqlSleep.with(checkedOut)({ s: 5 }, { signal }));
+      assert.equal(await mysqlOne.run(checkedOut), 1n);
+    } finally {
+      checkedOut.release();
+    }
+    assert.equal(await sleeping(conn), 0);
+    // A statement the database finishes first resolves.
+    const late = AbortSignal.timeout(3000);
+    assert.deepEqual(await mysqlSleep.run(conn, { s: 0 }, { signal: late }), [0n, 0n]);
+    assert.equal(listeners(late), 0);
+  } finally {
+    await conn.end();
+    await pool.end();
+    await new Promise((resolve) => callbackConn.end(resolve));
+  }
+});
+
+test("mysql2: a statement sent behind another caller's on the same connection is never killed, so the kill can't reach the other's", { skip: mysqlLive }, async () => {
+  const conn = await driver("mysql2/promise").createConnection(MYSQL);
+  try {
+    const first = mysqlSleep.run(conn, { s: 0.3 });
+    const signal = AbortSignal.timeout(100);
+    const second = mysqlSleep.run(conn, { s: 0.3 }, { signal });
+    assert.deepEqual(await first, [0n, 0n]);
+    assert.deepEqual(await second, [0n, 0n]);
+  } finally {
+    await conn.end();
+  }
+});
+
+test("mariadb: a running statement on a Pool is killed on the server with the connection it was checked out on, and the pool runs the next one", { skip: mysqlLive || (!existsSync(join(DRIVERS, "mariadb")) && "lab/drivers is not installed") }, async () => {
+  const mariadb = driver("mariadb");
+  const url = new URL(MYSQL!);
+  const pool = mariadb.createPool({ host: url.hostname, port: Number(url.port), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), connectionLimit: 1 });
+  try {
+    await cancels((signal) => mysqlSleep.run(pool, { s: 5 }, { signal }));
+    assert.equal(await mysqlOne.run(pool), 1n);
+    const admin = await driver("mysql2/promise").createConnection(MYSQL);
+    try {
+      assert.equal(await sleeping(admin), 0);
+    } finally {
+      await admin.end();
+    }
+  } finally {
+    await pool.end();
   }
 });
