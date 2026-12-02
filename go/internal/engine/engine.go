@@ -1,7 +1,7 @@
 // Package engine finds the reylo engine binary of this module's version and runs it: the binary
 // REYLO_ENGINE_PATH names, else the release archive for this platform, downloaded once into the
-// user's cache and checked against the SHA-256 sums compiled into this package, so go.sum vouches
-// for the binary as it does for this source.
+// user's cache and checked against the SHA256SUMS of the same release. Reylo's releases are
+// immutable, so neither file can change once the release is published.
 package engine
 
 import (
@@ -11,7 +11,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,11 +24,11 @@ import (
 	"time"
 )
 
-// Version is the reylo release this module runs. Each release of the module sets it, with SHA256SUMS.
-const Version = "0.9.0"
+// Version is the reylo release this module runs, which is reylo's own version: the release tags this
+// module go/v<Version> on the commit it tags v<Version>.
+const Version = "0.10.0"
 
-//go:embed SHA256SUMS
-var sums string
+const releases = "https://github.com/reylosql/reylo/releases/download"
 
 // Path returns the engine binary to run, downloading it on first use.
 func Path() (string, error) {
@@ -49,11 +48,15 @@ func Path() (string, error) {
 	if _, err := os.Stat(bin); err == nil {
 		return bin, nil
 	}
-	want, ok := sum(asset)
+	sums, err := download(fmt.Sprintf("%s/v%s/SHA256SUMS", releases, Version))
+	if err != nil {
+		return "", err
+	}
+	want, ok := sum(string(sums), asset)
 	if !ok {
 		return "", fmt.Errorf("reylo %s has no release archive %s", Version, asset)
 	}
-	url := fmt.Sprintf("https://github.com/reylosql/reylo/releases/download/v%s/%s", Version, asset)
+	url := fmt.Sprintf("%s/v%s/%s", releases, Version, asset)
 	fmt.Fprintf(os.Stderr, "reylo: downloading the engine %s (%s)\n", Version, asset)
 	archive, err := download(url)
 	if err != nil {
@@ -61,7 +64,7 @@ func Path() (string, error) {
 	}
 	got := sha256.Sum256(archive)
 	if hex.EncodeToString(got[:]) != want {
-		return "", fmt.Errorf("%s does not match its SHA-256 in this module: refusing to run it", url)
+		return "", fmt.Errorf("%s does not match the release's SHA256SUMS: refusing to run it", url)
 	}
 	if err := unpack(archive, dir); err != nil {
 		return "", err
@@ -113,7 +116,7 @@ func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) 
 	return out.Bytes(), 0, nil
 }
 
-func sum(asset string) (string, bool) {
+func sum(sums, asset string) (string, bool) {
 	sc := bufio.NewScanner(strings.NewReader(sums))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
