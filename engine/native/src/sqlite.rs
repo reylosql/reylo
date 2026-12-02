@@ -67,6 +67,41 @@ impl Session {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
         answers::analyze_with(&db, sql, &mut self.connection.answers, &self.connection.functions).map_err(|e| crate::Failure::Error(e.to_string()))
     }
+
+    /// The tables the statement reads every row of where an index could narrow the read
+    /// ([`crate::scans::sqlite`]), from the program SQLite compiles for its rewritten text, which
+    /// `explain` lists without running it. A statement the SQLite here won't compile (one that calls
+    /// a function only the app's driver has) reports none.
+    pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<Vec<crate::scans::Scan>, crate::Failure> {
+        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
+        Ok(sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default())
+    }
+}
+
+/// [`Session::scans`] over an open database.
+fn sqlite_scans(db: &Db, sql: &str) -> rusqlite::Result<Vec<crate::scans::Scan>> {
+    let mut explain = db.prepare(&format!("explain {sql}"))?;
+    // Its parameters, unbound, plan as nulls: the program is the same for any value.
+    let nulls = rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, explain.parameter_count()));
+    let ops = explain
+        .query_map(nulls, |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // What each database's root page holds: a table, or an index and its table.
+    let mut roots: HashMap<(i64, i64), crate::scans::Btree> = HashMap::new();
+    let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (seq, name) in databases {
+        let schema = format!("\"{}\"", name.replace('"', "\"\""));
+        let objects: Vec<(String, String, String, i64)> = db.prepare(&format!("select type, name, tbl_name, rootpage from {schema}.sqlite_schema where rootpage > 0"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (kind, object, table, root) in objects {
+            let columns: Vec<String> = if kind == "index" {
+                db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([&object, &name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            } else {
+                db.prepare("select name from pragma_table_xinfo(?1, ?2) order by cid")?.query_map([&table, &name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            roots.insert((seq, root), crate::scans::Btree { table, columns });
+        }
+    }
+    Ok(crate::scans::sqlite(&ops, |db, root| roots.get(&(db, root)).cloned()))
 }
 
 /// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
@@ -143,7 +178,14 @@ impl Program for Sqlite {
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
                     Ok(db) => match answers::analyze_with(&db, sql, &mut c.answers, &c.functions) {
-                        Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+                        Ok(mut analysis) => {
+                            // A table read whole is a note of the analysis, for the type check's hover.
+                            if analysis.diagnostics.is_empty() {
+                                let scans = sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default();
+                                crate::scans::note(&mut analysis, &scans, "SQLite");
+                            }
+                            json!({ "status": "analysis", "analysis": analysis })
+                        }
                         Err(e) => json!({ "status": "error", "message": e.to_string() }),
                     },
                 },

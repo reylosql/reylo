@@ -196,6 +196,35 @@ impl Connection {
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read
+    /// ([`crate::scans::postgres`]), from the plan Postgres makes for any values of the parameters
+    /// (a generic plan, which `explain execute` of a prepared statement gives on every version)
+    /// with sequential scans off, in a transaction rolled back. `analysis` is the statement's, whose
+    /// rewritten text is the one Postgres prepares. A statement Postgres won't plan so reports none.
+    async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Value> {
+        self.ready().await?;
+        let client = &self.client;
+        let values = if analysis.rewritten.order.is_empty() { String::new() } else { format!("({})", vec!["null"; analysis.rewritten.order.len()].join(", ")) };
+        let planned = async {
+            client.batch_execute(&format!("begin; set local enable_seqscan = off; set local plan_cache_mode = force_generic_plan; prepare reylo_scans as {}", analysis.rewritten.sql)).await?;
+            client.simple_query(&format!("explain (format json, costs off) execute reylo_scans{values}")).await
+        }
+        .await;
+        // A prepared statement outlives its transaction, so it is let go of after it.
+        let _ = client.batch_execute("rollback").await;
+        let _ = client.batch_execute("deallocate reylo_scans").await;
+        let rows = match planned {
+            Ok(rows) => rows,
+            Err(e) if client.is_closed() => return Err(lost(&e.to_string())),
+            Err(_) => return Ok(Vec::new()),
+        };
+        let plan = rows.iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()),
+            _ => None,
+        });
+        Ok(plan.map(|plan| crate::scans::postgres(&plan, &crate::scans::placeholders(sql, &analysis.rewritten))).unwrap_or_default())
+    }
 }
 
 /// Why an analysis can't run through the transaction pooler a URL names: Supabase's pooler on port
@@ -362,6 +391,12 @@ impl Session {
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The tables the statement `sql` reads every row of where an index could narrow the read
+    /// ([`Connection::scans`]).
+    pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
+        self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
+    }
 }
 
 impl Program for Postgres {
@@ -397,7 +432,16 @@ impl Program for Postgres {
             "run" => match self.connections.get_mut(&conn) {
                 None => closed(conn),
                 Some(c) => match c.analyze(sql).await {
-                    Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+                    Ok(mut analysis) => {
+                        // A table read whole is a note of the analysis, for the type check's hover.
+                        if analysis.diagnostics.is_empty() {
+                            match c.scans(sql, &analysis).await {
+                                Ok(scans) => crate::scans::note(&mut analysis, &scans, "Postgres"),
+                                Err(failure) => return Some(failure),
+                            }
+                        }
+                        json!({ "status": "analysis", "analysis": analysis })
+                    }
                     Err(failure) => failure,
                 },
             },

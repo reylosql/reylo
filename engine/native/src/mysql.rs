@@ -51,6 +51,40 @@ struct Connection {
 }
 
 impl Connection {
+    /// The tables the statement reads every row of where an index could narrow the read
+    /// ([`crate::scans::mysql`]), from `explain format=json` of its rewritten text. MySQL plans with
+    /// the parameters' values, so each is bound to a value of its type (a null would make every
+    /// comparison false and the plan empty). A statement MySQL won't plan so reports none; one
+    /// whose plan ends at a key lookup that finds no row (`no matching row in const table`) reports
+    /// none of the tables joined after it.
+    async fn scans(&mut self, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
+        let conn = &mut self.conn;
+        let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().map(|name| analysis.params.iter().find(|p| p.name == *name).map_or(mysql_async::Value::from("0"), |p| example(&p.ty.kind))).collect();
+        let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+        let plan = match explained {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Vec::new()),
+            // Only a connection lost is a failure: a statement the server or the driver won't
+            // explain (one whose text the driver reads a `:name` in) has no plan to read.
+            Err(e @ mysql_async::Error::Io(_)) => return Err(Failure::Unreachable(e.to_string())),
+            Err(_) => return Ok(Vec::new()),
+        };
+        let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Vec::new()) };
+        let lost = |e: mysql_async::Error| Failure::Unreachable(e.to_string());
+        // The statement as MySQL rewrote it, which names each alias's table.
+        let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(lost)?;
+        let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
+        // None where the URL names no database, and the statement names each table's.
+        let database: Option<Option<String>> = conn.query_first("select database()").await.map_err(lost)?;
+        let tables = crate::scans::mysql_aliases(rewritten, database.flatten().as_deref().unwrap_or_default());
+        let mut leading: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let first: Vec<(String, String, String)> = conn.query("select table_name, index_name, column_name from information_schema.statistics where table_schema = database() and seq_in_index = 1 and column_name is not null").await.map_err(lost)?;
+        for (table, index, column) in first {
+            leading.entry(table).or_default().insert(index, column);
+        }
+        Ok(crate::scans::mysql(&plan, &tables, &leading))
+    }
+
     /// A query's rows, as mysql2 reads them, over the connection opened again once where it was
     /// lost; a failure is the answer the program gives for it.
     async fn rows(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
@@ -136,6 +170,26 @@ impl Session {
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
         self.connection.analyze(sql).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The tables the statement reads every row of where an index could narrow the read
+    /// ([`Connection::scans`]).
+    pub async fn scans(&mut self, analysis: &Analysis) -> Result<Vec<crate::scans::Scan>, Failure> {
+        self.connection.scans(analysis).await
+    }
+}
+
+/// A value of a parameter's type for MySQL to plan with: one no comparison it plans for is sure to
+/// rule out, as a null would.
+fn example(kind: &reylo_engine_core::types::Kind) -> mysql_async::Value {
+    use reylo_engine_core::types::Kind;
+    match kind {
+        Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) => mysql_async::Value::Int(1),
+        Kind::Date(_) => mysql_async::Value::from("2000-01-01"),
+        Kind::Time(_) | Kind::Duration(_) => mysql_async::Value::from("00:00:01"),
+        Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) => mysql_async::Value::from("2000-01-01 00:00:00"),
+        Kind::Json(_) => mysql_async::Value::from("1"),
+        _ => mysql_async::Value::from("a"),
+    }
 }
 
 /// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
@@ -182,7 +236,16 @@ impl Program for Mysql {
             "run" => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql).await {
-                    Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
+                    Ok(mut analysis) => {
+                        // A table read whole is a note of the analysis, for the type check's hover.
+                        if analysis.diagnostics.is_empty() {
+                            match c.scans(&analysis).await {
+                                Ok(scans) => crate::scans::note(&mut analysis, &scans, "MySQL"),
+                                Err(failure) => return Some(json!({ "status": "unreachable", "message": failure.to_string() })),
+                            }
+                        }
+                        json!({ "status": "analysis", "analysis": analysis })
+                    }
                     Err(failure) => failure,
                 },
             },
