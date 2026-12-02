@@ -176,6 +176,9 @@ export function withoutSqlean(sql: string, name: string): string | undefined {
  */
 export class NotPrepared extends Error {}
 
+/** A driver the project depends on that runs none of its statements: wrangler with no D1 database and no SQLite-backed Durable Object. */
+class NotUsed extends Error {}
+
 /** SQLite's primary result codes by number, for a driver that gives the number alone (node:sqlite's `errcode`, SQLite Wasm's `resultCode`). */
 const RESULT_CODES = ["OK", "ERROR", "INTERNAL", "PERM", "ABORT", "BUSY", "LOCKED", "NOMEM", "READONLY", "INTERRUPT", "IOERR", "CORRUPT", "NOTFOUND", "FULL", "CANTOPEN", "PROTOCOL", "EMPTY", "SCHEMA", "TOOBIG", "CONSTRAINT", "MISMATCH", "MISUSE", "NOLFS", "AUTH", "FORMAT", "RANGE", "NOTADB"];
 
@@ -241,6 +244,9 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
   const schema = new DatabaseSync(path, { readOnly: true, timeout: LOCK_WAIT });
   let db: MemoryDatabase | undefined;
   let made: string | undefined;
+  // What the driver said of each virtual table it could not make, as "no such module: fts5", which
+  // it says again of a statement that reads one.
+  let unmade = new Map<string, unknown>();
   return {
     name,
     says: (refusal) => `${name} runs SQLite ${version}, which refuses this statement: ${refusal}`,
@@ -260,11 +266,16 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
         } catch (e) {
           throw new NotPrepared((e as Error).message);
         }
+        unmade = new Map();
         for (const row of rows) {
           try {
             db.exec(row.sql);
-          } catch {
-            if (row.type !== "table" || /^\s*create\s+virtual\b/i.test(row.sql)) continue;
+          } catch (e) {
+            if (row.type !== "table") continue;
+            if (/^\s*create\s+virtual\b/i.test(row.sql)) {
+              unmade.set(row.name.toLowerCase(), e);
+              continue;
+            }
             const columns = (schema.prepare("select name from pragma_table_xinfo(?)").all(row.name) as { name: string }[]).map((c) => quoted(c.name));
             try {
               db.exec(`create table ${quoted(row.name)} (${columns.join(", ")})`);
@@ -277,7 +288,9 @@ function inMemory(name: string, version: string, path: string, create: () => Mem
         db.prepare(sql);
         return undefined;
       } catch (e) {
-        return refusal(e, message(e));
+        const table = /^no such table: (?:main\.)?(.+)$/.exec(message(e))?.[1]?.toLowerCase();
+        const cause = table === undefined ? e : (unmade.get(table) ?? e);
+        return refusal(cause, message(cause));
       }
     },
     async close() {
@@ -609,7 +622,7 @@ async function startD1(entry: string, dir: string, ended: () => void): Promise<D
   try {
     const timeout = new Promise<never>((_, fail) => setTimeout(() => fail(new Error("workerd did not start")), D1_START).unref());
     const ready = await Promise.race([gone, timeout, new Promise<Extract<Reply, { kind: "ready" }>>((done) => child.once("message", done))]);
-    if (!ready.d1) throw new Error("the wrangler config has neither a D1 database nor a SQLite-backed Durable Object");
+    if (!ready.d1) throw new NotUsed("the wrangler config has neither a D1 database nor a SQLite-backed Durable Object");
     storage = ready.storage ?? "d1";
   } catch (e) {
     stop();
@@ -666,9 +679,12 @@ interface Check {
 }
 
 /** What each project's package.json says, kept while that file is unchanged: every package it depends on, of any kind, whether the app runs on Bun, and whether it is a workspace's root. */
-const manifests = new Map<string, { stamp: string; read: { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined }>();
+const manifests = new Map<string, { stamp: string; read: Manifest | undefined }>();
 
-function readManifest(file: string): { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined {
+/** A package.json as the check reads it: each package it depends on, by name, with the name it is installed under. */
+type Manifest = { declared: ReadonlyMap<string, string>; bun: boolean; workspace: boolean };
+
+function readManifest(file: string): Manifest | undefined {
   let stamp: string;
   try {
     const { size, mtimeMs } = statSync(file);
@@ -678,10 +694,18 @@ function readManifest(file: string): { declared: ReadonlySet<string>; bun: boole
   }
   const hit = manifests.get(file);
   if (hit?.stamp === stamp) return hit.read;
-  let read: { declared: ReadonlySet<string>; bun: boolean; workspace: boolean } | undefined;
+  let read: Manifest | undefined;
   try {
     const pkg = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, string> | undefined> & { workspaces?: unknown; engines?: Record<string, string> };
-    const declared = new Set(["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].flatMap((key) => Object.keys(pkg[key] ?? {})));
+    // Each package by the name it is installed under, an alias's (`"edge": "npm:@libsql/client@0.18"`) by the package it names.
+    const declared = new Map<string, string>();
+    for (const kind of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+      for (const [key, spec] of Object.entries(pkg[kind] ?? {})) {
+        declared.set(key, key);
+        const target = typeof spec === "string" ? /^npm:((?:@[^/@]+\/)?[^@]+)(?:@|$)/.exec(spec)?.[1] : undefined;
+        if (target !== undefined && !declared.has(target)) declared.set(target, key);
+      }
+    }
     // Bun's types, or an engine of Bun's, say the app runs on Bun; Bun's lockfile says only that it installs with Bun.
     const bun = declared.has("@types/bun") || declared.has("bun-types") || pkg.engines?.bun !== undefined;
     const workspace = pkg.workspaces !== undefined || /^packages\s*:/m.test(readOr(join(dirname(file), "pnpm-workspace.yaml")));
@@ -707,11 +731,11 @@ function projectChecks(root: string): Check[] {
     const [own, ...carriers] = driver.from;
     if (own === undefined) continue;
     if (declared.has(own)) {
-      brought.push({ driver, dir: typeof driver.check === "function" ? find(require, own) : undefined });
+      brought.push({ driver, dir: typeof driver.check === "function" ? find(require, declared.get(own)!) : undefined });
       continue;
     }
     for (const carrier of carriers.filter((c) => declared.has(c))) {
-      const at = find(require, carrier);
+      const at = find(require, declared.get(carrier)!);
       const dir = at === undefined ? undefined : find(createRequire(join(at, "package.json")), own);
       if (dir === undefined) continue;
       brought.push({ driver, dir });
@@ -719,7 +743,12 @@ function projectChecks(root: string): Check[] {
     }
   }
   if (brought.length) return brought.filter((c) => typeof c.driver.check === "function" && c.dir !== undefined);
-  return manifest.bun || manifest.workspace ? [] : [{ driver: NODE_SQLITE, dir: undefined }];
+  return nodeRuns(manifest) ? [{ driver: NODE_SQLITE, dir: undefined }] : [];
+}
+
+/** Whether an app that depends on no driver runs on node:sqlite: not on Bun, and not a workspace's root. */
+function nodeRuns(manifest: Manifest): boolean {
+  return !manifest.bun && !manifest.workspace;
 }
 
 function readOr(file: string): string {
@@ -753,8 +782,15 @@ export async function openProjectDrivers(root: string, path: string): Promise<Sq
   const found = projectChecks(root);
   if (!found.length) return [];
   const require = createRequire(join(packageDir(root), "package.json"));
-  const opened = await Promise.all(found.map(({ driver, dir }) => (async () => (driver.check as Open)(require, path, dir))().catch(() => undefined)));
-  return opened.filter((d): d is SqliteDriver => d !== undefined);
+  const settled = await Promise.allSettled(found.map(({ driver, dir }) => (async () => (driver.check as Open)(require, path, dir))()));
+  const opened = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  // Where every driver the app depends on runs none of its statements, they run on node:sqlite.
+  const manifest = readManifest(join(packageDir(root), "package.json"));
+  if (settled.every((r) => r.status === "rejected" && r.reason instanceof NotUsed) && manifest && nodeRuns(manifest)) {
+    const node = await (NODE_SQLITE.check as Open)(require, path, undefined).catch(() => undefined);
+    return node ? [node] : [];
+  }
+  return opened;
 }
 
 const utf8 = new TextEncoder();

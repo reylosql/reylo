@@ -98,6 +98,28 @@ test("an app that depends on no SQLite driver's package runs on node:sqlite, whi
   link(root, "@libsql/client");
   assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
   assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+  // A driver installed under an alias is the package the alias names.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { edge: "npm:@libsql/client@0.18.0" } }));
+  symlinkSync(join(DRIVERS, "@libsql", "client"), join(root, "node_modules", "edge"));
+  assert.deepEqual(projectDrivers(root), ["@libsql/client"]);
+  assert.deepEqual((await analyze(root, env, LEFT)).analysis.diagnostics, []);
+});
+
+test("a session asks the drivers the package.json names now, after an edit of it", { skip }, async () => {
+  const { root, env } = project(["@libsql/client"]);
+  const session = await Session.open(root, env);
+  try {
+    const refusals = async () => {
+      const outcome = await session.analyze(LEFT);
+      assert.ok(outcome.ok, !outcome.ok ? outcome.message : "");
+      return outcome.analysis.diagnostics.map((d) => d.message.replace(/ runs SQLite [\d.]+,.*: /, ": "));
+    };
+    assert.deepEqual(await refusals(), []);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: {} }));
+    assert.deepEqual(await refusals(), ["node:sqlite: left"]);
+  } finally {
+    await session.close();
+  }
 });
 
 const wasm = skip || (["sql.js", "@sqlite.org/sqlite-wasm"].find((d) => !existsSync(join(DRIVERS, d))) && "lab/drivers has no sql.js or @sqlite.org/sqlite-wasm installed");
@@ -151,9 +173,12 @@ test("sql.js reads a table its SQLite can't make as written by its columns, and 
   db.function("shout", (s: unknown) => String(s).toUpperCase());
   db.exec("create table people (name text check (shout(name) <> ''))");
   db.exec("create table _cf_notes (body text)");
+  db.exec("create virtual table search using fts5 (body)");
   db.close();
   assert.deepEqual((await analyze(root, env, "select name from people")).analysis.diagnostics, []);
   assert.match((await analyze(root, env, "select left(name, 1) as initial from people")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such function: left$/);
+  // A virtual table of a module sql.js lacks is refused as sql.js refuses it.
+  assert.match((await analyze(root, env, "select body from search where search match 'kiwi'")).analysis.diagnostics[0]?.message ?? "", /^sql\.js runs SQLite [\d.]+, which refuses this statement: no such module: fts5$/);
   // Only D1 refuses its own `_cf_` tables.
   assert.deepEqual((await analyze(root, env, "select body from _cf_notes")).analysis.diagnostics, []);
 });
@@ -305,11 +330,12 @@ console.log(JSON.stringify([await check(1000), await check(0)]));`);
   }
 });
 
-test("a project whose wrangler config binds no D1 database is not asked, until its config binds one", { skip: d1, timeout: 120_000 }, async () => {
+test("a project whose wrangler config binds no D1 database is not asked, and runs on node:sqlite, until its config binds one", { skip: d1, timeout: 120_000 }, async () => {
   const { root, env } = project(["wrangler"]);
   worker(root, false);
   assert.deepEqual((await analyze(root, env, PRETTY)).analysis.diagnostics, []);
   assert.deepEqual((await analyze(root, env, PRETTY)).analysis.diagnostics, []);
+  assert.match((await analyze(root, env, SERIES)).analysis.diagnostics[0]?.message ?? "", /^node:sqlite runs SQLite [\d.]+, which refuses this statement: no such table: generate_series$/);
   // The failed start is remembered only as long as the config it read.
   worker(root, true);
   assert.match((await analyze(root, env, PRETTY)).analysis.diagnostics[0]?.message ?? "", /refuses this statement: not authorized to use function: json_pretty$/);
