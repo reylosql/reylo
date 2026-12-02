@@ -28,7 +28,7 @@ import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
-import { driversOf, knexDriver, readSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { driversOf, knexDriver, takeSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 import { bareName, isMysqlSet, type EngineType } from "./engine-type.ts";
 import type { SqlMode } from "./engine-core.ts";
 
@@ -363,7 +363,7 @@ export async function mysql2(m: AnyClient, text: string, values: unknown[], colu
     answer = await mysql2Query(m, text, marks, built, values, columns, signal);
   } else {
     try {
-      // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `readSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
+      // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
       answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto, ...(signal ? { signal } : {}) }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
@@ -907,7 +907,7 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, readSignal(query, bound.signal)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true)) : undefined;
   },
 };
 

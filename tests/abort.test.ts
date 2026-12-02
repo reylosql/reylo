@@ -137,6 +137,13 @@ test("pg: a signal is checked before the statement is sent, and a statement sent
     } finally {
       checkedOut.release();
     }
+    // The database's own error stands on a driver that never took the signal: `.try()` still gives it.
+    await client.query("create temp table taken (id int primary key); insert into taken values (1)");
+    const duplicate = defineQuery<Record<never, never>, never, "none", "postgres">({ dialect: "postgres", sql: "insert into taken select 1 from pg_sleep(0.3)", params: [], cardinality: "none" });
+    const signal = AbortSignal.timeout(100);
+    const result = await duplicate.try(client, {}, { signal });
+    assert.equal(signal.aborted, true);
+    assert.equal(result.error?.code, "23505");
   } finally {
     await client.end();
     await pool.end();
@@ -207,6 +214,14 @@ test("ClickHouse: a running statement that writes nothing is killed on the serve
   try {
     await cancels((signal) => slow.run(client, {}, { signal }));
     await cancels((signal) => slow.try(client, {}, { signal }));
+    // On a client with one socket, which the statement holds, the abort frees it for the KILL.
+    const single = createClient({ url: CLICKHOUSE, log: { level: 127 }, max_open_connections: 1 });
+    try {
+      await cancels((signal) => slow.run(single, {}, { signal }));
+      assert.equal(await once.run(single), 1);
+    } finally {
+      await single.close();
+    }
     assert.equal(await once.run(client), 1);
     assert.deepEqual(await runsToItsEnd((signal) => mayWrite.run(client, {}, { signal })), [0, 0, 0]);
     const left = await client.query({ query: "select count() as n from system.processes where query like '%sleepEachRow(0.5)%' and query not like '%system.processes%'", format: "JSONEachRow" });

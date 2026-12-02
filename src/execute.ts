@@ -345,7 +345,7 @@ export type Runtime<D extends Dialect = Dialect> = {
 export type Marks = readonly (readonly [number, number])[];
 
 /** The statement as Reylo sends it, its values in binding order, the parameter each binds, each placeholder's place in the text sent, where the module carries them, and the call's signal, which a driver that can cancel a statement it sent cancels it on. */
-export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined };
+export type Bound = { text: string; values: unknown[]; names: readonly string[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean };
 
 /**
  * An AbortSignal, as Reylo reads one: typed here rather than by the DOM's or Node's lib, which a
@@ -362,8 +362,9 @@ export type AbortSignal = {
 export type RunOptions = {
   /**
    * Cancels the statement. Already aborted, the call rejects with `signal.reason` and sends nothing;
-   * aborted while the statement runs, the driver cancels it where it can, and a statement that then
-   * fails rejects with `signal.reason`. One the database finished first resolves as it would have,
+   * aborted while the statement runs, the driver cancels it where it takes the signal, and a statement
+   * that then fails rejects with `signal.reason`; on any other driver the statement runs to its end,
+   * with the database's own outcome. One the database finished first resolves as it would have,
    * except where a cancel can leave a write behind it (Drizzle's Postgres driver, Neon's HTTP and
    * mysql2, which reject the moment the signal aborts, and ClickHouse), which take it only for a
    * statement that writes nothing (`readOnly`).
@@ -404,12 +405,18 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: AbortSignal | und
 }
 
 /**
- * The signal, for a driver whose cancel can leave a write behind it: one that rejects the moment its
- * signal aborts, before the database has answered (Neon's HTTP, Drizzle's driver, mysql2), and
- * ClickHouse, which keeps what a killed write wrote. A statement that may write has none there, so
- * that a write the database made is never reported as cancelled, and is checked before it is sent alone.
+ * The call's signal, for a driver that hands it to its own cancellation, which marks it taken: a
+ * statement that then fails rejects with the signal's reason, where on any other driver the
+ * database's own error stands. `readOnly` alone: where the driver's cancel can leave a write behind
+ * it, one that rejects the moment its signal aborts, before the database has answered (Neon's HTTP,
+ * Drizzle's driver, mysql2), and ClickHouse, which keeps what a killed write wrote, a statement that
+ * may write takes none, so that a write the database made is never reported as cancelled.
  */
-export const readSignal = (query: QueryModule, signal: AbortSignal | undefined): AbortSignal | undefined => (query.readOnly === true ? signal : undefined);
+export function takeSignal(query: QueryModule, bound: Bound, readOnly: boolean): AbortSignal | undefined {
+  if (bound.signal === undefined || (readOnly && query.readOnly !== true)) return undefined;
+  bound.taken = true;
+  return bound.signal;
+}
 
 /** The signal of a call's options (`RunOptions`), refused where the options are anything else, so that a mistyped one never runs a statement that cannot be cancelled. */
 export function signalOf(options: unknown): AbortSignal | undefined {
@@ -678,7 +685,14 @@ async function executeAsync(c: AnyClient | null | undefined, query: QueryModule,
     if (signal.aborted) throw signal.reason;
     bound.signal = signal;
   }
-  const rows = await query.runtime.run(c, query, bound);
+  let rows: unknown[] | undefined;
+  try {
+    rows = await query.runtime.run(c, query, bound);
+  } catch (error) {
+    // A statement the driver cancelled on the signal fails with its own error for the cancellation.
+    if (bound.taken && signal?.aborted) throw signal.reason;
+    throw error;
+  }
   if (rows === undefined) throw unsupported(c, query);
   return rows;
 }

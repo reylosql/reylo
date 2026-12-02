@@ -401,8 +401,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   }
   // A synchronous client answers before run returns, but its rows and its error still come
   // back through the promise, so run means the same on every client.
-  // A signal already aborted sends nothing, and a statement that fails once it has aborted rejects
-  // with its reason, the driver's own error for the cancellation included.
+  // A signal already aborted sends nothing (src/execute.ts, `takeSignal`, for one that aborts later).
   function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, context?: QueryTrace): Promise<Materialize<Row, C>> {
     try {
       if (signal?.aborted) return Promise.reject(signal.reason);
@@ -411,7 +410,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
             (rows) => materialize(retyped(rows, context) as Row[]),
-            (error) => Promise.reject(signal?.aborted ? signal.reason : named(retyped(error, context))),
+            (error) => Promise.reject(signal?.aborted && error === signal.reason ? error : named(retyped(error, context))),
           );
     } catch (error) {
       return Promise.reject(named(error));
