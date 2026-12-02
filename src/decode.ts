@@ -103,22 +103,6 @@ const learnedOf = (key: object): Learned => {
 };
 
 /**
- * What one query's columns declared of the types the database created, on one client, for that
- * query's later runs alone. Only the catalog speaks for every query of a client (`learnedOf`): a
- * module's kind for an oid is its column's, and a database whose column differs from the one the
- * query was built against (a table whose columns are in another order, a column a migration
- * retyped) would make it another column's kind for every query.
- */
-const declaredKinds = new WeakMap<object, WeakMap<Columns, Learned>>();
-const declaredOf = (key: object, columns: Columns): Learned => {
-  let byQuery = declaredKinds.get(key);
-  if (!byQuery) declaredKinds.set(key, (byQuery = new WeakMap()));
-  let l = byQuery.get(columns);
-  if (!l) byQuery.set(columns, (l = new Map()));
-  return l;
-};
-
-/**
  * Whether a column's kind, as its module gives it, outranks what a client learned of its oid: a row
  * value's, whose oid says nothing of its fields, and an array of whole arrays', which the catalog
  * reads as text where a domain is over an array of a type the database created.
@@ -208,19 +192,14 @@ export function installPostgresCatalog(c: typeof postgresCatalog): void {
 /**
  * The decoder of each field a result named: a row value's by the module's column, a built-in type's
  * by its oid, a created type's by what the catalog said or by the module's column (`declaredColumn`).
+ * A module's kind is its column's, so it is read off each result's own fields and never kept by
+ * oid: on a database whose columns differ from the ones the query was built against (in another
+ * order, or one a migration added of the same type), it would decode another column's values.
  */
 async function fieldDecoders(fields: Field[], columns: Columns | undefined, key: object, load: Load, rename?: (name: string) => string, named = true): Promise<Decoder[]> {
   const declared = declaredColumn(fields, columns, rename, named);
   const created = fields.map((f, i) => [f, i] as const).filter(([f]) => f.oid >= FIRST_USER_OID);
   const known = learnedOf(key);
-  // Each created type's kind, as the module's column of it declares, for this query's later runs.
-  if (columns !== undefined) {
-    const kinds = declaredOf(key, columns);
-    for (const [f, i] of created) {
-      const column = declared[i];
-      if (column && !kinds.has(f.oid)) kinds.set(f.oid, { kind: column[1], delim: column[2] ?? "," });
-    }
-  }
   // A created type no column of the module's declares (one a migration added under `select *`), or
   // any for a query defined by hand with no columns: the catalog says, where `defineQuery` installed it.
   const unmet = created.filter(([f, i]) => !known.has(f.oid) && !declared[i]).map(([f]) => f.oid);
@@ -253,20 +232,24 @@ function declaredColumn(fields: readonly Field[], columns: Columns | undefined, 
  * module each have one column of it: a name more than one has (`select a.id, b.id`, or a column a
  * migration added under a name the statement gives another) says nothing of which field a
  * declaration is, and none of them takes one. `rename` is a driver's own renaming of a result's names
- * (postgres.js's `transform.column` before 4.2), which the module's names are matched under; where a
- * renaming went unseen (`named` false: a transaction or reserved connection of such a version keeps
- * no options), the count alone says, since no name can.
+ * (postgres.js's `transform.column` before 4.2), which the module's names are matched under. Where a
+ * renaming may have gone unseen (`named` false: a transaction or reserved connection of such a
+ * version keeps no options), a result whose every field pairs by name is paired so, and one whose
+ * names the module doesn't have, which a renaming gave them, is in its places where it is as wide.
  */
 function pairedColumns(fields: readonly Field[], columns: Columns | undefined, rename?: (name: string) => string, named = true): { inPlace: boolean; columns: (Columns[number] | undefined)[] } {
   if (!columns?.length) return { inPlace: false, columns: fields.map(() => undefined) };
   const declared = columns.map(([name]) => (rename ? rename(name) : name));
   const result = fields.map((f) => f.name);
-  if (columns.length === fields.length && (!named || result.every((name, i) => name === declared[i]))) return { inPlace: true, columns: [...columns] };
+  const inPlace = { inPlace: true, columns: [...columns] };
+  if (columns.length === fields.length && result.every((name, i) => name === declared[i])) return inPlace;
   const count = (names: readonly string[]) => names.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map<string, number>());
   const inFields = count(result);
   const inColumns = count(declared);
   const byName = new Map(columns.map((c, i) => [declared[i]!, c] as const));
-  return { inPlace: false, columns: result.map((name) => (inFields.get(name) === 1 && inColumns.get(name) === 1 ? byName.get(name) : undefined)) };
+  const paired = result.map((name) => (inFields.get(name) === 1 && inColumns.get(name) === 1 ? byName.get(name) : undefined));
+  if (!named && columns.length === fields.length && !paired.every((c) => c !== undefined)) return inPlace;
+  return { inPlace: false, columns: paired };
 }
 
 /**
@@ -301,7 +284,7 @@ function retypedColumns(fields: readonly Field[], columns: Columns | undefined, 
 // ---------------------------------------------------------------------------------------------
 // pg and everything built on it: a per-query table that answers every oid.
 
-/** The text of a value whose type the database created and Reylo had not met; decoded before `run` returns. */
+/** The text of a value whose type the database created and the catalog has not given; decoded by its field before `run` returns. */
 class Pending {
   readonly oid: number;
   readonly text: string;
@@ -314,9 +297,8 @@ class Pending {
 const BINARY = Symbol("binary");
 
 /** The decoder table for one query on a pg-family client, which never falls back to the client's own parsers. */
-function pgTypes(key: object, columns: Columns | undefined) {
+function pgTypes(key: object) {
   const known = learnedOf(key);
-  const declared = columns && declaredOf(key, columns);
   let binary = false;
   let pending = false;
   const table = {
@@ -327,7 +309,7 @@ function pgTypes(key: object, columns: Columns | undefined) {
       }
       const b = builtinDecoder(oid);
       if (b) return b;
-      const k = known.get(oid) ?? declared?.get(oid);
+      const k = known.get(oid);
       if (k) return textDecoder(k.kind, k.delim);
       pending = true;
       return (text) => new Pending(oid, text);
@@ -358,7 +340,7 @@ type PgResult = { rows: Record<string, unknown>[]; fields?: { name: string; data
  * database created that Reylo met for the first time, by the module's columns or the catalog.
  */
 async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, columns: Columns | undefined, load: Load): Promise<unknown[]> {
-  const types = pgTypes(key, columns);
+  const types = pgTypes(key);
   const result = await run(types.table);
   const rows = Array.isArray(result) ? (result as Record<string, unknown>[]) : result.rows;
   if (types.sawBinary()) throw refuseBinary();

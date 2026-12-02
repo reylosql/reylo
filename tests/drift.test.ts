@@ -211,9 +211,10 @@ test("postgres: after a migration adds a column under select *, a created type t
 
 test("postgres: a table whose columns are in another order than the build's is read by name, and teaches no other query a kind, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const kinds = `create type account_type as enum ('user', 'organization')`;
-  const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization')`;
-  // The same table, its two last columns made in the other order, as a database built otherwise than the migrations can be.
-  const running = `${kinds}; create table accounts (id int primary key, account_type account_type not null, github_id bigint); insert into accounts values (1, 'organization', 42)`;
+  const built = `${kinds}; create table accounts (id int primary key, github_id bigint, account_type account_type not null); insert into accounts values (1, 42, 'organization'); create table tagged (id int primary key, tags account_type[]); insert into tagged values (1, '{user}')`;
+  // The same table, its two last columns made in the other order, as a database built otherwise than the migrations can be;
+  // and beside a declared enum array, an added column of the same type, which no declaration speaks for.
+  const running = `${kinds}; create table accounts (id int primary key, account_type account_type not null, github_id bigint); insert into accounts values (1, 'organization', 42); create table tagged (id int primary key, tags account_type[], more account_type[]); insert into tagged values (1, '{user}', '{organization}')`;
   const own = await postgresDatabase("reylo_order_built", built);
   const other = await postgresDatabase("reylo_order_running", running);
   const root = mkdtempSync(join(tmpdir(), "reylo-order-"));
@@ -227,6 +228,7 @@ test("postgres: a table whose columns are in another order than the build's is r
   };
   const star = await build("star", "select * from accounts where id = :id");
   const listed = await build("listed", "select account_type, id from accounts where id = :id");
+  const tagged = await build("tagged", "select * from tagged");
   const pg = driver("pg");
   const postgres = driver("postgres");
   const { PGlite } = driver("@electric-sql/pglite");
@@ -246,7 +248,12 @@ test("postgres: a table whose columns are in another order than the build's is r
       assert.deepEqual(await listed.run(db, { id: 1 }), { account_type: "organization", id: 1 });
       // And the first again, on what its own first run learned.
       assert.deepEqual(await star.run(db, { id: 1 }), { id: 1, account_type: "organization", github_id: 42n });
+      // The declared column by its kind and the added one as its text, on every run: a kind the module declares is never kept by type.
+      for (let run = 0; run < 2; run++) assert.deepEqual(await tagged.run(db), [{ id: 1, tags: ["user"], more: "{organization}" }]);
     }
+    // A transaction of postgres.js 3, which keeps no options and so no renaming, names its columns all the same.
+    assert.deepEqual(await js3.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
+    assert.deepEqual(await js.begin((tx: unknown) => star.run(tx, { id: 1 })), { id: 1, account_type: "organization", github_id: 42n });
   } finally {
     await client.end();
     await pool.end();
