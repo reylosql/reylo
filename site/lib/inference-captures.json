@@ -6543,6 +6543,95 @@
     }
   },
   "sqlserver": {
+    "active_authors.sql": {
+      "3b20229fcff03f7e": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "min",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "create_user.sql": {
+      "3140332faf13ca41": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 100
+                },
+                "label": "nvarchar"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 255
+                },
+                "label": "nvarchar"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
     "create_users.sql": {
       "74f5ab5f2b96eacf": {
         "descriptor": {
@@ -6738,7 +6827,7 @@
       }
     },
     "inferred_create_user.sql": {
-      "68b96c4743ee7370": {
+      "0f3dbd1fc997c008": {
         "descriptor": {
           "params": [
             {
@@ -6747,6 +6836,10 @@
                 "kind": "text",
                 "encoding": "UTF-16",
                 "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 100
+                },
                 "label": "nvarchar"
               }
             }
@@ -6761,6 +6854,28 @@
                   "kind": "integer",
                   "bits": 32,
                   "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "created_at",
+                "type": {
+                  "kind": "zoned_datetime",
+                  "tick": "1/1000",
+                  "offset_only": true,
+                  "label": "datetimeoffset"
                 }
               }
             ]
@@ -7172,6 +7287,44 @@
         }
       }
     },
+    "post_counts.sql": {
+      "efaa7eb28b711555": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
     "post_total.sql": {
       "5f02df84293e7b54": {
         "descriptor": {
@@ -7541,6 +7694,53 @@
                   },
                   "label": "nvarchar"
                 }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+        }
+      }
+    },
+    "user_stats.sql": {
+      "bc864e60941b0bc8": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              },
+              {
+                "name": "post_count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "last_posted_at",
+                "type": {
+                  "kind": "zoned_datetime",
+                  "tick": "1/1000",
+                  "offset_only": true,
+                  "label": "datetimeoffset"
+                },
+                "nullable": true
               }
             ]
           }

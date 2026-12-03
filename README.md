@@ -58,8 +58,8 @@ Reylo is the perfect option for the agent era:
 - 🌵 **DRY** — no redundant hand-written types
 - 🎯 **Checked against your database** — a misspelled column is a type error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
-- 🧩 **Postgres, MySQL, SQLite, ClickHouse and SQL Server** — Neon, PlanetScale, Cloudflare D1, Turso, Aurora DSQL and more
-- 🔌 **Bring your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3` and [more](#supported-drivers)
+- 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, Aurora DSQL, and more
+- 🔌 **Bring your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](#supported-drivers)
 - ⚡ **No codegen** — no generated files, no watcher
 
 ## Setup
@@ -68,7 +68,7 @@ To install Reylo, you'll need:
 
 - **TypeScript 7.1 (still in beta).** The first release with content mappers. Install it with `npm install -D typescript@next`.
 - **Node 24 or later.**
-- **A running dev database.** Postgres, MySQL 8.0.38 or later, ClickHouse 25.11 or later (in preview), SQL Server 2019 or later (in preview), or a SQLite file: Reylo reads your current schema from it.
+- **A running dev database.** Postgres, MySQL 8.0.38 or later, a SQLite file, ClickHouse 25.11 or later (in preview), or SQL Server 2019 or later (in preview): Reylo reads your current schema from it.
 
 Install Reylo, which brings its engine for your machine, and TypeScript 7.1:
 
@@ -102,7 +102,7 @@ Point Reylo at your dev database with `DATABASE_URL`, in your environment or in 
 
 ```sh
 # .env
-DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlserver://… or sqlite:./path/to/your.db, etc
+DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, or sqlserver://…
 ```
 
 To make `.sql` imports work at run time too, load Reylo where your code runs. On Node:

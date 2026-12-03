@@ -82,7 +82,7 @@ export function renderErrors(tree: Node, blocks: Example[], page: string) {
     const group = parent.name === 'CodeBlockTab' ? parentOf(tree, parent) : undefined;
     if (group?.name === 'CodeBlockTabs' && !group.children!.some((child) => child.name === 'DialectSwitch')) {
       const offered = found.map(({ block }) => DIALECT_NAME[block.dialect]);
-      group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < 3 ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
+      group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < Object.keys(DIALECT_NAME).length ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
     }
   }
 }

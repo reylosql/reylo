@@ -29,7 +29,7 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
           <h1 className="ml-h1 rh-h1 ml-h1-migrate">
             <span>SQL-first</span> <em>schema and migrations.</em>
           </h1>
-          <p className="ml-lede">Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite and SQL Server (preview).</p>
+          <p className="ml-lede">Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).</p>
           <Install docs={migrateDocsUrl} agentPrompt={agentPrompt} />
         </div>
         <div className="ml-hero-visual">
@@ -144,7 +144,7 @@ export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
           {
             title: 'Works with your database',
             visual: <Hosts />,
-            body: <p>Works with Postgres, MySQL, SQLite—and all major database hosts and backends.</p>,
+            body: <p>Works with Postgres, MySQL, SQLite, and SQL Server (preview)—and all major database hosts and backends.</p>,
           },
         ]
       : []),
@@ -794,7 +794,7 @@ const MIGRATIONS: { name: string; files: [file: string, sql: string][] }[] = [
     ]
   },
   {
-    name: "SQL Server",
+    name: "SQL Server (preview)",
     files: [
       [
         "20261121090447_tighten_posts.sql",

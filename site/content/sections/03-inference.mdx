@@ -4,7 +4,7 @@ title: "Inference"
 
 Reylo prepares each statement on your live dev database without running it. It reads back the database's type descriptors and infers TypeScript types from them.
 
-To inspect the raw analysis, run [`reylo analyze`](/docs/reylo/cli#reylo-analyze). On [ClickHouse](/docs/clickhouse), parameters and nullability come from the types you declare, so the rules below focus on Postgres, MySQL and SQLite.
+To inspect the raw analysis, run [`reylo analyze`](/docs/reylo/cli#reylo-analyze). On [ClickHouse](/docs/clickhouse), parameters and nullability come from the types you declare, so the rules below focus on Postgres, MySQL, SQLite, and SQL Server.
 
 <Rust>
 Each card shows the types in TypeScript or in Rust: pick one at the top of any card.
@@ -169,36 +169,6 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 </LanguagePanels>
 
 </Dialect>
-<Dialect value="SQL Server">
-
-<LanguagePanels>
-<LanguagePanel value="TypeScript">
-
-| SQL type | TypeScript |
-| --- | --- |
-| `tinyint`, `smallint`, `int`, `count(*)` | `number` |
-| `bigint`, `count_big(*)` | `bigint` |
-| `bit` | `boolean` |
-| `decimal`, `numeric`, `money`, `smallmoney` | `string` |
-| `float`, `real` | `number` |
-| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `string` |
-| `binary`, `varbinary`, `image` | `Uint8Array` |
-| `uniqueidentifier` | `string`, in capitals |
-| `date` | `string`, as `2026-10-20` |
-| `time` | `string` |
-| `datetime2`, `datetime`, `smalldatetime` | `string`, as `2026-10-20T10:00:00.123` |
-| `datetimeoffset` | `string`, with the offset it was written with, as `2026-10-20T10:00:00.123+05:30` |
-| A `for json` subquery, `json_object(…)`, `json_array(…)` | [the object or array it builds](#json) |
-
-</LanguagePanel>
-<LanguagePanel value="Rust">
-
-The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
-
-</LanguagePanel>
-</LanguagePanels>
-
-</Dialect>
 <Dialect value="ClickHouse">
 
 <LanguagePanels>
@@ -232,13 +202,43 @@ The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
 </LanguagePanels>
 
 </Dialect>
+<Dialect value="SQL Server">
+
+<LanguagePanels>
+<LanguagePanel value="TypeScript">
+
+| SQL type | TypeScript |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `number` |
+| `bigint`, `count_big(*)` | `bigint` |
+| `bit` | `boolean` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `string` |
+| `float`, `real` | `number` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `string` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Uint8Array` |
+| `uniqueidentifier` | `string`, in capitals |
+| `date` | `string`, as `2026-10-20` |
+| `time` | `string` |
+| `datetime2`, `datetime`, `smalldatetime` | `string`, as `2026-10-20T10:00:00.123` |
+| `datetimeoffset` | `string`, with the offset it was written with, as `2026-10-20T10:00:00.123+05:30` |
+| A `for json` subquery, `json_object(…)`, `json_array(…)` | [the object or array it builds](#json) |
+
+</LanguagePanel>
+<LanguagePanel value="Rust">
+
+The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
+
+</LanguagePanel>
+</LanguagePanels>
+
+</Dialect>
 </DialectTabs>
 
-Each database's page has every rule and edge case: [Postgres](/docs/postgres#data-types), [MySQL](/docs/mysql#data-types), [SQLite](/docs/sqlite#data-types), [ClickHouse](/docs/clickhouse#data-types) and [SQL Server](/docs/sqlserver#data-types).
+Each database's page has every rule and edge case: [Postgres](/docs/postgres#data-types), [MySQL](/docs/mysql#data-types), [SQLite](/docs/sqlite#data-types), [ClickHouse](/docs/clickhouse#data-types), and [SQL Server](/docs/sqlserver#data-types).
 
 ## Named parameters [#naming]
 
-Name a parameter with a colon. Reylo infers its type from where it's used, and compiles it to your database's own placeholder:
+Name a parameter with a colon (or `@name` on SQL Server). Reylo infers its type from where it's used, and compiles it to your database's own placeholder:
 
 <InferenceCard>
 
@@ -300,6 +300,11 @@ select length(:text::text) as n
 A function your application registers fails the type check. Reylo prepares the statement in its own SQLite, which doesn't have it. Apply that function in TypeScript instead.
 
 </Dialect>
+<Dialect value="ClickHouse">
+
+ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
+
+</Dialect>
 <Dialect value="SQL Server">
 
 SQL Server types a parameter from its context, and a bare `select @x` is an error until a cast types it:
@@ -307,11 +312,6 @@ SQL Server types a parameter from its context, and a bare `select @x` is an erro
 ```sql
 select len(@text::text) as n
 ```
-
-</Dialect>
-<Dialect value="ClickHouse">
-
-ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
 
 </Dialect>
 </DialectTabs>
@@ -368,6 +368,16 @@ left join (
 ) s on s.user_id = u.id
 ```
 
+```sql file="post_counts.sql" dialect="sqlserver"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+```
+
 </InferenceCard>
 
 A test in the `where` that fails on null, like a comparison, makes the whole joined row non-null:
@@ -405,6 +415,17 @@ left join (
   group by user_id
 ) s on s.user_id = u.id
 where s.post_count >= :min::int
+```
+
+```sql file="active_authors.sql" dialect="sqlserver"
+select u.name, s.post_count
+from users u
+left join (
+  select user_id, count(*) as post_count
+  from posts
+  group by user_id
+) s on s.user_id = u.id
+where s.post_count >= @min
 ```
 
 </InferenceCard>
@@ -451,7 +472,7 @@ A parameter written directly into a nullable column without a cast is also nulla
 
 <InferenceCard>
 
-```sql file="create_user.sql" dialect="postgres,mysql,sqlite"
+```sql file="create_user.sql" dialect="postgres,mysql,sqlite,sqlserver"
 insert into users (name, email) values (:name, :email)
 ```
 
@@ -720,19 +741,19 @@ Also a key match:
 A unique index on an expression or with a `where` gives `many`.
 
 </Dialect>
+<Dialect value="ClickHouse">
+
+No match is a key: ClickHouse enforces no unique key, and a table's primary key is the order its rows are stored in. Only a `LIMIT 1` or an aggregate with no `GROUP BY` bounds a result ([Cardinality](/docs/clickhouse#cardinality)).
+
+</Dialect>
 <Dialect value="SQL Server">
 
 Also a key match:
 
-- a `top 1`, or a `top (1)`
+- a `top 1`, `top (1)`, or `fetch next 1 rows only`
 - a subquery or a `with` query that keeps a key
 
 A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a filtered unique index or one SQL Server has disabled.
-
-</Dialect>
-<Dialect value="ClickHouse">
-
-No match is a key: ClickHouse enforces no unique key, and a table's primary key is the order its rows are stored in. Only a `LIMIT 1` or an aggregate with no `GROUP BY` bounds a result ([Cardinality](/docs/clickhouse#cardinality)).
 
 </Dialect>
 </DialectTabs>
@@ -892,6 +913,16 @@ select
 from users u
 ```
 
+```sql file="user_stats.sql" dialect="sqlserver"
+select
+  u.name,
+  (select count(*) from posts
+    where user_id = u.id) as post_count,
+  (select max(published_at) from posts
+    where user_id = u.id) as last_posted_at
+from users u
+```
+
 </InferenceCard>
 
 Run unrelated subqueries side by side, in one query and one round trip. With no `from`, the query returns exactly one row, and `.run()` resolves to it:
@@ -976,11 +1007,10 @@ values (:name)
 returning id, name, created_at
 ```
 
-
 ```sql file="inferred_create_user.sql" dialect="sqlserver"
 insert into users (name)
-output inserted.id
-values (@name::text)
+output inserted.id, inserted.name, inserted.created_at
+values (@name)
 ```
 
 </InferenceCard>
@@ -1574,7 +1604,7 @@ from input cross apply openjson(input.users) with (
 
 Users with their posts, in one parameter.
 
-<DialectTabs dialects="Postgres,MySQL,SQLite">
+<DialectTabs dialects="Postgres,MySQL,SQLite,SQL Server">
 <Dialect value="Postgres">
 
 Postgres writes both tables in one statement:
