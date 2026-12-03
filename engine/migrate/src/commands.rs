@@ -4672,7 +4672,7 @@ fn stamp_line(opts: &Options, stamped: Stamp) -> String {
         Stamp::NoSchema => schema_line(opts),
         Stamp::Proven => format!("{} The migrations match {}", paint("green", "✓"), opts.schema_shown()),
         Stamp::Changed => then(note("The schema changed since the lock was written"), &[("To write and run a migration", &["reylo migrate new <name>", "reylo migrate dev"])]),
-        Stamp::NoLock => then(note(format!("With no lock, only a dry run checks {} against the migrations", opts.schema_shown())), &[("To check it", &["reylo migrate deploy --dry-run"])]),
+        Stamp::NoLock => then(note(format!("With no lock, a dry run checks {} against the migrations", opts.schema_shown())), &[("To check it", &["reylo migrate deploy --dry-run"])]),
         Stamp::Unreadable => note(format!("Can't check {} until the lock matches the migration files", opts.schema_shown())),
         Stamp::Unproven => then(note(format!("The lock holds no checksum of {} yet", opts.schema_shown())), &[("To write one, once the migrations match it", &["reylo migrate dev"])]),
     }
@@ -5365,7 +5365,7 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
         out.push(note(format!("Only part of a multi-step change has run: {} applied, {} pending", before.join(", "), rest.join(", "))));
         let unchecked = unchecked_by(db, f).await;
         for (table, name) in &unchecked {
-            out.push(note(format!("Until it runs, {table} checks {name} on new rows, not existing ones")));
+            out.push(note(format!("Until it runs, {table} checks {name} on each write, not on the rows already there")));
         }
         let dropped: Vec<Dropped> = ran.iter().filter(|r| before.contains(&r.name)).flat_map(|r| dropped_by(&r.sql, db.dialect())).collect();
         let dropped = absent(db, dropped).await;
@@ -5481,8 +5481,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     let added = texts.iter().any(|sql| sql.contains(&b.name));
     if unchecked {
         problem = problem.note(match &earlier {
-            Some(earlier) if added => format!("{earlier} added {} for new rows in {table} only: the rows already there weren't checked.", b.name),
-            _ => format!("The constraint {} holds for new rows in {table} only: the rows already there weren't checked.", b.name),
+            Some(earlier) if added => format!("{earlier} added {} without checking the rows already in {table}; each write since is checked.", b.name),
+            _ => format!("The constraint {} is in place without checking the rows already in {table}; each write since is checked.", b.name),
         });
     } else if let Some(earlier) = &earlier {
         let dropped = absent(db, texts.iter().flat_map(|sql| dropped_by(sql, d)).collect()).await;

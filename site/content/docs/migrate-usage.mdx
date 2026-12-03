@@ -796,7 +796,7 @@ Migrations on postgres://localhost:5432/app
 » With no lock, migrations run in filename order
   To write one:
     reylo migrate lock
-» With no lock, only a dry run checks reylo/schema.sql against the migrations
+» With no lock, a dry run checks reylo/schema.sql against the migrations
   To check it:
     reylo migrate deploy --dry-run
 ```

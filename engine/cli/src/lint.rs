@@ -17,7 +17,7 @@ Directories are searched for .sql files, quoted globs are expanded by Reylo, and
 one statement from standard input. Supports Postgres, MySQL and SQLite, not ClickHouse.
 
 Exit codes:
-  0  Every checked filter and join uses an index
+  0  An index can serve every checked filter and join
   1  At least one unindexed filter or join, or a statement error
   2  Cannot reach the database or read the input";
 
@@ -114,7 +114,7 @@ async fn lint_all(target: &Target) -> i32 {
     }
     // A statement MySQL planned only in part is no statement every filter of which an index serves.
     if scanning + unread == 0 && total > partial {
-        println!("{} Every filter and join in {} uses an index", paint("green", "✓"), statements(total - partial));
+        println!("{} An index can serve every filter and join in {}", paint("green", "✓"), statements(total - partial));
     }
     i32::from(scanning + unread > 0)
 }

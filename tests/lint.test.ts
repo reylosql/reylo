@@ -66,7 +66,7 @@ test("lint reports each table a statement reads whole to filter or join, and pas
   db.close();
   const clean = lint(root, ["q"]);
   assert.equal(clean.status, 0, clean.out);
-  assert.equal(clean.out, "✓ Every filter and join in 4 statements uses an index\n");
+  assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
 });
 
 test("lint prints a statement it can't plan with its diagnostic, and exits 1 for it", () => {
@@ -117,7 +117,7 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     await own.sql.unsafe("create index on calls (status); create unique index on workspaces (name)").simple();
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
-    assert.equal(clean.out, "✓ Every filter and join in 4 statements uses an index\n");
+    assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
   } finally {
     await own.drop();
   }

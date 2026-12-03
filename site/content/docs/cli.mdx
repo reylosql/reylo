@@ -226,7 +226,7 @@ After adding indexes on `calls (status)` and `workspaces (name)`:
 
 ```terminal
 $ reylo lint q
-✓ Every filter and join in 4 statements uses an index
+✓ An index can serve every filter and join in 4 statements
 ```
 
 Pass files, directories or quoted globs, or `-` for standard input. Pass `--url` to target another database:
@@ -238,7 +238,7 @@ reylo lint 'q/**/*.sql'
 reylo lint - < q/calls_by_status.sql
 ```
 
-The command exits with 0 when every filter and join uses an index. It exits with 1 on any finding or SQL error, and 2 if the database or files cannot be read.
+The command exits with 0 when an index can serve every filter and join. It exits with 1 on any finding or SQL error, and 2 if the database or files cannot be read.
 
 What `reylo lint` checks:
 

@@ -343,7 +343,7 @@ Applying to postgres://db.example.com/app
 
 ✗ The migration 20261123211604_drop_team_plan_2.sql failed on rows that break users_plan_check
   check constraint "users_plan_check" of relation "users" is violated by some row
-  The migration before it, 20261123211603_drop_team_plan.sql, added users_plan_check for new rows in users only: the rows already there weren't checked.
+  The migration before it, 20261123211603_drop_team_plan.sql, added users_plan_check without checking the rows already in users; each write since is checked.
   Nothing was recorded, so the next deploy runs it again.
   List the rows that break it:
     select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
