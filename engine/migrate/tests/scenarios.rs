@@ -146,6 +146,18 @@ impl P {
             _ => {
                 let admin_url = if d == Dialect::Postgres { base.clone() } else { with_database(&base, "") };
                 let mut admin = Db::connect(&admin_url, &dir).await.unwrap();
+                if d == Dialect::Postgres {
+                    // The roles a Supabase server has are the whole server's, and every key of the cache takes them in: they are made once, as the run's first database is, before any scenario can hold [`SERVER`], so no scenario's making them moves a key another counts on.
+                    static PLATFORM_ROLES: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+                    let a = &mut admin;
+                    PLATFORM_ROLES
+                        .get_or_init(|| async move {
+                            for role in ["anon", "authenticated", "service_role", "dashboard_user"] {
+                                a.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await.unwrap();
+                            }
+                        })
+                        .await;
+                }
                 admin.exec(&format!("drop database if exists {name}{}", if d == Dialect::Postgres { " with (force)" } else { "" })).await.unwrap();
                 admin.exec(&format!("create database {name} {create}")).await.unwrap();
                 admin.close().await;
@@ -10395,13 +10407,10 @@ create trigger kids_note after insert on kids begin update parents set name = na
     /// Realtime, empty. The database says it is a platform's, as a Supabase server's roles do: a role
     /// is the whole server's, and would make every scenario beside this one a platform's.
     async fn as_supabase_makes_it(p: &P, exposes: bool) {
-        for role in ["anon", "authenticated", "service_role"] {
-            p.exec(&format!("do $$ begin create role {role} nologin; exception when duplicate_object or unique_violation then null; end $$")).await;
-        }
+        // Its roles, `anon`, `authenticated`, `service_role` and `dashboard_user`, are the server's, made as the run's first database is.
         p.exec(&format!("alter database {} set reylo.platform_schemas = 'on'", p.name)).await;
         p.exec("create schema extensions; create extension \"uuid-ossp\" with schema extensions; create extension pgcrypto with schema extensions; create extension pg_stat_statements with schema extensions").await;
         // Supabase's dashboard gets everything in `extensions`.
-        p.exec("do $$ begin create role dashboard_user nologin; exception when duplicate_object or unique_violation then null; end $$").await;
         p.exec("grant all on all tables in schema extensions to dashboard_user; grant all on all sequences in schema extensions to dashboard_user; grant all on all routines in schema extensions to dashboard_user").await;
         p.exec("grant usage on schema public to postgres, anon, authenticated, service_role").await;
         for objects in ["tables", "sequences", "functions"] {
