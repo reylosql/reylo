@@ -2166,7 +2166,7 @@ async fn a_check_the_rows_break_stops_its_change_partway(mut p: P) {
         // The first half holds new writes already.
         assert!(p.try_rows("insert into people values (3, 'ok') returning id").await.is_err());
         assert_eq!(p.status().await, 1);
-        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_remove_ok\.sql applied, 20261027110001_remove_ok_2\.sql pending\n» Until it runs, the rows already in people aren\'t checked against people_mood\n» This database hasn't run 20261027110001_remove_ok_2\.sql\n");
+        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_remove_ok\.sql applied, 20261027110001_remove_ok_2\.sql pending\n» Until it runs, people_mood isn't validated against the rows already in people\n» This database hasn't run 20261027110001_remove_ok_2\.sql\n");
     } else {
         assert_has!(&out, r"  ✗ 20261027110000_remove_ok\.sql +failed\n\n✗ The migration 20261027110000_remove_ok\.sql failed on rows that break people_mood\n  Check constraint 'people_mood' is violated\.\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from people where not \(mood in \('happy', 'sad'\)\);\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110000_remove_ok\.sql, change people_mood in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n");
         // Undone whole: the old check still takes 'ok'.
@@ -2241,7 +2241,7 @@ async fn rows_failures_on_postgres_say_only_what_they_know(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     assert_eq!(p.status().await, 1);
-    assert_has!(p.output(), r"» Until it runs, the rows already in people aren\'t checked against people_a\n» Until it runs, the rows already in people aren\'t checked against people_b\n");
+    assert_has!(p.output(), r"» Until it runs, people_a isn't validated against the rows already in people\n» Until it runs, people_b isn't validated against the rows already in people\n");
     p.exec("update people set a = 1, b = 1 where id = 1").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
 
@@ -2523,7 +2523,7 @@ async fn a_foreign_key_the_rows_break_stops_its_change_partway(mut p: P) {
     assert_eq!(ids, ["2"]);
     if p.d == Dialect::Postgres {
         assert_eq!(p.status().await, 1);
-        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_team\.sql applied, 20261027110001_team_2\.sql pending\n» Until it runs, the rows already in people aren\'t checked against people_team\n");
+        assert_has!(p.output(), r"» Only part of a multi-step change has run: 20261027110000_team\.sql applied, 20261027110001_team_2\.sql pending\n» Until it runs, people_team isn't validated against the rows already in people\n");
     }
     p.exec("update people set team_id = 1 where id = 2").await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
