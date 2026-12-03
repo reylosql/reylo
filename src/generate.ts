@@ -11,20 +11,23 @@ import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
-import { exportName, RESERVED, reyloImport, standardMember } from "./query-module.ts";
+import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
 import type { Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
 export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file.sql | directory | 'glob'> ... --out <file.ts>
 
-Writes every .sql file's query into one TypeScript module, typed by the project's database: an
-export each, named after its file in camelCase, so get_user.sql is getUser, with its parameters'
-and row's types as getUser.Params and getUser.Row. Two files with one name fail. A directory is
-searched for .sql files, leaving out node_modules, dist, build, out, target, coverage, hidden
-directories and what git ignores in it, unless git ignores the directory itself; a glob in quotes
-is expanded by Reylo. The module imports reylo's run time and needs no build step or content
-mapper. Exits with 1 when any statement fails, writing nothing.`;
+Writes every .sql file's query into one TypeScript module, typed by the project's database. Each
+is an export named after its file in camelCase: get_user.sql is getUser, with getUser.Params and
+getUser.Row as its types. Two files with one name fail.
+
+A directory is searched for .sql files, skipping node_modules, dist, build, out, target, coverage,
+hidden directories and what git ignores (unless git ignores the directory itself). A glob in
+quotes is expanded by Reylo.
+
+The module imports reylo's run time and needs no build step or content mapper. Exits with 1 when
+any statement fails, writing nothing.`;
 
 /** The first line of the file the generator writes, which it looks for before it writes over one. */
 const MARK = "// Written by `reylo generate typescript`";
@@ -160,13 +163,13 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
   if (types.diagnostics.length) return types.diagnostics.map((d) => `${where}:${place(sql, d.start)}: ${d.message}`);
   const { imports } = moduleImports(input);
   const definition = moduleDefinition(input, { raw: JSON.stringify(input.raw), sql: JSON.stringify(compiledText(input)), params: JSON.stringify(input.params), piece: (name) => `reylo.${name}` }, true);
-  const standard = standardMember(types.columns, input.analysis.ordered);
+  const standard = standardQuery(types.columns, input.analysis.ordered);
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
     `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
-    ...(standard === undefined ? [] : [`  ${standard};`]),
+    ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
   ].join("\n");
   const leading = leadingComment(sql, input.dialect);
@@ -177,6 +180,7 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
     `  type Params = ${indent(types.params)};`,
     `  type Row = ${indent(types.row)};`,
     `  type QueryError = ${indent(types.queryError)};`,
+    ...(standard === undefined ? [] : [`  interface StandardQuery ${indent(standard)}`]),
     `}`,
   ].join("\n");
   // A type names GeoJSON's only where the project's codecs say so, and outside the doc comments a

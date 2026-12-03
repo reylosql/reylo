@@ -38,11 +38,11 @@ Start your migrations from your database:
 
 ```terminal
 $ reylo migrate init
-✓ Started reylo/ from postgres://localhost:5432/app
+✓ Initialized reylo/ from postgres://localhost:5432/app
   reylo/
   ├── schema.sql          this database's schema
   ├── migrations/
-  │   └── init.sql        the same, recorded as run here
+  │   └── init.sql        same schema, recorded as run here
   └── reylo.lock          the order the migrations run in
 ```
 
@@ -64,7 +64,7 @@ Write the migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio text
+  + column users.bio
 ```
 
 The generated migration is plain SQL. Edit it directly to add data migrations:

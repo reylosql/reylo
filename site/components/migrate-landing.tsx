@@ -397,7 +397,7 @@ const RENAMES: Script = [
   'Nothing was changed.',
   '$ reylo migrate new rename_title --rename posts.title=heading',
   '✓ Wrote reylo/migrations/20261104150000_rename_title.sql',
-  '  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})',
+  '  ~ column posts.title → heading',
 ];
 
 /** With no schema.sql: DDL run on the database, the migration written from what it changed (`#edit` fills the editor above), and the migration recorded as run. */
@@ -428,8 +428,8 @@ const INTROSPECT: Script = [
 /** Lock-free: a migration that sorts before one the database ran is refused, then runs once it's given a later name. */
 const LOCK_FREE: Script = [
   '$ reylo migrate deploy',
-  '✗ Migration 20261105080000_no_nick.sql sorts before 20261105090000_nick.sql, which this database already ran',
-  '  Run in name order, as on a fresh database, the migrations end differently:',
+  '✗ Migration 20261105080000_no_nick.sql comes before 20261105090000_nick.sql, which this database already ran',
+  '  A fresh database, which runs them in name order, ends with a different schema:',
   '',
   '    --- this database',
   '    +++ a fresh database',
@@ -453,7 +453,7 @@ const PUSH: Script = [
   '✓ This database matches reylo/schema.sql',
   '$ reylo migrate new add_nick',
   '✓ Wrote reylo/migrations/20261104150000_add_nick.sql',
-  '  + column users.nick text',
+  '  + column users.nick',
 ];
 
 const HAND_CHANGE: Script = [
@@ -462,7 +462,7 @@ const HAND_CHANGE: Script = [
   '',
   '  + column users.hotfix bigint',
   '',
-  '  If a migration makes this change, record it here, running nothing:',
+  '  If a migration makes this change, record it here without running it:',
   '    reylo migrate history push',
   '  If none does, write one and run it in development, then record it here:',
   '    reylo migrate new <name>',
@@ -474,11 +474,11 @@ const HAND_CHANGE: Script = [
 
 const INIT: Script = [
   '$ reylo migrate init',
-  '✓ Started reylo/ from postgres://localhost:5432/app',
+  '✓ Initialized reylo/ from postgres://localhost:5432/app',
   '  reylo/',
   "  ├── schema.sql          this database's schema",
   '  ├── migrations/',
-  '  │   └── init.sql        the same, recorded as run here',
+  '  │   └── init.sql        same schema, recorded as run here',
   '  └── reylo.lock          the order the migrations run in',
 ];
 
