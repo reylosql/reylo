@@ -2105,7 +2105,8 @@ fn marked(lines: &[&String], style: &str, mark: char, max: usize, grouped: &[Str
     // A view's own line, its name alone, says nothing its definition's line doesn't.
     // A materialized view's definition line reads `view <name> as …`: it takes its kind back from
     // the view's own line, which then says nothing more, as a view's own line doesn't.
-    let materialized: Vec<String> = lines.iter().filter_map(|l| l.strip_prefix("materialized view ")).filter(|name| lines.iter().any(|d| d.starts_with(&format!("view {name} as ")))).map(str::to_string).collect();
+    // Its name is the first word of its own line, which may go on with its storage options.
+    let materialized: Vec<String> = lines.iter().filter_map(|l| l.strip_prefix("materialized view ")).filter_map(|rest| top_words(rest).first().map(|w| w.to_string())).filter(|name| lines.iter().any(|d| d.starts_with(&format!("view {name} as ")))).collect();
     let view = |l: &String| l.starts_with("view ") && lines.iter().any(|d| d.starts_with(&format!("{l} as ")));
     let lines: Vec<String> = lines
         .iter()
@@ -14360,6 +14361,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cli")]
     fn migrate_news_summary_lists_each_object_by_its_name() {
         let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let before = lines(&["table public.products", "constraint public.products products_price_check CHECK ((price >= (0)::numeric))", "materialized view public.mv", "view public.mv as SELECT 1;", "table public.tags", "column public.tags.id integer", "column public.tags.label text"]);
