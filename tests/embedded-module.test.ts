@@ -75,7 +75,7 @@ test("a file that isn't a migration, or a schema.sql the lock's checksum isn't o
   writeFileSync(schema, `-- the users\n${text.replace(/ /g, "  ")}`);
   assert.deepEqual(await names(root), [users]);
   writeFileSync(schema, text.replace("name text not null", "name text not null, bio text"));
-  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written, in reylo\/schema\.sql: if the schema changed, write its migration and run it/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written, in reylo\/schema\.sql: if the schema changed, write and run a migration/);
   writeFileSync(schema, text);
   writeFileSync(join(root, "reylo", "migrations", "notes.sql"), "select 1;\n");
   const stray = "Not a migration: notes.sql, in reylo/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _";

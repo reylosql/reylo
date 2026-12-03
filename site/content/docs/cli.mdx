@@ -256,16 +256,16 @@ Write, check and run your [migrations](/docs/migrate/cli):
 Usage: reylo migrate <command> [flags]
 
 Commands:
-  init                     Start from this database
+  init                     Start migrations from this database
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
   new <name>               Write the next migration, from schema.sql or this database
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --blocking             Accept a statement that blocks writes while it reads every row
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --blocking             Allow a statement that blocks writes while it reads every row
     --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
+  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
-    --dry-run              Try it on a shadow database, running nothing here
+    --dry-run              Try it on a shadow database, without running it here
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
@@ -362,10 +362,10 @@ Push `schema.sql` to a [development database](/docs/migrate/cli#push), reset it,
 Usage: reylo db <command> [flags]
 
 Commands:
-  push                     Synchronize this database with schema.sql (may be destructive)
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --force                Accept everything it drops
+  push                     Sync this database with schema.sql (may drop data)
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --force                Allow every drop
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
