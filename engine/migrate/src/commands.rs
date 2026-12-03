@@ -974,8 +974,8 @@ impl SchemaStamp {
     /// the database's objects name. Any statement that changes the schema writes a row of one of them.
     /// On SQLite, the schema's statements, which a vacuum leaves as they were. On SQL Server, every
     /// object the server did not ship with the date of its last change, which any `create`, `alter`
-    /// or `drop` of it moves, an index's of its table too, and the schemas and user types, which are
-    /// no objects; an index rebuilt moves the date with no change to the schema, which costs the
+    /// or `drop` of it moves, an index's of its table too, and the schemas, user types and the
+    /// database's own triggers, which are no objects; an index rebuilt moves the date with no change to the schema, which costs the
     /// recovery by hand a stamp that can't be compared costs. The catalog's columns are of several
     /// collations, each text read in the database's own so that they join.
     async fn of(db: &mut Db) -> Result<SchemaStamp, Error> {
@@ -1003,7 +1003,8 @@ impl SchemaStamp {
             Dialect::Sqlserver => Ok(SchemaStamp(Some(
                 "select concat_ws(char(1), o.object_id, o.type collate database_default, o.name collate database_default, convert(varchar(30), o.modify_date, 126)) as s from sys.objects o where o.is_ms_shipped = 0
                  union all select concat_ws(char(1), 's', schema_id, name collate database_default) from sys.schemas
-                 union all select concat_ws(char(1), 't', user_type_id, name collate database_default) from sys.types where is_user_defined = 1"
+                 union all select concat_ws(char(1), 't', user_type_id, name collate database_default) from sys.types where is_user_defined = 1
+                 union all select concat_ws(char(1), 'd', object_id, name collate database_default, convert(varchar(30), modify_date, 126)) from sys.triggers where parent_class = 0"
                     .into(),
             ))),
             Dialect::Mysql => Ok(SchemaStamp(None)),

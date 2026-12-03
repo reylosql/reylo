@@ -2072,11 +2072,20 @@ async fn sqlserver_unlock(admin: &mut reylo_engine::sqlserver::Conn, name: &str)
     let _ = sqlserver_rows(admin, &format!("exec sp_releaseapplock @Resource = N'{name}', @LockOwner = 'Session'")).await;
 }
 
-/// Drops a SQL Server database, its other sessions ended first.
+/// Drops a SQL Server database where it stands, its other sessions ended first in the same batch, so
+/// that none takes its one session between the two. Azure SQL Database (edition 5) has no single-user
+/// mode, and runs a `drop database` only as a batch of its own.
 #[cfg(feature = "cli")]
 async fn sqlserver_drop(admin: &mut reylo_engine::sqlserver::Conn, name: &str) -> Result<(), Error> {
     let db = bracket(name);
-    sqlserver_rows(admin, &format!("if db_id(N'{name}') is not null begin alter database {db} set single_user with rollback immediate; drop database {db}; end")).await.map(|_| ())
+    let literal = name.replace('\'', "''");
+    let rows = sqlserver_rows(admin, &format!("select count(*) as n, cast(serverproperty('EngineEdition') as int) as e from sys.databases where name = N'{literal}'")).await?;
+    let (stands, azure) = rows.first().map_or((false, false), |r| (r.text("n") == "1", r.text("e") == "5"));
+    if !stands {
+        return Ok(());
+    }
+    let sql = if azure { format!("drop database {db}") } else { format!("alter database {db} set single_user with rollback immediate; drop database {db};") };
+    sqlserver_rows(admin, &sql).await.map(|_| ())
 }
 
 #[cfg(feature = "cli")]
