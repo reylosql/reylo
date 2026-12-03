@@ -5365,7 +5365,7 @@ async fn partway_lines(db: &mut Db, ran: &[&HistoryRow], pending: &[&Migration])
         out.push(note(format!("Only part of a multi-step change has run: {} applied, {} pending", before.join(", "), rest.join(", "))));
         let unchecked = unchecked_by(db, f).await;
         for (table, name) in &unchecked {
-            out.push(note(format!("Until it runs, the rows already in {table} aren't checked against {name}")));
+            out.push(note(format!("Until it runs, {name} isn't validated against the rows already in {table}")));
         }
         let dropped: Vec<Dropped> = ran.iter().filter(|r| before.contains(&r.name)).flat_map(|r| dropped_by(&r.sql, db.dialect())).collect();
         let dropped = absent(db, dropped).await;
