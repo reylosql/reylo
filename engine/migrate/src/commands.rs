@@ -1946,19 +1946,21 @@ fn listed(gone: &[String], came: &[String], before: &[String], after: &[String],
 /// rather than a drop and an add of what is one object. A name two of the lines that went, or two
 /// that came, read alike names no one object, and pairs with nothing. Nor does a line of `lost`
 /// (`of_lost`), matched by its whole name, which MySQL and SQLite write unquoted, spaces and all:
-/// what the plan drops with its rows and makes again reads as what it is, a drop and an add. A view
-/// that is a materialized view in `before` or `after`, the whole schemas, takes its kind back, as
-/// `marked` gives it.
+/// what the plan drops with its rows and makes again reads as what it is, a drop and an add. `before`
+/// and `after` are the whole schemas.
 fn in_place<'a>(gone: Vec<&'a String>, came: Vec<&'a String>, indent: &str, before: &[String], after: &[String], lost: &[String]) -> (Vec<&'a String>, Vec<&'a String>, Vec<String>) {
-    let materialized: Vec<String> = before.iter().chain(after).filter_map(|l| readable(l).strip_prefix("materialized view ").and_then(|rest| top_words(rest).first().map(|w| w.to_string()))).collect();
-    let read = |l: &String| {
+    // A view that is a materialized view on its own side, `before` for what went and `after` for
+    // what came, takes its kind back: one made materialized is another object.
+    let materialized = |lines: &[String]| -> Vec<String> { lines.iter().filter_map(|l| readable(l).strip_prefix("materialized view ").and_then(|rest| top_words(rest).first().map(|w| w.to_string()))).collect() };
+    let read = |l: &String, materialized: &[String]| {
         let line = readable(l);
         match materialized.iter().find(|name| line.starts_with(&format!("view {name} as "))) {
             Some(_) => format!("materialized {line}"),
             None => line,
         }
     };
-    let (gone_read, came_read): (Vec<String>, Vec<String>) = (gone.iter().map(|l| read(l)).collect(), came.iter().map(|l| read(l)).collect());
+    let (had, has) = (materialized(before), materialized(after));
+    let (gone_read, came_read): (Vec<String>, Vec<String>) = (gone.iter().map(|l| read(l, &had)).collect(), came.iter().map(|l| read(l, &has)).collect());
     let (gone_ids, came_ids): (Vec<Option<&str>>, Vec<Option<&str>>) = (gone_read.iter().map(|l| object_of(l)).collect(), came_read.iter().map(|l| object_of(l)).collect());
     let mut counts: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::new();
     for id in gone_ids.iter().flatten() {
@@ -9530,7 +9532,8 @@ const LONG_KINDS: &[&str] = &[
 /// another table may hold too is the table's: read with the table after it (`constraint c on t:`,
 /// a policy's, an index's or a trigger's), or before it, as MySQL's checks and foreign keys are
 /// written (`check t positive`). A constraint with no name, as SQLite's often are, is its table's
-/// of its kind (`constraint on t: check`), and a comment its object's, all but its text. None for a
+/// of its kind (`constraint on t: check`), a view's query, beside the view's own line, by its name
+/// and `as` (`view v as`), and a comment its object's, all but its text. None for a
 /// line that names no object of its own: a grant, a default privilege or an owner's privileges,
 /// which are a role's.
 fn object_of(line: &str) -> Option<&str> {
@@ -9559,6 +9562,10 @@ fn object_of(line: &str) -> Option<&str> {
     }
     if words.get(k + 1) == Some(&"on") && words.len() > k + 2 {
         k += 2;
+    }
+    // A view's query, a line of its own beside the view's, is read with its `as`.
+    if words.get(k + 1) == Some(&"as") && words.len() > k + 2 {
+        k += 1;
     }
     end(k)
 }
@@ -14269,6 +14276,11 @@ mod tests {
         assert_eq!(shown(&["table public.products"], &["table public.products row level security"], Dialect::Postgres), ["  ~ table products{+ row level security+}"]);
         let view = |n: u8| lines(&["materialized view public.mv with (fillfactor='70')", &format!("view public.mv as SELECT {n};")]);
         assert_eq!(changed_lines(&view(1), &view(2), Dialect::Postgres), ["  ~ materialized view mv as SELECT [-1-]{+2+};"]);
+        // Its options and its query changed together, each on its line; a view made materialized
+        // is another view.
+        let options = lines(&["materialized view public.mv with (fillfactor='50')", "view public.mv as SELECT 2;"]);
+        assert_eq!(changed_lines(&view(1), &options, Dialect::Postgres), ["  ~ materialized view mv with (fillfactor='[-70-]{+50+}')", "  ~ materialized view mv as SELECT [-1-]{+2+};"]);
+        assert_eq!(changed_lines(&lines(&["view public.v", "view public.v as SELECT 1;"]), &lines(&["materialized view public.v", "view public.v as SELECT 1;"]), Dialect::Postgres), ["  + materialized view v", "  - view v"]);
         // SQLite's check by its name, and one with none as its table's; MySQL's by its table and name.
         assert_eq!(shown(&["constraint users constraint n_pos check (n > 0)"], &["constraint users constraint n_pos check (n > 1)"], Dialect::Sqlite), ["  ~ constraint n_pos on users: check (n > [-0-]{+1+})"]);
         assert_eq!(shown(&["constraint users check (n > 0)"], &["constraint users check (n > 1)"], Dialect::Sqlite), ["  ~ constraint on users: check (n > [-0-]{+1+})"]);
