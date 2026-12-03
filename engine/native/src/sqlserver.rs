@@ -285,6 +285,15 @@ pub fn parse(url: &str) -> Result<(Config, Option<crate::entra::Entra>), String>
     let (authority, database) = base.split_once('/').unwrap_or((base, ""));
     let (credentials, host) = authority.rsplit_once('@').unwrap_or(("", authority));
     let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+    // The forms of a connection string Reylo doesn't read are refused, naming the URL's host alone,
+    // since the rest may hold a password: a `;key=value` list (as Prisma and ADO.NET write one),
+    // and a named instance, which the server's browser service would turn into a port.
+    if host.contains(';') {
+        return Err(format!("{} is written as ;key=value settings, which Reylo doesn't read: write it as sqlserver://user:password@host:port/database", redact(url)));
+    }
+    if database.contains('/') || query.split('&').any(|pair| pair.split('=').next().is_some_and(|key| crate::decode(key).eq_ignore_ascii_case("instanceName"))) {
+        return Err(format!("{} names an instance of SQL Server, which Reylo doesn't look up: give the instance's port, as sqlserver://user:password@host:port/database", redact(url)));
+    }
     let mut config = Config::new();
     // A bracketed host is an IPv6 address, whose colons are its own.
     let (host, port) = match host.strip_prefix('[') {
@@ -340,12 +349,13 @@ pub fn parse(url: &str) -> Result<(Config, Option<crate::entra::Entra>), String>
     Ok((config, entra))
 }
 
-/// The URL with its user and password left out, for a message.
+/// The URL as a message names it: its scheme and host alone, since any other part may hold a
+/// password, a `;key=value` list's included.
 fn redact(url: &str) -> String {
-    match (url.find("://"), url.rfind('@')) {
-        (Some(s), Some(at)) if at > s => format!("{}//…{}", &url[..s + 1], &url[at..]),
-        _ => url.to_string(),
-    }
+    let Some((scheme, rest)) = url.split_once("://") else { return "the URL".to_string() };
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    format!("{scheme}://{}", &host[..host.find(['/', ';']).unwrap_or(host.len())])
 }
 
 #[cfg(test)]
@@ -358,7 +368,7 @@ mod tests {
         assert_eq!(c.get_addr(), "db.example:14330");
         assert_eq!(entra, None);
         assert!(parse("mssql://sa:x@localhost/app").is_ok());
-        assert_eq!(parse("sqlserver://localhost/app").unwrap_err(), "sqlserver://localhost/app names no user: sign in with a SQL Server login, as sqlserver://user:password@host/database, or with Microsoft Entra ID, as authentication=ActiveDirectoryDefault");
+        assert_eq!(parse("sqlserver://localhost/app").unwrap_err(), "sqlserver://localhost names no user: sign in with a SQL Server login, as sqlserver://user:password@host/database, or with Microsoft Entra ID, as authentication=ActiveDirectoryDefault");
         // Entra ID: a token the connection gets as it opens, where the URL names how.
         assert_eq!(parse("sqlserver://srv.database.windows.net/app?authentication=ActiveDirectoryDefault").unwrap().1, Some(crate::entra::Entra::Default));
         assert_eq!(
@@ -366,6 +376,13 @@ mod tests {
             Some(crate::entra::Entra::ServicePrincipal { tenant: "t".into(), client_id: "app-id".into(), secret: "s@cret".into() })
         );
         assert!(parse("postgres://u@h/db").unwrap_err().starts_with("a SQL Server URL starts with"));
-        assert_eq!(redact("sqlserver://sa:secret@h/db"), "sqlserver://…@h/db");
+        assert_eq!(redact("sqlserver://sa:secret@h/db"), "sqlserver://h");
+        assert_eq!(redact("sqlserver://sa:se/cret@h:1433/db?password=x"), "sqlserver://h:1433");
+        // A `;key=value` connection string is refused without its password.
+        let refused = parse("sqlserver://localhost:1433;database=app;user=sa;password=S3cret;encrypt=true").unwrap_err();
+        assert_eq!(refused, "sqlserver://localhost:1433 is written as ;key=value settings, which Reylo doesn't read: write it as sqlserver://user:password@host:port/database");
+        // A named instance, in mssql's path form or as a setting, is refused rather than read as the default instance.
+        assert!(parse("mssql://sa:x@localhost/SQLEXPRESS/app").unwrap_err().contains("names an instance of SQL Server"));
+        assert!(parse("sqlserver://sa:x@localhost/app?instanceName=SQLEXPRESS").unwrap_err().contains("names an instance of SQL Server"));
     }
 }

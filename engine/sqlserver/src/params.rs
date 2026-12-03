@@ -1,15 +1,14 @@
 //! Which parameters the caller may pass null for, which SQL Server's deduction does not say: by
-//! the rules of the other databases, a parameter the statement tests for NULL (`:p is null`) or
-//! falls back from (`isnull(:p, …)`, `coalesce(:p, …)`), and one written whole to a column that
-//! takes NULL, in an INSERT's VALUES or an UPDATE's SET.
+//! the rules of the other databases, one cast to `nullable(…)`, which the analysis reads, and one
+//! written whole to a column that takes NULL, in an INSERT's VALUES or an UPDATE's SET. A test for
+//! NULL (`:p is null`) or a fallback (`coalesce(:p, …)`) takes none on its own.
 
 use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SetExpr, Statement, TableFactor, TableObject};
+use sqlparser::ast::{AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject};
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
 /// Each column of the table `@P1` names, and whether it takes NULL, for a user table of this
 /// database alone. A view's columns are left out: whether one takes NULL is the base table's, which
@@ -61,25 +60,6 @@ fn param<'a>(e: &Expr, order: &'a [String]) -> Option<&'a String> {
 /// The parameters the caller may pass null for, by name.
 pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Columns>) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
-    let _ = sqlparser::ast::visit_expressions(statement, |e| {
-        match e {
-            Expr::IsNull(x) | Expr::IsNotNull(x) => out.extend(param(x, order).cloned()),
-            Expr::Function(f) => {
-                let name = if f.name.0.len() == 1 { f.name.0[0].to_string().to_ascii_lowercase() } else { String::new() };
-                if let ("isnull" | "coalesce", FunctionArguments::List(list)) = (name.as_str(), &f.args) {
-                    // Every argument but the last falls back to the next.
-                    let n = list.args.len();
-                    for a in list.args.iter().take(n.saturating_sub(1)) {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {
-                            out.extend(param(x, order).cloned());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
     let Some(columns) = columns else { return out };
     let takes_null = |column: &str| columns.nullable.iter().any(|(c, n)| *n && c == column);
     match statement {
@@ -124,12 +104,11 @@ mod tests {
     }
 
     #[test]
-    fn a_parameter_tested_for_null_or_written_to_a_nullable_column() {
+    fn a_parameter_written_to_a_nullable_column() {
         let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        // A test for NULL or a fallback takes none on its own, as on the other databases.
         let s = parse("select id from t where (@p_1 is null or x = 1) and y = isnull(@p_2, 0) and z = coalesce(@p_3, @p_4)");
-        let mut found: Vec<String> = nullable(&s, &order, None).into_iter().collect();
-        found.sort();
-        assert_eq!(found, ["a", "b", "c"]);
+        assert!(nullable(&s, &order, None).is_empty());
         let columns = Columns { nullable: [("note".to_string(), true), ("name".to_string(), false)].into_iter().collect() };
         let s = parse("insert into t (name, note) values (@p_1, @p_2)");
         assert_eq!(nullable(&s, &order, Some(&columns)), ["b".to_string()].into_iter().collect());

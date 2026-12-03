@@ -3721,11 +3721,11 @@ async fn a_migrations_directory_that_isnt_there_is_refused(mut p: P) {
 
 async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
     let int = p.t.int;
-    if matches!(p.d, Dialect::Mysql | Dialect::Sqlserver) {
+    if p.d == Dialect::Mysql {
         return;
     }
     // Cut off after `last` committed, before the run read its fingerprint: on Postgres its connection
-    // ends in `next`, so the read fails; on SQLite, the row reads as such a run leaves it.
+    // ends in `next`, so the read fails; on SQLite and SQL Server, the row reads as such a run leaves it.
     let migrations = p.dir.join("migrations");
     let cut_off = async |p: &mut P, last: &str, next: &str| {
         if p.d == Dialect::Postgres {
@@ -5093,6 +5093,46 @@ fn a_database_whose_default_collation_differs() {
             assert_eq!(p.migrate().await, 0, "the shadows must take the target's default collation:\n{}", p.peek());
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
         }
+    })
+}
+
+/// A SQL Server migration that ends the run's transaction itself, as a `begin catch` block's
+/// `rollback` does, is reported, never recorded as applied by a row that commits alone.
+#[test]
+fn a_sqlserver_migration_that_ends_the_runs_transaction_is_reported() {
+    on_a_sqlserver_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Sqlserver).await else { return };
+        p.schema("create table t (id int);");
+        p.file("20261203100000_t.sql", "create table t (id int);\nbegin try insert into t values (1 / 0); end try begin catch if @@trancount > 0 rollback; end catch");
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"20261203100000_t\.sql ended the run's transaction with a commit or rollback of its own");
+        assert!(p.history().await.is_empty());
+        let url = p.url.clone();
+        forget(&url).await;
+    })
+}
+
+/// A SQL Server wipe deletes past a table's triggers, an `instead of delete` that would keep every
+/// row among them, and turns on again only the triggers and constraints that were on, each
+/// constraint as trusted as it was.
+#[test]
+fn a_sqlserver_wipe_deletes_past_triggers_and_keeps_what_was_off() {
+    on_a_sqlserver_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Sqlserver).await else { return };
+        p.file(
+            "20261203110000_users.sql",
+            "create table users (id int identity primary key, name nvarchar(10), deleted bit not null default 0);\nGO\ncreate trigger users_soft on users instead of delete as update users set deleted = 1 where id in (select id from deleted);\nGO\ncreate trigger users_audit on users after insert as select 1;\nGO\ndisable trigger users_audit on users;\nalter table users with nocheck add constraint users_name check (name <> N'x');",
+        );
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into users (name) values (N'a'), (N'b')").await;
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
+        assert!(p.rows("select * from users").await.is_empty(), "the soft delete kept the rows");
+        let triggers: Vec<String> = p.rows("select concat(name, ' ', is_disabled) as t from sys.triggers order by name").await.iter().map(|r| r.text("t").to_string()).collect();
+        assert_eq!(triggers, ["users_audit 1", "users_soft 0"]);
+        assert_eq!(p.rows("select concat(is_disabled, ' ', is_not_trusted) as c from sys.check_constraints where name = 'users_name'").await[0].text("c"), "0 1");
+        let url = p.url.clone();
+        forget(&url).await;
     })
 }
 

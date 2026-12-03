@@ -1378,11 +1378,13 @@ pub fn with_database(url: &str, name: &str) -> String {
         Some(at) => &tail[at..],
         None => "",
     };
-    // A `dbname` setting names the database over the path, as libpq and tokio-postgres read it: it
-    // would send a shadow's session to the target's own database. They read a Postgres URL's query
-    // to its end, a `#` included, so a `dbname` after one counts too.
+    // A setting that names the database over the path would send a shadow's session to the target's
+    // own database: libpq's and tokio-postgres's `dbname`, and SQL Server's `database`, in any case.
+    // libpq reads a Postgres URL's query to its end, a `#` included, so a `dbname` after one counts too.
     let (query, fragment) = if crate::postgres_scheme(url) { (query, "") } else { query.split_at(query.find('#').unwrap_or(query.len())) };
-    let kept: Vec<&str> = query.strip_prefix('?').unwrap_or(query).split('&').filter(|pair| !pair.is_empty() && crate::percent_decode(pair.split('=').next().unwrap_or_default()) != "dbname").collect();
+    let sqlserver = matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver));
+    let names_the_database = |key: &str| key == "dbname" || (sqlserver && key.eq_ignore_ascii_case("database"));
+    let kept: Vec<&str> = query.strip_prefix('?').unwrap_or(query).split('&').filter(|pair| !pair.is_empty() && !names_the_database(&crate::percent_decode(pair.split('=').next().unwrap_or_default()))).collect();
     let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
     format!("{}://{authority}/{name}{query}{fragment}", &url[..scheme_end])
 }
@@ -2039,6 +2041,9 @@ pub enum Server {
         url: String,
         /// The target database's collation, which every column created without its own takes.
         collation: Option<String>,
+        /// The target database's compatibility level, which decides which functions and syntax a
+        /// migration may use, and how some of it behaves.
+        level: Option<String>,
     },
 }
 
@@ -2250,8 +2255,9 @@ impl Server {
             Dialect::Sqlite => Ok(Server::Sqlite { libsql: target.is_libsql(), turso: target.turso() }),
             Dialect::Sqlserver => {
                 let admin = Box::new(open_sqlserver(&with_database(server_url, "master")).await?);
-                let collation = target.rows("select cast(collation_name as nvarchar(128)) as c from sys.databases where name = db_name()").await?.first().and_then(|r| r.get("c").map(String::from));
-                Ok(Server::Sqlserver { admin, url: server_url.to_string(), collation })
+                let row = target.rows("select cast(collation_name as nvarchar(128)) as c, cast(compatibility_level as nvarchar(8)) as l from sys.databases where name = db_name()").await?.into_iter().next();
+                let read = |key: &str| row.as_ref().and_then(|r| r.get(key).map(String::from));
+                Ok(Server::Sqlserver { admin, url: server_url.to_string(), collation: read("c"), level: read("l") })
             }
         }
     }
@@ -2309,24 +2315,35 @@ impl Server {
             }
             Server::Sqlite { libsql: true, .. } => Ok(Shadow { db: Db::LibsqlLocal(crate::libsql_local::Local::memory()?), name: ":memory:".into() }),
             Server::Sqlite { libsql: false, .. } => Ok(Shadow { db: Db::Sqlite(rusqlite::Connection::open_in_memory().map_err(sqlite_error)?), name: ":memory:".into() }),
-            Server::Sqlserver { admin, url, collation } => {
+            Server::Sqlserver { admin, url, collation, level } => {
                 let name = random_name();
                 if !sqlserver_lock(admin, &name).await? {
                     return Err(Error::new(format!("cannot lock the shadow {name}")));
                 }
                 // A collation's name is a word, which the server reads unquoted alone.
                 let collate = collation.as_deref().filter(|c| c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).map(|c| format!(" collate {c}")).unwrap_or_default();
-                let made = match admin.simple_query(format!("create database {}{collate}", bracket(&name))).await {
+                // The target's compatibility level, a number, where it is not the new database's.
+                let level = level.as_deref().filter(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit())).map(|l| format!("; alter database {} set compatibility_level = {l}", bracket(&name))).unwrap_or_default();
+                let made = match admin.simple_query(format!("create database {}{collate}{level}", bracket(&name))).await {
                     Ok(stream) => stream.into_results().await.map(drop),
                     Err(e) => Err(e),
                 };
                 if let Err(e) = made {
+                    // The database may stand, where the level was refused.
+                    let _ = sqlserver_drop(admin, &name).await;
                     sqlserver_unlock(admin, &name).await;
                     // 262, CREATE DATABASE permission denied: the login lacks CREATE ANY DATABASE, which `dbcreator` holds.
                     let refused = matches!(&e, tiberius::error::Error::Server(t) if t.code() == 262);
                     return Err(if refused { cannot_create(sqlserver_error(e), false) } else { sqlserver_error(e) });
                 }
-                let db = Db::Sqlserver(Box::new(open_sqlserver(&with_database(url, &name)).await?));
+                let mut db = Db::Sqlserver(Box::new(open_sqlserver(&with_database(url, &name)).await?));
+                // A session the URL sent elsewhere would run the replay on that database.
+                let opened = db.rows("select db_name() as d").await?.first().and_then(|r| r.get("d").map(String::from));
+                if opened.as_deref() != Some(name.as_str()) {
+                    sqlserver_drop(admin, &name).await?;
+                    sqlserver_unlock(admin, &name).await;
+                    return Err(Error::new(format!("the shadow {name} opened in the database {}: the database URL names another database than its path does", opened.unwrap_or_default())));
+                }
                 Ok(Shadow { db, name })
             }
             Server::Dsql { plane, user } => {
@@ -3141,6 +3158,8 @@ mod tests {
         assert_eq!(with_database("postgres://u:p@h/app?dbname=app", "postgres"), "postgres://u:p@h/postgres");
         assert_eq!(with_database("postgres://u:p@h/app?%64bname=app", "postgres"), "postgres://u:p@h/postgres");
         assert_eq!(with_database("mysql://root@h:3306", "reylo_shadow_1"), "mysql://root@h:3306/reylo_shadow_1");
+        // SQL Server's `database` setting, in any case, names the database over the path.
+        assert_eq!(with_database("sqlserver://sa:p@h:1433?Database=app&encrypt=true", "reylo_shadow_1"), "sqlserver://sa:p@h:1433/reylo_shadow_1?encrypt=true");
         // A `#` in a Postgres query is part of a value, so a `dbname` after one is still dropped.
         assert_eq!(with_database("postgres://u@h/app?application_name=a#b&dbname=app", "reylo_shadow_1"), "postgres://u@h/reylo_shadow_1?application_name=a#b");
     }

@@ -972,7 +972,10 @@ impl SchemaStamp {
     /// once a session has made one; of the tables, their columns that a change to the schema sets,
     /// since a truncate or a refresh gives a table new storage in its row; and the names of the roles
     /// the database's objects name. Any statement that changes the schema writes a row of one of them.
-    /// On SQLite, the schema's statements, which a vacuum leaves as they were.
+    /// On SQLite, the schema's statements, which a vacuum leaves as they were. On SQL Server, every
+    /// object the server did not ship with each of its columns, and each module's definition by a
+    /// hash: no date, which a rebuild moves with no change to the schema. The catalog's columns are of
+    /// several collations, each text read in the database's own so that they join.
     async fn of(db: &mut Db) -> Result<SchemaStamp, Error> {
         match db.dialect() {
             Dialect::Postgres => {
@@ -995,7 +998,12 @@ impl SchemaStamp {
                 Ok(if stamp.mark(db).await.is_ok() { stamp } else { SchemaStamp(None) })
             }
             Dialect::Sqlite => Ok(SchemaStamp(Some("select type || char(1) || name || char(1) || tbl_name || char(1) || coalesce(sql, '') as s from sqlite_schema".into()))),
-            Dialect::Mysql | Dialect::Sqlserver => Ok(SchemaStamp(None)),
+            Dialect::Sqlserver => Ok(SchemaStamp(Some(
+                "select concat_ws(char(1), o.type collate database_default, object_schema_name(o.object_id) collate database_default, o.name collate database_default, c.column_id, c.name collate database_default, type_name(c.user_type_id) collate database_default, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed) as s from sys.objects o left join sys.columns c on c.object_id = o.object_id where o.is_ms_shipped = 0
+                 union all select concat_ws(char(1), 'm', object_schema_name(object_id) collate database_default, object_name(object_id) collate database_default, convert(varchar(64), hashbytes('SHA2_256', definition), 2)) from sys.sql_modules"
+                    .into(),
+            ))),
+            Dialect::Mysql => Ok(SchemaStamp(None)),
         }
     }
 
@@ -1388,6 +1396,19 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             }
         }
         db.script_or_wait(&m.sql).await?;
+        // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
+        // one, ends the run's transaction, after which its row would commit alone; and an error it
+        // caught itself can leave the transaction unable to commit.
+        if d == Dialect::Sqlserver {
+            let rows = db.rows("select @@trancount as n, xact_state() as s").await?;
+            let (open, state) = rows.first().map_or(("", ""), |r| (r.text("n"), r.text("s")));
+            if open == "0" {
+                return Err(Ran::Partly(Error::new(format!("{} ended the run's transaction with a commit or rollback of its own, so what of it is in place isn't known", m.name))));
+            }
+            if open != "1" || state == "-1" {
+                return Err(Ran::Failed(Error::new(format!("{} left the run's transaction {}, so it was rolled back", m.name, if open != "1" { "inside a transaction of its own" } else { "unable to commit after an error it caught" }))));
+            }
+        }
         if d == Dialect::Sqlite {
             // Turso's engine takes the pragma inside a transaction, where a rebuilt table's drop
             // then cascades: a migration that turned them on in a way the check before the run didn't
@@ -5167,20 +5188,26 @@ fn dropped_and_made(sql: &str, d: Dialect) -> (Vec<Dropped>, Vec<String>) {
             Some(sql[t.get(k)?.start..t[end].end].to_string())
         };
         // A name as the server keeps it, near enough to say it: a quoted one as written, an unquoted
-        // one with its ASCII letters lowered. The catalog, not this, says whether one is there.
+        // one with its ASCII letters lowered, but on SQL Server, whose catalog compares names by its
+        // collation, as written. The catalog, not this, says whether one is there.
         let kept = |k: usize| {
             t.get(k).map(|x| match x.kind {
                 crate::sql::TokenKind::Quoted if d == Dialect::Postgres => x.text.trim_matches('"').replace("\"\"", "\""),
+                crate::sql::TokenKind::Quoted if d == Dialect::Sqlserver => match x.text.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+                    Some(n) => n.replace("]]", "]"),
+                    None => x.text.trim_matches('"').replace("\"\"", "\""),
+                },
+                _ if d == Dialect::Sqlserver => x.text.clone(),
                 _ => x.text.trim_matches(['"', '`']).to_ascii_lowercase(),
             })
         };
-        // Where a drop is looked for after: an `alter table`'s table; for a `drop index`, MySQL's
-        // table after `on`, and on Postgres and SQLite none, the index's name being enough. A drop
-        // in any other statement (`alter domain`) isn't read.
+        // Where a drop is looked for after: an `alter table`'s table; for a `drop index`, MySQL's and
+        // SQL Server's table after `on`, and on Postgres and SQLite none, the index's name being
+        // enough. A drop in any other statement (`alter domain`) isn't read.
         let head = (up.first().map(String::as_str), up.get(1).map(String::as_str));
         let (reads, table) = match head {
             (Some("ALTER"), Some("TABLE")) => (true, written(skip(2))),
-            (Some("DROP"), Some("INDEX")) if d == Dialect::Mysql => (true, up.iter().position(|w| w == "ON").and_then(|k| written(k + 1))),
+            (Some("DROP"), Some("INDEX")) if matches!(d, Dialect::Mysql | Dialect::Sqlserver) => (true, up.iter().position(|w| w == "ON").and_then(|k| written(k + 1))),
             (Some("DROP"), Some("INDEX")) => (true, None),
             _ => (false, None),
         };
@@ -5417,9 +5444,8 @@ async fn absent(db: &mut Db, dropped: Vec<Dropped>) -> Vec<String> {
                     format!("select case when exists (select 1 from sys.objects where parent_object_id = object_id({table}) and name = {name}) then 0 else 1 end as gone")
                 }
             }
-            (Dialect::Sqlserver, None) => format!("select case when object_id({written}) is null then 1 else 0 end as gone"),
-            // A drop read with no table to look in isn't said.
-            (Dialect::Mysql, None) => continue,
+            // A drop read with no table to look in isn't said: an index's name finds no object alone.
+            (Dialect::Mysql | Dialect::Sqlserver, None) => continue,
         };
         if db.rows(&sql).await.ok().and_then(|rows| rows.first().map(|r| r.flag("gone"))) == Some(true) {
             out.push(x.name);
@@ -7892,8 +7918,10 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
             db.exec("set foreign_key_checks = 1").await?;
             result?
         }
-        // Each table emptied with its constraints off, its identity started again, and its
-        // constraints checked again: a delete, since `truncate` refuses a table a foreign key names.
+        // Each table emptied with its constraints and triggers off, its identity started again, and
+        // the constraints and triggers that were on turned on again, each constraint checked as it
+        // was: a delete, since `truncate` refuses a table a foreign key names, whose triggers would
+        // keep rows (an `instead of delete`) or write them.
         Dialect::Sqlserver => {
             // An identity a row has taken starts again at its seed: reseeded one step before it,
             // where a table that never held a row would take the reseed value itself.
@@ -7903,9 +7931,24 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
                 .iter()
                 .map(|r| (r.text("n").to_string(), r.text("reseed").to_string()))
                 .collect();
+            let qualified = |id: &str| format!("quotename(object_schema_name({id})) + '.' + quotename(object_name({id}))");
+            let on: Vec<(String, String, String)> = db
+                .rows(&format!(
+                    "select {} as t, quotename(name) as c, case when is_not_trusted = 0 then 'with check ' else '' end as w from sys.foreign_keys where is_disabled = 0
+                     union all select {}, quotename(name), case when is_not_trusted = 0 then 'with check ' else '' end from sys.check_constraints where is_disabled = 0
+                     union all select {}, quotename(object_schema_name(object_id)) + '.' + quotename(name), 'trigger' from sys.triggers where parent_class = 1 and is_disabled = 0",
+                    qualified("parent_object_id"),
+                    qualified("parent_object_id"),
+                    qualified("parent_id")
+                ))
+                .await?
+                .iter()
+                .map(|r| (r.text("t").to_string(), r.text("c").to_string(), r.text("w").to_string()))
+                .filter(|(t, _, _)| names.contains(t))
+                .collect();
             let mut sql = String::new();
             for n in &names {
-                sql.push_str(&format!("alter table {n} nocheck constraint all;\n"));
+                sql.push_str(&format!("alter table {n} nocheck constraint all;\nalter table {n} disable trigger all;\n"));
             }
             for n in &names {
                 sql.push_str(&format!("delete from {n};\n"));
@@ -7913,8 +7956,8 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
             for (n, reseed) in used.iter().filter(|(n, _)| names.contains(n)) {
                 sql.push_str(&format!("dbcc checkident (N'{}', reseed, {reseed}) with no_infomsgs;\n", n.replace('\'', "''")));
             }
-            for n in &names {
-                sql.push_str(&format!("alter table {n} with check check constraint all;\n"));
+            for (table, name, how) in &on {
+                sql.push_str(&if how == "trigger" { format!("enable trigger {name} on {table};\n") } else { format!("alter table {table} {how}check constraint {name};\n") });
             }
             db.exec(&sql).await?
         }

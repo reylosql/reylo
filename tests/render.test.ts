@@ -4,7 +4,7 @@ import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
 import { columnKind, numbersInJson } from "../src/values.ts";
-import { POSTGRES_TEXT_IN_JSON } from "../src/in-document.ts";
+import { inDocument, POSTGRES_TEXT_IN_JSON } from "../src/in-document.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "./helpers.ts";
@@ -438,4 +438,8 @@ test("the types Postgres writes as their text inside a document are the engine's
   const list = /pub const POSTGRES_TEXT_IN_JSON: &\[&str\] = &\[([^\]]*)\];/.exec(source)?.[1];
   assert.ok(list !== undefined, "engine/core/src/schema.rs names no POSTGRES_TEXT_IN_JSON");
   assert.deepEqual([...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]), [...POSTGRES_TEXT_IN_JSON]);
+});
+
+test("a SQL Server datetimeoffset inside a document is its ISO 8601 text", () => {
+  assert.equal(inDocument({ kind: "zoned_datetime", tick: "1/10000000", offset_only: true, label: "datetimeoffset" } as EngineType, "sqlserver"), "string");
 });

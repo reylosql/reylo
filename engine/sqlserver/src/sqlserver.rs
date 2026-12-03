@@ -55,7 +55,7 @@ type Deduced = Vec<Option<Described>>;
 
 /// The analysis of a statement, its structured parameters refused first ([`crate::structured`]).
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, _, _| analyze(sql, host), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+    reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
 }
 
 fn whole(sql: &str, message: String, code: u32, server_code: Option<String>) -> Diagnostic {
@@ -66,7 +66,8 @@ fn no_lexed() -> Lexed {
     Lexed { params: vec![], placeholders: vec![], style: Style::None, opaque: vec![] }
 }
 
-pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
+/// The analysis of a statement; `marked` names the parameters cast to `nullable(…)`.
+pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let lexed = match lex::lex(sql, Dialect::Sqlserver) {
         Ok(lexed) => lexed,
         Err(e) => return Some(crate::analysis::bare(sql, &no_lexed(), Dialect::Sqlserver, vec![Diagnostic { message: e.message, start: e.offset, length: 1, code: 1, server_code: None }])),
@@ -207,7 +208,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
         })
         .collect();
-    let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).collect();
+    let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
     let params: Vec<Param> = lexed
         .params
         .iter()
@@ -567,7 +568,7 @@ mod tests {
         let mut answers: Answers<crate::api::NoDescribe> = Answers::new();
         for _ in 0..4 {
             let host = CoreHost::new(&answers);
-            if let Some(a) = analyze(sql, &host) {
+            if let Some(a) = analyze(sql, &host, &[]) {
                 return a;
             }
             for need in host.needs() {

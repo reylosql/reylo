@@ -272,7 +272,8 @@ fn opens_body(tokens: &[Token], dialect: Dialect, next: Option<&Token>) -> bool 
 /// `GO` alone (a count after it too, as sqlcmd takes one, from 1), outside strings and comments.
 pub fn go_lines(sql: &str) -> Vec<(usize, usize)> {
     let tokens = tokenize(sql, Dialect::Sqlserver);
-    let line_of = |at: usize| (sql[..at].rfind('\n').map_or(0, |p| p + 1), sql[at..].find('\n').map_or(sql.len(), |p| at + p));
+    // A line ends at a line feed or a carriage return, as SQL Server ends a comment.
+    let line_of = |at: usize| (sql[..at].rfind(['\n', '\r']).map_or(0, |p| p + 1), sql[at..].find(['\n', '\r']).map_or(sql.len(), |p| at + p));
     tokens
         .iter()
         .filter(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("go"))
@@ -1260,12 +1261,32 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
 /// Whether the statement changes data rather than schema, however a server reads it: what no
 /// shadow can see happened.
 pub fn changes_data(statement: &Statement, dialect: Dialect) -> bool {
+    if dialect == Dialect::Sqlserver && tsql_changes_data(statement) {
+        return true;
+    }
     read_every_way(&statement.text, dialect).iter().flatten().any(|s| {
         if !DATA.is_match(&head(s, 1)) {
             return false;
         }
         !(dialect == Dialect::Postgres && head(s, 1) == "DO" && parse_check_precheck(&s.text).is_some())
     })
+}
+
+/// Whether a T-SQL statement that no data statement heads changes data all the same: an `if`, a
+/// `while` or a `begin … end` with a write in it (a backfill run in batches), and an `exec` of a
+/// procedure, which may write anything, but for the system procedures Reylo's own plans call to
+/// change a schema.
+fn tsql_changes_data(statement: &Statement) -> bool {
+    const SCHEMA_PROCEDURES: [&str; 4] = ["SP_RENAME", "SP_ADDEXTENDEDPROPERTY", "SP_UPDATEEXTENDEDPROPERTY", "SP_DROPEXTENDEDPROPERTY"];
+    let words: Vec<String> = statement.tokens.iter().filter(|t| t.kind == TokenKind::Word).map(Token::upper).collect();
+    // The procedure an `exec` at `k` calls, past a `sys.` or `dbo.` and a `@result =`.
+    let runs_a_writer = |k: usize| !words.iter().skip(k + 1).take(3).any(|w| SCHEMA_PROCEDURES.contains(&w.as_str()));
+    let exec = |w: &str| matches!(w, "EXEC" | "EXECUTE");
+    match words.first().map(String::as_str) {
+        Some(w) if exec(w) => runs_a_writer(0),
+        Some("IF" | "WHILE" | "BEGIN") => words.iter().enumerate().any(|(k, w)| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE") || (exec(w) && runs_a_writer(k))),
+        _ => false,
+    }
 }
 
 /// A SQL Server plan's batch separator: a statement of its own, written as the line `GO`.
@@ -1611,6 +1632,24 @@ mod tests {
         assert!(shadow_problem("revoke create on tablespace fast from app", Dialect::Postgres).is_some());
         assert!(shadow_problem("grant set on parameter work_mem to app", Dialect::Postgres).is_some());
         assert_eq!(shadow_problem("grant select on all tables in schema public to app", Dialect::Postgres), None);
+    }
+
+    #[test]
+    fn a_tsql_block_or_procedure_call_that_writes_changes_data() {
+        let d = Dialect::Sqlserver;
+        let data = |sql: &str| split_statements(sql, d).iter().any(|s| changes_data(s, d));
+        // A backfill run in batches, a conditional one, and a procedure, which may write anything.
+        assert!(data("while 1 = 1 begin update top (5000) users set status = 'active' where status is null; if @@rowcount = 0 break; end"));
+        assert!(data("if exists (select 1 from users where status is null) begin update users set status = 'active' where status is null end"));
+        assert!(data("exec dbo.backfill_status"));
+        assert!(data("execute @r = dbo.backfill_status"));
+        // The system procedures Reylo's own plans call change the schema alone.
+        assert!(!data("exec sp_rename N'users.name', N'display_name', N'COLUMN'"));
+        assert!(!data("exec sys.sp_addextendedproperty @name = N'MS_Description', @value = N'x', @level0type = N'SCHEMA', @level0name = N'dbo'"));
+        assert!(!data("if object_id(N't', N'U') is null create table t (id int)"));
+        assert!(!data("alter table users add status varchar(10) null"));
+        // A `GO` line ends at a carriage return too.
+        assert_eq!(batches("create table a (id int)\rGO\rcreate table b (id int)").len(), 2);
     }
 
     #[test]

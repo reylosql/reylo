@@ -102,22 +102,32 @@ pub fn clickhouse(number: u32) -> bool {
     known(CLICKHOUSE_NUMBERS, number) && CLICKHOUSE_SERVER.binary_search_by_key(&number, |&(n, _)| n).is_err()
 }
 
-/// SQL Server: by the error's number, in the ranges a describe raises (`sp_describe_first_result_set`
-/// and `sp_describe_undeclared_parameters`, which compile the statement against the catalog): 100 to
-/// 499 (syntax, a name or a type not found, an operand that does not fit, a variable not declared, a
-/// privilege), 1000 to 1099 (a clause the statement may not hold), 2812 (a procedure that does not
-/// exist), 4100 to 4199 (a name a part of the query cannot bind), 8100 to 8199 (a select list, a
-/// grouping or an identity the query may not have) and 11500 to 11599, the describe's own (a result
-/// it cannot tell, as of a statement that runs dynamic SQL). Every other number is the session's or
-/// the server's: 1205 a deadlock, 1222 another session's lock, 701 and 8645 memory, 3980 a cancel,
-/// 4060 and 18456 a sign-in, and Azure SQL's 40197, 40501 and 40613 a database moving or busy.
+/// SQL Server: by the error's number, in [`SQLSERVER_STATEMENT`]'s runs. Every other number is the
+/// session's or the server's: 1205 a deadlock, 1222 another session's lock, 701 and 8645 memory,
+/// 3980 a cancel, 4060 and 18456 a sign-in, 8198 a Windows account the server could not look up,
+/// and Azure SQL's 40197, 40501 and 40613 a database moving or busy.
 pub fn sqlserver(number: u32) -> bool {
-    matches!(number, 100..=499 | 1000..=1099 | 2812 | 4100..=4199 | 8100..=8199 | 11500..=11599)
+    known(SQLSERVER_STATEMENT, number)
 }
 
+/// The numbers of the errors a describe raises for the statement itself
+/// (`sp_describe_first_result_set` and `sp_describe_undeclared_parameters`, which compile it against
+/// the catalog): syntax, a name or a type not found, an operand that does not fit, a variable not
+/// declared, a privilege (100 to 499); a database the login may not enter (916); a clause the
+/// statement may not hold (1000 to 1099); a procedure that does not exist (2812); a name a part of
+/// the query cannot bind (4100 to 4199); a view a write cannot go through (4400 to 4499); an
+/// expression a clause may not hold, as a window's `order by 1` (5300 to 5399); `for xml` (6800 to
+/// 6899); a select list, a grouping or an identity the query may not have, but for 8198, a lookup
+/// of a Windows account (8100 to 8197, 8199); a date part a function does not take (9800 to 9899);
+/// a window function, `top` or `offset` written where it may not be (10700 to 10799); the
+/// describe's own, a result it cannot tell, as of a statement that runs dynamic SQL (11500 to
+/// 11599); and a temporal table's clauses and `for json` (13500 to 13699). Runs, sorted.
+pub const SQLSERVER_STATEMENT: &[(u32, u32)] = &[(100, 499), (916, 916), (1000, 1099), (2812, 2812), (4100, 4199), (4400, 4499), (5300, 5399), (6800, 6899), (8100, 8197), (8199, 8199), (9800, 9899), (10700, 10799), (11500, 11599), (13500, 13699)];
+
 /// SQL Server's errors for a privilege the login lacks: on an object (229), a column (230), a
-/// `create` (262), the server (297) and a server permission (300).
-pub const SQLSERVER_PRIVILEGE: &[u32] = &[229, 230, 262, 297, 300];
+/// `create` (262), the server (297), a server permission (300), a database it may not enter (916),
+/// an object it may not see (1088) and a statement it may not run (8189).
+pub const SQLSERVER_PRIVILEGE: &[u32] = &[229, 230, 262, 297, 300, 916, 1088, 8189];
 
 /// SQLite: by the result code's name. Compiling a statement fails with `SQLITE_ERROR` (syntax, a name
 /// not found) or its `SQLITE_ERROR_MISSING_COLLSEQ` (a collation not defined), `SQLITE_AUTH` (an

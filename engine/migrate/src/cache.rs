@@ -494,9 +494,9 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let users: Vec<String> = users.into_iter().map(|(u, h)| format!("{u}@{h}")).collect();
             Ok(format!("{v}\n\x1f{u}\n\x1f{who}\n\x1f{}\n\x1f{}\n\x1f{defaults:?}", globals.join("\n"), users.join("\n")))
         }
-        Server::Sqlserver { admin, collation, .. } => {
+        Server::Sqlserver { admin, collation, level, .. } => {
             let rows = crate::db::sqlserver_state(admin).await?;
-            Ok(format!("{rows}\n\x1f{collation:?}"))
+            Ok(format!("{rows}\n\x1f{collation:?}\n\x1f{level:?}"))
         }
         Server::Sqlite { libsql: true, .. } => {
             let mut db = crate::libsql_local::Local::memory()?;
@@ -890,7 +890,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "4b413d5a6801";
+    const READER_CODE: &str = "d8521bcd49fc";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

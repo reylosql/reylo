@@ -33,7 +33,7 @@ export function statementError(dialect: Dialect, code: string | undefined, sqlSt
     }
     case "sqlserver": {
       const n = /^\d+$/.test(code) ? Number(code) : -1;
-      return (n >= 100 && n <= 499) || (n >= 1000 && n <= 1099) || n === 2812 || (n >= 4100 && n <= 4199) || (n >= 8100 && n <= 8199) || (n >= 11500 && n <= 11599);
+      return SQLSERVER_STATEMENT.some(([first, last]) => n >= first && n <= last);
     }
     case "sqlite":
       return ["SQLITE_ERROR", "SQLITE_ERROR_MISSING_COLLSEQ", "SQLITE_AUTH", "SQLITE_TOOBIG"].includes(code);
@@ -77,8 +77,11 @@ export const MYSQL_PRIVILEGE = new Set<string>(["ER_DBACCESS_DENIED_ERROR", "ER_
 /** ClickHouse's errors for a privilege the user lacks (engine/native/src/server_errors.rs, `CLICKHOUSE_PRIVILEGE`). */
 export const CLICKHOUSE_PRIVILEGE = new Set<string>(["DATABASE_ACCESS_DENIED", "PATH_ACCESS_DENIED", "DICTIONARY_ACCESS_DENIED", "ACCESS_DENIED", "RESOURCE_ACCESS_DENIED", "FILECACHE_ACCESS_DENIED", "SEMI_ANTI_JOIN_COLUMN_ACCESS_DENIED"]);
 
+/** The runs of SQL Server's numbers that are the statement's own errors (engine/native/src/server_errors.rs, `SQLSERVER_STATEMENT`). */
+export const SQLSERVER_STATEMENT: readonly (readonly [number, number])[] = [[100, 499], [916, 916], [1000, 1099], [2812, 2812], [4100, 4199], [4400, 4499], [5300, 5399], [6800, 6899], [8100, 8197], [8199, 8199], [9800, 9899], [10700, 10799], [11500, 11599], [13500, 13699]];
+
 /** SQL Server's errors for a privilege the login lacks (engine/native/src/server_errors.rs, `SQLSERVER_PRIVILEGE`). */
-export const SQLSERVER_PRIVILEGE = new Set<number>([229, 230, 262, 297, 300]);
+export const SQLSERVER_PRIVILEGE = new Set<number>([229, 230, 262, 297, 300, 916, 1088, 8189]);
 
 /** ClickHouse's errors for a schema it could not infer from a source's data (engine/native/src/server_errors.rs, `CLICKHOUSE_INFERRED`). */
 export const CLICKHOUSE_INFERRED = new Set<string>(["CANNOT_EXTRACT_TABLE_STRUCTURE", "ONLY_NULLS_WHILE_READING_SCHEMA", "CANNOT_DETECT_FORMAT"]);

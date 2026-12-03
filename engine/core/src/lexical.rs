@@ -53,6 +53,9 @@ pub struct Rules {
     /// as ClickHouse reads them, for text pasted from a word processor. Everywhere else they are
     /// characters of a name.
     pub unicode_spaces: bool,
+    /// Whether every ASCII control character is whitespace between tokens, as SQL Server reads it
+    /// (and the editor's reader of SQL Server, `engine/syntax/src/tolerant.rs`).
+    pub control_spaces: bool,
     /// Whether a carriage return ends a `--` comment as a line feed does (Postgres, SQL Server).
     /// Elsewhere the comment runs on to the line feed.
     pub carriage_return_ends_comment: bool,
@@ -98,6 +101,7 @@ impl Rules {
             dialect,
             vertical_tab: true,
             unicode_spaces: false,
+            control_spaces: false,
             carriage_return_ends_comment: false,
             dashes_need_a_space: false,
             hash: Hash::Never,
@@ -118,14 +122,14 @@ impl Rules {
             Dialect::Postgres => Rules { carriage_return_ends_comment: true, nested_comments: true, escape_strings: true, dollar: Dollar::Quote, ..base },
             Dialect::Sqlite => Rules { vertical_tab: false, open_comment_runs_on: true, bracketed_names: true, byte_order_mark: true, ..base },
             Dialect::Mysql => Rules { dashes_need_a_space: true, hash: Hash::Always, backslash_in_strings: true, double_quoted_strings: true, ..base },
-            Dialect::Sqlserver => Rules { carriage_return_ends_comment: true, nested_comments: true, bracketed_names: true, doubled_brackets: true, ..base },
+            Dialect::Sqlserver => Rules { control_spaces: true, carriage_return_ends_comment: true, nested_comments: true, bracketed_names: true, doubled_brackets: true, ..base },
             Dialect::Clickhouse => Rules { unicode_spaces: true, hash: Hash::BeforeSpaceOrBang, slash_comments: true, nested_comments: true, backslash_in_strings: true, backslash_in_names: true, typographic_quotes: true, dollar: Dollar::Heredoc, ..base },
         }
     }
 
     /// The length in bytes of the whitespace character at `i`, or 0 where none stands there. ASCII's
     /// space, tab, line feed, carriage return and form feed are whitespace everywhere; then the
-    /// vertical tab and Unicode's spaces where the dialect reads them so. A no-break space or an
+    /// vertical tab, the other control characters and Unicode's spaces where the dialect reads them so. A no-break space or an
     /// ideographic space is a character of a name on Postgres, MySQL and SQLite (`as x\u{a0}` names
     /// a column `x\u{a0}`), so no reader may take one for spacing there.
     pub fn space_at(&self, b: &[u8], i: usize) -> usize {
@@ -134,6 +138,7 @@ impl Rules {
             Some(0x0b) if self.vertical_tab || (i > 0 && matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)) => 1,
             Some(0xef) if self.byte_order_mark && b.get(i + 1..i + 3) == Some(&[0xbb, 0xbf]) => 3,
             Some(&c) if c >= 0x80 && self.unicode_spaces => unicode_space(&b[i..]),
+            Some(&c) if c < b' ' && self.control_spaces => 1,
             _ => 0,
         }
     }
