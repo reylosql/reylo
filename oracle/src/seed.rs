@@ -5,11 +5,11 @@
 //! so a deferrable unique constraint lets the duplicates it would refuse at commit stand while the
 //! statements run. Each column has a pool of edge values for its type: NULL, case variants of one
 //! string, an empty and an unbounded range, `'infinity'`, `NaN`, an array with a NULL element, an
-//! IPv6 address and a /0 network; a literal the column's type refuses is dropped from its pool,
-//! and a column left with NULL alone is named in a note. Each table gets a base row of the
-//! first value of every pool, then one row per value of each pool with the rest of the base row
-//! beside it, so every edge value turns up whatever the other columns demand, and a row of NULLs
-//! where the table allows it. A row that breaks a unique key gets fresh values in the key's
+//! IPv6 address and a /0 network, an open and a closed path; a literal the column's type refuses
+//! is dropped from its pool, and a column left with NULL alone is named in a note. Each table gets
+//! a base row of the first value of every pool, then one row per value of each pool with the rest
+//! of the base row beside it, so every edge value turns up whatever the other columns demand, and
+//! a row of NULLs where the table allows it. A row that breaks a unique key gets fresh values in the key's
 //! columns and is tried again, so the same values stand twice wherever no immediate key forbids
 //! it (a deferrable key, an inheritance parent and its child). A row the table refuses otherwise
 //! is skipped (each insert sits in its own savepoint), and the passes repeat so a row that
@@ -59,6 +59,9 @@ pub struct Report {
     pub notes: Vec<String>,
     /// The statements with no run that succeeded, each with why: nothing about them was checked.
     pub unchecked: Vec<(String, String)>,
+    /// The statements whose every run on a seeded state failed, each with its first error: only
+    /// the empty state, which reads no row, checked them.
+    pub empty_only: Vec<(String, String)>,
 }
 
 /// A seeded state: the edge state holds every pool whole, the plain state leaves out the values of
@@ -105,6 +108,8 @@ const SEEDING_TIMEOUT_MS: u64 = 5000;
 #[derive(Default)]
 pub(crate) struct Tally {
     pub(crate) ran: usize,
+    /// Of the runs that succeeded, those on the empty state, which read no row.
+    pub(crate) ran_empty: usize,
     pub(crate) timed_out: usize,
     pub(crate) failed: usize,
     /// The error of the first run that failed.
@@ -124,12 +129,16 @@ impl Tally {
 /// error, and a run the timeout stopped is named wherever other runs went on.
 pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], timeout_ms: u64, mut problems: Vec<String>, mut notes: Vec<String>) -> Report {
     let mut unchecked = Vec::new();
+    let mut empty_only = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
         let runs = tally.ran + tally.timed_out + tally.failed;
+        let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
         if let Some(why) = &tally.refused {
             unchecked.push((file.clone(), why.clone()));
         } else if tally.ran == 0 {
-            unchecked.push((file.clone(), tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))));
+            unchecked.push((file.clone(), why()));
+        } else if tally.ran == tally.ran_empty {
+            empty_only.push((file.clone(), why()));
         }
         if tally.timed_out > 0 && (tally.ran > 0 || tally.failed > 0) {
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
@@ -137,7 +146,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked }
+    Report { problems, notes, unchecked, empty_only }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -274,6 +283,16 @@ fn scalars(col: &Column, scenario: Scenario) -> Vec<String> {
         // An address of each family, a host inside a network (which cidr refuses), a network, and
         // the networks that hold every address.
         (_, "I", _) => &["'10.0.0.1'", "'192.168.1.5/24'", "'::1'", "'::ffff:10.0.0.1'", "'10.0.0.0/8'", "'2001:db8::/32'", "'0.0.0.0/0'", "'::/0'"],
+        // The geometric types, each with a shape that has no extent: a box, a segment and a circle
+        // of one point, a polygon of one vertex. A path is open or closed, and a sum of two paths is
+        // NULL where either is closed. A line is `{A,B,C}`, of `Ax + By + C = 0`.
+        (_, "G", "point") => &["'(1,2)'", "'(-1.5,3)'", "'(0,1)'"],
+        (_, "G", "lseg") => &["'[(0,0),(1,1)]'", "'[(1,1),(1,1)]'"],
+        (_, "G", "line") => &["'{1,-1,0}'", "'{0,1,-2}'"],
+        (_, "G", "box") => &["'(1,1),(0,0)'", "'(2,2),(2,2)'"],
+        (_, "G", "path") => &["'[(0,0),(1,1)]'", "'((0,0),(1,1),(1,0))'", "'[(2,2)]'"],
+        (_, "G", "polygon") => &["'((0,0),(1,1),(1,0))'", "'((2,2))'"],
+        (_, "G", "circle") => &["'<(0,0),1>'", "'<(1,1),0>'"],
         (_, "U", "macaddr") => &["'08:00:2b:01:02:03'", "'00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff'"],
         (_, "U", "macaddr8") => &["'08:00:2b:01:02:03:04:05'", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00:00:00'", "'ff:ff:ff:ff:ff:ff:ff:ff'"],
         // No key, one key, a NULL value, and a key that needs quoting.
@@ -576,6 +595,38 @@ fn first_values<T: Clone + PartialEq>(pools: &[Vec<T>], null: &T) -> Vec<T> {
     pools.iter().map(|p| p.iter().find(|v| *v != null).cloned().unwrap_or_else(|| null.clone())).collect()
 }
 
+/// How a run went with values in place of the NULLs a database refused, for blaming them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Fill {
+    /// It wrote a row: the NULLs were what was refused.
+    Wrote,
+    /// It was refused a NULL at another column or constraint, the one refused before having
+    /// passed: the NULLs were what was refused.
+    Past,
+    /// It wrote no row, or failed otherwise, or the timeout stopped it: it says nothing. A key the
+    /// other values repeat refuses a run whatever the NULLs, and on a row of a write of many that
+    /// may come before the one refused, so it says nothing either.
+    Nothing,
+    /// It was refused at the same column or constraint all the same: the NULLs were not what was
+    /// refused, as where they only chose which rows to write.
+    Refused,
+}
+
+/// Which try's values blame the NULLs: none once one is refused as before, else the first that
+/// wrote a row, else the first refused a NULL at another column or constraint.
+pub(crate) fn blamed_values(fills: &[Fill]) -> Option<usize> {
+    if fills.contains(&Fill::Refused) {
+        return None;
+    }
+    fills.iter().position(|f| *f == Fill::Wrote).or_else(|| fills.iter().position(|f| *f == Fill::Past))
+}
+
+/// Whether the tries say nothing yet: then one more, every parameter given its pool's last value,
+/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all.
+pub(crate) fn try_fresh(fills: &[Fill]) -> bool {
+    fills.iter().all(|f| *f == Fill::Nothing)
+}
+
 /// Whether the rows a run over the simple protocol returned are rows a driver gets. Every driver
 /// sends a statement with parameters over the extended protocol, where the server returns the rows
 /// of the result its describe gives, and none where that result has no columns: a write an
@@ -710,31 +761,61 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             }
                             // A NULL the engine let a parameter take, which the database refuses
                             // with a NOT NULL or a CHECK violation, is a parameter typed nullable
-                            // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // that may not be null. The NULLs are given each value of their pools
+                            // in turn ([`Fill`]): they are to blame where none of those runs is
+                            // refused as before and one writes a row or is refused a NULL at another
+                            // column ([`blamed_values`]), and where all say nothing, by the run with
+                            // every parameter at a value no row holds ([`try_fresh`]). Then each
+                            // NULL that is refused alone, the others given those values, is named.
                             if refuses_null(&e) {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).map(String::as_str) == Some("NULL") && params[i]["nullable"].as_bool().unwrap_or(false) && bound.pools.get(i).is_some_and(|pool| pool.iter().any(|v| v != "NULL"))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<String> {
+                                let given = |i: usize| -> Vec<&String> { bound.pools[i].iter().filter(|v| *v != "NULL").collect() };
+                                let widest = nulls.iter().map(|&i| given(i).len()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<String> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = bound.pools[i].iter().find(|v| *v != "NULL").cloned().unwrap_or_default();
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&String> = bound.pools.get(i).map(|p| p.iter().filter(|v| *v != "NULL").collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
+                                        }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
+                                // The refusal as the database names it, which a try refused as before names too.
+                                let refusal_of = |e: &tokio_postgres::Error| e.as_db_error().map(|d| (d.code().clone(), d.table().map(String::from), d.column().map(String::from), d.constraint().map(String::from)));
+                                let before = refusal_of(&e);
                                 let mut blamed: Vec<(usize, String)> = Vec::new();
-                                if !nulls.is_empty() {
+                                let mut fills = Vec::new();
+                                for k in 0..=widest {
+                                    if nulls.is_empty() || k == widest && !try_fresh(&fills) {
+                                        break;
+                                    }
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    let outcome = client.simple_query(&text_of(&filled(None))).await;
+                                    let outcome = client.simple_query(&text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    if !outcome.as_ref().is_err_and(refuses_null) {
+                                    let fill = match outcome {
+                                        Ok(messages) if messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::CommandComplete(n) if *n > 0)) => Fill::Wrote,
+                                        Err(f) if refuses_null(&f) && refusal_of(&f) == before => Fill::Refused,
+                                        Err(f) if refuses_null(&f) => Fill::Past,
+                                        _ => Fill::Nothing,
+                                    };
+                                    fills.push(fill);
+                                    if fill == Fill::Refused {
+                                        break;
+                                    }
+                                }
+                                if let Some(k) = blamed_values(&fills) {
+                                    {
                                         for &i in &nulls {
                                             if nulls.len() == 1 {
                                                 blamed.push((i, message(&e)));
                                                 continue;
                                             }
                                             client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                            let outcome = client.simple_query(&text_of(&filled(Some(i)))).await;
+                                            let outcome = client.simple_query(&text_of(&filled(Some(i), k))).await;
                                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                             if let Err(alone) = &outcome {
                                                 if refuses_null(alone) {
@@ -765,6 +846,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
                             tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
@@ -1014,7 +1096,7 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
 /// and any other value of a kind written as text by its text.
 pub(crate) fn literal_contradiction(ty: &Type, text: &str) -> Option<String> {
     let Kind::Enum(e) = &ty.kind else { return None };
-    let values = &e.values;
+    let values: Vec<&str> = e.texts().collect();
     let none_of = || format!("typed as one of {values:?} holds {text:?}");
     match &e.ty.kind {
         Kind::Integer(_) | Kind::Decimal(_) => (!values.iter().any(|v| decimal_cmp(text, v) == Some(std::cmp::Ordering::Equal))).then(none_of),
@@ -1028,16 +1110,18 @@ pub(crate) fn literal_contradiction(ty: &Type, text: &str) -> Option<String> {
                 "f" | "false" | "0" => "false",
                 _ => return Some(format!("typed as a boolean holds {text}")),
             };
-            (!values.iter().any(|v| v == value)).then(none_of)
+            (!values.iter().any(|v| *v == value)).then(none_of)
         }
-        _ => (!values.iter().any(|v| v == text)).then(none_of),
+        _ => (!values.iter().any(|v| *v == text)).then(none_of),
     }
 }
 
 /// Why a value breaks what a CHECK holds it to, if it does: a number's bounds and divisor, a UUID's
 /// version, and a `like` or `ilike` pattern. A regular expression's dialect is the server's own, so it is left to
 /// the CHECK itself, which refused any row it does not match. A bound the type holds of itself, as
-/// MySQL's `YEAR`, is read the same way.
+/// MySQL's `YEAR`, is read the same way, and so is an integer's width: a value its bits and
+/// signedness can't hold is one the type was narrower than, as where a server prepares a column
+/// as a narrower type than the value it computes.
 pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     let breaks = |bounds: &reylo_engine_core::types::Bounds| -> Option<String> {
         use std::cmp::Ordering::{Equal, Greater, Less};
@@ -1066,7 +1150,7 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
     };
     let divides = |divisor: &Option<String>| divisor.as_deref().filter(|d| !is_multiple(text, d).unwrap_or(true)).map(|d| format!("typed as a multiple of {d} holds {text}"));
     match &ty.kind {
-        Kind::Integer(i) => breaks(&i.bounds).or_else(|| divides(&i.multiple_of)),
+        Kind::Integer(i) => width_contradiction(i, text).or_else(|| breaks(&i.bounds)).or_else(|| divides(&i.multiple_of)),
         Kind::Float(f) => breaks(&f.bounds),
         Kind::Decimal(d) => breaks(&d.bounds).or_else(|| divides(&d.multiple_of)),
         // RFC 9562's text form: the version is the 13th hex digit, and the variant the 17th, from
@@ -1083,6 +1167,23 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Why an integer's text is out of what its bits and signedness hold, if it is: from 0 to
+/// 2^bits − 1 unsigned, from −2^(bits−1) to 2^(bits−1) − 1 signed. A width past 128 bits, or none,
+/// holds anything.
+fn width_contradiction(i: &reylo_engine_core::types::IntegerType, text: &str) -> Option<String> {
+    use std::cmp::Ordering::{Greater, Less};
+    if i.bits == 0 || i.bits > 128 {
+        return None;
+    }
+    let (min, max) = if i.unsigned {
+        ("0".to_string(), (u128::MAX >> (128 - i.bits)).to_string())
+    } else {
+        ((i128::MIN >> (128 - i.bits)).to_string(), (i128::MAX >> (128 - i.bits)).to_string())
+    };
+    let signed = if i.unsigned { "an unsigned" } else { "a signed" };
+    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {}-bit integer holds {text}", i.bits))
 }
 
 /// Two plain decimals in text compared exactly; `None` where either is not one, as a non-finite
@@ -1256,16 +1357,6 @@ pub(crate) fn repeated(elements: &[String]) -> Option<String> {
     elements.iter().find(|e| !seen.insert(e.as_str())).map(|e| format!("typed with distinct elements holds {e} twice"))
 }
 
-/// Whether a JSON value is or holds a number.
-fn holds_number(v: &Value) -> bool {
-    match v {
-        Value::Number(_) => true,
-        Value::Array(items) => items.iter().any(holds_number),
-        Value::Object(fields) => fields.values().any(holds_number),
-        _ => false,
-    }
-}
-
 /// The elements of a one-dimensional Postgres array as its text writes them, each as written, quotes
 /// and escapes included, so that one value is one text; an unquoted NULL is `NULL`. `None` for an
 /// array of more dimensions.
@@ -1329,6 +1420,12 @@ fn array_has_null(text: &str, delimiter: char) -> bool {
     found
 }
 
+/// The fields as JSON parses an object that names one twice: the last of each name. An analysis
+/// that types such an object carries the naming rules' error, and the values are still checked.
+fn last_of_each_name(fields: &[reylo_engine_core::types::Field]) -> impl Iterator<Item = &reylo_engine_core::types::Field> {
+    fields.iter().enumerate().filter(move |(k, f)| !fields[k + 1..].iter().any(|g| g.name == f.name)).map(|(_, f)| f)
+}
+
 fn json_contradiction(ty: &Type, json: &Value, path: &str, upper_uuids: bool) -> Option<String> {
     let at = if path.is_empty() { "the top" } else { path };
     match &ty.kind {
@@ -1354,7 +1451,7 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str, upper_uuids: bool) ->
         // one's, as SQL Server leaves out a key whose value is NULL.
         Kind::Struct(record) if !written_as_text(ty) => {
             let Some(obj) = json.as_object() else { return Some(format!("holds {json} at {at}, typed an object")) };
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else {
                     if f.optional {
                         continue;
@@ -1402,13 +1499,10 @@ fn json_contradiction(ty: &Type, json: &Value, path: &str, upper_uuids: bool) ->
             if flat_in_json(ty) && items.iter().any(Value::is_array) {
                 return None;
             }
-            // A number is read as a double, which can make two of them one, so an element holding
-            // one is left to the database's own DISTINCT.
-            if array.distinct {
-                if let Some(why) = repeated(&items.iter().filter(|i| !holds_number(i)).map(Value::to_string).collect::<Vec<_>>()) {
-                    return Some(format!("{why} at {at}"));
-                }
-            }
+            // `distinct` states the database's own DISTINCT, which compares the values before a
+            // document writes them: two it kept apart may be written alike (a SQL NULL and JSON's
+            // null, two rows whose fields share a name, a type's own cast to JSON), so the
+            // elements as JSON holds them are not held to it.
             for (i, item) in items.iter().enumerate() {
                 if item.is_null() && !array.element.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, item)) {
                     if !array.element.nullable {
@@ -1468,15 +1562,18 @@ fn json_admits(ty: &Type, json: &Value, upper_uuids: bool) -> bool {
 }
 
 /// Whether a text is a value of a date, time, timestamp or UUID kind as Postgres writes one inside
-/// a document (`JsonEncodeDateTime`, in XSD's style): a year of four digits or more, ` BC` after one
-/// before the year 1, the fraction of a second where it is not zero, a UTC offset in hours and
-/// minutes and its seconds where they are not zero, an infinity where the type holds one, and a
-/// UUID in lowercase (or, for SQL Server's `for json`, uppercase).
+/// a document: a date or a timestamp in XSD's style (`JsonEncodeDateTime`), with a year of four
+/// digits or more, ` BC` after one before the year 1, the fraction of a second where it is not
+/// zero, a UTC offset in hours and minutes and its seconds where they are not zero (its hours in
+/// three digits from 100, as far as the 169 a POSIX zone's summer reaches: `+168:59`), and an
+/// infinity where the type holds one; a time as its type's own text, whose offset is in hours,
+/// with its minutes and its seconds where they are not zero (`12:00:00+00`, `12:00:00-04:56:02`);
+/// and a UUID in lowercase (or, for SQL Server's `for json`, uppercase).
 fn written_form(kind: &Kind, text: &str, upper_uuids: bool) -> bool {
     static FORMS: std::sync::OnceLock<[regex::Regex; 6]> = std::sync::OnceLock::new();
     let [date, time, time_offset, timestamp, timestamp_offset, uuid] = FORMS.get_or_init(|| {
-        let (date, time, offset) = (r"\d{4,}-\d{2}-\d{2}", r"\d{2}:\d{2}:\d{2}(\.\d+)?", r"[+-]\d{2}:\d{2}(:\d{2})?");
-        [format!("^{date}( BC)?$"), format!("^{time}$"), format!("^{time}{offset}$"), format!("^{date}T{time}( BC)?$"), format!("^{date}T{time}{offset}( BC)?$"), "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$".to_string()].map(|form| regex::Regex::new(&form).expect("a form is a valid expression"))
+        let (date, time, offset, text_offset) = (r"\d{4,}-\d{2}-\d{2}", r"\d{2}:\d{2}:\d{2}(\.\d+)?", r"[+-]\d{2,3}:\d{2}(:\d{2})?", r"[+-]\d{2}(:\d{2}(:\d{2})?)?");
+        [format!("^{date}( BC)?$"), format!("^{time}$"), format!("^{time}{text_offset}$"), format!("^{date}T{time}( BC)?$"), format!("^{date}T{time}{offset}( BC)?$"), "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$".to_string()].map(|form| regex::Regex::new(&form).expect("a form is a valid expression"))
     });
     let infinite = matches!(text, "infinity" | "-infinity");
     match kind {
@@ -1633,7 +1730,7 @@ fn sqlite_tables<D: SqliteDb + ?Sized>(db: &D) -> Result<Vec<SqliteTable>, Strin
     let listed: Vec<(String, String, String)> = sqlite_rows(
         db,
         "select l.name, l.type, coalesce(s.sql, '') from pragma_table_list l left join sqlite_schema s on s.type = 'table' and s.name = l.name \
-         where l.schema = 'main' and l.type in ('table', 'virtual') and l.name not like 'sqlite_%' order by s.rowid",
+         where l.schema = 'main' and l.type in ('table', 'virtual') and l.name not like 'sqlite\\_%' escape '\\' order by s.rowid",
     )?
     .iter()
     .map(|r| (value_text(&r[0]), value_text(&r[1]), value_text(&r[2])))
@@ -1769,6 +1866,20 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 Some(value) if col["type"]["kind"] == "integer" && col["type"]["label"] == "BIGINT" && !matches!(value, rusqlite::types::Value::Null | rusqlite::types::Value::Integer(_)) => {
                                     found.push(format!("{file}: column {name} typed int8 holds {value:?} with ({shown})"));
                                 }
+                                // A column typed real is read as a REAL: an INTEGER there past 2^53
+                                // comes back rounded from a driver that reads numbers, with no
+                                // error, and Rust's f64 refuses one.
+                                Some(rusqlite::types::Value::Integer(i)) if col["type"]["kind"] == "float" => {
+                                    found.push(format!("{file}: column {name} typed real holds the INTEGER {i} with ({shown})"));
+                                }
+                                // And a column typed integer as an INTEGER, but for what SQLite's
+                                // integer arithmetic answers past 64 bits, a REAL of at least
+                                // 2^63, which the type leaves out as Postgres's overflow error is.
+                                // An INTEGER column outside a STRICT table, which keeps a REAL, is
+                                // typed as what it holds.
+                                Some(rusqlite::types::Value::Real(f)) if col["type"]["kind"] == "integer" && f.abs() < 9.223372036854775808e18 => {
+                                    found.push(format!("{file}: column {name} typed integer holds the REAL {f} with ({shown})"));
+                                }
                                 // JSON a constructor built is text that parses as that JSON,
                                 // each value of the type the engine gave it.
                                 Some(value) if is_built(&col["type"]) && *value != rusqlite::types::Value::Null => {
@@ -1776,6 +1887,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         found.push(format!("{file}: column {name} {why} with ({shown})"));
                                     }
                                 }
+                                // Integer arithmetic past 64 bits, which SQLite returns as a REAL,
+                                // is a limit the docs name, held to no integer's width.
+                                Some(rusqlite::types::Value::Real(f)) if col["type"]["kind"] == "integer" && f.abs() >= 9.223372036854775808e18 => {}
                                 // A number a literal or a list of literals types, as its text.
                                 Some(value @ (rusqlite::types::Value::Integer(_) | rusqlite::types::Value::Real(_))) => {
                                     let number = match value {
@@ -1784,7 +1898,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         _ => unreachable!(),
                                     };
                                     let why = serde_json::from_value::<Type>(col["type"].clone()).ok().and_then(|ty| match &ty.kind {
-                                        Kind::Enum(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.values)),
+                                        Kind::Enum(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
                                         _ => literal_contradiction(&ty, &number).or_else(|| fact_contradiction(&ty, &number)),
                                     });
                                     if let Some(why) = why {
@@ -1816,6 +1930,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
                             }
@@ -1839,33 +1954,62 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                             // A NULL the engine let a parameter take, which SQLite refuses with a
                             // NOT NULL or a CHECK constraint, is a parameter typed nullable that
-                            // may not be null. The NULLs are to blame where the same run with each
-                            // of them given a value of its pool is not refused so; then each that
-                            // is refused alone, the others given values, is named.
+                            // may not be null. The NULLs are blamed by the runs with values in
+                            // their place, as on Postgres ([`Fill`]); then each that is refused
+                            // alone, the others given those values, is named.
                             if sqlite_refuses_null(&e) {
                                 use rusqlite::types::Value::Null;
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i) == Some(&Null) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|v| *v != Null))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<rusqlite::types::Value> {
+                                let widest = nulls.iter().map(|&i| pools[i].iter().filter(|v| **v != Null).count()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<rusqlite::types::Value> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = pools[i].iter().find(|v| **v != Null).cloned().unwrap_or(Null);
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&rusqlite::types::Value> = pools.get(i).map(|p| p.iter().filter(|v| **v != Null).collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
+                                        }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
-                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<Option<String>, String> {
+                                // How a try went ([`Fill`]), and its refusal of a NULL: SQLite names
+                                // the column or the constraint in the message.
+                                let before = e.to_string();
+                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<(Fill, Option<String>), String> {
                                     db.run_batch("SAVEPOINT q").map_err(|e| e.to_string())?;
                                     let (_, outcome) = run_sqlite_statement(db, &text, &bind(&values), timeout_ms, |_| {});
+                                    // Read before the rollback, which writes no row.
+                                    let wrote = outcome.is_ok() && sqlite_rows(db, "SELECT changes()").ok().and_then(|rows| rows.first().and_then(|r| r.first()).cloned()).is_some_and(|n| matches!(n, rusqlite::types::Value::Integer(n) if n > 0));
                                     if db.in_autocommit() {
                                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
                                         again += 1;
                                     } else {
                                         db.run_batch("ROLLBACK TO q; RELEASE q").map_err(|e| e.to_string())?;
                                     }
-                                    Ok(outcome.err().filter(sqlite_refuses_null).map(|e| e.to_string()))
+                                    Ok(match outcome {
+                                        Ok(()) if wrote => (Fill::Wrote, None),
+                                        Err(f) if sqlite_refuses_null(&f) && f.to_string() == before => (Fill::Refused, Some(f.to_string())),
+                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Past, Some(f.to_string())),
+                                        _ => (Fill::Nothing, None),
+                                    })
                                 };
-                                if !nulls.is_empty() && probe(filled(None))?.is_none() {
+                                let mut fills = Vec::new();
+                                for k in 0..=widest {
+                                    if nulls.is_empty() || k == widest && !try_fresh(&fills) {
+                                        break;
+                                    }
+                                    let (fill, _) = probe(filled(None, k))?;
+                                    fills.push(fill);
+                                    if fill == Fill::Refused {
+                                        break;
+                                    }
+                                }
+                                let ran = blamed_values(&fills);
+                                if let Some(k) = ran {
                                     for &i in &nulls {
-                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i)))? };
+                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i), k))?.1 };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }
@@ -1962,7 +2106,7 @@ fn built_value(ty: &Type, json: &Value, path: &str) -> Option<String> {
             if let Some(extra) = obj.keys().find(|k| !record.fields.iter().any(|f| &f.name == *k)) {
                 return Some(format!("has the key {extra:?} at {at}, which its type lacks"));
             }
-            for f in &record.fields {
+            for f in last_of_each_name(&record.fields) {
                 let Some(v) = obj.get(&f.name) else { return Some(format!("lacks the key {:?} at {at}", f.name)) };
                 if v.is_null() {
                     if !f.nullable && !admits_null(&f.ty) {
@@ -2016,6 +2160,8 @@ fn run_sqlite_statement<D: SqliteDb + ?Sized>(db: &D, sql: &str, values: &[rusql
 
 /// The edge values of a declared SQLite type in a state, NULL first, by the affinity SQLite gives
 /// the name. The largest integer is in the edge state alone, and never in an AUTOINCREMENT key.
+/// A column of a table that is not STRICT is seeded with its declared type's values alone: the
+/// other kinds SQLite lets such a column hold are outside what its type promises.
 fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<rusqlite::types::Value> {
     use rusqlite::types::Value::{Blob, Integer, Null, Real, Text};
     let t = declared.to_ascii_lowercase();
@@ -2236,6 +2382,23 @@ mod tests {
     }
 
     #[test]
+    fn an_integer_is_held_to_its_width() {
+        let integer = |ty: Value| serde_json::from_value::<Type>(ty).unwrap();
+        let tiny = integer(json!({"kind": "integer", "bits": 8}));
+        let unsigned = integer(json!({"kind": "integer", "bits": 8, "unsigned": true}));
+        let huge = integer(json!({"kind": "integer", "bits": 128}));
+        assert_eq!(fact_contradiction(&tiny, "-128"), None);
+        assert_eq!(fact_contradiction(&tiny, "127"), None);
+        assert_eq!(fact_contradiction(&tiny, "2026").as_deref(), Some("typed as a signed 8-bit integer holds 2026"));
+        assert!(fact_contradiction(&tiny, "-129").is_some());
+        assert_eq!(fact_contradiction(&unsigned, "255"), None);
+        assert!(fact_contradiction(&unsigned, "256").is_some());
+        assert!(fact_contradiction(&unsigned, "-1").is_some());
+        assert_eq!(fact_contradiction(&huge, "-170141183460469231731687303715884105728"), None);
+        assert!(fact_contradiction(&huge, "170141183460469231731687303715884105728").is_some());
+    }
+
+    #[test]
     fn a_blob_contradicts_a_type_that_admits_no_bytes() {
         let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
         assert!(!admits_bytes(&utf8));
@@ -2338,9 +2501,9 @@ mod tests {
             (json!({"kind": "date", "infinity": true, "label": "date"}), &["2026-01-01", "0044-03-15 BC", "294276-12-31", "infinity", "-infinity"], &["2026-01-01T00:00:00", "2020-01-01T00:00:00-08:00", "26-01-01", "1/1/2026"]),
             (json!({"kind": "date", "label": "date"}), &["2026-01-01"], &["infinity"]),
             (json!({"kind": "datetime", "tick": "1/1000000", "infinity": true, "label": "timestamp"}), &["2026-01-01T12:00:00", "2026-01-01T12:00:00.5", "4714-11-24T00:00:00 BC", "-infinity"], &["2026-01-01 12:00:00", "2026-01-01T12:00:00+00:00", "2026-01-01"]),
-            (json!({"kind": "instant", "tick": "1/1000000", "infinity": true, "label": "timestamptz"}), &["2025-12-31T22:30:00-08:00", "2026-01-01T12:00:00.123456+05:30", "1799-12-31T19:03:58-04:56:02", "0044-03-15T12:00:00-07:52:58 BC", "infinity"], &["2026-01-01T12:00:00", "2026-01-01T12:00:00Z", "2026-01-01"]),
+            (json!({"kind": "instant", "tick": "1/1000000", "infinity": true, "label": "timestamptz"}), &["2025-12-31T22:30:00-08:00", "2026-01-01T12:00:00.123456+05:30", "1799-12-31T19:03:58-04:56:02", "0044-03-15T12:00:00-07:52:58 BC", "2026-07-08T12:59:00+168:59", "infinity"], &["2026-01-01T12:00:00", "2026-01-01T12:00:00Z", "2026-01-01T12:00:00+00", "2026-01-01T12:00:00+1000:00", "2026-01-01"]),
             (json!({"kind": "time", "tick": "1/1000000", "label": "time"}), &["12:00:00", "24:00:00", "12:00:00.25"], &["12:00:00+05:30", "12:00", "1 day"]),
-            (json!({"kind": "time", "tick": "1/1000000", "offset": true, "label": "timetz"}), &["12:00:00.25+05:30", "12:00:00-08:00"], &["12:00:00"]),
+            (json!({"kind": "time", "tick": "1/1000000", "offset": true, "label": "timetz"}), &["12:00:00+00", "12:00:00-08", "12:00:00.25+05:30", "12:00:00+05:30:15", "12:00:00-04:56:02"], &["12:00:00"]),
             (json!({"kind": "uuid", "label": "uuid"}), &["3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d"], &["3F2B5C1E-8D4A-4B6F-9C2D-1E0F5A6B7C8D", "{3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d}", "a"]),
         ];
         let uuid = ty(json!({"kind": "uuid", "label": "uniqueidentifier"}));
@@ -2508,6 +2671,14 @@ mod tests {
         assert_eq!(report.problems, ["a", "b"]);
         // A run the timeout stopped is named beside the runs that went on, and is never a run.
         assert_eq!(report.notes, ["failed.sql: 1 of 3 run(s) timed out (250 ms) and count for nothing; 0 ran", "mixed.sql: 2 of 3 run(s) timed out (250 ms) and count for nothing; 1 ran"]);
+        assert!(report.empty_only.is_empty());
+        // A statement whose only runs that succeeded read empty tables is named apart, by the
+        // first error of a run on a seeded one.
+        let mut empty = Tally { ran: 1, ran_empty: 1, ..Tally::default() };
+        empty.fail("division by zero".into());
+        let report = super::report(&statements[..1], &[empty], 250, Vec::new(), Vec::new());
+        assert!(report.unchecked.is_empty());
+        assert_eq!(report.empty_only, [("ran.sql".to_string(), "division by zero".to_string())]);
     }
 
     #[test]

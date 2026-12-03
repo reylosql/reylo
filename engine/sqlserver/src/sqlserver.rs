@@ -55,7 +55,7 @@ type Deduced = Vec<Option<Described>>;
 
 /// The analysis of a statement, its structured parameters refused first ([`crate::structured`]).
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, _| analyze(sql, host), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+    reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, _, _| analyze(sql, host), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
 }
 
 fn whole(sql: &str, message: String, code: u32, server_code: Option<String>) -> Diagnostic {
@@ -262,6 +262,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         notes: Vec::new(),
         tables: statements.as_ref().map(|_| all_tables(&all)),
         domains: Default::default(),
+        does: None,
     };
     crate::analysis::names(sql, Dialect::Sqlserver, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)

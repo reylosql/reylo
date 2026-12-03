@@ -11,7 +11,7 @@
 
 use crate::{Failure, Program};
 use crate::clients::tiberius::{self as answers};
-use crate::{AnswerCache, ReplayError};
+use crate::{AnswerCache, HostErrorKind, ReplayError};
 use reylo_engine_core::api::{Analysis, NoDescribe};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -41,6 +41,8 @@ struct Connection {
     url: String,
     /// The engine's answers, kept between statements as the loader's session keeps them.
     answers: AnswerCache<NoDescribe>,
+    /// Settings run on the connection, and again on one that replaces it.
+    setup: Option<String>,
 }
 
 impl Connection {
@@ -54,7 +56,11 @@ impl Connection {
     }
 
     async fn reopen(&mut self) -> Result<(), Value> {
-        self.client = connect(&self.url).await?.0;
+        let mut client = connect(&self.url).await?.0;
+        if let Some(setup) = &self.setup {
+            batch(&mut client, setup).await.map_err(|e| json!({ "status": "unreachable", "message": e }))?;
+        }
+        self.client = client;
         Ok(())
     }
 
@@ -68,8 +74,11 @@ impl Connection {
         }
         match result {
             Ok(analysis) => Ok(analysis),
-            Err(ReplayError::Host(e)) if e.0.starts_with("the query did not reach the server") || self.lost().await => {
-                Err(json!({ "status": "unreachable", "message": e.0.lines().next().unwrap_or_default() }))
+            // Another session's lock: the database answers, and the next analysis asks again.
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
+            // The connection went while the engine asked: the database cannot be reached.
+            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
+                Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
             }
             Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
@@ -87,7 +96,20 @@ pub struct Session {
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (client, version) = connect(url).await.map_err(|answer| Failure::of(&answer))?;
-        Ok(Session { connection: Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared() }, version })
+        Ok(Session { connection: Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup: None }, version })
+    }
+
+    /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
+    pub fn forget(&mut self) {
+        self.connection.answers.clear();
+    }
+
+    /// Sets the session up for text an editor sends on its own, giving up on a table's lock after `seconds`. A connection that replaces this one is set up the same way. Describing a statement runs none of it, so the session stays as it is otherwise.
+    pub async fn for_an_editor(&mut self, seconds: u32) -> Result<(), String> {
+        let setup = format!("set lock_timeout {}", u64::from(seconds) * 1000);
+        batch(&mut self.connection.client, &setup).await?;
+        self.connection.setup = Some(setup);
+        Ok(())
     }
 
     pub async fn analyze(&mut self, sql: &str) -> Result<Analysis, Failure> {
@@ -95,14 +117,39 @@ impl Session {
     }
 }
 
+/// Runs statements that return nothing, as a session's settings.
+async fn batch(client: &mut Conn, sql: &str) -> Result<(), String> {
+    client.simple_query(sql).await.map_err(|e| e.to_string())?.into_results().await.map(drop).map_err(|e| e.to_string())
+}
+
 /// A connection to the server a URL names, and the server's product version.
 pub async fn open(url: &str) -> Result<(Conn, String), Failure> {
     connect(url).await.map_err(|answer| Failure::of(&answer))
 }
 
+/// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
+/// ([`Program::fingerprint`]).
+pub fn cache_fingerprint() -> String {
+    crate::cache_fingerprint(crate::engines::sqlserver::FINGERPRINT, &[])
+}
+
+/// The schema's fingerprint, read over `client` as every host reads it ([`crate::Schema`],
+/// [`crate::engines::sqlserver::schema_fingerprint`]).
+pub async fn schema(client: &mut Conn) -> Result<crate::Schema, String> {
+    match answers::rows(client, crate::engines::sqlserver::schema_fingerprint::QUERY, &[]).await {
+        Ok(Ok(rows)) => Ok(crate::Schema::of(&rows, None)),
+        Ok(Err(e)) => Err(e.message),
+        Err(e) => Err(e.message),
+    }
+}
+
 impl Program for Sqlserver {
     fn call(&self, request: &str) -> String {
         reylo_engine_core::api::call::<crate::engines::sqlserver::Sqlserver>(request)
+    }
+
+    fn fingerprint(&self) -> String {
+        cache_fingerprint()
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -115,7 +162,7 @@ impl Program for Sqlserver {
                 match connect(url).await {
                     Ok((client, version)) => {
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared() });
+                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup: None });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
@@ -143,9 +190,18 @@ impl Program for Sqlserver {
                     match result {
                         Ok(Ok(rows)) => json!({ "status": "rows", "rows": rows }),
                         Ok(Err(e)) => json!({ "status": "error", "message": e.message, "code": e.code }),
-                        Err(e) => json!({ "status": "unreachable", "message": e.0.lines().next().unwrap_or_default() }),
+                        Err(e) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
                     }
                 }
+            },
+            // The schema's fingerprint, as every host reads it ([`schema`]).
+            "schema" => match self.connections.get_mut(&id) {
+                None => closed(id),
+                Some(c) => match answers::rows(&mut c.client, crate::engines::sqlserver::schema_fingerprint::QUERY, &[]).await {
+                    Ok(Ok(rows)) => crate::Schema::of(&rows, None).answer(),
+                    Ok(Err(e)) => json!({ "status": "error", "message": e.message, "code": e.code }),
+                    Err(e) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
+                },
             },
             // The schema changed: what the engine was told about the old one is stale.
             "forget" => match self.connections.get_mut(&id) {
@@ -177,32 +233,37 @@ fn closed(id: u64) -> Value {
 const SESSION: &str = "set ansi_nulls on; set ansi_null_dflt_on on; set ansi_padding on; set ansi_warnings on; set arithabort on; set concat_null_yields_null on; set datefirst 7; set dateformat mdy; set implicit_transactions off; set language us_english; set numeric_roundabort off; set quoted_identifier on; set textsize 2147483647; set transaction isolation level read committed; set xact_abort off";
 
 /// A connection to the server a URL names, in the session `SESSION` sets, and its product version.
-async fn connect(url: &str) -> Result<(Conn, String), Value> {
-    let (mut config, entra) = parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
-    // tiberius takes the process's crypto provider where one is installed: ring's, as every other
-    // TLS connection of the program.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    if let Some(method) = &entra {
-        let token = crate::entra::token(method).await.map_err(|message| json!({ "status": "refused", "message": message }))?;
-        config.authentication(AuthMethod::aad_token(token));
-    }
-    let attempt = async {
-        let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
-        let _ = tcp.set_nodelay(true);
-        Client::connect(config, tcp.compat_write()).await.map_err(|e| failure(&e))
-    };
-    let mut client = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
-        Err(_) => return Err(json!({ "status": "unreachable", "message": format!("no answer within {} seconds", CONNECT_TIMEOUT.as_secs()) })),
-        Ok(result) => result?,
-    };
-    if let Err(e) = async { client.simple_query(SESSION).await?.into_results().await }.await {
-        return Err(failure(&e));
-    }
-    let version = match client.query("select cast(serverproperty('ProductVersion') as nvarchar(128))", &[]).await {
-        Ok(stream) => stream.into_row().await.ok().flatten().and_then(|row| row.get::<&str, _>(0).map(String::from)).unwrap_or_default(),
-        Err(e) => return Err(failure(&e)),
-    };
-    Ok((client, version))
+/// The future is boxed: tiberius's handshake and an Entra ID sign-in make one far larger than any
+/// other database's, which every async function that awaits it inline would otherwise carry, on
+/// every dialect's path.
+fn connect(url: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Conn, String), Value>> + Send + '_>> {
+    Box::pin(async move {
+        let (mut config, entra) = parse(url).map_err(|message| json!({ "status": "error", "message": message }))?;
+        // tiberius takes the process's crypto provider where one is installed: ring's, as every other
+        // TLS connection of the program.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        if let Some(method) = &entra {
+            let token = crate::entra::token(method).await.map_err(|message| json!({ "status": "refused", "message": message }))?;
+            config.authentication(AuthMethod::aad_token(token));
+        }
+        let attempt = async {
+            let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
+            let _ = tcp.set_nodelay(true);
+            Client::connect(config, tcp.compat_write()).await.map_err(|e| failure(&e))
+        };
+        let mut client = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+            Err(_) => return Err(json!({ "status": "unreachable", "message": format!("no answer within {} seconds", CONNECT_TIMEOUT.as_secs()) })),
+            Ok(result) => result?,
+        };
+        if let Err(e) = async { client.simple_query(SESSION).await?.into_results().await }.await {
+            return Err(failure(&e));
+        }
+        let version = match client.query("select cast(serverproperty('ProductVersion') as nvarchar(128))", &[]).await {
+            Ok(stream) => stream.into_row().await.ok().flatten().and_then(|row| row.get::<&str, _>(0).map(String::from)).unwrap_or_default(),
+            Err(e) => return Err(failure(&e)),
+        };
+        Ok((client, version))
+    })
 }
 
 /// A failure as the program's answer: a refused login, a server gone or never reached, or an error.

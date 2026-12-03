@@ -17,6 +17,7 @@ pub mod host;
 pub mod json;
 pub mod nulls;
 pub mod params;
+pub mod schema_fingerprint;
 pub mod sqlserver;
 pub mod types;
 

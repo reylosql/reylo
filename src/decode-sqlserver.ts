@@ -381,4 +381,12 @@ function sqlserverDecoder(name: string, kind: Kind): (v: unknown) => unknown {
 }
 
 /** SQL Server's half of the run time (src/execute.ts, `Runtime`), which `defineSqlserverQuery` passes. */
-export const sqlserver: Runtime<"sqlserver"> = { dialect: "sqlserver", run: runSqlserver, readError: readSqlserverError, decoder: sqlserverDecoder };
+export const sqlserver: Runtime<"sqlserver"> = {
+  dialect: "sqlserver",
+  run: runSqlserver,
+  readError: readSqlserverError,
+  decoder: sqlserverDecoder,
+  // Each value is bound as the analysis typed it where the statement runs (`runSqlserver`).
+  encode: (_type, _kind, v) => v,
+  clients: "an mssql ConnectionPool or Transaction, whose request() runs the statement, or an mssql Request",
+};

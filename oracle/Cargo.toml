@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 reylo-engine-core.workspace = true
-reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "sqlserver"] }
+reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] }
 # The values a SQL Server statement's runs return, over the connection the engine opens.
 tiberius = { workspace = true, features = ["tds73", "rustls"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }

@@ -16,7 +16,6 @@
 //! the foreign keys and the indexes) and the columns a check or a computed column names.
 
 use super::{Alterer, Change, Kind, Object, Schema, TypeClass, GO};
-use crate::catalog::HISTORY_TABLE;
 use crate::db::{Db, Row};
 use crate::sql::{tokenize, TokenKind};
 use crate::{Dialect, Error};
@@ -193,7 +192,8 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
     let mut s = Schema::default();
     let head = db.rows("select schema_name() as s, convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')) as c").await?;
     let ctx = Ctx { schema: head.first().map(|r| r.text("s").to_string()).unwrap_or_else(|| "dbo".into()), collation: head.first().map(|r| r.text("c").to_string()).unwrap_or_default() };
-    let history = HISTORY_TABLE;
+    // Reylo's history table and every other migration tool's ([`crate::catalog::not_history`]).
+    let not_history = crate::catalog::not_history("t.name");
 
     // Schemas: not dbo, guest, INFORMATION_SCHEMA or sys, nor the fixed roles'.
     for r in db
@@ -241,7 +241,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select convert(nvarchar(20), t.object_id) as oid, schema_name(t.schema_id) as s, t.name, t.temporal_type as temporal, object_schema_name(t.history_table_id) as hs, object_name(t.history_table_id) as hn
-            from sys.tables t where t.is_ms_shipped = 0 and t.name <> N'{history}' and t.temporal_type <> 1"
+            from sys.tables t where t.is_ms_shipped = 0 and {not_history} and t.temporal_type <> 1"
         ))
         .await?
     {
@@ -754,7 +754,7 @@ fn type_class(head: &str) -> TypeClass {
         "datetime" => TypeClass::Timestamp { zone: false, precision: 3 },
         "datetime2" => TypeClass::Timestamp { zone: false, precision: p.unwrap_or(7) },
         "datetimeoffset" => TypeClass::Timestamp { zone: true, precision: p.unwrap_or(7) },
-        "time" => TypeClass::Time { precision: p.unwrap_or(7) },
+        "time" => TypeClass::Time { zone: false, precision: p.unwrap_or(7) },
         "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" => TypeClass::Text,
         _ => TypeClass::Other,
     }

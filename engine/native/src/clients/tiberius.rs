@@ -2,7 +2,7 @@
 //! (the describe is two catalog queries, [`reylo_engine_sqlserver::sqlserver`]), its values bound as
 //! `@P1`, `@P2`, … and its first result set's values handed back as JSON.
 
-use crate::{AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, ReplayError};
+use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::tiberius::{Client, ColumnData, ToSql};
 use futures_io::{AsyncRead, AsyncWrite};
 use reylo_engine_core::api::NoDescribe;
@@ -22,7 +22,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncAnswerer<NoDescribe> for Ans
     type Error = HostError;
 
     fn describe(&mut self, _sql: &str) -> impl Future<Output = Result<Result<NoDescribe, DbError>, HostError>> + Send {
-        async { Err(HostError("the SQL Server engine asks for no describe".into())) }
+        async { Err(HostError::new(Kind::Host, "the SQL Server engine asks for no describe")) }
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> impl Future<Output = Result<Result<Vec<Vec<Value>>, DbError>, HostError>> + Send {
@@ -78,10 +78,20 @@ pub async fn rows<S: AsyncRead + AsyncWrite + Unpin + Send>(client: &mut Client<
 
 fn failed<T>(e: ::tiberius::error::Error, sql: &str) -> Result<Result<T, DbError>, HostError> {
     match e {
-        ::tiberius::error::Error::Server(e) => Ok(Err(DbError { message: e.message().to_string(), code: Some(e.code().to_string()), position: None })),
-        other => Err(HostError(format!("the query did not reach the server: {other}\n    {sql}"))),
+        // Another session's lock, waited for until the session's `lock_timeout` (1222): not the
+        // statement's answer, so nothing is kept as its error, and the next analysis asks again.
+        ::tiberius::error::Error::Server(e) if e.code() == LOCK_TIMEOUT => Err(HostError::new(Kind::Locked, LOCKED).code(e.code().to_string())),
+        // The server's error number, which the engine names in its message.
+        ::tiberius::error::Error::Server(e) if server_errors::sqlserver(e.code()) => Ok(Err(DbError { message: e.message().to_string(), code: Some(e.code().to_string()), position: None })),
+        // Any other error that is not the statement's, as a deadlock or the server's memory: the next analysis asks again.
+        ::tiberius::error::Error::Server(e) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message(), e.code())).code(e.code().to_string())),
+        other => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {other}\n    {sql}"))),
     }
 }
+
+/// SQL Server's error for a lock waited on past the session's `lock_timeout`.
+const LOCK_TIMEOUT: u32 = 1222;
+const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout. Run it again once the lock is released: sys.dm_tran_locks lists the session that holds it";
 
 /// One value of a result as JSON: a number for an integer or a float, a truth value for a `bit`,
 /// and text for the rest, a `uniqueidentifier` in lowercase and binary data as hexadecimal.
