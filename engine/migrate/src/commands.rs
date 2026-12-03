@@ -6163,12 +6163,60 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed) = losses(from, to, alterer.as_ref(), &m.sql, d);
-            for id in lost {
-                let counted = if here.objects.contains_key(&id) { count_lost(target, here, &id, &mut timed).await } else { None };
-                out.push((m.name.clone(), Finding::said(lost_line(&id, counted))));
+            for id in &lost {
+                let counted = if here.objects.contains_key(id) { count_lost(target, here, id, &mut timed).await } else { None };
+                out.push((m.name.clone(), Finding::said(lost_line(id, counted))));
             }
             for (id, why) in narrowed {
                 out.push((m.name.clone(), Finding::said(format!("changes {} {}", shown_name(&id), why.strip_prefix("changes ").unwrap_or(&why)))));
+            }
+            // A column whose values it converts to a type that may refuse one: the shadow converted
+            // none of this database's, so where it holds any, the conversion is left untried.
+            // And so is one whose values a change of its type converts.
+            let held = |id: &str| here.objects.get(id).is_some_and(|o| o.owner.as_ref().is_some_and(|t| t.starts_with("table ") && !lost.contains(t))) && !lost.iter().any(|l| l == id);
+            let mut converted: Vec<(String, String)> = Vec::new();
+            for (id, was) in &from.objects {
+                // A column's own, where its table changes around it too (made STRICT).
+                let Some(is) = to.objects.get(id) else { continue };
+                if let Some(change) = alterer.refuses(was, is).filter(|_| held(id)) {
+                    converted.push((id.clone(), change));
+                }
+                if is.def == was.def {
+                    continue;
+                }
+                let change = format!("as the {} {} changes", if id.starts_with("column ") { "attribute" } else { "type" }, shown_name(id));
+                converted.extend(alterer.refuses_columns(was, is).into_iter().filter(|c| held(c)).map(|c| (c, change.clone())));
+            }
+            let mut said = BTreeSet::new();
+            for (id, change) in converted {
+                if !said.insert(id.clone()) {
+                    continue;
+                }
+                let counted = count_lost(target, here, &id, &mut timed).await;
+                if counted != Some(0) {
+                    out.push((m.name.clone(), Finding::said(converted_line(&id, &change, counted))));
+                }
+            }
+            // On SQLite, whose writes aren't followed table by table below, each table a statement
+            // that changes data writes to.
+            if d == Dialect::Sqlite {
+                let (mut written_here, mut unfollowed) = (BTreeSet::new(), false);
+                for s in split_statements(&m.sql, d).iter().filter(|s| crate::sql::changes_data(s, d)) {
+                    let Some(w) = written(s, d) else {
+                        unfollowed = true;
+                        continue;
+                    };
+                    for (table, _) in w.tables {
+                        let id = format!("table {}", folded(&unquoted(&crate::sql::last_written(&table), d), d));
+                        if here.objects.contains_key(&id) && written_here.insert(id.clone()) {
+                            let counted = count_lost(target, here, &id, &mut timed).await;
+                            out.extend(written_line(&shown_name(&id), counted).map(|line| (m.name.clone(), Finding::said(line))));
+                        }
+                    }
+                }
+                if unfollowed {
+                    out.push((m.name.clone(), Finding::said(UNFOLLOWED.to_string())));
+                }
             }
         }
         if d != Dialect::Sqlite {
@@ -6260,6 +6308,27 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                 (false, false) => format!("{by} changes data{first}, which may reach them"),
             }
         };
+        // A statement of its own that writes to rows this database holds, which the shadow ran on
+        // none of them: whether it fails on one is left untried.
+        let mut written_here: Vec<&str> = Vec::new();
+        let own: Vec<&Write> = writes.iter().filter(|w| w.by == m.name && !w.retyped).collect();
+        // One whose words don't say what it writes may write any of them.
+        if own.iter().any(|w| w.table.is_none()) {
+            out.push((m.name.clone(), Finding::said(UNFOLLOWED.to_string())));
+        }
+        for w in &own {
+            let Some(table) = w.table.as_deref() else { continue };
+            if !written_here.contains(&table) && matches!(standing(table, None), Standing::Held | Standing::Added) {
+                written_here.push(table);
+            }
+        }
+        // A partition's rows are its table's, which the line for the table counts.
+        let partitions: Vec<String> = written_here.iter().filter_map(|t| tables_now.get(*t)).flat_map(|t| t.table.split(' ').nth(1).unwrap_or_default().split(',').filter(|k| !k.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
+        for table in written_here.iter().filter(|t| tables_now.get(**t).is_none_or(|i| !partitions.contains(&oid(i)))) {
+            let quoted = if d == Dialect::Mysql { format!("`{}`", table.replace('`', "``")) } else { table.to_string() };
+            let counted = read_count(target, &format!("select 1 from {quoted}"), COUNTED, &mut timed).await;
+            out.extend(written_line(table, counted).map(|line| (m.name.clone(), Finding::said(line))));
+        }
         let unchecked = |check: &RowCheck, why: &str| Finding::said(format!("holds rows to {}, which can't be checked here: {why}", check.subject()));
         for (key, check) in &now {
             let reached = writes.iter().find(|w| w.reaches(check));
@@ -6775,6 +6844,39 @@ fn lost_line(id: &str, counted: Option<u64>) -> String {
     }
 }
 
+/// What the dry run says of a migration with a statement that changes data where its words don't
+/// say which tables it writes.
+#[cfg(feature = "cli")]
+const UNFOLLOWED: &str = "changes data it can't follow table by table, which can't be tried on this database's rows";
+
+/// What the dry run says of a table a migration's statement writes to, with how many rows it
+/// holds, where read: nothing for an empty one.
+#[cfg(feature = "cli")]
+fn written_line(table: &str, counted: Option<u64>) -> Option<String> {
+    let rows = match counted {
+        Some(0) => return None,
+        Some(n) if n > COUNTED => format!("over {COUNTED} rows"),
+        Some(1) => "1 row".to_string(),
+        Some(n) => format!("{n} rows"),
+        None => return Some(format!("writes to {table}, which can't be tried on any rows it holds on this database")),
+    };
+    Some(format!("writes to {table}, which can't be tried on the {rows} it holds on this database"))
+}
+
+/// What the dry run says of a column a migration converts to a type that may refuse a value
+/// (`change`, "from varchar(10) to varchar(5)"), with how many rows hold a value in it, where read.
+#[cfg(feature = "cli")]
+fn converted_line(id: &str, change: &str, counted: Option<u64>) -> String {
+    let name = shown_name(id);
+    let held = match counted {
+        Some(n) if n > COUNTED => format!("over {COUNTED} rows hold a value in it on this database, and "),
+        Some(1) => "1 row holds a value in it on this database, and ".to_string(),
+        Some(n) => format!("{n} rows hold a value in it on this database, and "),
+        None => String::new(),
+    };
+    format!("converts {name} {change}, which can't be tried here: {held}a value the new type can't hold fails the deploy")
+}
+
 /// A constraint, a unique index or a NOT NULL that a database's rows must meet: its table and name as
 /// the shadow's catalog gives them, and what it is.
 #[cfg(feature = "cli")]
@@ -7247,7 +7349,8 @@ fn written(s: &crate::sql::Statement, d: Dialect) -> Option<Written> {
             None => vec![],
         },
         "INSERT" | "REPLACE" => {
-            let k = skip(1, &["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"]);
+            // SQLite's `insert or replace into`, and the like.
+            let k = skip(if word(1) == "OR" { 3 } else { 1 }, &["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"]);
             let (table, mut next) = name_at(k)?;
             if word(next) == "AS" {
                 next += 2;
