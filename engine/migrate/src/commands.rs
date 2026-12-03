@@ -6174,27 +6174,36 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             // none of this database's, so where it holds any, the conversion is left untried.
             // And so is one whose values a change of its type converts.
             let held = |id: &str| here.objects.get(id).is_some_and(|o| o.owner.as_ref().is_some_and(|t| t.starts_with("table ") && !lost.contains(t))) && !lost.iter().any(|l| l == id);
-            let mut converted: Vec<(String, String)> = Vec::new();
+            // Each with whether a change of its type converts it, whose checks may refuse a null.
+            let mut converted: Vec<(String, String, bool)> = Vec::new();
             for (id, was) in &from.objects {
                 // A column's own, where its table changes around it too (made STRICT).
                 let Some(is) = to.objects.get(id) else { continue };
                 if let Some(change) = alterer.refuses(was, is).filter(|_| held(id)) {
-                    converted.push((id.clone(), change));
+                    converted.push((id.clone(), change, false));
                 }
                 if is.def == was.def {
                     continue;
                 }
                 let change = format!("as the {} {} changes", if id.starts_with("column ") { "attribute" } else { "type" }, shown_name(id));
-                converted.extend(alterer.refuses_columns(was, is).into_iter().filter(|c| held(c)).map(|c| (c, change.clone())));
+                converted.extend(alterer.refuses_columns(was, is).into_iter().filter(|c| held(c)).map(|c| (c, change.clone(), true)));
             }
             let mut said = BTreeSet::new();
-            for (id, change) in converted {
+            for (id, change, by_type) in converted {
                 if !said.insert(id.clone()) {
                     continue;
                 }
-                let counted = count_lost(target, here, &id, &mut timed).await;
+                // A type's new not null or check meets a row whose value is null too, so its table's
+                // rows are what it may refuse.
+                let (counted, values) = match here.objects.get(&id).and_then(|o| o.owner.clone()).filter(|_| by_type) {
+                    Some(table) => (count_lost(target, here, &table, &mut timed).await, None),
+                    None => {
+                        let values = count_lost(target, here, &id, &mut timed).await;
+                        (values, values)
+                    }
+                };
                 if counted != Some(0) {
-                    out.push((m.name.clone(), Finding::said(converted_line(&id, &change, counted))));
+                    out.push((m.name.clone(), Finding::said(converted_line(&id, &change, values))));
                 }
             }
             // On SQLite, whose writes aren't followed table by table below, each table a statement
@@ -6208,6 +6217,8 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                     };
                     for (table, _) in w.tables {
                         let id = format!("table {}", folded(&unquoted(&crate::sql::last_written(&table), d), d));
+                        // A trigger on it may write to any table.
+                        unfollowed |= here.objects.values().any(|o| o.kind == Some(crate::diff::Kind::Trigger) && o.owner.as_deref() == Some(id.as_str()));
                         if here.objects.contains_key(&id) && written_here.insert(id.clone()) {
                             let counted = count_lost(target, here, &id, &mut timed).await;
                             out.extend(written_line(&shown_name(&id), counted).map(|line| (m.name.clone(), Finding::said(line))));
@@ -6318,15 +6329,22 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         }
         for w in &own {
             let Some(table) = w.table.as_deref() else { continue };
-            if !written_here.contains(&table) && matches!(standing(table, None), Standing::Held | Standing::Added) {
+            if !written_here.contains(&table) && matches!(standing(table, None), Standing::Held | Standing::Added | Standing::Moved(_)) {
                 written_here.push(table);
             }
         }
         // A partition's rows are its table's, which the line for the table counts.
         let partitions: Vec<String> = written_here.iter().filter_map(|t| tables_now.get(*t)).flat_map(|t| t.table.split(' ').nth(1).unwrap_or_default().split(',').filter(|k| !k.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
         for table in written_here.iter().filter(|t| tables_now.get(**t).is_none_or(|i| !partitions.contains(&oid(i)))) {
-            let quoted = if d == Dialect::Mysql { format!("`{}`", table.replace('`', "``")) } else { table.to_string() };
-            let counted = read_count(target, &format!("select 1 from {quoted}"), COUNTED, &mut timed).await;
+            // A table a pending migration renames holds this database's rows under the name it has here.
+            let here_named = match tables_now.get(*table) {
+                Some(now) if d == Dialect::Postgres => tables_here.iter().find(|(_, h)| oid(h) == oid(now)).map(|(name, _)| name.as_str()),
+                _ => tables_here.contains_key(*table).then_some(*table),
+            };
+            let counted = match here_named {
+                Some(name) => read_count(target, &format!("select 1 from {}", if d == Dialect::Mysql { format!("`{}`", name.replace('`', "``")) } else { name.to_string() }), COUNTED, &mut timed).await,
+                None => None,
+            };
             out.extend(written_line(table, counted).map(|line| (m.name.clone(), Finding::said(line))));
         }
         let unchecked = |check: &RowCheck, why: &str| Finding::said(format!("holds rows to {}, which can't be checked here: {why}", check.subject()));

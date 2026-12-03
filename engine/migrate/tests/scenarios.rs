@@ -5262,23 +5262,45 @@ async fn a_dry_run_says_what_it_cant_try_on_this_databases_rows() {
 }
 
 /// A dry run says what a change of a type converts in the columns of it this database holds, as an
-/// enum made again without a label moves them by their labels, and says a statement whose words
-/// don't say what it writes can't be tried on this database's rows.
+/// enum made again without a label moves them by their labels and a domain's new not null meets
+/// their nulls, and says a statement whose words don't say what it writes can't be tried on this
+/// database's rows. A table a pending migration renames still holds this database's rows.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dry_run_says_what_a_types_change_converts_and_what_it_cant_follow() {
     let Some(mut p) = P::new(Dialect::Postgres).await else { return };
-    p.file("20261027100000_u.sql", "create type plan as enum ('free', 'team', 'pro');\ncreate table u (id int primary key, plan plan);");
+    p.file("20261027100000_u.sql", "create type plan as enum ('free', 'team', 'pro');\ncreate table u (id int primary key, plan plan);\ncreate domain nick as text;\ncreate table v (id int, nick nick);");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    p.exec("insert into u values (1, 'team')").await;
-    p.schema("create type plan as enum ('free', 'pro');\ncreate table u (id int primary key, plan plan);\n");
+    p.exec("insert into u values (1, 'team'); insert into v values (1, null)").await;
+    let schema = |table: &str| format!("create type plan as enum ('free', 'pro');\ncreate table u (id int primary key, plan plan);\ncreate domain nick as text not null;\ncreate table {table} (id int, nick nick);\n");
+    p.schema(&schema("v"));
     let choices = reylo_migrate::Choices { blocking: true, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "labels", &choices, log).await).await, 0, "{}", p.peek());
     p.file("20991231000000_touch.sql", "do $$ begin update u set id = id; end $$;");
+    p.file("20991231000001_rename.sql", "alter table v rename to w;\nupdate w set id = id + 1;");
+    p.schema(&schema("w"));
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! It converts u\.plan as the type plan changes, which can't be tried here: 1 row holds a value in it on this database, and a value the new type can't hold fails the deploy\n");
-    assert_has!(&out, r"_touch\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows(\n|$)");
+    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! It converts u\.plan as the type plan changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
+    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! It converts v\.nick as the type nick changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
+    assert_has!(&out, r"_touch\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows\n");
+    assert_has!(&out, r"_rename\.sql\n(      ! [^\n]*\n)*      ! It writes to w, which can't be tried on the 1 row it holds on this database(\n|$)");
+}
+
+/// On SQLite, a write to a table with a trigger may reach any table, so the dry run says it can't
+/// follow it, however empty the table it names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_says_a_sqlite_write_through_a_trigger_cant_be_followed() {
+    let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
+    let schema = "create table jobs (id integer primary key, n int);\ncreate table queue (id integer primary key);\ncreate trigger queued after insert on queue begin update jobs set n = n + 1; end;";
+    p.file("20261027100000_t.sql", schema);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into jobs values (1, 1)").await;
+    p.file("20991231000000_enqueue.sql", "insert into queue values (1);");
+    p.schema(&format!("{schema}\n"));
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"_enqueue\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows(\n|$)");
 }
 
 /// A dry run checks each constraint a pending migration adds against the rows this database holds,
