@@ -2322,29 +2322,41 @@ impl Server {
                 }
                 // A collation's name is a word, which the server reads unquoted alone.
                 let collate = collation.as_deref().filter(|c| c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).map(|c| format!(" collate {c}")).unwrap_or_default();
-                // The target's compatibility level, a number, where it is not the new database's.
-                let level = level.as_deref().filter(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit())).map(|l| format!("; alter database {} set compatibility_level = {l}", bracket(&name))).unwrap_or_default();
-                let made = match admin.simple_query(format!("create database {}{collate}{level}", bracket(&name))).await {
+                // Azure SQL Database runs a `create database` only as a batch of its own.
+                let made = match admin.simple_query(format!("create database {}{collate}", bracket(&name))).await {
                     Ok(stream) => stream.into_results().await.map(drop),
                     Err(e) => Err(e),
                 };
                 if let Err(e) = made {
-                    // The database may stand, where the level was refused.
-                    let _ = sqlserver_drop(admin, &name).await;
                     sqlserver_unlock(admin, &name).await;
                     // 262, CREATE DATABASE permission denied: the login lacks CREATE ANY DATABASE, which `dbcreator` holds.
                     let refused = matches!(&e, tiberius::error::Error::Server(t) if t.code() == 262);
                     return Err(if refused { cannot_create(sqlserver_error(e), false) } else { sqlserver_error(e) });
                 }
-                let mut db = Db::Sqlserver(Box::new(open_sqlserver(&with_database(url, &name)).await?));
-                // A session the URL sent elsewhere would run the replay on that database.
-                let opened = db.rows("select db_name() as d").await?.first().and_then(|r| r.get("d").map(String::from));
-                if opened.as_deref() != Some(name.as_str()) {
-                    sqlserver_drop(admin, &name).await?;
-                    sqlserver_unlock(admin, &name).await;
-                    return Err(Error::new(format!("the shadow {name} opened in the database {}: the database URL names another database than its path does", opened.unwrap_or_default())));
+                // The shadow's own session, in the database it made (one the URL sent elsewhere would
+                // run the replay there), at the target's compatibility level, a number, which every
+                // server takes for the database a session is in.
+                let level = level.as_deref().filter(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit()));
+                let opened = async {
+                    let mut db = Db::Sqlserver(Box::new(open_sqlserver(&with_database(url, &name)).await?));
+                    let opened = db.rows("select db_name() as d").await?.first().and_then(|r| r.get("d").map(String::from));
+                    if opened.as_deref() != Some(name.as_str()) {
+                        return Err(Error::new(format!("the shadow {name} opened in the database {}: the database URL names another database than its path does", opened.unwrap_or_default())));
+                    }
+                    if let Some(level) = level {
+                        db.exec(&format!("alter database current set compatibility_level = {level}")).await?;
+                    }
+                    Ok(db)
                 }
-                Ok(Shadow { db, name })
+                .await;
+                match opened {
+                    Ok(db) => Ok(Shadow { db, name }),
+                    Err(e) => {
+                        let _ = sqlserver_drop(admin, &name).await;
+                        sqlserver_unlock(admin, &name).await;
+                        Err(e)
+                    }
+                }
             }
             Server::Dsql { plane, user } => {
                 let (id, endpoint) = plane.create().await?;

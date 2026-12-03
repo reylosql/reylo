@@ -973,9 +973,11 @@ impl SchemaStamp {
     /// since a truncate or a refresh gives a table new storage in its row; and the names of the roles
     /// the database's objects name. Any statement that changes the schema writes a row of one of them.
     /// On SQLite, the schema's statements, which a vacuum leaves as they were. On SQL Server, every
-    /// object the server did not ship with each of its columns, and each module's definition by a
-    /// hash: no date, which a rebuild moves with no change to the schema. The catalog's columns are of
-    /// several collations, each text read in the database's own so that they join.
+    /// object the server did not ship with the date of its last change, which any `create`, `alter`
+    /// or `drop` of it moves, an index's of its table too, and the schemas and user types, which are
+    /// no objects; an index rebuilt moves the date with no change to the schema, which costs the
+    /// recovery by hand a stamp that can't be compared costs. The catalog's columns are of several
+    /// collations, each text read in the database's own so that they join.
     async fn of(db: &mut Db) -> Result<SchemaStamp, Error> {
         match db.dialect() {
             Dialect::Postgres => {
@@ -999,8 +1001,9 @@ impl SchemaStamp {
             }
             Dialect::Sqlite => Ok(SchemaStamp(Some("select type || char(1) || name || char(1) || tbl_name || char(1) || coalesce(sql, '') as s from sqlite_schema".into()))),
             Dialect::Sqlserver => Ok(SchemaStamp(Some(
-                "select concat_ws(char(1), o.type collate database_default, object_schema_name(o.object_id) collate database_default, o.name collate database_default, c.column_id, c.name collate database_default, type_name(c.user_type_id) collate database_default, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed) as s from sys.objects o left join sys.columns c on c.object_id = o.object_id where o.is_ms_shipped = 0
-                 union all select concat_ws(char(1), 'm', object_schema_name(object_id) collate database_default, object_name(object_id) collate database_default, convert(varchar(64), hashbytes('SHA2_256', definition), 2)) from sys.sql_modules"
+                "select concat_ws(char(1), o.object_id, o.type collate database_default, o.name collate database_default, convert(varchar(30), o.modify_date, 126)) as s from sys.objects o where o.is_ms_shipped = 0
+                 union all select concat_ws(char(1), 's', schema_id, name collate database_default) from sys.schemas
+                 union all select concat_ws(char(1), 't', user_type_id, name collate database_default) from sys.types where is_user_defined = 1"
                     .into(),
             ))),
             Dialect::Mysql => Ok(SchemaStamp(None)),
@@ -1385,6 +1388,11 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         if matches!(d, Dialect::Postgres | Dialect::Sqlserver) {
             limit_lock_wait(db).await?;
         }
+        // The run's transaction on SQL Server, which the migration must leave as it found it.
+        let begun = match d {
+            Dialect::Sqlserver => db.rows("select current_transaction_id() as t").await?.first().map(|r| r.text("t").to_string()),
+            _ => None,
+        };
         // A SQLite database holds no lock of a run's for its whole length where no file of this
         // machine's can stand for it (an app's own connection, a libSQL server another machine
         // deploys to too): a history another run added to since this one read it is read again.
@@ -1397,12 +1405,13 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         }
         db.script_or_wait(&m.sql).await?;
         // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
-        // one, ends the run's transaction, after which its row would commit alone; and an error it
-        // caught itself can leave the transaction unable to commit.
+        // one, ends the run's transaction, after which its row would commit alone, or in another
+        // the migration began; and an error it caught itself can leave the transaction unable to
+        // commit.
         if d == Dialect::Sqlserver {
-            let rows = db.rows("select @@trancount as n, xact_state() as s").await?;
-            let (open, state) = rows.first().map_or(("", ""), |r| (r.text("n"), r.text("s")));
-            if open == "0" {
+            let rows = db.rows("select @@trancount as n, xact_state() as s, current_transaction_id() as t").await?;
+            let (open, state, now) = rows.first().map_or(("", "", ""), |r| (r.text("n"), r.text("s"), r.text("t")));
+            if open == "0" || begun.as_deref() != Some(now) {
                 return Err(Ran::Partly(Error::new(format!("{} ended the run's transaction with a commit or rollback of its own, so what of it is in place isn't known", m.name))));
             }
             if open != "1" || state == "-1" {
