@@ -1511,17 +1511,18 @@ fn without_made_grants(lines: &[String], schema: &[String], other: &[String]) ->
         .collect()
 }
 
-/// A comparison line as a person reads it: `public.` left out, and an index or a constraint as SQL
+/// A comparison line as a person reads it, a definition over several lines as much as one on a line
+/// (`(?s)`): `public.` left out, and an index or a constraint as SQL
 /// writes it, its keywords in lowercase, rather than as the catalog prints it. An index reads
 /// `index <name> on <table> (<columns>)` on every database, and SQLite's index, view or trigger
 /// names itself once, rather than before its statement and in it.
 fn readable(line: &str) -> String {
-    static INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^index CREATE (UNIQUE )?INDEX (\S+) ON (?:ONLY )?(\S+) USING (\w+) (.*)$").expect("a valid pattern"));
+    static INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^index CREATE (UNIQUE )?INDEX (\S+) ON (?:ONLY )?(\S+) USING (\w+) (.*)$").expect("a valid pattern"));
     static MYSQL_INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^index ([^.\s]+)\.(\S+) (unique )?(\w+)((?: invisible)?(?: comment "(?:[^"\\]|\\.)*")?) (\(.*\))$"#).expect("a valid pattern"));
-    static SQLITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(index|view|trigger) \S+ create (unique )?(?:temp |temporary )?(?:index|view|trigger) (?:if not exists )?(\S+) (.*)$").expect("a valid pattern"));
-    static CONSTRAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^constraint (\S+) (\S+) (.*)$").expect("a valid pattern"));
+    static SQLITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^(index|view|trigger) \S+ create (unique )?(?:temp |temporary )?(?:index|view|trigger) (?:if not exists )?(\S+) (.*)$").expect("a valid pattern"));
+    static CONSTRAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^constraint (\S+) (\S+) (.*)$").expect("a valid pattern"));
     static POSTGRES_DEFINITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:PRIMARY KEY|UNIQUE|CHECK|FOREIGN KEY|EXCLUDE|NOT NULL)\b").expect("a valid pattern"));
-    static SQLITE_CONSTRAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^constraint (\S+) ((?:primary key|unique|check|foreign key|constraint)\b.*)$").expect("a valid pattern"));
+    static SQLITE_CONSTRAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^constraint (\S+) ((?:primary key|unique|check|foreign key|constraint)\b.*)$").expect("a valid pattern"));
     static PUBLIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(^|[\s(,]|::)(?:public|"public")\."#).expect("a valid pattern"));
     let line = PUBLIC.replace_all(line, "$1").into_owned();
     if let Some(c) = INDEX.captures(&line) {
@@ -14336,6 +14337,10 @@ mod tests {
             listed(&gone, &came, &before, &after, Dialect::Postgres, &[], true),
             ["  ~ constraint products_price_check on products", "  ~ materialized view mv", "  + table authors", "  + function f(a integer)", "  - table tags"]
         );
+        // A definition over several lines, as a JSON Schema check's often is, is read as one on a line.
+        let check = |n: u8| lines(&["table public.users", &format!("constraint public.users users_settings_check CHECK (jsonb_matches_schema('{{\n  \"type\": \"object\"\n}}'::json, settings) AND {n} > 0)")]);
+        let (gone, came) = difference(&check(1), &check(2));
+        assert_eq!(listed(&gone, &came, &check(1), &check(2), Dialect::Postgres, &[], true), ["  ~ constraint users_settings_check on users"]);
         // A rename keeps its old name and its new.
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: None, columns: None, after: &before };
         assert_eq!(summary_lines(&steps, &[("table public.tags".to_string(), "table public.labels".to_string())], &[], &[])[0], "  ~ table tags → labels");
