@@ -835,7 +835,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error::new(format!("another reylo migrate run held this database past {name} ({shown}); try again once it finishes")));
+                        return Err(Error::new(format!("another reylo migrate run held this database past this session's {name} ({shown}); try again once it finishes")));
                     }
                     wait = wait.min(left);
                 }
@@ -1321,7 +1321,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             let history = history_table(db).await?;
             let now = db.rows(&format!("select count(*) as n from {history} where applied_at is not null")).await?;
             if now.first().and_then(|r| r.text("n").parse::<usize>().ok()) != Some(expected) {
-                return Err(Ran::Failed(Error { message: format!("another run of reylo migrate applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
+                return Err(Ran::Failed(Error { message: format!("another reylo migrate run applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
             }
         }
         db.script_or_wait(&m.sql).await?;
@@ -2917,7 +2917,7 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
             .fix("Keep main's lines when merging main in with git", &[&format!("git checkout --theirs {}", shell_word(&path))])
             .fix("Keep main's lines when rebasing onto main with git", &[&format!("git checkout --ours {}", shell_word(&path))])
             .fix("Keep main's lines after jj rebase onto main", &[&format!("jj resolve --tool :ours {}", shell_word(&path))])
-            .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"])),
+            .fix("Then run this branch's migrations after main's, locking them again", &["reylo migrate dev"])),
         lock::State::Invalid(e) => Err(Problem::new("lock-unreadable", format!("Reylo can't read {path} as a lock")).note(unreadable_why(&e)).fix("Write it again from a database that ran its migrations", &["reylo migrate history pull"])),
         lock::State::Unreadable(why) => Err(unreadable_lock_problem(opts, &why)),
         lock::State::Newer(version) => Err(newer_lock_problem(opts, version)),
@@ -2972,7 +2972,7 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
             Link::Moved { after } => problems.push(
                 Problem::new("lock-out-of-order", format!("The lock was merged out of order at {}", e.name))
                     .note(format!("It was locked {}. Keep main's lines, in main's order, and delete this branch's.", after.map_or("first".to_string(), |a| format!("right after {a}"))))
-                    .fix("Then run this branch's migrations after main's, which locks them again", &["reylo migrate dev"]),
+                    .fix("Then run this branch's migrations after main's, locking them again", &["reylo migrate dev"]),
             ),
         }
     }
@@ -3477,7 +3477,7 @@ async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String],
     if a != b {
         let problem = match sides(&a, b) {
             (true, false) => Problem::new("schema-sql-ahead", "The schema is ahead of the migrations").sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default()).fix("Write the changes to a migration", &["reylo migrate new <name>"]),
-            (false, true) => Problem::new("migrations-ahead", format!("The migrations are ahead of {schema}")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add it to {schema}, or take it out of the migration that makes it.")),
+            (false, true) => Problem::new("migrations-ahead", format!("The migrations are ahead of {schema}")).sql(&lane_plan(shadows, a_lane, b_lane, None).await.unwrap_or_default()).note(format!("Add what they make to {schema}, or take it out of the migration that makes it.")),
             _ => Problem::new("schema-sql-disagrees", format!("The migrations and {schema} disagree"))
                 .sql(&lane_plan(shadows, b_lane, a_lane, Some(schema_sql)).await.unwrap_or_default())
                 .note(format!("Change {schema} or the migrations so that they agree."))
@@ -7986,11 +7986,11 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             return Ok(refuse(&[problem], log));
         }
         let mut problem = match schema_sql {
-            Some(_) => problem.fix(format!("Add these changes to {}, then create a migration", opts.schema_shown()), &["reylo migrate new <name>"]),
+            Some(_) => problem.fix(format!("To keep it, add these changes to {}, then create a migration", opts.schema_shown()), &["reylo migrate new <name>"]),
             None => problem.fix("Write these changes as a migration", &["reylo migrate new <name>"]),
         };
         if k == 0 {
-            problem = problem.fix("Start a new project from this database in a separate directory", &["reylo migrate init"]);
+            problem = problem.fix("To start a new project from this database instead, in a separate directory", &["reylo migrate init"]);
         }
         return Ok(refuse(&[problem], log));
     };
@@ -8370,7 +8370,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     // A project with nothing in it yet has nothing to say but how to start.
     if names.is_empty() && problems.is_empty() {
         let lead = if schema_sql.is_some() { format!("To write the first, once {} declares tables", opts.schema_shown()) } else { "To write the first from this database".to_string() };
-        log(&then(note("There are no migrations yet"), &[(lead.as_str(), &["reylo migrate new <name>"])]));
+        log(&then(note("No migrations yet"), &[(lead.as_str(), &["reylo migrate new <name>"])]));
         return Ok(0);
     }
     for line in &said {
@@ -10471,7 +10471,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let mut target = match crate::diff::read(shadows.db(a)).await {
             Ok(schema) => schema,
             Err(e) => {
-                let empty = format!("  {} The migration is empty. Write the change to {target_name} by hand: {e}", paint("yellow", "!"));
+                let empty = format!("  {} The migration is empty: Reylo couldn't read {target_name} ({e}). Write its change in the file by hand", paint("yellow", "!"));
                 return Ok(Ok(drafted(vec![String::new()], 0, vec![empty], false)));
             }
         };
@@ -12894,7 +12894,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let (commits, committed_note) = (commits_each_statement(db), commits_each_statement_note(db));
     let refused = |what: &str, lines: Vec<String>, log: Log<'_>| {
         let problem = Problem::new("rewind-incomplete", what.to_string()).lines(lines);
-        let problem = if commits { problem.note(format!("{committed_note}, so part of the rewind already ran.")) } else { problem.note("That step changed nothing.") };
+        let problem = if commits { problem.note(format!("{committed_note}, so part of it already ran.")) } else { problem.note("That step changed nothing.") };
         print_problems(&[problem.fix("Rebuild this database from the migrations, losing its rows", &["reylo db reset"])], log);
         Ok(1)
     };
@@ -12915,7 +12915,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             }
         }
         if let Err((_, e)) = shadows.open(k_lane).await? {
-            return fail("The history fails when replayed in a shadow database", e, log);
+            return fail("This database's history fails when it runs from scratch", e, log);
         }
         let k_target = read_target(shadows.db(k_lane), None).await?;
         // What the rewound migrations made, as this database recorded them, is undone, and nothing
@@ -13037,7 +13037,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 Err((m, e)) => return fail(&format!("Migration {m} fails when the migrations run from scratch"), e, log),
             };
             if let Err((_, e)) = shadows.open(lane).await? {
-                return fail("The history fails when replayed in a shadow database", e, log);
+                return fail("This database's history fails when it runs from scratch", e, log);
             }
             let target = read_target(shadows.db(lane), None).await?;
             match take_to(db, &target, &[], &expect, None).await {

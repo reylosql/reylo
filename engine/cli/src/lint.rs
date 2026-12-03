@@ -97,7 +97,7 @@ async fn lint_all(target: &Target) -> i32 {
         }
         if let Some(why) = planned.unchecked {
             partial += 1;
-            println!("{}", paint("dim", &format!("» {} stopped checking {} {why}", crate::scans::database_name(dialect), input.file.as_deref().unwrap_or("the statement"))));
+            println!("{}", paint("dim", &format!("» {} stopped planning {} {why}", crate::scans::database_name(dialect), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
     let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };

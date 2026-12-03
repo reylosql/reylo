@@ -53,7 +53,7 @@ pub fn elsewhere(args: &[String]) -> Option<i32> {
     match binary(&wanted, &lock) {
         Ok(path) => Some(run(&path, args)),
         Err(why) => {
-            eprintln!("reylo: {} locks reylo {wanted}, which couldn't be fetched: {why}. Install reylo {wanted}, or set {MATCHED}=1 to run this reylo {VERSION}.", lock.display());
+            eprintln!("reylo: {} locks reylo {wanted}, which couldn't be set up: {why}. Install reylo {wanted}, or set {MATCHED}=1 to run this reylo {VERSION}.", lock.display());
             Some(1)
         }
     }

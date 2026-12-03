@@ -155,7 +155,7 @@ test("reylo migrate says what reaches Turso's engine, and advises no install, in
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs that engine only through Node and the project's @tursodatabase\/database\.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs that engine only through Node and the project's @tursodatabase\/database\.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>/);
   assert.doesNotMatch(dev.out, /install/);
 
   // A file Turso's engine made says what in it needs the engine.

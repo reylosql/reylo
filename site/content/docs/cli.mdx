@@ -47,22 +47,22 @@ Each command reads the database your project names, as the type check does:
 Usage: reylo <command> [flags]
 
 Commands:
-  analyze <paths>          Print what Reylo infers for each statement
-    --sql <statement>      Read this statement, in place of files
-    --url <url>            The database, in place of the project's
-    --format <format>      json, the default, yaml or typescript
+  analyze <paths>          Print the types Reylo infers for each statement
+    --sql <statement>      Analyze this statement instead of files
+    --url <url>            Use this database instead of the project's
+    --format <format>      json (the default), yaml or typescript
 <Rust>
     --format rust          Print each statement's Rust module for sqlx
 </Rust>
-  lint <paths>             Report each filter or join no index serves
-    --url <url>            The database, in place of the project's
-  generate <generator>     Write every .sql file's module into one file
+  lint <paths>             Find filters and joins without an index
+    --url <url>            Use this database instead of the project's
+  generate <generator>     Write one typed file from your .sql files
     --out <file>           The file to write
-  migrate <command>        Write, check and run your migrations
+  migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
-    --url <url>            The database, in place of the project's
+    --url <url>            Use this database instead of the project's
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -219,14 +219,14 @@ q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serv
   from workspaces w
        ^^^^^^^^^^
 
-✗ 2 of 4 statements read every row of a table that an index could narrow
+✗ Missing indexes: 2 of 4 statements read every row of a table
 ```
 
 After adding indexes on `calls (status)` and `workspaces (name)`:
 
 ```terminal
 $ reylo lint q
-✓ An index serves every filter and join in 4 statements
+✓ Every filter and join in 4 statements uses an index
 ```
 
 Pass files, directories or quoted globs, or `-` for standard input. Pass `--url` to target another database:
@@ -273,7 +273,7 @@ Commands:
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
@@ -300,7 +300,7 @@ reylo migrate new add_bio --blocking
 
 ### `dev`
 
-Applies pending migrations to your development database, rewinding if needed, and writes the lockfile ([details](/docs/migrate/cli#dev)). A rewind may drop data:
+Applies pending migrations to your development database, rewinding if needed, and writes the lock ([details](/docs/migrate/cli#dev)). A rewind may drop data:
 
 ```sh
 reylo migrate dev
@@ -373,7 +373,7 @@ Commands:
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```

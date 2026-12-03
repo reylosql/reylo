@@ -40,7 +40,7 @@ Commands:
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
@@ -162,7 +162,7 @@ $ reylo migrate new widen_amount --blocking
 
 ### `dev`
 
-Applies pending migrations to your development database, rewinding if needed, and writes the lockfile. A rewind may drop data:
+Applies pending migrations to your development database, rewinding if needed, and writes the lock. A rewind may drop data:
 
 ```terminal
 $ reylo migrate dev
@@ -490,7 +490,7 @@ Commands:
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```

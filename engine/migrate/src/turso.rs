@@ -219,7 +219,7 @@ impl Host {
         let refused = |why: &str| Error::new(format!("{}. Reylo Migrate runs that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
         // Where the runtime or the package is missing outside a JavaScript project, the advice to
         // install either fits nothing: the refusal states the limit instead.
-        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate runs that engine only through Node and the project's @tursodatabase/database.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy", needs_turso(path))) };
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate runs that engine only through Node and the project's @tursodatabase/database.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)

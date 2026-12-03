@@ -8435,7 +8435,7 @@ mod adversarial {
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         let out = p.output();
         assert_has!(&out, r"The migrations are ahead of \S*schema\.sql");
-        assert!(!has(&out, "ahead"), "{out}");
+        assert!(!has(&out, "The schema is ahead"), "{out}");
     }
 
     pub async fn a_comment_in_schema_sql_is_written(mut p: P) {

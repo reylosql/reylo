@@ -57,7 +57,7 @@ Commands:
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
-    --url <url>            The database, in place of the project's
+    --url <url>            Use this database instead of the project's
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -82,7 +82,7 @@ skipping node_modules, dist, build, out, target, coverage, hidden directories an
 ignores (unless git ignores the directory itself). A glob in quotes is expanded by Reylo.
 
 The typescript generator takes paths. With none, rust-sqlx reads every .sql file under the
-crate's src/, or under each member's in a workspace. A query edited since it was generated fails
+crate's src/, or at a workspace's root under each member's. A query edited since it was generated fails
 to compile in Rust until it is generated again. Exits with 1 when any statement fails, writing
 nothing.";
 
@@ -112,7 +112,7 @@ Commands:
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
@@ -130,7 +130,7 @@ Commands:
     --schema <name>        A schema to read; repeat for more (Postgres; all by default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
@@ -590,7 +590,7 @@ fn generate_command(args: &[String]) -> i32 {
     }
     let generator = args[0].as_str();
     if generator == "typescript" {
-        eprintln!("reylo generate: the typescript generator runs from the reylo npm package\n  Run it with:\n    npx reylo generate typescript");
+        eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
         return 2;
     }
     if generator != "rust-sqlx" {
@@ -716,7 +716,7 @@ pub fn main() {
         #[cfg(windows)]
         Some("shell") if args.get(1).is_some_and(|a| a == "-c") && args.len() == 3 => reylo_engine::shell::run(&args[2]),
         Some("play") => {
-            eprintln!("reylo play: the playground runs from the reylo npm package\n  Run it with:\n    npx reylo play");
+            eprintln!("reylo play: the playground runs from the reylo npm package: npx reylo play");
             2
         }
         Some("generate") => generate_command(&args[1..]),
