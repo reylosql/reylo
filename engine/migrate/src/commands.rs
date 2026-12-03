@@ -6218,7 +6218,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                     for (table, _) in w.tables {
                         let id = format!("table {}", folded(&unquoted(&crate::sql::last_written(&table), d), d));
                         // A trigger on it may write to any table.
-                        unfollowed |= here.objects.values().any(|o| o.kind == Some(crate::diff::Kind::Trigger) && o.owner.as_deref() == Some(id.as_str()));
+                        unfollowed |= [here, to].iter().any(|schema| schema.objects.values().any(|o| o.kind == Some(crate::diff::Kind::Trigger) && o.owner.as_deref() == Some(id.as_str())));
                         if here.objects.contains_key(&id) && written_here.insert(id.clone()) {
                             let counted = count_lost(target, here, &id, &mut timed).await;
                             out.extend(written_line(&shown_name(&id), counted).map(|line| (m.name.clone(), Finding::said(line))));
@@ -6286,7 +6286,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             let (was, is) = (kids(here), kids(now));
             let has_rows = |k: &String| tables_here.values().any(|h| oid(h) == *k) || writes.iter().any(|w| w.oid.as_ref() == Some(k));
             if was.iter().any(|k| !is.contains(k)) || is.iter().any(|k| !was.contains(k) && has_rows(k)) {
-                return Standing::Moved("a pending migration changes its partitions");
+                return Standing::Moved(PARTITIONS_MOVED);
             }
             let all: Vec<String>;
             let columns = match columns {
@@ -6337,7 +6337,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let partitions: Vec<String> = written_here.iter().filter_map(|t| tables_now.get(*t)).flat_map(|t| t.table.split(' ').nth(1).unwrap_or_default().split(',').filter(|k| !k.is_empty()).map(String::from).collect::<Vec<_>>()).collect();
         for table in written_here.iter().filter(|t| tables_now.get(**t).is_none_or(|i| !partitions.contains(&oid(i)))) {
             // A table a pending migration renames holds this database's rows under the name it has here.
+            // One whose partitions a pending migration changes holds other rows than it has here.
             let here_named = match tables_now.get(*table) {
+                _ if standing(table, None) == Standing::Moved(PARTITIONS_MOVED) => None,
                 Some(now) if d == Dialect::Postgres => tables_here.iter().find(|(_, h)| oid(h) == oid(now)).map(|(name, _)| name.as_str()),
                 _ => tables_here.contains_key(*table).then_some(*table),
             };
@@ -6861,6 +6863,10 @@ fn lost_line(id: &str, counted: Option<u64>) -> String {
         (false, None) => format!("drops {name} and its data"),
     }
 }
+
+/// Why a table's rows on a database aren't those a pending migration meets, its partitions changed.
+#[cfg(feature = "cli")]
+const PARTITIONS_MOVED: &str = "a pending migration changes its partitions";
 
 /// What the dry run says of a migration with a statement that changes data where its words don't
 /// say which tables it writes.
