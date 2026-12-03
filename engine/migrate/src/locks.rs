@@ -1501,26 +1501,17 @@ impl From<Vec<Hazard>> for Watched {
 /// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
 /// them from every row while it blocks reads and writes. MySQL answers those alike, so
 /// the table's keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
-/// blocks reads and writes for as long as each runs, however MySQL makes it ([`locked_watched`]); a
-/// change there that adds a row version to a table InnoDB holds the most of rebuilds it ([`Versions`]).
+/// blocks reads and writes for as long as each runs, however MySQL makes it ([`locked_watched`]).
 /// The file then runs as written. A try is refused by MySQL's number for a change it can't make with
 /// that algorithm or lock (`MYSQL_ONLINE_REFUSED`); one that fails for another reason says nothing of
 /// how the statement runs.
-async fn mysql_watched(db: &mut Db, m: &Migration, versions: &mut Versions) -> Result<Watched, Error> {
+async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     let statements = crate::sql::split_statements(&m.sql, Dialect::Mysql);
     let there = mysql_tables(db).await?;
-    let locked = statements.len() > 2 && crate::sql::locks_tables(&statements[0]);
-    let found = match locked {
-        true => locked_watched(db, m, &statements, &there, versions).await?,
-        false => unlocked_watched(db, m, &statements, &there).await?,
-    };
-    versions.follow(db, statements.len() as u64, !locked).await;
-    Ok(found)
-}
-
-/// [`mysql_watched`] for a file that holds no change under `lock tables`.
-async fn unlocked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>) -> Result<Watched, Error> {
-    let tried = match statements {
+    if statements.len() > 2 && crate::sql::locks_tables(&statements[0]) {
+        return locked_watched(db, m, &statements, &there).await;
+    }
+    let tried = match statements.as_slice() {
         [one] if crate::sql::alters_table(one) => with_option(&one.text, "lock=none"),
         _ => None,
     };
@@ -1580,7 +1571,7 @@ async fn unlocked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::
 /// statement of the file adds, which the copy lacks, or whose table the file may have made another by
 /// then, is given as one that may block. A table's disabled keys are read as each `enable keys` is about
 /// to run.
-async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>, versions: &mut Versions) -> Result<Watched, Error> {
+async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>) -> Result<Watched, Error> {
     let options = mysql_reading(db).await?;
     let engines = mysql_engines(db).await?;
     // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own.
@@ -1633,10 +1624,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let is_itself = |key: &String| !any_renamed && !renamed.contains(key);
         let is_steady = |key: &String| is_itself(key) && !any_changed && !changed.contains(key);
         let read = read_alter(&s.text, &copy, options, |table| is_steady(&table.to_lowercase()).then(|| engine_of(&table.to_lowercase())).flatten());
-        let Some(table) = read.table.clone().or_else(|| altered(&s.text)) else {
-            versions.untried();
-            continue;
-        };
+        let Some(table) = read.table.clone().or_else(|| altered(&s.text)) else { continue };
         let key = table.to_lowercase();
         let steady = is_steady(&key);
         // What MySQL copies the table for, it copies the rows of where its engine keeps them; and what it
@@ -1648,35 +1636,12 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let guessable = is_itself(&key) && !changed.contains(&key) && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key);
         // A table the file makes or renames.
         let known = is_itself(&key) && there.contains(&key);
-        // The table InnoDB may hold the most row versions of that it is, where one is; and whether the
-        // change, made instantly, adds one.
-        let held = match known && !versions.0.is_empty() {
-            true => match versions.of(&table) {
-                Some(held) => held,
-                // An InnoDB table whose name isn't read as InnoDB keeps it may be any of them.
-                None => {
-                    if engines.get(&key).is_some_and(|e| e.eq_ignore_ascii_case("InnoDB")) {
-                        versions.untried();
-                    }
-                    None
-                }
-            },
-            false => None,
-        };
-        if !is_itself(&key) {
-            versions.untried();
-        }
-        let measure = held.is_some();
-        let mut adds = None;
         let indexed = !any_unknown_indexes && !unknown_indexes.contains(&key);
         // Whether the copy has the indexes as the earlier statements left them.
         let mut faithful = true;
         let answer = match &read.asks {
             _ if old_alter && read.old_copies && known => copies_rows.then_some(true),
-            Some(Asks::Nothing) => {
-                adds = Some(false);
-                Some(false)
-            }
+            Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
@@ -1684,14 +1649,13 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 Ok(copied) => {
                     faithful = copied.faithful;
                     let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
-                    let (mut answer, failed, added) = probe(db, &copy, t, refused, copied.stricter, measure).await?;
-                    adds = added;
+                    let (mut answer, failed) = probe(db, &copy, t, refused, copied.stricter).await?;
                     // A copy that took the earlier statements may not take this one where the table would,
                     // as a foreign key to a column the copy alone has changed: the table as it was before
                     // the file is tried instead, and only what MySQL copies it for is taken.
                     if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
                         db.exec(&copy_of(&copy, &table)).await?;
-                        answer = probe(db, &copy, t, refused, false, false).await?.0.filter(|blocks| *blocks);
+                        answer = probe(db, &copy, t, refused, false).await?.0.filter(|blocks| *blocks);
                     }
                     answer
                 }
@@ -1705,12 +1669,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                     Ok(copied) => {
                         faithful = copied.faithful;
-                        let before = if measure { row_versions(db, &copy).await } else { None };
                         let answer = match db.script(&tried).await {
-                            Ok(()) => {
-                                adds = before.zip(row_versions(db, &copy).await).map(|(before, after)| after > before);
-                                (!own).then_some(false)
-                            }
+                            Ok(()) => (!own).then_some(false),
                             Err(e) => (online_refused(&e) && !copied.stricter).then_some(true),
                         };
                         db.exec(&format!("drop table {copy}")).await?;
@@ -1723,23 +1683,6 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         // What the copy makes instantly, the table may not once it is another, nor where the copy hasn't
         // its indexes as the earlier statements left them.
         let answer = answer.filter(|blocks| *blocks || steady && faithful || read.asks == Some(Asks::Nothing));
-        // A change InnoDB makes instantly adds the row version the copy's try adds to those the table
-        // holds, which past the most it makes by rebuilding the table; one tried no other way rebuilds it
-        // or adds none, and one not tried may add one.
-        if let Some(k) = held {
-            match answer {
-                Some(false) => match versions.instant(k, adds) {
-                    Some(true) => found.hazards.push(Hazard { what: format!("rewrites {table}, copying every row while it blocks reads and writes to it"), table: table.clone() }),
-                    None => found.unknown.push(Hazard { what: format!("may rewrite {table}, copying every row while it blocks reads and writes to it: InnoDB may hold the most row versions of it"), table: table.clone() }),
-                    Some(false) => {}
-                },
-                // One that blocks may have rebuilt the table, or built an index alone.
-                Some(true) => versions.0[k].sure = false,
-                None => {
-                    versions.instant(k, None);
-                }
-            }
-        }
         if let Some(name) = read.renames {
             renamed.insert(key.clone());
             // A name past ASCII is matched by the server's own rules for its case, which aren't these.
@@ -1858,21 +1801,14 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
     Some(crate::sql::Statement { tokens: crate::sql::tokenize(&text, Dialect::Mysql), text })
 }
 
-/// What MySQL answers `t` with on the empty copy `copy`, which it then drops; whether it refused the
-/// change for another reason than how it would run it; and, where it is asked to `measure`, whether the
-/// change adds a row version, which only one made instantly does, and which the copy's own row versions
-/// say: InnoDB counts those an empty table is given with `algorithm=instant`. Refused it in place too,
-/// MySQL is taken to copy the table where `refused` says so. A copy `stricter` than the table says only
-/// what reads every row whatever else the table has: an index built.
-async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool, measure: bool) -> Result<(Option<bool>, bool, Option<bool>), Error> {
+/// What MySQL answers `t` with on the empty copy `copy`, which it then drops; and whether it refused the
+/// change for another reason than how it would run it. Refused it in place too, MySQL is taken to copy
+/// the table where `refused` says so. A copy `stricter` than the table says only what reads every row
+/// whatever else the table has: an index built.
+async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Error> {
     let copies = |blocks: bool| (blocks && !stricter).then_some(true);
-    let before = if measure { row_versions(db, copy).await } else { None };
-    let mut adds = Some(false);
     let answer = match db.script(&t.instant).await {
-        Ok(()) => {
-            adds = before.zip(row_versions(db, copy).await).map(|(before, after)| after > before);
-            ((!t.in_place).then_some(false), false)
-        }
+        Ok(()) => ((!t.in_place).then_some(false), false),
         Err(e) if online_refused(&e) => match &t.own {
             Some(in_place) => {
                 let before = innodb_ids(db, copy).await;
@@ -1911,7 +1847,7 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool, 
         Err(_) => (None, true),
     };
     db.exec(&format!("drop table {copy}")).await?;
-    Ok((answer.0, answer.1, adds))
+    Ok(answer)
 }
 
 /// The ids InnoDB gives `table` of the database and each of its indexes, by each of its partitions (or
@@ -1934,137 +1870,6 @@ async fn innodb_ids(db: &mut Db, table: &str) -> Option<BTreeMap<String, (String
 /// Whether `table` of the database is InnoDB's.
 async fn innodb(db: &mut Db, table: &str) -> bool {
     db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await.ok().is_some_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB")))
-}
-
-/// The most row versions InnoDB keeps of a table: a change it would make instantly that adds one past
-/// them, adding or dropping a column, it makes by rebuilding the table instead, which starts them anew.
-const ROW_VERSIONS: u64 = 64;
-
-/// The tables of a MySQL target that InnoDB may hold the most row versions of as the pending migrations
-/// run, by name, which the replay's tables, having no rows, hold none of; and the names of the replay's
-/// tables, which a pending migration may give to another.
-#[derive(Debug, Default)]
-pub(crate) struct Versions(Vec<Held>, BTreeSet<String>);
-
-#[derive(Debug)]
-struct Held {
-    /// Its name, in lowercase.
-    name: String,
-    /// Its columns on the replay.
-    columns: BTreeSet<String>,
-    /// The row versions the table holds, the most of any of its partitions; where not `sure`, the most
-    /// it may hold.
-    count: u64,
-    sure: bool,
-}
-
-impl Versions {
-    /// The tables `target` holds as many row versions of as the statements of `pending` could take to
-    /// the most, as `replay` has them; none where InnoDB's catalog can't be read, as before MySQL 8.0.29
-    /// or without the PROCESS privilege.
-    pub(crate) async fn read(target: &mut Db, replay: &mut Db, pending: &[Migration]) -> Versions {
-        let statements: u64 = pending.iter().map(|m| crate::sql::split_statements(&m.sql, Dialect::Mysql).len() as u64).sum();
-        let mut held = Vec::new();
-        for (name, count) in innodb_tables(target).await.into_iter().filter(|(_, count)| count + statements >= ROW_VERSIONS) {
-            if let Some(columns) = columns_of(replay, &name).await.filter(|c| !c.is_empty()) {
-                held.push(Held { name, columns, count, sure: true });
-            }
-        }
-        let names = match held.is_empty() {
-            true => BTreeSet::new(),
-            false => table_names(replay).await,
-        };
-        Versions(held, names)
-    }
-
-    /// The one of `table`, if any; None where its name isn't one InnoDB keeps as it is.
-    fn of(&self, table: &str) -> Option<Option<usize>> {
-        let key = table.to_lowercase();
-        key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_').then(|| self.0.iter().position(|h| h.name == key))
-    }
-
-    /// Takes in what a file of `n` statements did: where it changed which tables have which names, any
-    /// held table may be another; and where it changed a table's columns, and its row versions weren't
-    /// taken in as each statement was tried (`untaken`), the table may hold as many more.
-    async fn follow(&mut self, db: &mut Db, n: u64, untaken: bool) {
-        if self.0.is_empty() {
-            return;
-        }
-        let names = table_names(db).await;
-        let renamed = names != self.1;
-        for k in 0..self.0.len() {
-            let columns = columns_of(db, &self.0[k].name).await.unwrap_or_default();
-            let h = &mut self.0[k];
-            if renamed || untaken && columns != h.columns {
-                h.count += n;
-                h.sure = false;
-            }
-            h.columns = columns;
-        }
-        self.1 = names;
-    }
-
-    /// Takes in a change to the held table `k` that InnoDB makes instantly where it has room, adding a
-    /// row version where `adds` (None where that isn't known): whether, at the most it holds, MySQL
-    /// rebuilds the table instead, which starts them anew; None where it may.
-    fn instant(&mut self, k: usize, adds: Option<bool>) -> Option<bool> {
-        let h = &mut self.0[k];
-        let rebuilds = match adds {
-            Some(false) => Some(false),
-            _ if h.count < ROW_VERSIONS => Some(false),
-            Some(true) if h.sure => Some(true),
-            _ => None,
-        };
-        match rebuilds {
-            Some(true) => h.count = 0,
-            _ => {
-                h.count += u64::from(adds != Some(false));
-                h.sure &= adds.is_some();
-            }
-        }
-        rebuilds
-    }
-
-    /// Each held table may now hold one more, where a change to a table that may be any of them wasn't
-    /// tried.
-    fn untried(&mut self) {
-        for h in &mut self.0 {
-            h.count += 1;
-            h.sure = false;
-        }
-    }
-}
-
-/// Each InnoDB table of the database by its name, in lowercase, with the most row versions any of its
-/// partitions holds; none where they can't be read.
-async fn innodb_tables(db: &mut Db) -> BTreeMap<String, u64> {
-    let Ok(rows) = db.rows("select name as n, cast(total_row_versions as char) as v from information_schema.innodb_tables where left(name, char_length(database()) + 1) = concat(database(), '/')").await else { return BTreeMap::new() };
-    let mut tables: BTreeMap<String, u64> = BTreeMap::new();
-    for r in &rows {
-        let Some((_, name)) = r.text("n").split_once('/') else { continue };
-        let count = tables.entry(name.split("#p#").next().unwrap_or(name).to_lowercase()).or_default();
-        *count = (*count).max(r.text("v").parse().unwrap_or(0));
-    }
-    tables
-}
-
-/// The tables of the database, each name in lowercase.
-async fn table_names(db: &mut Db) -> BTreeSet<String> {
-    db.rows("select table_name as t from information_schema.tables where table_schema = database()").await.map(|rows| rows.iter().map(|r| r.text("t").to_lowercase()).collect()).unwrap_or_default()
-}
-
-/// The columns of `table` of the database, each as its name, place, type and what fills it; None where
-/// they can't be read.
-async fn columns_of(db: &mut Db, table: &str) -> Option<BTreeSet<String>> {
-    let rows = db.rows(&format!("select concat_ws(' ', column_name, ordinal_position, column_type, is_nullable, coalesce(column_default, ''), extra, coalesce(generation_expression, '')) as c from information_schema.columns where table_schema = database() and lower(table_name) = '{}'", table.replace('\\', "\\\\").replace('\'', "''"))).await.ok()?;
-    Some(rows.iter().map(|r| r.text("c").to_string()).collect())
-}
-
-/// The row versions InnoDB holds of `table` of the database, the most of any of its partitions.
-async fn row_versions(db: &mut Db, table: &str) -> Option<u64> {
-    let name = format!("concat(database(), '/', '{table}')");
-    let rows = db.rows(&format!("select cast(max(total_row_versions) as char) as v from information_schema.innodb_tables where name = {name} or left(name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
-    rows.first()?.text("v").parse().ok()
 }
 
 /// What a copy took of the earlier statements of the file.
@@ -2971,9 +2776,9 @@ fn ahead_of_reads(sql: &str) -> Vec<Ahead> {
 /// earlier statement of the file took a lock that blocks writes, which it holds until the file
 /// commits), and the storage of tables and their indexes for a copy or a rebuild. On MySQL, as the
 /// server answers ([`mysql_watched`]); on SQLite it runs the file and says nothing.
-pub(crate) async fn run_watched(db: &mut Db, m: &Migration, versions: &mut Versions) -> Result<Watched, Error> {
+pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
     if db.dialect() == Dialect::Mysql {
-        return mysql_watched(db, m, versions).await;
+        return mysql_watched(db, m).await;
     }
     if db.dialect() != Dialect::Postgres {
         run(db, m).await?;
@@ -3618,7 +3423,7 @@ mod tests {
             ("alter table \"keyed\" rename to \"kept\", modify column v int", "rewrites keyed, copying every row while it blocks writes to it"),
         ] {
             let file = Migration { name: "quoted".into(), time: String::new(), path: Default::default(), sql: sql.into() };
-            let found = run_watched(&mut db, &file, &mut Default::default()).await.unwrap();
+            let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
         }
         // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm.
@@ -3627,7 +3432,7 @@ mod tests {
         db.exec("set session old_alter_table = on").await.unwrap();
         for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", ""), ("lock tables aged write; alter table aged add column o int, algorithm=default; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged comment 'x'; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split truncate partition p0; unlock tables", ""), ("lock tables aged write; alter table aged add tablespace int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split optimize partition p0; unlock tables", "blocks reads and writes to split while it reads every row")] {
             let file = Migration { name: "aged".into(), time: String::new(), path: Default::default(), sql: sql.into() };
-            let found = run_watched(&mut db, &file, &mut Default::default()).await.unwrap();
+            let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
         }
         db.exec("set session old_alter_table = off").await.unwrap();
@@ -3644,11 +3449,11 @@ mod tests {
         let version = written.split(|c: char| !c.is_ascii_digit()).take(3).fold(0, |v, n| v * 100 + n.parse::<u32>().unwrap());
         for (asks, says) in [(version, 1), (version + 1, 0)] {
             let file = Migration { name: "versioned".into(), time: String::new(), path: Default::default(), sql: format!("lock tables \"t\"\"t\" write; alter table \"t\"\"t\" add column c{asks} int /*!{asks} , algorithm=copy */; unlock tables") };
-            assert_eq!(run_watched(&mut db, &file, &mut Default::default()).await.unwrap().hazards.len(), says, "{asks}");
+            assert_eq!(run_watched(&mut db, &file).await.unwrap().hazards.len(), says, "{asks}");
         }
         // A file that fails leaves the session no lock.
         let file = Migration { name: "fails".into(), time: String::new(), path: Default::default(), sql: "lock tables kept write; alter table kept disable keys; alter table kept enable keys; alter table kept drop column nope; unlock tables".into() };
-        assert!(run_watched(&mut db, &file, &mut Default::default()).await.is_err());
+        assert!(run_watched(&mut db, &file).await.is_err());
         db.exec("create table free (id int)").await.unwrap();
         db.exec(&format!("drop database {name}")).await.unwrap();
         assert!(mysql_tables_made(["create table \"t\"\"t\" (id int)"]).contains("t\"t"));
