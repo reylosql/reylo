@@ -40,7 +40,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 /// The CLI page's own block (site/content/docs/cli.mdx), which shows the Rust lines only where the
-/// docs show Rust. `engine` and `lsp` are left out: a language's tooling runs them, not a person.
+/// docs show Rust. `engine` is left out: a language's tooling runs it, not a person.
 const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:
@@ -53,6 +53,9 @@ Commands:
     --url <url>            Use this database instead of the project's
   generate <generator>     Write one typed file from your .sql files
     --out <file>           The file to write
+  lsp                      Serve the language server for .sql files
+    --dialect <name>       The dialect of files whose project names no database
+    --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing

@@ -58,6 +58,9 @@ Commands:
     --url <url>            Use this database instead of the project's
   generate <generator>     Write one typed file from your .sql files
     --out <file>           The file to write
+  lsp                      Serve the language server for .sql files
+    --dialect <name>       The dialect of files whose project names no database
+    --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -247,6 +250,15 @@ What `reylo lint` checks:
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 
 The same note shows in your editor hover and `reylo generate typescript` doc comments, without failing the type check.
+
+## `reylo lsp`
+
+Serves the language server [your editor](/docs/editors) runs for `.sql` files:
+
+```sh
+reylo lsp
+reylo lsp --dialect postgres
+```
 
 ## `reylo migrate`
 

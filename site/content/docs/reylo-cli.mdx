@@ -190,6 +190,15 @@ reylo generate rust-sqlx --out src/queries.rs
 
 </Rust>
 
+## `reylo lsp`
+
+Serves the language server [your editor](/docs/editors) runs for `.sql` files:
+
+```sh
+reylo lsp
+reylo lsp --dialect postgres
+```
+
 ## `reylo run`
 
 Runs SQL on the database as written, outside any migration's history.
