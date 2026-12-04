@@ -681,7 +681,8 @@ impl Alterer for SqliteAlterer {
         let holds = b == "any" || (was && (a == b || (int(&a) && int(&b)) || (b == "text" && a != "blob" && a != "any") || (int(&a) && b == "real")));
         // An INTEGER PRIMARY KEY is the rowid, which takes nothing but an integer, STRICT or not.
         let rowid = |def: &str| def.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("integer")) && def.contains("primary key");
-        if rowid(&to.def) && !rowid(&from.def) && !int(&a) {
+        let without_rowid = schemas.as_ref().and_then(|(_, b)| to.owner.as_ref().and_then(|t| b.objects.get(t))).is_some_and(|t| t.def.lines().next().is_some_and(|l| l.contains("without rowid")));
+        if rowid(&to.def) && !rowid(&from.def) && !int(&a) && !without_rowid {
             return Some(format!("from {a} to the rowid's integer"));
         }
         (is && !holds).then(|| if a == b { "into a STRICT table".to_string() } else { format!("from {a} to {b}") })

@@ -6612,10 +6612,15 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
         let Some(table) = tables.iter().map(|(id, _)| *id).find(|id| means(&named, id)) else { return vec!["*".to_string()] };
         // A generated column's values are its expression's, which the table computes again.
         let generated = |o: &crate::diff::Object| o.extra.iter().any(|l| l == crate::diff::GENERATED) || (d == Dialect::Sqlite && o.def.split(' ').collect::<Vec<_>>().windows(2).any(|w| w[0] == "as" && w[1].starts_with('(')));
-        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && !generated(o) && after.objects.contains_key(*id)).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
+        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && after.objects.get(*id).is_some_and(|a| !(generated(o) && generated(a)))).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
     };
-    // A copy into a table whose constraint ignores or replaces a row that conflicts may leave rows out.
-    let drops_conflicts = |key: &str| after.objects.get(&format!("table {key}")).is_some_and(|t| t.def.contains("on conflict ignore") || t.def.contains("on conflict replace"));
+    // A copy into a table with a new constraint that ignores or replaces a row that conflicts may
+    // leave rows out; one it had, the rows already meet.
+    let drops_conflicts = |key: &str| {
+        let id = format!("table {key}");
+        let had: Vec<&str> = before.objects.get(&id).map(|t| t.def.lines().collect()).unwrap_or_default();
+        after.objects.get(&id).is_some_and(|t| t.def.lines().any(|l| (l.contains("on conflict ignore") || l.contains("on conflict replace")) && !had.contains(&l)))
+    };
     let kept: Vec<String> = rows_kept(sql, d, &kept_columns).into_iter().filter(|t| !drops_conflicts(t)).collect();
     let drop_tables: Vec<Named> = drop_tables.into_iter().filter(|(schema, name)| !kept.contains(&schema.iter().chain(std::iter::once(name)).map(|p| folded(p, d)).collect::<Vec<_>>().join("."))).collect();
     for (id, o) in &before.objects {
