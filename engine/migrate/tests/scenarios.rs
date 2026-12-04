@@ -5481,16 +5481,16 @@ async fn a_dry_run_says_a_sqlite_write_through_a_trigger_cant_be_followed() {
 }
 
 /// A table copied whole into another that takes its name keeps its rows, as SQLite changes one, and
-/// the dry run says nothing of dropping it; a copy that leaves rows or a column out is said to drop
-/// them.
+/// the dry run says nothing of dropping it, a generated column computed again; a copy that leaves
+/// rows or a column out, or deletes them after, is said to drop them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_dry_run_keeps_the_rows_of_a_table_copied_whole() {
     let Some(mut p) = P::new(Dialect::Sqlite).await else { return };
-    p.file("20261027100000_t.sql", "create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text);");
+    p.file("20261027100000_t.sql", "create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text, size int as (length(name)));");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     p.exec("insert into users values (1, 'a'); insert into users values (2, 'b'); insert into posts values (1, 1); insert into tags values (1, 'x'); insert into tags values (2, 'y')").await;
-    p.schema("create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text not null);\n");
-    let rebuild = |copy: &str| format!("create table new_tags (id integer primary key, name text not null);\n{copy};\ndrop table tags;\nalter table new_tags rename to tags;");
+    p.schema("create table users (id integer primary key, name text);\ncreate table posts (id integer primary key, author integer references users (id) on delete cascade);\ncreate table tags (id integer primary key, name text not null, size int as (length(name)));\n");
+    let rebuild = |copy: &str| format!("create table new_tags (id integer primary key, name text not null, size int as (length(name)));\n{copy};\ndrop table tags;\nalter table new_tags rename to tags;");
     p.file("20991231000000_tags.sql", &rebuild("insert into new_tags (id, name) select id, name from tags"));
     // A table others reference with an action, copied whole: a deploy runs with foreign keys off,
     // so its drop deletes none of theirs.
@@ -5500,7 +5500,7 @@ async fn a_dry_run_keeps_the_rows_of_a_table_copied_whole() {
     let out = p.output();
     assert!(!out.contains("drops the table"), "copied whole: {out}");
     // A copy that leaves rows out, or a column, drops them.
-    for copy in ["insert into new_tags (id, name) select id, name from tags where id > 1", "insert into new_tags (id) select id from tags"] {
+    for copy in ["insert into new_tags (id, name) select id, name from tags where id > 1", "insert into new_tags (id) select id from tags", "insert into new_tags (id, name) select id, name from tags;\ndelete from main.new_tags"] {
         p.file("20991231000000_tags.sql", &rebuild(copy));
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());

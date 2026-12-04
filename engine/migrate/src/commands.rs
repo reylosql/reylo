@@ -6610,9 +6610,13 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
             None => (None, key.to_string()),
         };
         let Some(table) = tables.iter().map(|(id, _)| *id).find(|id| means(&named, id)) else { return vec!["*".to_string()] };
-        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && after.objects.contains_key(*id)).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
+        // A generated column's values are its expression's, which the table computes again.
+        let generated = |o: &crate::diff::Object| o.extra.iter().any(|l| l == crate::diff::GENERATED) || (d == Dialect::Sqlite && o.def.split(' ').collect::<Vec<_>>().windows(2).any(|w| w[0] == "as" && w[1].starts_with('(')));
+        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && !generated(o) && after.objects.contains_key(*id)).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
     };
-    let kept = rows_kept(sql, d, &kept_columns);
+    // A copy into a table whose constraint ignores or replaces a row that conflicts may leave rows out.
+    let drops_conflicts = |key: &str| after.objects.get(&format!("table {key}")).is_some_and(|t| t.def.contains("on conflict ignore") || t.def.contains("on conflict replace"));
+    let kept: Vec<String> = rows_kept(sql, d, &kept_columns).into_iter().filter(|t| !drops_conflicts(t)).collect();
     let drop_tables: Vec<Named> = drop_tables.into_iter().filter(|(schema, name)| !kept.contains(&schema.iter().chain(std::iter::once(name)).map(|p| folded(p, d)).collect::<Vec<_>>().join("."))).collect();
     for (id, o) in &before.objects {
         if !after.objects.contains_key(id) || lost.contains(id) {
@@ -6894,6 +6898,10 @@ fn rows_kept(sql: &str, d: Dialect, columns: &dyn Fn(&str) -> Vec<String>) -> Ve
                 end += 2;
                 parts.push(folded(&unquoted(&t[end].text, d), d));
             }
+            // SQLite's `main` is the schema a bare name means.
+            if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                parts.remove(0);
+            }
             Some((parts.join("."), end + 1))
         };
         // Bare names from `k`, separated by commas, up to the token `until`: the names and the token after.
@@ -6988,7 +6996,11 @@ fn rows_kept(sql: &str, d: Dialect, columns: &dyn Fn(&str) -> Vec<String>) -> Ve
             _ if crate::sql::changes_data(&s, d) => match written(&s, d) {
                 Some(w) => {
                     for (table, _) in w.tables {
-                        holds.insert(name_parts(&table, d).iter().map(|p| folded(p, d)).collect::<Vec<_>>().join("."), None);
+                        let mut parts: Vec<String> = name_parts(&table, d).iter().map(|p| folded(p, d)).collect();
+                        if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                            parts.remove(0);
+                        }
+                        holds.insert(parts.join("."), None);
                     }
                 }
                 None => return Vec::new(),

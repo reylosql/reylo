@@ -679,6 +679,11 @@ impl Alterer for SqliteAlterer {
         let int = |t: &str| t == "int" || t == "integer";
         // Each STRICT type takes the values of another that it would read without loss.
         let holds = b == "any" || (was && (a == b || (int(&a) && int(&b)) || (b == "text" && a != "blob" && a != "any") || (int(&a) && b == "real")));
+        // An INTEGER PRIMARY KEY is the rowid, which takes nothing but an integer, STRICT or not.
+        let rowid = |def: &str| def.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("integer")) && def.contains("primary key");
+        if rowid(&to.def) && !rowid(&from.def) && !int(&a) {
+            return Some(format!("from {a} to the rowid's integer"));
+        }
         (is && !holds).then(|| if a == b { "into a STRICT table".to_string() } else { format!("from {a} to {b}") })
     }
 
