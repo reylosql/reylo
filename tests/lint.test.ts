@@ -1,14 +1,15 @@
-// `reylo lint`, the native binary's own command line: each table a statement reads every row of
-// where an index could narrow the read, from the database's own plan, and an exit of 1 for it.
+// `reylo lint`, the native binary's own command line: each error in a statement, as `reylo analyze`
+// reports it, and each table a statement reads every row of where an index could narrow the read,
+// from the database's own plan, with an exit of 1 for either; and with --watch, again on each save.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
 
 /** The environment a run inherits: the developer's own, but for a connection or project file of theirs. */
 const inherited = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG"));
@@ -77,6 +78,77 @@ test("lint prints a statement it can't plan with its diagnostic, and exits 1 for
   assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", "", "✗ Not checked: 1 statement has an error", ""].join("\n"));
 });
 
+test("lint prints each error as reylo analyze writes it, the untyped parameters the project refuses included", () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "bad"));
+  writeFileSync(join(root, "bad/broken.sql"), "select id\nfrom calls\nwhere nope = 1\n");
+  writeFileSync(join(root, "bad/untyped.sql"), "select :value as value\n");
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "bad"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 1, analyzed.stderr);
+  assert.match(analyzed.stderr, /^bad\/untyped\.sql:1:8: Nothing in the statement gives the parameter :value a type/m);
+  const run = lint(root, ["bad"]);
+  assert.equal(run.status, 1, run.err);
+  assert.equal(run.out, `${analyzed.stderr}\n✗ Not checked: 2 statements have an error\n`);
+});
+
+test("lint --watch checks every statement again on each save, under the time it ran", async () => {
+  const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create unique index workspaces_name on workspaces (name); create table calls (id integer primary key, workspace_id integer not null, status text not null, at text not null); create index calls_ws on calls (workspace_id, at); create index calls_status on calls (status);");
+  writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
+  const child = spawn(nativeBinary(), ["lint", "--watch", "q"], { cwd: root, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  try {
+    await until(/has an error\n/);
+    writeFileSync(join(root, "q/broken.sql"), "select id from calls\n");
+    await until(/✓ .*\n$/);
+  } finally {
+    child.kill();
+  }
+  assert.equal(
+    out.replace(/^\d\d:\d\d:\d\d( UTC)?$/gm, "<time>"),
+    [
+      "Watching q (checks on save, Ctrl-C to stop)",
+      "",
+      "<time>",
+      "q/broken.sql:1:8: no such column: nope",
+      "  select nope from calls",
+      "         ^^^^",
+      "",
+      "✗ Not checked: 1 statement has an error",
+      "",
+      "<time>",
+      "✓ An index can serve every filter and join in 5 statements",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("lint checks ClickHouse's statements for errors alone", { skip: clickhouseLive }, async () => {
+  const own = await clickhouseDatabase("reylo_lint", "create table calls (id UInt64, status String) engine = MergeTree order by id");
+  try {
+    const root = mkdtempSync(join(tmpdir(), "reylo-lint-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+    mkdirSync(join(root, "q"));
+    writeFileSync(join(root, "q/by_status.sql"), "select id from calls where status = {status:String}\n");
+    const clean = lint(root, ["q"]);
+    assert.equal(clean.status, 0, clean.err);
+    assert.equal(clean.out, "✓ No errors in 1 statement\n");
+    assert.match(clean.err, /^reylo lint: ClickHouse is checked for errors alone/);
+    writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
+    const broken = lint(root, ["q"]);
+    assert.equal(broken.status, 1, broken.err);
+    assert.match(broken.out, /^q\/broken\.sql:1:\d+: .*nope[^]*\n✗ Not checked: 1 statement has an error\n$/);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("lint names what it needs, and refuses a flag it doesn't take", () => {
   const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create table calls (id integer primary key, workspace_id integer, status text, at text)");
   const none = lint(root, []);
@@ -87,7 +159,10 @@ test("lint names what it needs, and refuses a flag it doesn't take", () => {
   assert.match(flag.err, /^reylo lint: unknown option --format\n/);
   const help = lint(root, ["--help"]);
   assert.equal(help.status, 0);
-  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--url <url>\]\n/);
+  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--watch\] \[--url <url>\]\n/);
+  const stdin = lint(root, ["-", "--watch"]);
+  assert.equal(stdin.status, 2);
+  assert.match(stdin.err, /^reylo lint: --watch checks files as they're saved, and - reads standard input once\n/);
 });
 
 test("lint reads Postgres's plan for any values of the parameters, and writes each condition with the statement's placeholders", { skip: pgLive }, async () => {

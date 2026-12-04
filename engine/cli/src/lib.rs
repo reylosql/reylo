@@ -49,7 +49,8 @@ Commands:
     --url <url>            Use this database instead of the project's
     --format <format>      json (the default), yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
-  lint <paths>             Find filters and joins without an index
+  lint <paths>             Check each statement for errors and missing indexes
+    --watch                Check again on each save
     --url <url>            Use this database instead of the project's
   generate <generator>     Write one typed file from your .sql files
     --out <file>           The file to write

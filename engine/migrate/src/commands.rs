@@ -9,6 +9,9 @@ use crate::lock;
 use crate::replay::{Shadows, Step};
 use crate::sql::{atomicity_problem, changes_data, runs_alone, split_statements, unreplayable};
 use crate::{time, Dialect, Error};
+
+/// The time of day, as a watching command heads each run with it.
+pub use crate::time::clock;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
