@@ -181,10 +181,11 @@ export function batch<const T extends readonly BoundQuery<any, any, Cardinality,
       return { b, params: bound.params as Record<string, unknown> };
     });
     // The batch is sent when the first query's result is read, inside its trace, as `.run()` sends its
-    // statement inside its own. One error fails the batch, so each query's trace reports it.
-    let all: Promise<unknown[][]> | undefined;
+    // statement inside its own. An error before the commit fails the batch, so each query's trace
+    // reports it; each query's rows are read in its own.
+    let all: Promise<(() => Promise<unknown[]>)[]> | undefined;
     const sent = () => (all ??= executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
-    return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((rows) => rows[i]!)))) as Promise<BatchResults<T>>;
+    return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((read) => read[i]!())))) as Promise<BatchResults<T>>;
   } catch (error) {
     return Promise.reject(error);
   }

@@ -109,6 +109,17 @@ test("batch() publishes each query on the tracing channel, as .run() does", asyn
   }
   assert.deepEqual(started.map((t) => [t.query, t.params, t.client]), [[changeEmail, { email: "a@x", id: 1 }, db], [endOtherSessions, { account_id: 1, kept_id: 10 }, db]]);
   assert.deepEqual(ended, started);
+  // A result that can't be read fails its own query's trace, and the write beside it succeeds.
+  const unsafe = fakeD1((text) => (text.startsWith("delete") ? [{ id: 2 ** 53 + 2 }] : [])).db;
+  const failed: QueryTrace[] = [];
+  const traced = { ...subscribers, error: (ctx: QueryTrace) => void failed.push(ctx) };
+  channel.subscribe(traced);
+  try {
+    await assert.rejects(batch(unsafe, [changeEmail.bind({ email: "a@x", id: 1 }), endOtherSessions.bind({ account_id: 1, kept_id: 10 })]));
+  } finally {
+    channel.unsubscribe(traced);
+  }
+  assert.deepEqual(failed.map((t) => t.query), [endOtherSessions]);
 });
 
 test("batch() takes only bound queries, and refuses a client whose driver runs no batch", async () => {
@@ -118,6 +129,11 @@ test("batch() takes only bound queries, and refuses a client whose driver runs n
   const local = new DatabaseSync(":memory:");
   await assert.rejects(batch(local as never, [sync.bind()]), /^TypeError: batch\(\) takes prepare\(sql\) as on Cloudflare D1; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
   local.close();
+  // A query whose own drivers run no batch is refused, wherever it stands in the batch, before anything is sent.
+  const { db: d1, batches } = fakeD1(() => []);
+  const local2 = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", source: "local.sql", drivers: [syncSqliteDriver] });
+  await assert.rejects(batch(d1, [changeEmail.bind({ email: "a@x", id: 1 }), local2.bind()]), /^TypeError: local\.sql: batch\(\) runs no sqlite statement on the drivers this query's app depends on/);
+  assert.deepEqual(batches, []);
   // A wrapper around D1 whose statements have no first(), which .run() reads otherwise.
   const wrapper = { prepare: () => ({ bind: () => ({}), all: async () => [] }), batch: async () => [] };
   await assert.rejects(batch(wrapper as never, [changeEmail.bind({ email: "a@x", id: 1 })]), /^TypeError: batch\(\) takes Cloudflare D1's database and sessions, whose statements have first\(\): this client's statements have none\.$/);
