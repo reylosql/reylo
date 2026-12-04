@@ -532,7 +532,16 @@ export const d1Driver: SqliteDriver = {
   // D1 refuses BEGIN. Its results are in the statements' order.
   batch: (c) =>
     isD1Like(c) && typeof c.batch === "function"
-      ? { statement: (p) => d1Statement(c.prepare(p.bound.text), p), run: (statements) => c.batch(statements), rows: (p, result) => d1Rows(p.query, result as { results: unknown[] }) }
+      ? {
+          statement(p) {
+            const statement = c.prepare(p.bound.text);
+            // A wrapper around D1 whose statement has no first() reads its rows otherwise (`run`), and its batch's results with them.
+            if (typeof statement.first !== "function") throw new TypeError("batch() takes Cloudflare D1's database and sessions, whose statements have first(): this client's statements have none.");
+            return d1Statement(statement, p);
+          },
+          run: (statements) => c.batch(statements),
+          rows: (p, result) => d1Rows(p.query, result as { results: unknown[] }),
+        }
       : undefined,
 };
 

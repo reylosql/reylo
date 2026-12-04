@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { compile, execute, executeBatch, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -160,10 +160,12 @@ export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialec
 }
 
 /** Each bound query's result, as its `.run()` resolves to it, in the queries' order. */
-export type BatchResults<T extends readonly BoundQuery<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: T[K] extends BoundQuery<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never };
+export type BatchResults<T extends readonly BoundQuery<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: BatchResult<T[K]> };
+/** One bound query's result; a union of bound queries gives each one's own. */
+type BatchResult<B> = B extends BoundQuery<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never;
 
-/** What `batch()` reads of each query that `define` made, kept off the query object. */
-type Batched = { readonly module: QueryModule; named(error: unknown): unknown; settle(rows: unknown[]): unknown };
+/** What `batch()` reads of each query that `define` made, kept off the query object: its module, the naming of Reylo's errors about it, and its result from the batch's rows, published on the tracing channel as `.run()`'s is. */
+type Batched = { readonly module: QueryModule; named(error: unknown): unknown; result(client: unknown, params: Record<string, unknown>, rows: () => Promise<unknown[]>): Promise<unknown> };
 const batched = new WeakMap<object, Batched>();
 
 /**
@@ -178,16 +180,11 @@ export function batch<const T extends readonly BoundQuery<any, any, Cardinality,
       if (b === undefined) throw new TypeError("batch() takes queries with their parameters bound, as query.bind(params) returns them.");
       return { b, params: bound.params as Record<string, unknown> };
     });
-    return executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))).then((rows) =>
-      rows.map((r, i) => {
-        const { b } = each[i]!;
-        try {
-          return b.settle(r);
-        } catch (error) {
-          throw b.named(error);
-        }
-      }) as BatchResults<T>,
-    );
+    // The batch is sent when the first query's result is read, inside its trace, as `.run()` sends its
+    // statement inside its own. One error fails the batch, so each query's trace reports it.
+    let all: Promise<unknown[][]> | undefined;
+    const sent = () => (all ??= executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
+    return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((rows) => rows[i]!)))) as Promise<BatchResults<T>>;
   } catch (error) {
     return Promise.reject(error);
   }
@@ -423,7 +420,24 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     with: ((client: ClientFor<D>) => (params?: Params) => call(client, params, undefined)) as Query<Params, Row, C, D>["with"],
     bind: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bind"],
   };
-  batched.set(query, { module, named, settle: (rows) => materialize(retyped(rows, undefined) as Row[]) });
+  batched.set(query, {
+    module,
+    named,
+    result(client, params, rows) {
+      const read = (context?: QueryTrace) =>
+        rows().then((r) => {
+          try {
+            return materialize(retyped(r, context) as Row[]);
+          } catch (error) {
+            throw committed(named(error));
+          }
+        });
+      const tracing = listening();
+      if (!tracing) return read();
+      const context = trace(client, params, false);
+      return tracing.tracePromise(() => read(context), context);
+    },
+  });
   // `.run()`, `.try()` and the function `.with()` returns, `.run()` and `.try()` with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;

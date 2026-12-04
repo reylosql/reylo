@@ -580,6 +580,23 @@ export type Batcher<P> = {
   rows(prepared: P, result: unknown): unknown[];
 };
 
+const COMMITTED = "The batch committed, and a result could not be read: ";
+
+/** An error reading a batch's result, which comes once the database has committed every statement of it: its message says so, since nothing was rolled back. */
+export function committed(error: unknown): unknown {
+  if (error instanceof Error && error.message.startsWith(COMMITTED)) return error;
+  try {
+    if (!(error instanceof Error)) throw error;
+    const message = error.message;
+    error.message = COMMITTED + message;
+    if (typeof error.stack === "string" && !error.stack.includes(error.message)) error.stack = error.stack.replace(message, () => error.message);
+    return error;
+  } catch {
+    // A value that is no Error, or one whose message can't be written (a frozen error, a DOMException).
+    return new Error(COMMITTED + (error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+}
+
 /** A statement of a batch (`executeBatch`): its query, its parameters, and the naming of Reylo's errors about it with its file. */
 export type BatchItem = { readonly query: QueryModule; readonly params: ParamsInput; named(error: unknown): unknown };
 
@@ -596,7 +613,8 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
   const batcher = c != null && (typeof c === "object" || typeof c === "function") ? first.runtime.batch?.(c, first) : undefined;
   if (batcher === undefined) {
     const takes = (first.drivers ?? []).filter((d) => d.batch).map((d) => d.label);
-    throw new TypeError(`batch() takes ${takes.length ? takes.join("; ") : `no ${first.dialect} client`}, whose batch runs the statements as one. On any other client, run each query with .run() inside the driver's own transaction.`);
+    if (!takes.length) throw new TypeError(`batch() runs no ${first.dialect} statement: run each query with .run() inside the driver's own transaction.`);
+    throw new TypeError(`batch() takes ${takes.concat("a Drizzle database over one of them").join("; ")}, whose batch runs the statements as one. On any other client, run each query with .run() inside the driver's own transaction.`);
   }
   const prepared: { query: QueryModule; bound: Bound }[] = [];
   const statements: unknown[] = [];
@@ -619,7 +637,7 @@ export async function executeBatch(client: BatchClient, items: readonly BatchIte
       const rows = batcher.rows(p, results[i]);
       out.push(await readingRetyped(retypedOf(rows), () => finished(p.query, rows)));
     } catch (error) {
-      throw items[i]!.named(error);
+      throw committed(items[i]!.named(error));
     }
   }
   return out;

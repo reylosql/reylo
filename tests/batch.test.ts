@@ -1,11 +1,12 @@
 import { test } from "node:test";
+import { tracingChannel } from "node:diagnostics_channel";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { batch, defineSqliteQuery, type BoundQuery } from "../src/index.ts";
+import { batch, defineSqliteQuery, type BoundQuery, type QueryTrace } from "../src/index.ts";
 import { d1Driver, syncSqliteDriver } from "../src/decode-sqlite.ts";
 import { checkNonFinite } from "../src/value-checks.ts";
 import { lite } from "./descriptors.ts";
@@ -82,9 +83,32 @@ test("batch() refuses a value before anything is sent, naming the query's file",
   assert.deepEqual(batches, []);
 });
 
-test("batch() reads each result as .run() reads it, and refuses one that doesn't fit the query's cardinality", async () => {
+test("batch() refuses a result that doesn't fit its query's cardinality, saying the batch committed", async () => {
   const { db } = fakeD1(() => [{ id: 1, email: "a@x", avatar: null }, { id: 2, email: "b@x", avatar: null }]);
-  await assert.rejects(batch(db, [getAccount.bind({ id: 1 })]), /^Error: get_account\.sql: Expected at most one row, got 2$/);
+  await assert.rejects(batch(db, [changeEmail.bind({ email: "a@x", id: 1 }), getAccount.bind({ id: 1 })]), /^Error: The batch committed, and a result could not be read: get_account\.sql: Expected at most one row, got 2$/);
+});
+
+test("batch() reads a result past what D1 reads exactly as a failure after the commit, and leaves D1's own error as it is", async () => {
+  const { db } = fakeD1((text) => (text.startsWith("delete") ? [{ id: 2 ** 53 + 2 }] : []));
+  await assert.rejects(batch(db, [changeEmail.bind({ email: "a@x", id: 1 }), endOtherSessions.bind({ account_id: 1, kept_id: 10 })]), (error: Error) => error.message.startsWith("The batch committed, and a result could not be read: end_other_sessions.sql: "));
+  const failing = { ...fakeD1(() => []).db, batch: async () => Promise.reject(new Error("D1_ERROR: UNIQUE constraint failed: accounts.email")) };
+  await assert.rejects(batch(failing, [changeEmail.bind({ email: "a@x", id: 1 })]), /^Error: D1_ERROR: UNIQUE constraint failed: accounts\.email$/);
+});
+
+test("batch() publishes each query on the tracing channel, as .run() does", async () => {
+  const { db } = fakeD1(() => []);
+  const started: QueryTrace[] = [];
+  const ended: QueryTrace[] = [];
+  const channel = tracingChannel<QueryTrace>("reylo:query");
+  const subscribers = { start: (ctx: QueryTrace) => void started.push(ctx), end() {}, asyncStart() {}, asyncEnd: (ctx: QueryTrace) => void ended.push(ctx), error() {} };
+  channel.subscribe(subscribers);
+  try {
+    await batch(db, [changeEmail.bind({ email: "a@x", id: 1 }), endOtherSessions.bind({ account_id: 1, kept_id: 10 })]);
+  } finally {
+    channel.unsubscribe(subscribers);
+  }
+  assert.deepEqual(started.map((t) => [t.query, t.params, t.client]), [[changeEmail, { email: "a@x", id: 1 }, db], [endOtherSessions, { account_id: 1, kept_id: 10 }, db]]);
+  assert.deepEqual(ended, started);
 });
 
 test("batch() takes only bound queries, and refuses a client whose driver runs no batch", async () => {
@@ -92,8 +116,11 @@ test("batch() takes only bound queries, and refuses a client whose driver runs n
   await assert.rejects(batch(db, [{ query: {}, params: {} } as unknown as BoundQuery<{}, never, "none", "sqlite">]), /^TypeError: batch\(\) takes queries with their parameters bound, as query\.bind\(params\) returns them\.$/);
   const sync = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", drivers: [syncSqliteDriver, d1Driver] });
   const local = new DatabaseSync(":memory:");
-  await assert.rejects(batch(local as never, [sync.bind()]), /^TypeError: batch\(\) takes prepare\(sql\) as on Cloudflare D1, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
+  await assert.rejects(batch(local as never, [sync.bind()]), /^TypeError: batch\(\) takes prepare\(sql\) as on Cloudflare D1; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
   local.close();
+  // A wrapper around D1 whose statements have no first(), which .run() reads otherwise.
+  const wrapper = { prepare: () => ({ bind: () => ({}), all: async () => [] }), batch: async () => [] };
+  await assert.rejects(batch(wrapper as never, [changeEmail.bind({ email: "a@x", id: 1 })]), /^TypeError: batch\(\) takes Cloudflare D1's database and sessions, whose statements have first\(\): this client's statements have none\.$/);
 });
 
 // The types: each parameter is checked where it is bound, and each result has its query's shape.
@@ -103,11 +130,16 @@ async function types(db: Parameters<typeof batch>[0]) {
   const e: { id: number }[] = ended;
   const a: { id: number; email: string; avatar: Uint8Array | null } | null = account;
   const many: ({ id: number; email: string; avatar: Uint8Array | null } | null)[] = await batch(db, [1, 2].map((id) => getAccount.bind({ id })));
+  // A union of bound queries gives each one's own result.
+  const [either] = await batch(db, [Math.random() > 0.5 ? getAccount.bind({ id: 1 }) : endOtherSessions.bind({ account_id: 1, kept_id: 10 })]);
+  const u: { id: number; email: string; avatar: Uint8Array | null } | null | { id: number }[] = either;
+  // @ts-expect-error a union is not one query's result
+  const notOne: { id: number }[] = either;
   // @ts-expect-error a parameter of the wrong type
   endOtherSessions.bind({ account_id: "1", kept_id: 10 });
   // @ts-expect-error a parameter left out
   changeEmail.bind({ email: "a@x" });
-  return [c, e, a, many];
+  return [c, e, a, many, u, notOne];
 }
 void types;
 
@@ -130,6 +162,10 @@ test("batch() on Cloudflare D1 writes every statement or none, and works on a se
     assert.equal(changed, undefined);
     assert.deepEqual(ended, [{ id: 11 }, { id: 12 }]);
     assert.deepEqual(account, { id: 1, email: "new@x", avatar: new Uint8Array([1, 2]) });
+    // And on a Drizzle database over D1.
+    const { drizzle } = createRequire(join(DRIVERS, "package.json"))("drizzle-orm/d1");
+    const [, again] = await batch(drizzle(db), [changeEmail.bind({ email: "drizzle@x", id: 1 }), getAccount.bind({ id: 1 })]);
+    assert.deepEqual(again, { id: 1, email: "drizzle@x", avatar: new Uint8Array([1, 2]) });
   } finally {
     await proxy.dispose();
     rmSync(root, { recursive: true, force: true });
