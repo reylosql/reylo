@@ -1554,10 +1554,11 @@ impl<'a> Engine<'a> {
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
         for row in refusing.unwrap_or_default() {
             // A generated column of the relation or of a partition or child of it, whose expression
-            // counts where the column refuses null as any column does, and where the statement can
-            // write a row there: an INSERT reaches no child of plain inheritance.
+            // counts where the column refuses null as any column does, and where a write of the
+            // statement can put a row there: an INSERT reaches no child of plain inheritance, and an
+            // UPDATE, a DELETE or a MERGE of the relation does, wherever it stands.
             if let (Some(relation), Some(Value::Null), Some(column), Some(not_null), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(3).and_then(as_bool), row.get(7).and_then(as_str)) {
-                let reached = row.get(8).and_then(as_bool) != Some(false) || parsed.statement != "insert";
+                let reached = row.get(8).and_then(as_bool) != Some(false) || parsed.inherited_writes.iter().any(|r| r == relation);
                 if reached && refused(column, not_null, row.get(4), row.get(5)) {
                     generated.entry(relation.to_string()).or_default().insert(expression.to_string());
                 }
