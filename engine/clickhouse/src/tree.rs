@@ -852,11 +852,14 @@ pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
     let set = |j: usize| {
         argument_of(j).is_some_and(|(f, at)| function(tree.nodes[f].1).is_some_and(|(name, _)| (name == "exists" && at == 0) || (SETS.contains(&name) && name != "exists" && at == 1)))
     };
-    // A query a FROM or a table function reads, a WITH query (`is_cte`, not a scalar a WITH names),
-    // or one of a set operation's: a source of rows.
+    // A query a FROM reads, one a table function reads as its rows (`view(SELECT …)`, which the
+    // tree writes with no `is_subquery`, where a scalar argument, as `numbers((SELECT 2))`'s, has
+    // one), a WITH query (`is_cte`, not a scalar a WITH names), or one of a set operation's: a
+    // source of rows.
     let source = |j: usize| {
-        let cte = fields(tree.nodes[j].1).contains(&("is_cte", "1"));
-        argument_of(j).is_some_and(|(f, _)| tree.kind(f) == "TABLE_FUNCTION")
+        let field = |key: &str| fields(tree.nodes[j].1).contains(&(key, "1"));
+        let cte = field("is_cte");
+        (argument_of(j).is_some_and(|(f, _)| tree.kind(f) == "TABLE_FUNCTION") && !field("is_subquery"))
             || parent(j).is_some_and(|p| {
                 let listed_in = |section: &str| tree.kind(p) == "LIST" && parent(p).is_some_and(|s| tree.nodes[s].1 == section);
                 matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION") || (cte && listed_in("WITH")) || listed_in("QUERIES")
@@ -1569,6 +1572,66 @@ mod tests {
   JOIN TREE
     IDENTIFIER id: 43, identifier: system.one"#;
         assert_eq!(written_subqueries(&tree.lines().collect::<Vec<_>>()), Some(vec![true, false, true, false]));
+        // SELECT exists(SELECT * FROM view(SELECT 1)) AS b, exists(SELECT * FROM format(TSV, 'x UInt8', (SELECT '1'))) AS f, exists(SELECT * FROM numbers((SELECT 2))) AS n: a table function's scalar argument is an answer, `view`'s query its rows.
+        let functions = r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 3
+      FUNCTION id: 2, alias: b, function_name: exists, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            QUERY id: 4, is_subquery: 1
+              PROJECTION
+                LIST id: 5, nodes: 1
+                  MATCHER id: 6, matcher_type: ASTERISK
+              JOIN TREE
+                TABLE_FUNCTION id: 7, table_function_name: view
+                  ARGUMENTS
+                    LIST id: 8, nodes: 1
+                      QUERY id: 9
+                        PROJECTION
+                          LIST id: 10, nodes: 1
+                            CONSTANT id: 11, constant_value: UInt64_1, constant_value_type: UInt8
+                        JOIN TREE
+                          IDENTIFIER id: 12, identifier: system.one
+      FUNCTION id: 13, alias: f, function_name: exists, function_type: ordinary
+        ARGUMENTS
+          LIST id: 14, nodes: 1
+            QUERY id: 15, is_subquery: 1
+              PROJECTION
+                LIST id: 16, nodes: 1
+                  MATCHER id: 17, matcher_type: ASTERISK
+              JOIN TREE
+                TABLE_FUNCTION id: 18, table_function_name: format
+                  ARGUMENTS
+                    LIST id: 19, nodes: 3
+                      IDENTIFIER id: 20, identifier: TSV
+                      CONSTANT id: 21, constant_value: \'x UInt8\', constant_value_type: String
+                      QUERY id: 22, is_subquery: 1
+                        PROJECTION
+                          LIST id: 23, nodes: 1
+                            CONSTANT id: 24, constant_value: \'1\', constant_value_type: String
+                        JOIN TREE
+                          IDENTIFIER id: 25, identifier: system.one
+      FUNCTION id: 26, alias: n, function_name: exists, function_type: ordinary
+        ARGUMENTS
+          LIST id: 27, nodes: 1
+            QUERY id: 28, is_subquery: 1
+              PROJECTION
+                LIST id: 29, nodes: 1
+                  MATCHER id: 30, matcher_type: ASTERISK
+              JOIN TREE
+                TABLE_FUNCTION id: 31, table_function_name: numbers
+                  ARGUMENTS
+                    LIST id: 32, nodes: 1
+                      QUERY id: 33, is_subquery: 1
+                        PROJECTION
+                          LIST id: 34, nodes: 1
+                            CONSTANT id: 35, constant_value: UInt64_2, constant_value_type: UInt8
+                        JOIN TREE
+                          IDENTIFIER id: 36, identifier: system.one
+  JOIN TREE
+    IDENTIFIER id: 37, identifier: system.one"#;
+        assert_eq!(written_subqueries(&functions.lines().collect::<Vec<_>>()), Some(vec![false, true, true]));
     }
 
     #[test]
