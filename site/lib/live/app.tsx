@@ -517,7 +517,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       const shown = data.examples.find((e) => e.sql === start);
       setExample(shown?.slug);
       // A link to an example with one of its edits made offers that example's edits, so a click undoes it.
-      const edited = shown ? undefined : (data.edits ?? []).find((edit) => edit.target === 'query' && data.examples.some((e) => e.slug === edit.example && toggle(edit, start) === e.sql));
+      const edited = shown ? undefined : (data.edits ?? []).find((edit) => edit.target === 'query' && data.examples.some((e) => e.slug === edit.example && isOn(edit, e.sql, start)));
       setBase(shown?.slug ?? edited?.example);
       const built = builds.find((e) => e.sql === start);
       if (built && !linked) {
@@ -725,14 +725,16 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const schemaText = ownSchema ?? (linkLoading ? linkDdl : undefined) ?? (typeof data.schema === 'string' ? data.schema : undefined);
   const schemaNow = schemaText ?? sampleSchema;
   const edits = (data.edits ?? []).filter((e) => e.example === base);
+  // What an edit acts on: its example's query as written, or the sample schema; and the text it reads now.
+  const original = (edit: Edit) => (edit.target === 'query' ? data.examples.find((e) => e.slug === edit.example)?.sql ?? '' : sampleSchema);
+  const reading = (edit: Edit) => (edit.target === 'query' ? sql : schemaNow);
   const chip = (edit: Edit) => {
     setTouched(true);
-    const text = edit.target === 'query' ? sql : schemaNow;
-    const next = toggle(edit, text);
+    const next = toggle(edit, original(edit), reading(edit));
     if (next === undefined) return;
     armed.current = true;
-    // A chip's edit of the sample, or of another chip's, is the chips' to undo; one made on the reader's own schema stays theirs.
-    if (edit.target === 'schema') return sendSchema(worker.current, next, true, ownSchema === undefined || ownSchema === chipSchema.current);
+    // A chip's schema is the sample with its edit made, which picking another example puts back.
+    if (edit.target === 'schema') return sendSchema(worker.current, next, true, true);
     if (editor.current) editor.current.setText(next);
     else {
       latest.current = next;
@@ -945,9 +947,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
             <div className="play-edits" role="group" aria-label="Try an edit">
               <span className="play-label">Try an edit</span>
               {edits.map((edit, n) => {
-                const text = edit.target === 'query' ? sql : schemaNow;
-                const on = isOn(edit, text);
-                const unusable = toggle(edit, text) === undefined || (edit.target === 'schema' && (!schemaEditable || !ready || applying || schemaEditing || linkLoading || (custom && !on && ownSchema !== chipSchema.current)));
+                const on = isOn(edit, original(edit), reading(edit));
+                const unusable = toggle(edit, original(edit), reading(edit)) === undefined || (edit.target === 'schema' && (!schemaEditable || !ready || applying || schemaEditing || linkLoading));
                 return (
                   <button key={edit.label} type="button" className="play-chip" aria-pressed={on} disabled={unusable} data-nudge={(n === 0 && ready && !touched) || undefined} onClick={() => chip(edit)}>
                     {edit.target === 'schema' && <Icon d={TABLE} size={13} />}

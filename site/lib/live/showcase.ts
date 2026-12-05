@@ -5,9 +5,9 @@ export const FEATURED = ['nested-fetching', 'left-joins', 'json-operators', 'uni
 
 /**
  * One click that changes an example: `from`, which its query (or, for `schema`, the sample schema)
- * holds exactly once, replaced by `to` (a schema's comment that names a type changed with it), never empty, so that the edit can be undone: a line dropped
- * is commented out. A chip is on while the text holds `to` in its place, and a second click puts
- * `from` back.
+ * holds exactly once, replaced by `to` (a schema's comment that names a type changed with it). A
+ * chip is on while the text is the example with the edit made, and a second click puts the example
+ * back; once the reader has changed the text otherwise, it does nothing.
  */
 export type Edit = {
   /** The slug of the example it belongs to. */
@@ -32,38 +32,24 @@ export const EDITS: Edit[] = [
   { example: 'recursive-queries', label: 'Aggregate into an array', target: 'query', from: 'select i from n', to: 'select array_agg(i) as numbers from n' },
 ];
 
-/** Every place `find` is in `text` as a whole: a fragment that starts or ends in a word starts or ends a token there, so `limit 1` is never found in `limit 10` or `limit 1.5`. */
-function places(text: string, find: string): number[] {
-  const word = /\w/;
-  // What carries a token on past a word: more of it, a decimal point, a `$`.
-  const more = /[\w.$]/;
-  const out: number[] = [];
-  for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + 1)) {
-    const before = word.test(find[0]!) && more.test(text[at - 1] ?? '');
-    const after = word.test(find.at(-1)!) && more.test(text[at + find.length] ?? '');
-    if (!before && !after) out.push(at);
-  }
-  return out;
+/** `original`, the example's query or the sample schema, with the edit made; undefined where `from` is not in it exactly once. */
+export function made(edit: Edit, original: string): string | undefined {
+  const at = original.indexOf(edit.from);
+  if (at < 0 || original.indexOf(edit.from, at + 1) >= 0) return undefined;
+  return original.slice(0, at) + edit.to + original.slice(at + edit.from.length);
 }
 
-/** Where `find` is in `text`, where it is there exactly once. */
-function once(text: string, find: string): number | undefined {
-  const at = places(text, find);
-  return at.length === 1 ? at[0] : undefined;
+/** Whether `text` is `original` with the edit made. */
+export function isOn(edit: Edit, original: string, text: string): boolean {
+  return text === made(edit, original);
 }
 
-/** Whether the edit is made in `text`: `to` there once, and `from` nowhere outside it (`join` → `left join` holds its `from` inside its `to`). */
-export function isOn(edit: Edit, text: string): boolean {
-  const at = once(text, edit.to);
-  if (at === undefined) return false;
-  for (const i of places(text, edit.from)) if (i < at || i + edit.from.length > at + edit.to.length) return false;
-  return true;
-}
-
-/** `text` with the edit made, or undone where it is made; undefined where the text no longer holds the side to replace exactly once. */
-export function toggle(edit: Edit, text: string): string | undefined {
-  const on = isOn(edit, text);
-  const [find, put] = on ? [edit.to, edit.from] : [edit.from, edit.to];
-  const at = once(text, find);
-  return at === undefined ? undefined : text.slice(0, at) + put + text.slice(at + find.length);
+/**
+ * `text` with the edit made or undone, where `text` is `original` as written or with the edit made;
+ * undefined for any other text. A chip acts on its example as written and on nothing the reader has
+ * typed, so it never rewrites SQL it was not made for.
+ */
+export function toggle(edit: Edit, original: string, text: string): string | undefined {
+  const edited = made(edit, original);
+  return text === original ? edited : text === edited ? original : undefined;
 }

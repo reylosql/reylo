@@ -20,7 +20,7 @@ import { HARD_EXAMPLES } from './hard-examples.ts';
 import { inferenceStatements, START } from './inference.ts';
 import { pgliteIo, readCatalog, replaceSchema, serverVersion } from './pg-io.ts';
 import { pgJsonschemaStub } from './pg-stub.ts';
-import { EDITS, FEATURED, isOn, toggle, type Edit } from './showcase.ts';
+import { EDITS, FEATURED, made, type Edit } from './showcase.ts';
 import type { Extension, PGlite as PGliteDb } from '@electric-sql/pglite';
 
 export type { Example, PlayData } from './app.tsx';
@@ -100,9 +100,8 @@ async function compute(): Promise<PlayData> {
       }
       const where = `lib/live/showcase.ts: the edit "${edit.label}" of "${base.title}"`;
       const text = edit.target === 'query' ? base.sql : schema;
-      const next = isOn(edit, text) ? undefined : toggle(edit, text);
+      const next = made(edit, text);
       if (next === undefined) throw new Error(`${where} no longer finds its text exactly once in the ${edit.target}`);
-      if (toggle(edit, next) !== text) throw new Error(`${where} cannot be undone`);
       let result: LiveResult;
       if (edit.target === 'query') result = await analyze(next);
       else {
