@@ -32,13 +32,15 @@ export const EDITS: Edit[] = [
   { example: 'recursive-queries', label: 'Aggregate into an array', target: 'query', from: 'select i from n', to: 'select array_agg(i) as numbers from n' },
 ];
 
-/** Every place `find` is in `text` as a whole: a fragment that starts or ends in a word starts or ends there, so `limit 1` is never found in `limit 10`. */
+/** Every place `find` is in `text` as a whole: a fragment that starts or ends in a word starts or ends a token there, so `limit 1` is never found in `limit 10` or `limit 1.5`. */
 function places(text: string, find: string): number[] {
   const word = /\w/;
+  // What carries a token on past a word: more of it, a decimal point, a `$`.
+  const more = /[\w.$]/;
   const out: number[] = [];
   for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + 1)) {
-    const before = word.test(find[0]!) && word.test(text[at - 1] ?? '');
-    const after = word.test(find.at(-1)!) && word.test(text[at + find.length] ?? '');
+    const before = word.test(find[0]!) && more.test(text[at - 1] ?? '');
+    const after = word.test(find.at(-1)!) && more.test(text[at + find.length] ?? '');
     if (!before && !after) out.push(at);
   }
   return out;
