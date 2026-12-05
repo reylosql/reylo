@@ -101,23 +101,36 @@ export function standardQuery(columns: string | undefined, ordered: boolean | un
 
 /** The text of a `.sql` file's module. Every type its query's type names is exported or comes from `reylo`, so a project that emits declarations can write the type of a value that holds the query. */
 export function queryModule(m: QueryModule): string {
+  return queryModuleAt(m).text;
+}
+
+/** `queryModule`, with the name it declares the query under and where each copy of its row type (`m.row`) starts in it: the exported `Row`'s, then the query's, which `.run()` gives. */
+export function queryModuleAt(m: QueryModule): { text: string; name: string; rows: [number, number] } {
   const name = queryName(m.fileName);
   const standard = standardQuery(m.columns, m.ordered);
   // The literal types go in the Query type directly rather than through the aliases, so a hover
   // shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`.
-  const query = `${m.doc}declare const ${name}: Query<${m.params}, ${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
-  return [
+  const before = `${m.doc}declare const ${name}: Query<${m.params}, `;
+  const query = `${before}${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
+  // The lines before the query's, and the query's with the lines after it.
+  const head = [
     reyloImport(m.params, m.row, m.columns ?? ""),
     `export type Params = ${m.params};`,
     `export type Row = ${m.row};`,
     `export type QueryError = ${m.queryError};`,
     ...(m.texts === undefined
-      ? [`${query};`]
+      ? []
       : [
           `export declare const sql: ${m.texts.sql === undefined ? "string" : JSON.stringify(m.texts.sql)};`,
           `export declare const raw: ${JSON.stringify(m.texts.raw)};`,
           `export declare const params: readonly [${m.texts.names.map((n) => JSON.stringify(n)).join(", ")}];`,
           ...(standard === undefined ? [] : [`export interface StandardQuery ${standard}`]),
+        ]),
+  ];
+  const tail = [
+    ...(m.texts === undefined
+      ? [`${query};`]
+      : [
           // The two texts go in by `typeof`, so a hover over the query names them and one over its
           // `sql` shows the statement.
           `${query} & {`,
@@ -132,5 +145,8 @@ export function queryModule(m: QueryModule): string {
         ]),
     `export default ${name};`,
     ``,
-  ].join("\n");
+  ];
+  const start = head.join("\n") + "\n";
+  const exported = head.slice(0, 2).join("\n").length + "\nexport type Row = ".length;
+  return { text: start + tail.join("\n"), name, rows: [exported, start.length + before.length] };
 }
