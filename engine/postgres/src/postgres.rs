@@ -1552,15 +1552,16 @@ impl<'a> Engine<'a> {
         // columns that refuse null of the relation and of each partition and child of it.
         let mut attnums: HashMap<(String, String), i32> = HashMap::new();
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut inherited: HashMap<String, HashSet<String>> = HashMap::new();
         for row in refusing.unwrap_or_default() {
             // A generated column of the relation or of a partition or child of it, whose expression
-            // counts where the column refuses null as any column does, and where a write of the
-            // statement can put a row there: an INSERT reaches no child of plain inheritance, and an
-            // UPDATE, a DELETE or a MERGE of the relation does, wherever it stands.
+            // counts where the column refuses null as any column does: for every write where an
+            // INSERT can put a row there, and else for the writes that reach a child of plain
+            // inheritance alone ([`analyze::Analysis::inherited_fills`]).
             if let (Some(relation), Some(Value::Null), Some(column), Some(not_null), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(3).and_then(as_bool), row.get(7).and_then(as_str)) {
-                let reached = row.get(8).and_then(as_bool) != Some(false) || parsed.inherited_writes.iter().any(|r| r == relation);
-                if reached && refused(column, not_null, row.get(4), row.get(5)) {
-                    generated.entry(relation.to_string()).or_default().insert(expression.to_string());
+                if refused(column, not_null, row.get(4), row.get(5)) {
+                    let routed = row.get(8).and_then(as_bool) != Some(false);
+                    (if routed { &mut generated } else { &mut inherited }).entry(relation.to_string()).or_default().insert(expression.to_string());
                 }
                 continue;
             }
@@ -1578,20 +1579,30 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // The columns only a child of plain inheritance refuses null in, for the writes that reach it.
+        let mut by_children: HashSet<(String, i32)> = HashSet::new();
+        for (relation, expressions) in &inherited {
+            for column in refused_by_generated(expressions, &trust) {
+                if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
+                    by_children.insert((relation.clone(), attnum));
+                }
+            }
+        }
         let columns = self.columns_by_name.borrow();
         // The column `column` of `relation` names, and whether it refuses null; a column the
         // refusals do not name keeps its NOT NULL alone.
-        let column_of = |relation: &String, column: &analyze::Filled| {
+        let column_of = |n: i32, relation: &String, column: &analyze::Filled| {
             let known = columns.get(relation)?;
             let (attnum, (name, not_null)) = match column {
                 analyze::Filled::Name(name) => known.iter().find(|(_, (c, _))| c == name),
                 analyze::Filled::Position(i) => known.iter().nth(*i),
             }?;
-            Some((name.clone(), refuses.get(&(relation.clone(), *attnum)).copied().unwrap_or(*not_null)))
+            let reaches = by_children.contains(&(relation.clone(), *attnum)) && parsed.inherited_fills.iter().any(|(m, r, c)| *m == n && r == relation && c == column);
+            Some((name.clone(), reaches || refuses.get(&(relation.clone(), *attnum)).copied().unwrap_or(*not_null)))
         };
         let mut fills: HashMap<i32, bool> = HashMap::new();
         for (n, relation, column) in &parsed.bare {
-            if let Some((_, refused)) = column_of(relation, column) {
+            if let Some((_, refused)) = column_of(*n, relation, column) {
                 *fills.entry(*n).or_insert(true) &= !refused;
             }
         }
@@ -1600,7 +1611,7 @@ impl<'a> Engine<'a> {
             if views.contains(relation) {
                 continue;
             }
-            if let Some((name, true)) = column_of(relation, column) {
+            if let Some((name, true)) = column_of(*n, relation, column) {
                 out.refused.push((*n, relation.clone(), name));
             }
         }

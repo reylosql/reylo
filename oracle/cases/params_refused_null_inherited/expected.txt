@@ -1,4 +1,6 @@
 checked_child_insert.sql: none (x: text(¬NUL)?) -> {  }
+checked_child_insert_beside_delete.sql: none (x: text(¬NUL)?) -> {  }
+checked_child_insert_beside_update.sql: none (y: text(¬NUL), x: text(¬NUL)?) -> {  }
 checked_child_insert_nested.sql: one (x: text(¬NUL)?) -> { x: text(¬NUL)? }
 checked_child_update.sql: none (x: text(¬NUL)) -> {  }
 checked_child_update_nested.sql: none (x: text(¬NUL)) -> {  }
