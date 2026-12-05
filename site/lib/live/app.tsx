@@ -395,7 +395,18 @@ function Tabs({ tab, onTab }: { tab: Tab; onTab(tab: Tab): void }) {
   return (
     <div className="play-tabs" role="group" aria-label="Left pane">
       {(['query', 'schema'] as const).map((t) => (
-        <button key={t} type="button" className="play-tab" aria-pressed={tab === t} onClick={() => onTab(t)}>
+        <button
+          key={t}
+          type="button"
+          className="play-tab"
+          aria-pressed={tab === t}
+          onClick={(e) => {
+            // Each pane draws these buttons in its head and the other pane is hidden: the focus moves to the same button in the pane now shown.
+            const focused = document.activeElement === e.currentTarget;
+            onTab(t);
+            if (focused) requestAnimationFrame(() => document.querySelector<HTMLElement>(`.${t === 'query' ? 'play-query' : 'play-schema-pane'} .play-tab[aria-pressed='true']`)?.focus());
+          }}
+        >
           {t === 'query' ? 'Query' : 'Schema'}
         </button>
       ))}
@@ -461,7 +472,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const schemaEditor = useRef<SchemaEditor>(undefined);
   // What the editor opens with: the schema shown, or the DDL of a link that failed.
   const schemaDraft = useRef<string>(undefined);
-  const schemaSent = useRef<{ id: number; ddl: string; edit?: boolean }>({ id: 0, ddl: '' });
+  // `edit`: a chip or Reset to sample sent it, so its changed lines flash; `chip`: a chip made it from the sample, so picking another example may put the sample back.
+  const schemaSent = useRef<{ id: number; ddl: string; edit?: boolean; chip?: boolean }>({ id: 0, ddl: '' });
   const schemaParam = useRef<string>(undefined);
   // The schema an edit's chip made, which picking another example puts back to the sample.
   const chipSchema = useRef<string>(undefined);
@@ -607,9 +619,9 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   }, [data, first, remember, connect]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // DDL for the worker, whose answer, by its id, onSchema takes; `edit` where an edit's chip sent it, so its changed lines flash.
-  function sendSchema(channel: Channel | undefined, ddl: string, edit = false) {
+  function sendSchema(channel: Channel | undefined, ddl: string, edit = false, chip = false) {
     const id = schemaSent.current.id + 1;
-    schemaSent.current = { id, ddl, edit };
+    schemaSent.current = { id, ddl, edit, chip };
     setApplying(true);
     channel?.postMessage({ schema: ddl, id });
   }
@@ -618,7 +630,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const onSchema = useRef<(m: Extract<FromChannel, { kind: 'schema' }>) => void>(() => {});
   onSchema.current = (m) => {
     if (m.id !== schemaSent.current.id) return;
-    const { ddl, edit } = schemaSent.current;
+    const { ddl, edit, chip } = schemaSent.current;
     document.documentElement.removeAttribute(SCHEMA_LINK);
     setApplying(false);
     const fromLink = linkLoading;
@@ -642,7 +654,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     const before = ownSchema ?? sampleSchema;
     const sample = ddl.trim() === sampleSchema.trim();
     setOwnSchema(sample ? undefined : ddl);
-    chipSchema.current = edit && !sample ? ddl : undefined;
+    chipSchema.current = chip && !sample ? ddl : undefined;
     customRef.current = !sample;
     setSchemaFailure(undefined);
     setSchemaEditing(false);
@@ -693,7 +705,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     setBase(e.slug);
     setTab('query');
     // A schema an edit's chip made belongs to the example it was offered for.
-    if ((chipSchema.current !== undefined && ownSchema === chipSchema.current) || (applying && schemaSent.current.edit)) sendSchema(worker.current, sampleSchema);
+    if ((chipSchema.current !== undefined && ownSchema === chipSchema.current) || (applying && schemaSent.current.chip)) sendSchema(worker.current, sampleSchema);
     if (editor.current) {
       editor.current.setText(e.sql);
       armed.current = false;
@@ -719,7 +731,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
     const next = toggle(edit, text);
     if (next === undefined) return;
     armed.current = true;
-    if (edit.target === 'schema') return sendSchema(worker.current, next, true);
+    // A chip's edit of the sample, or of another chip's, is the chips' to undo; one made on the reader's own schema stays theirs.
+    if (edit.target === 'schema') return sendSchema(worker.current, next, true, ownSchema === undefined || ownSchema === chipSchema.current);
     if (editor.current) editor.current.setText(next);
     else {
       latest.current = next;

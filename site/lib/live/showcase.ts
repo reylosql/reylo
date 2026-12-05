@@ -22,7 +22,7 @@ export const EDITS: Edit[] = [
   { example: 'nested-fetching', label: 'Look up by name', target: 'query', from: '\nwhere u.id = :id::int', to: '\nwhere u.name = :name' },
   { example: 'nested-fetching', label: 'Comment out the where', target: 'query', from: '\nwhere u.id = :id::int', to: '\n-- where u.id = :id::int' },
   { example: 'nested-fetching', label: 'Make posts.title nullable', target: 'schema', from: '  title text not null,', to: '  title text,' },
-  { example: 'left-joins', label: 'left join → join', target: 'query', from: 'left join (', to: 'join (' },
+  { example: 'left-joins', label: 'left join → join', target: 'query', from: '\nleft join (', to: '\njoin (' },
   { example: 'left-joins', label: 'Make users.name nullable', target: 'schema', from: '  name text not null,  -- name: string', to: '  name text,  -- name: string | null' },
   { example: 'json-operators', label: 'Require "code"', target: 'schema', from: '"code": { "type": "string" }\n      }\n    }', to: '"code": { "type": "string" }\n      },\n      "required": ["code"]\n    }' },
   { example: 'unions', label: 'limit 1', target: 'query', from: 'limit :limit::int', to: 'limit 1' },
@@ -32,17 +32,29 @@ export const EDITS: Edit[] = [
   { example: 'recursive-queries', label: 'Aggregate into an array', target: 'query', from: 'select i from n', to: 'select array_agg(i) as numbers from n' },
 ];
 
+/** Every place `find` is in `text` as a whole: a fragment that starts or ends in a word starts or ends there, so `limit 1` is never found in `limit 10`. */
+function places(text: string, find: string): number[] {
+  const word = /\w/;
+  const out: number[] = [];
+  for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + 1)) {
+    const before = word.test(find[0]!) && word.test(text[at - 1] ?? '');
+    const after = word.test(find.at(-1)!) && word.test(text[at + find.length] ?? '');
+    if (!before && !after) out.push(at);
+  }
+  return out;
+}
+
 /** Where `find` is in `text`, where it is there exactly once. */
 function once(text: string, find: string): number | undefined {
-  const at = text.indexOf(find);
-  return at < 0 || text.indexOf(find, at + 1) >= 0 ? undefined : at;
+  const at = places(text, find);
+  return at.length === 1 ? at[0] : undefined;
 }
 
 /** Whether the edit is made in `text`: `to` there once, and `from` nowhere outside it (`join` → `left join` holds its `from` inside its `to`). */
 export function isOn(edit: Edit, text: string): boolean {
   const at = once(text, edit.to);
   if (at === undefined) return false;
-  for (let i = text.indexOf(edit.from); i >= 0; i = text.indexOf(edit.from, i + 1)) if (i < at || i + edit.from.length > at + edit.to.length) return false;
+  for (const i of places(text, edit.from)) if (i < at || i + edit.from.length > at + edit.to.length) return false;
   return true;
 }
 

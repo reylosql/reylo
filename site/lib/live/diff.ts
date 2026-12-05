@@ -31,10 +31,20 @@ export function changes(prev: string, next: string): Marks {
   const a = words(prev);
   const b = words(next);
   const lines = next.split('\n');
-  const pairs = common(
-    a.map((w) => w.text),
-    b.map((w) => w.text),
-  );
+  // The words both start and end with are matched first, so an edit's comparison is only the few words around it.
+  let head = 0;
+  while (head < a.length && head < b.length && a[head]!.text === b[head]!.text) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail]!.text === b[b.length - 1 - tail]!.text) tail++;
+  const midA = a.slice(head, a.length - tail).map((w) => w.text);
+  const midB = b.slice(head, b.length - tail).map((w) => w.text);
+  // Past a bound, whatever changed in the middle flashes whole rather than holding up the page.
+  const middle = midA.length * midB.length > 250_000 ? [] : common(midA, midB);
+  const pairs: [number, number][] = [
+    ...Array.from({ length: head }, (_, k) => [k, k] as [number, number]),
+    ...middle.map(([i, j]) => [i + head, j + head] as [number, number]),
+    ...Array.from({ length: tail }, (_, k) => [a.length - tail + k, b.length - tail + k] as [number, number]),
+  ];
   const marked = new Set<number>();
   // Between two matched words (and before the first, after the last): what `next` added there, or, where it only took words out, the word before the gap.
   let i = 0;
