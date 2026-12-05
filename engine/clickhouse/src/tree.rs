@@ -829,9 +829,11 @@ pub fn folded(lines: &[&str]) -> Option<Vec<bool>> {
 
 /// Which items of a SELECT's list hold a scalar subquery as the statement writes it, from the
 /// tree the server builds before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`): a
-/// subquery among what the item computes that is no argument of an `IN` or an `exists`. The server
-/// runs it as it describes the statement, and its answer types the item even where a parameter's
-/// value folds away the branch that holds it, which the resolved tree then no longer shows
+/// subquery among what the item computes, wherever it stands, inside the subquery of an `IN` or an
+/// `exists` too; that subquery itself is a set, and a derived table or a WITH query a source of
+/// rows, but a scalar subquery inside either is still one. The server runs it as it describes the
+/// statement, and its answer types the item even where a parameter's value or another constant
+/// folds away the branch that holds it, which the resolved tree then no longer shows
 /// ([`folded`]). An item that names a column of a derived table or a WITH query holds what that
 /// column's item holds ([`Tree::written_source`]). Of a set operation, an item where any of its
 /// queries' does. `None` where the lines are no such tree.
@@ -846,20 +848,14 @@ pub fn written_subqueries(lines: &[&str]) -> Option<Vec<bool>> {
         (tree.kind(list) == "LIST" && tree.nodes[arguments].1 == "ARGUMENTS").then_some(())?;
         function(tree.nodes[parent(arguments)?].1).map(|(name, _)| name)
     };
-    let holds = |item: usize| {
-        let mut j = item;
-        while j < tree.end(item) {
-            if matches!(tree.kind(j), "QUERY" | "UNION") {
-                if !argument_of(j).is_some_and(|name| SETS.contains(&name)) {
-                    return true;
-                }
-                j = tree.end(j);
-            } else {
-                j += 1;
-            }
-        }
-        false
+    // A query a FROM reads, a WITH query, or one of a set operation's: a source of rows.
+    let source = |j: usize| {
+        parent(j).is_some_and(|p| {
+            let listed_in = |section: &str| tree.kind(p) == "LIST" && parent(p).is_some_and(|s| tree.nodes[s].1 == section);
+            matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION") || listed_in("WITH") || listed_in("QUERIES")
+        })
     };
+    let holds = |item: usize| (item..tree.end(item)).any(|j| matches!(tree.kind(j), "QUERY" | "UNION") && !argument_of(j).is_some_and(|name| SETS.contains(&name)) && !source(j));
     // The queries of a set operation, each in turn, or the one query.
     let mut queries = Vec::new();
     let mut pending = vec![0];
@@ -1429,6 +1425,70 @@ mod tests {
         .join("\n");
         assert_eq!(written_subqueries(&tree.lines().collect::<Vec<_>>()), Some(vec![true, true, false, false, false]));
         assert_eq!(written_subqueries(&["Expression"]), None);
+    }
+
+    #[test]
+    fn a_scalar_subquery_inside_an_in_s_or_an_exists_s_subquery_is_one_too() {
+        // SELECT exists(SELECT (SELECT 2) AS a FROM (SELECT 3 AS b) AS s) AS x, 1 IN (SELECT b FROM (SELECT 1 AS b) AS s) AS y, 1 IN (SELECT 1 UNION ALL SELECT 2) AS z, as ClickHouse 26.9 parses it: `x`'s set holds a scalar subquery, `y`'s a derived table and `z`'s a set operation.
+        let tree = r#"QUERY id: 0
+  PROJECTION
+    LIST id: 1, nodes: 3
+      FUNCTION id: 2, alias: x, function_name: exists, function_type: ordinary
+        ARGUMENTS
+          LIST id: 3, nodes: 1
+            QUERY id: 4, is_subquery: 1
+              PROJECTION
+                LIST id: 5, nodes: 1
+                  QUERY id: 6, alias: a, is_subquery: 1
+                    PROJECTION
+                      LIST id: 7, nodes: 1
+                        CONSTANT id: 8, constant_value: UInt64_2, constant_value_type: UInt8
+                    JOIN TREE
+                      IDENTIFIER id: 9, identifier: system.one
+              JOIN TREE
+                QUERY id: 10, alias: s, is_subquery: 1
+                  PROJECTION
+                    LIST id: 11, nodes: 1
+                      CONSTANT id: 12, alias: b, constant_value: UInt64_3, constant_value_type: UInt8
+                  JOIN TREE
+                    IDENTIFIER id: 13, identifier: system.one
+      FUNCTION id: 14, alias: y, function_name: in, function_type: ordinary
+        ARGUMENTS
+          LIST id: 15, nodes: 2
+            CONSTANT id: 16, constant_value: UInt64_1, constant_value_type: UInt8
+            QUERY id: 17, is_subquery: 1
+              PROJECTION
+                LIST id: 18, nodes: 1
+                  IDENTIFIER id: 19, identifier: b
+              JOIN TREE
+                QUERY id: 20, alias: s, is_subquery: 1
+                  PROJECTION
+                    LIST id: 21, nodes: 1
+                      CONSTANT id: 22, alias: b, constant_value: UInt64_1, constant_value_type: UInt8
+                  JOIN TREE
+                    IDENTIFIER id: 23, identifier: system.one
+      FUNCTION id: 24, alias: z, function_name: in, function_type: ordinary
+        ARGUMENTS
+          LIST id: 25, nodes: 2
+            CONSTANT id: 26, constant_value: UInt64_1, constant_value_type: UInt8
+            UNION id: 27, is_subquery: 1, union_mode: UNION_ALL
+              QUERIES
+                LIST id: 28, nodes: 2
+                  QUERY id: 29
+                    PROJECTION
+                      LIST id: 30, nodes: 1
+                        CONSTANT id: 31, constant_value: UInt64_1, constant_value_type: UInt8
+                    JOIN TREE
+                      IDENTIFIER id: 32, identifier: system.one
+                  QUERY id: 33
+                    PROJECTION
+                      LIST id: 34, nodes: 1
+                        CONSTANT id: 35, constant_value: UInt64_2, constant_value_type: UInt8
+                    JOIN TREE
+                      IDENTIFIER id: 36, identifier: system.one
+  JOIN TREE
+    IDENTIFIER id: 37, identifier: system.one"#;
+        assert_eq!(written_subqueries(&tree.lines().collect::<Vec<_>>()), Some(vec![true, false, false]));
     }
 
     #[test]
