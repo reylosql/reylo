@@ -171,3 +171,13 @@ test("a workspace whose packages don't include the app, as one in a directory ab
 test("a lone package whose pnpm-workspace.yaml holds only pnpm's settings is an app, not a workspace's root", () => {
   assert.deepEqual(of("mysql", ["mysql2"], [], { "pnpm-workspace.yaml": "onlyBuiltDependencies:\n  - better-sqlite3\n" }), ["mysql2Driver"]);
 });
+
+test("a workspace's packages are those its patterns include and don't exclude, at any depth", () => {
+  const top = pkg({ name: "top", dependencies: { pg: "*" } }, { "pnpm-workspace.yaml": "packages:\n  - apps/**\n  - '!apps/archive/**'\n" });
+  const deep = pkg({ name: "deep", dependencies: { postgres: "*" } }, {}, join(top, "apps", "a", "b", "c", "d", "e", "deep"));
+  pkg({ name: "old", dependencies: { "@neondatabase/serverless": "*" } }, {}, join(top, "apps", "archive", "old"));
+  // The root's dependencies reach a member six levels down.
+  assert.deepEqual(installedDrivers("postgres", deep)!.drivers, ["pgDriver", "postgresJsDriver"]);
+  // And an excluded directory is no member.
+  assert.deepEqual(installedDrivers("postgres", top, { workspace: true })!.drivers, ["pgDriver", "postgresJsDriver"]);
+});

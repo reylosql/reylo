@@ -210,7 +210,7 @@ function readAppNow(app: string, dir: string | undefined, workspace: boolean): R
   const found = workspaceRoot(appDir);
   const members = found === undefined ? undefined : workspacePackages(found, watched);
   // A workspace whose packages don't include the app, as one in a directory above its repository, isn't its.
-  const root = found !== undefined && (found === appDir || members!.dirs.includes(appDir)) ? found : undefined;
+  const root = found !== undefined && (found === appDir || members!.member(appDir)) ? found : undefined;
   // A build rooted at a workspace's root builds whichever of its apps it is given, which the root does not say.
   if (root === appDir && !workspace) return undefined;
   const packages = root ? members!.byName : new Map<string, string>();
@@ -286,7 +286,7 @@ function workspaceRoot(dir: string): string | undefined {
 }
 
 /** The packages of the workspace at `root`, from the globs its pnpm-workspace.yaml, package.json or deno.json lists: their directories, and those with a name by it. */
-function workspacePackages(root: string, watched: Set<string>): { byName: Map<string, string>; dirs: string[] } {
+function workspacePackages(root: string, watched: Set<string>): { byName: Map<string, string>; dirs: string[]; member: (dir: string) => boolean } {
   const globs: string[] = [];
   const text = (f: string) => {
     try {
@@ -322,20 +322,30 @@ function workspacePackages(root: string, watched: Set<string>): { byName: Map<st
       globs.push(...ws.filter((w): w is string => typeof w === "string"));
     } catch {}
   }
-  const patterns = globs.map((g) => g.trim().replace(/^["']|["']$/g, "").replace(/^\.\//, "").replace(/\/+$/, "")).filter((g) => g && !g.startsWith("!"));
-  const matchers = patterns.map(globMatcher);
+  const patterns = globs.map((g) => g.trim().replace(/^["']|["']$/g, "")).map((g) => (g.startsWith("!") ? `!${clean(g.slice(1))}` : clean(g))).filter((g) => g && g !== "!");
+  const included = patterns.filter((g) => !g.startsWith("!")).map(globMatcher);
+  const excluded = patterns.filter((g) => g.startsWith("!")).map((g) => globMatcher(g.slice(1)));
+  // A directory is a member where a pattern includes it and none excludes it, however deep it is.
+  const member = (dir: string) => {
+    const rel = relative(root, dir).split(sep).join("/");
+    return included.some((m) => m.test(rel)) && !excluded.some((m) => m.test(rel)) && existsSync(join(dir, "package.json"));
+  };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
-  for (const d of directories(root, 5)) {
-    const rel = relative(root, d).split(sep).join("/");
-    if (!matchers.some((m) => m.test(rel)) || !existsSync(join(d, "package.json"))) continue;
+  for (const d of directories(root, 10)) {
+    if (!member(d)) continue;
     dirs.push(d);
     try {
       const name = (JSON.parse(readFileSync(join(d, "package.json"), "utf8")) as Manifest).name;
       if (name) byName.set(name, d);
     } catch {}
   }
-  return { byName, dirs };
+  return { byName, dirs, member };
+}
+
+/** A workspace glob as written, without a leading `./` or a trailing `/`. */
+function clean(glob: string): string {
+  return glob.replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
 /** A workspace glob as a test of a directory's path from the root: `*` within one level, `**` across any, and `{a,b}` either. */

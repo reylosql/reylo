@@ -536,9 +536,11 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  const drivers = config.js?.drivers;
-  // Checked against the dialect a URL or the cache names: with neither, the project's own error says what is missing.
-  if (drivers !== undefined && (url ? dialect !== undefined : cached.length === 1)) {
+  // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
+  // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
+  const known = url ? dialect !== undefined : cached.length === 1;
+  const drivers = known ? config.js?.drivers : undefined;
+  if (drivers !== undefined) {
     // The place of a name in the key's list, or of the key.
     const at = (name?: string) => {
       const key = /^([ \t]*)drivers[ \t]*:/m.exec(text ?? "");

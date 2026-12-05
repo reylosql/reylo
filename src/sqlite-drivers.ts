@@ -782,13 +782,15 @@ function projectChecks(root: string, named?: readonly string[]): Check[] {
   const file = join(packageDir(root), "package.json");
   const require = createRequire(file);
   if (named !== undefined) {
+    // A package by the name it is installed under, where the package.json aliases it (`"lite": "npm:sqlite3@6"`).
+    const installed = (name: string) => readManifest(file)?.declared.get(name) ?? name;
     const asked = new Set(named.flatMap((n) => [n, ...carried(n)]).map((n) => (ASKED as Record<string, string | undefined>)[n]));
     return DRIVERS.flatMap((driver): Check[] => {
       if (!asked.has(driver.name) || typeof driver.check !== "function") return [];
       if (driver.name === "node:sqlite") return [{ driver, dir: undefined }];
       const [own] = driver.from;
       for (const from of driver.from) {
-        const at = find(require, from);
+        const at = find(require, installed(from));
         const dir = at === undefined || from === own ? at : find(createRequire(join(at, "package.json")), own!);
         if (dir !== undefined) return [{ driver, dir }];
       }

@@ -220,6 +220,10 @@ test("js.drivers names the drivers a statement is prepared on, from where each r
   // A driver that can't be loaded here is left out, as one the package.json names is.
   assert.deepEqual(projectDrivers(root, ["sqlite3"]), []);
   assert.deepEqual(projectDrivers(root, ["bun:sqlite"]), []);
+  // One the package.json installs under an alias, by the name it aliases.
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { lite: "npm:sqlite3@*" } }));
+  symlinkSync(join(DRIVERS, "sqlite3"), join(root, "node_modules", "lite"));
+  assert.deepEqual(projectDrivers(root, ["sqlite3"]), ["sqlite3"]);
 });
 
 test("an analysis read from reylo/.cache/ is checked on the drivers too", { skip }, async () => {
