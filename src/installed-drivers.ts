@@ -15,7 +15,7 @@
 // drizzle-orm, or a driver its tests use, or no package.json at all) says nothing of which driver it
 // has, and its modules pass every one, as does a build rooted at a workspace's root.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import type { Dialect } from "./execute.ts";
 
 /**
@@ -323,12 +323,14 @@ function workspacePackages(root: string, watched: Set<string>): { byName: Map<st
     } catch {}
   }
   const patterns = globs.map((g) => g.trim().replace(/^["']|["']$/g, "")).map((g) => (g.startsWith("!") ? `!${clean(g.slice(1))}` : clean(g))).filter((g) => g && g !== "!");
-  const included = patterns.filter((g) => !g.startsWith("!")).map(globMatcher);
-  const excluded = patterns.filter((g) => g.startsWith("!")).map((g) => globMatcher(g.slice(1)));
-  // A directory is a member where a pattern includes it and none excludes it, however deep it is.
+  const included = patterns.filter((g) => !g.startsWith("!"));
+  const excluded = patterns.filter((g) => g.startsWith("!")).map((g) => g.slice(1));
+  // A directory is a member where a pattern includes it and none excludes it, however deep it is,
+  // matched as the package managers match it, by its package.json: `apps/old/**` takes `apps/old`.
   const member = (dir: string) => {
-    const rel = relative(root, dir).split(sep).join("/");
-    return included.some((m) => m.test(rel)) && !excluded.some((m) => m.test(rel)) && existsSync(join(dir, "package.json"));
+    const file = `${relative(root, dir).split(sep).join("/")}/package.json`;
+    const matches = (glob: string) => matchesGlob(file, `${glob}/package.json`);
+    return included.some(matches) && !excluded.some(matches) && existsSync(join(dir, "package.json"));
   };
   const byName = new Map<string, string>();
   const dirs: string[] = [];
@@ -346,26 +348,6 @@ function workspacePackages(root: string, watched: Set<string>): { byName: Map<st
 /** A workspace glob as written, without a leading `./` or a trailing `/`. */
 function clean(glob: string): string {
   return glob.replace(/^\.\//, "").replace(/\/+$/, "");
-}
-
-/** A workspace glob as a test of a directory's path from the root: `*` within one level, `**` across any, and `{a,b}` either. */
-function globMatcher(glob: string): RegExp {
-  let re = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i]!;
-    if (c === "*" && glob[i + 1] === "*") {
-      re += ".*";
-      i++;
-      if (glob[i + 1] === "/") i++;
-    } else if (c === "*") re += "[^/]*";
-    else if (c === "?") re += "[^/]";
-    else if (c === "{") {
-      const end = glob.indexOf("}", i);
-      re += `(?:${glob.slice(i + 1, end).split(",").map((s) => s.replace(/[.+^$()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")).join("|")})`;
-      i = end;
-    } else re += c.replace(/[.+^$()|[\]\\]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`);
 }
 
 /** Directories a workspace's packages never sit in: dependencies and build output. */

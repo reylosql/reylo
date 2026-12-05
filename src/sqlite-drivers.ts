@@ -790,7 +790,7 @@ function projectChecks(root: string, named?: readonly string[]): Check[] {
       if (driver.name === "node:sqlite") return [{ driver, dir: undefined }];
       const [own] = driver.from;
       for (const from of driver.from) {
-        const at = find(require, installed(from));
+        const at = find(require, installed(from)) ?? find(require, from);
         const dir = at === undefined || from === own ? at : find(createRequire(join(at, "package.json")), own!);
         if (dir !== undefined) return [{ driver, dir }];
       }
