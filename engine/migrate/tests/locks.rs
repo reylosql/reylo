@@ -84,6 +84,14 @@ async fn with_writer(url: &str, db: &mut Db, files: &[String], writer: &str) -> 
     // let a slow connection miss a file's whole lock, which then measured as no wait at all.
     let deadline = Instant::now() + Duration::from_secs(60);
     while ready.load(Ordering::Relaxed) < 2 {
+        if task.is_finished() || monitor.is_finished() {
+            // One of them failed on its way up: its own error, at once, rather than the deadline's.
+            stop.store(true, Ordering::Relaxed);
+            let (runs, longest) = (task.await, monitor.await);
+            runs.unwrap();
+            longest.unwrap();
+            return Err("the writer or the monitor stopped before the first file".to_string());
+        }
         assert!(Instant::now() < deadline, "the writer and the monitor were not under way within a minute");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
