@@ -336,8 +336,9 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
 ///   composite type's, has an attribute of, or that names an OUT, INOUT or TABLE parameter of some
 ///   function, a column of the rows it returns: such a call over such a row is that column.
 /// - `type`: a function name a user's type also has.
-/// - `cast`: a built-in type a cast may target and keep its argument's nullability: no user's
-///   type has its name and no user's cast function targets it.
+/// - `cast`: a type a cast may target and keep its argument's nullability, with its oid: a
+///   built-in one, or a type of a user's, an array type included, that no other type has the name
+///   of; no user's type has a built-in one's name, and no user's cast function targets it.
 /// - `cast from`: a built-in type no user's type has the name of, but a user's cast function
 ///   targets, with its oid and the built-in types that function's source is the base type of: a
 ///   cast to it from any other built-in type is a built-in one.
@@ -484,9 +485,11 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{2283,2277,2776,3500,3831,4537,2276,2249,2287}'::pg_catalog.oid[])))) \
     UNION ALL SELECT 'type', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
     WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
-    UNION ALL SELECT 'cast', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
-    WHERE t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
-    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname) \
+    UNION ALL SELECT 'cast', t.typname::pg_catalog.text, NULL, t.oid::pg_catalog.int8, NULL FROM pg_catalog.pg_type t \
+    WHERE ((t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname)) \
+    OR (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typtype OPERATOR(pg_catalog.=) ANY ('{b,c,d,e,m,r}'::pg_catalog.\"char\"[]) \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.<>) t.oid AND u.typname OPERATOR(pg_catalog.=) t.typname))) \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
     UNION ALL SELECT 'cast from', t.typname::pg_catalog.text, \
     ARRAY(SELECT DISTINCT s.s::pg_catalog.int8 FROM pg_catalog.pg_cast c JOIN sources s ON s.b OPERATOR(pg_catalog.=) c.castsource \
@@ -738,6 +741,9 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
                             trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                            if let Some(oid) = row.get(3).and_then(as_u32) {
+                                trust.cast_oids.insert(name.to_string(), oid);
+                            }
                         }
                     }
                     Some(JSONB_CASTS_RAISE) => trust.jsonb_casts_raise = true,
@@ -3017,7 +3023,13 @@ impl<'a> Engine<'a> {
                     },
                     _ => None,
                 };
-                // A type the registry has not read may be an array, whose elements say nothing.
+                // The types the rules name are read before they are asked which are arrays: one
+                // the registry has not read may be an array, whose elements say nothing.
+                let mut named = Vec::new();
+                for claim in claims.iter().flatten() {
+                    infer::named_types(claim, leaves.as_deref(), &mut named);
+                }
+                self.types(&named)?;
                 let registry = self.registry.borrow();
                 let is_array = |o: u32| registry.get(registry.resolve_domain(o)).is_none_or(|t| t.kind == crate::pgtypes::TypeKind::Array);
                 // Elements nest only where their type is read: one not read says nothing.
