@@ -1,10 +1,10 @@
-// What changed between the types a reader saw and the types an edit gave them, so the types pane (lib/live/app.tsx) can flash it: each new line's new words, or the whole line where something was only taken out of it (a `| null` gone). Lines are matched by their longest common subsequence, then the words of each changed line against the line it replaced.
+// What changed between the types a reader saw and the types an edit gave them, so the types pane (lib/live/app.tsx) can flash it: the words that are new, or where words were only taken out (a `| null` gone), the word before them. Words are matched across the whole text by their longest common subsequence, never line by line, since a type that grows past the pane's width is broken over new lines with nothing else changed.
 
-/** For a line of the new text, by its index, the character ranges that are new in it, or `line` where it changed with nothing added. */
-export type Marks = Map<number, [number, number][] | 'line'>;
+/** For a line of the new text, by its index, the character ranges that are new in it. */
+export type Marks = Map<number, [number, number][]>;
 
 /** The pairs of indexes, in order, of a longest common subsequence of `a` and `b`. */
-function common<T>(a: T[], b: T[]): [number, number][] {
+function common(a: string[], b: string[]): [number, number][] {
   const n = a.length;
   const m = b.length;
   const table = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
@@ -18,62 +18,45 @@ function common<T>(a: T[], b: T[]): [number, number][] {
   return pairs;
 }
 
-const WORD = /\s+|[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|./g;
+const WORD = /[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S/g;
 
-/** The ranges of `line`'s words that `before` does not have where they stand; where words were only taken out, the word before the first gap (`number` where `| null` was). */
-function newWords(before: string, line: string): [number, number][] {
-  const a = before.match(WORD) ?? [];
-  const b = [...line.matchAll(WORD)];
-  const pairs = common(a, b.map((m) => m[0]));
-  const kept = new Set(pairs.map(([, j]) => j));
-  const ranges: [number, number][] = [];
-  if (kept.size === b.length) {
-    // Nothing added: the last kept word that isn't space before the first word of `before` that went.
-    const gone = a.findIndex((_, i) => !pairs.some(([k]) => k === i));
-    const prior = pairs.filter(([i, j]) => i < gone && /\S/.test(b[j]![0])).at(-1);
-    if (prior) ranges.push([b[prior[1]]!.index!, b[prior[1]]!.index! + b[prior[1]]![0].length]);
-    return ranges;
-  }
-  b.forEach((m, j) => {
-    if (kept.has(j) || /^\s+$/.test(m[0])) return;
-    const start = m.index!;
-    const end = start + m[0].length;
-    const last = ranges.at(-1);
-    // Words new together, with only space between them, flash as one.
-    if (last && /^\s*$/.test(line.slice(last[1], start))) last[1] = end;
-    else ranges.push([start, end]);
-  });
-  return ranges;
+type Word = { text: string; line: number; start: number; end: number };
+
+function words(text: string): Word[] {
+  return text.split('\n').flatMap((line, n) => [...line.matchAll(WORD)].map((m) => ({ text: m[0], line: n, start: m.index!, end: m.index! + m[0].length })));
 }
 
 /** What is new in `next` against `prev`, by line. */
 export function changes(prev: string, next: string): Marks {
-  const a = prev.split('\n');
-  const b = next.split('\n');
-  const marks: Marks = new Map();
-  const pairs = [...common(a, b), [a.length, b.length] as [number, number]];
+  const a = words(prev);
+  const b = words(next);
+  const lines = next.split('\n');
+  const pairs = common(
+    a.map((w) => w.text),
+    b.map((w) => w.text),
+  );
+  const marked = new Set<number>();
+  // Between two matched words (and before the first, after the last): what `next` added there, or, where it only took words out, the word before the gap.
   let i = 0;
   let j = 0;
-  for (const [pi, pj] of pairs) {
-    // The lines between two matched ones: each new one against the old one in its place, if any.
-    for (let k = 0; j + k < pj; k++) {
-      const line = b[j + k]!;
-      const old = i + k < pi ? a[i + k] : undefined;
-      if (old === undefined) {
-        const indent = /^\s*/.exec(line)![0].length;
-        if (line.length > indent) marks.set(j + k, [[indent, line.length]]);
-        continue;
-      }
-      const ranges = newWords(old, line);
-      marks.set(j + k, ranges.length ? ranges : 'line');
-    }
-    // Lines only taken out: the line before where they were (or after, at the top) flashes whole.
+  for (const [pi, pj] of [...pairs, [a.length, b.length] as [number, number]]) {
+    for (let k = j; k < pj; k++) marked.add(k);
     if (pj === j && pi > i) {
       const at = j > 0 ? j - 1 : pj;
-      if (at < b.length && !marks.has(at)) marks.set(at, 'line');
+      if (at < b.length) marked.add(at);
     }
     i = pi + 1;
     j = pj + 1;
+  }
+  const marks: Marks = new Map();
+  for (const k of [...marked].sort((x, y) => x - y)) {
+    const w = b[k]!;
+    const ranges = marks.get(w.line) ?? [];
+    const last = ranges.at(-1);
+    // Words new together, with only space between them on their line, flash as one.
+    if (last && marked.has(k - 1) && b[k - 1]!.line === w.line && /^\s*$/.test(lines[w.line]!.slice(last[1], w.start))) last[1] = w.end;
+    else ranges.push([w.start, w.end]);
+    marks.set(w.line, ranges);
   }
   return marks;
 }
