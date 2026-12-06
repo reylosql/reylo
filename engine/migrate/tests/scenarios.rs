@@ -4937,6 +4937,8 @@ on!(
     a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is,
     a_database_that_ran_every_migration_is_recorded_whole,
     history_push_records_past_a_replaced_function_and_a_dropped_partition,
+    history_push_moves_no_migration_on_a_match_it_doesnt_show,
+    the_dry_run_says_where_the_databases_partitions_went_untested,
     the_fingerprint_leaves_out_only_what_is_a_childs,
     a_comment_above_a_cut_off_build_is_read_past,
     table_guesses_name_their_schema,
@@ -10110,6 +10112,37 @@ mod adversarial {
         let out = p.output();
         assert!(!out.contains("hasn't run"), "{out}");
         assert_eq!(p.history().await.len(), 3, "{out}");
+    }
+
+    pub async fn history_push_moves_no_migration_on_a_match_it_doesnt_show(mut p: P) {
+        // Retention dropped both partitions: the index the last migration made on one of them shows
+        // nothing, so nothing says it ran ahead of the one before, and all three are recorded.
+        let (a, b, c) = ("20261027100000_events.sql", "20261027110000_next.sql", "20261027120000_index.sql");
+        p.file(a, "create table events (id int, at date) partition by range (at); create table events_2023 partition of events for values from ('2023-01-01') to ('2024-01-01');");
+        p.file(b, "create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01');");
+        p.file(c, "create index events_2023_id on events_2023 (id);");
+        p.schema("create table events (id int, at date) partition by range (at); create table events_2023 partition of events for values from ('2023-01-01') to ('2024-01-01'); create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01'); create index events_2023_id on events_2023 (id);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("delete from __reylo_migrations where name <> '20261027100000_events.sql'; drop table events_2023; drop table events_2024").await;
+        p.output();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("runs before") && !out.contains("hasn't run"), "{out}");
+        assert_eq!(p.history().await.len(), 3, "{out}");
+    }
+
+    pub async fn the_dry_run_says_where_the_databases_partitions_went_untested(mut p: P) {
+        // The app moved a row out of the default partition into a year's partition of its own,
+        // which the replay, holding that row in its default, can't be given.
+        let events = "create table events (id int, at date) partition by range (at); create table events_default partition of events default;";
+        p.file("20261027100000_events.sql", &format!("{events} insert into events values (1, '2025-01-15');"));
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("delete from events where id = 1; create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); insert into events values (1, '2025-01-15')").await;
+        p.file("20261027110000_june.sql", "create table events_2025_06 partition of events for values from ('2025-06-01') to ('2025-07-01');");
+        p.schema(&format!("{events} create table events_2025_06 partition of events for values from ('2025-06-01') to ('2025-07-01');"));
+        p.output();
+        p.dry_run().await;
+        assert_has!(p.output(), r"! The pending migrations weren't tested on this database's own partitions, which a shadow couldn't take");
     }
 
     pub async fn a_schemas_table_is_never_read_as_a_renamed_tables_column(mut p: P) {

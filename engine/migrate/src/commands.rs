@@ -2422,6 +2422,9 @@ pub struct Plan {
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
     pub deploys: Vec<Migration>,
+    /// Why the pending migrations weren't tried on this database's own partitions, where they differ
+    /// from the migrations' and a shadow couldn't take them: the check is incomplete.
+    pub untried: Option<String>,
     /// Migrations the database ran after every one of the files, which the files don't have, as
     /// where the code was rolled back past a migration a newer build ran ([`check`]): nothing runs.
     /// Each holds the text the history kept of it, which is all there is of it here.
@@ -3498,11 +3501,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // which, and one that landed is recorded, as the row it started says it ran.
         let started: Vec<String> = history.iter().filter(|r| !r.applied).map(|r| r.name.clone()).collect();
         let deploys = pending.clone();
-        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], d };
+        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead, untried: run.untried })
     }
 }
 
@@ -3520,6 +3523,9 @@ struct Run<'a> {
     /// Migrations whose row is marked started: a lone statement cut off before its row was finished.
     started: Vec<String>,
     landed: Vec<String>,
+    /// Why the pending migrations couldn't be tried on this database's own partitions, which a
+    /// shadow couldn't take ([`fails_on_children`]).
+    untried: Option<String>,
     d: Dialect,
 }
 
@@ -3537,7 +3543,6 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
             }
         }
     }
-    let run = &*run;
     // B: the target's history, as the files read now, then compared with the live target. With
     // migrations pending, the target's history is where the next check starts, so it is kept.
     let b_lane = shadows.lane();
@@ -3557,8 +3562,10 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(error)]),
     };
-    if let Some(problem) = fails_on_children(shadows, target, run, &checkpoint).await? {
-        return Ok(vec![problem]);
+    match fails_on_children(shadows, target, run, &checkpoint).await? {
+        Ok(()) => {}
+        Err(Ok(problem)) => return Ok(vec![problem]),
+        Err(Err(why)) => run.untried = Some(why),
     }
 
     let Some(schema_sql) = run.schema_sql else { return Ok(vec![]) };
@@ -3570,39 +3577,49 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
 /// them at run time: they are data, so the replay of the history has the migrations' children, and
 /// the pending migrations are tried again on it given this database's, as a deploy meets them. A
 /// statement that names a partition this database lacks fails there, and so does one whose new
-/// partition overlaps one the app made. None where the children are alike, which the replay tries,
-/// and where this database's children can't be made on a shadow, which leaves the replay's try.
-/// It runs after the replay has tried them, so a migration that fails there is never blamed on
-/// the children.
+/// partition overlaps one the app made. It runs after the replay has tried them, so a migration
+/// that fails there is never blamed on the children. `Ok(())` where they pass, or the children are
+/// alike, which the replay tried; where this database's children can't be made on a shadow (rows
+/// the replay holds refuse them), why, since the check is then incomplete.
 #[cfg(feature = "cli")]
-async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Option<Problem>, Error> {
+async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Result<(), Result<Problem, String>>, Error> {
     if run.pending.is_empty() || crate::catalog::child_tables(checkpoint) == crate::catalog::child_tables(run.live) {
-        return Ok(None);
+        return Ok(Ok(()));
     }
     let lane = shadows.lane();
     shadows.push(lane, run.applied_files.iter().chain(&run.records).map(Step::of));
-    if shadows.open(lane).await?.is_err() {
-        return Ok(None);
+    if let Err((m, e)) = shadows.open(lane).await? {
+        return Ok(Err(Err(format!("{m}: {e}"))));
     }
     shadows.taint(lane);
-    let (Ok(made), Ok(theirs)) = (crate::diff::read(shadows.db(lane)).await, crate::diff::read(target).await) else { return Ok(None) };
-    let Ok(alterer) = crate::diff::alterer(shadows.db(lane)).await else { return Ok(None) };
+    let made = match crate::diff::read(shadows.db(lane)).await {
+        Ok(made) => made,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    let theirs = match crate::diff::read(target).await {
+        Ok(theirs) => theirs,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    let alterer = match crate::diff::alterer(shadows.db(lane)).await {
+        Ok(alterer) => alterer,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
     let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, &theirs), alterer.as_ref());
     let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
-    if !script.is_empty() && shadows.db(lane).script(&script.join("\n")).await.is_err() {
-        return Ok(None);
+    if !script.is_empty() {
+        if let Err(e) = shadows.db(lane).script(&script.join("\n")).await {
+            return Ok(Err(Err(e.message)));
+        }
     }
     for m in &run.pending {
         if let Err(e) = shadows.run(lane, m).await {
-            return Ok(Some(
-                Problem::new("pending-fails-here", format!("Migration {} fails on this database's partitions", m.name))
-                    .note(e.message)
-                    .note("Its partitions differ from those the migrations make, as partitions made or dropped at run time do, and the migration was tried on them, as a deploy would run it.")
-                    .fix("Change the migration where no database has run it yet, then try again", &["reylo migrate dev", "reylo migrate deploy --dry-run"]),
-            ));
+            return Ok(Err(Ok(Problem::new("pending-fails-here", format!("Migration {} fails on this database's partitions", m.name))
+                .note(e.message)
+                .note("Its partitions differ from those the migrations make, as partitions made or dropped at run time do, and the migration was tried on them, as a deploy would run it.")
+                .fix("Change the migration where no database has run it yet, then try again", &["reylo migrate dev", "reylo migrate deploy --dry-run"]))));
         }
     }
-    Ok(None)
+    Ok(Ok(()))
 }
 
 /// schema.sql held against `b`, what the migrations in `b_lane` make: where they differ, the SQL that
@@ -3713,9 +3730,9 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().chain([&pending[j]]).map(Step::of));
         if let Ok(lines) = shadows.lines(lane).await? {
-            // One whose change the database doesn't show (a partition it lacks) matches it with the
-            // change or without: it shows nothing ran here.
-            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) != Some(false) {
+            // Only one whose change the database shows ran here ahead of the others: one it doesn't
+            // show (a partition it lacks, or one dropped since) matches it with the change or without.
+            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) == Some(true) {
                 return Ok(Some(j));
             }
         }
@@ -5944,6 +5961,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
                 }
             }
         }
+    }
+    // Where this database's partitions differ from the migrations' and a shadow couldn't take them,
+    // what a deploy meets there went untried: said, so that no one reads the run as having tried it.
+    if let Some(why) = &plan.untried {
+        log(&format!("{} The pending migrations weren't tested on this database's own partitions, which a shadow couldn't take", paint("yellow", "!")));
+        log(&format!("  {}", paint("dim", why)));
     }
     for (_, f) in findings.iter().filter(|(name, _)| name.is_empty()) {
         log(&note(&f.what));
