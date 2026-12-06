@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportName, gather, generate } from "../src/generate.ts";
+import { gather, generate } from "../src/generate.ts";
+import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -60,6 +61,14 @@ test("an export is named after its file in camelCase", () => {
   assert.equal(exportName("1st"), undefined);
   assert.equal(exportName("é"), undefined);
   assert.equal(exportName("__"), undefined);
+});
+
+test("a .sql file's module declares its query under the name its export takes, else as query", () => {
+  assert.equal(queryName("/app/queries/list_todos.sql"), "listTodos");
+  assert.equal(queryName("C:\\app\\get-user.sql"), "getUser");
+  assert.equal(queryName("list users.v2.sql"), "listUsersV2");
+  // No name, a reserved word, or a value the module declares beside the query.
+  for (const file of ["1_init.sql", "é.sql", "_.sql", "delete.sql", "default.sql", "sql.sql", "raw.sql", "params.sql"]) assert.equal(queryName(file), "query", file);
 });
 
 test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
@@ -119,12 +128,38 @@ test("reylo generate typescript writes one module that type-checks with no conte
   // The statement's leading comment documents its export, as it does an import's.
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = reylo\.defineSqliteQuery\(\{\n  sql: /);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
+  // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
+  assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
+  assert.match(text, /\n  interface StandardQuery \{ readonly query: \{ readonly columns: readonly \[\{ readonly name: "id"; decode\(value: [^)]*\): number \}/);
   assert.equal(typecheck(root), "");
   const run = spawnSync(process.execPath, [join(root, "src", "main.ts")], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql" });
   // A second run writes nothing.
   assert.deepEqual(reylo(root, ["generate", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+});
+
+test("reylo generate typescript writes the drivers the package it is written into declares, or js.drivers names", () => {
+  const sql = { "src/delete_session.sql": "delete from sessions where id = :id\n" };
+  const schema = "create table sessions (id text primary key not null, expires_at integer not null)";
+  const drivers = (root: string) => {
+    const r = reylo(root, ["generate", "typescript", "src", "--out", "src/queries.ts"]);
+    assert.equal(r.status, 0, r.err);
+    return /\n  drivers: \[([^\]]*)\],\n/.exec(readFileSync(join(root, "src", "queries.ts"), "utf8"))?.[1];
+  };
+  // A Worker that declares no SQLite driver but Cloudflare's: those with no package stay, and no other.
+  const worker = project(sql, { sqlite: schema });
+  writeFileSync(join(worker, "package.json"), JSON.stringify({ type: "module", devDependencies: { wrangler: "*" } }));
+  assert.equal(drivers(worker), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.d1Driver");
+  // js.drivers names them outright.
+  writeFileSync(join(worker, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
+  assert.equal(drivers(worker), "reylo.d1Driver");
+  // A package that declares nothing passes every driver, as a bundle of it would.
+  const bare = project(sql, { sqlite: schema });
+  assert.equal(drivers(bare)?.split(", ").length, 12);
+  // A package.json that names a driver narrows it as a bundle's does.
+  writeFileSync(join(bare, "package.json"), JSON.stringify({ type: "module", dependencies: { "@libsql/client": "*" } }));
+  assert.equal(drivers(bare), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.libsqlDriver, reylo.d1Driver");
 });
 
 test("reylo generate typescript writes nothing where a name is taken twice or reserved, a statement fails, or the file is not its own", async () => {

@@ -1,5 +1,6 @@
 /
 /blog
+/blog/reylo-0-10-0
 /blog/reylo-0-8-0
 /blog/reylo-0-8-1
 /blog/reylo-0-8-2
@@ -45,6 +46,7 @@
 /docs/reylo/cli
 /docs/rust
 /docs/sqlite
+/docs/sqlserver
 /docs/supabase
 /docs/turso
 /docs/typedefs

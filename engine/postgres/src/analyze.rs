@@ -71,6 +71,11 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
+    /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
+    /// data-modifying WITH included: it reaches the rows of the relation's children of plain
+    /// inheritance too. An INSERT, its ON CONFLICT's SET included, puts its rows in the relation
+    /// itself, and through partitioning in a partition, never in such a child.
+    pub inherited_fills: Vec<(i32, String, Filled)>,
     /// Whether RETURNING produces rows (for defaulting `returns`).
     pub has_returning: bool,
     /// Nullability degradation triggers: an outer join anywhere, a repeated table, a set op.
@@ -187,6 +192,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut changes_keys = false;
     let mut filled: Vec<(i32, String, Filled)> = Vec::new();
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
+    let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
 
     let outer_joins = [
@@ -215,6 +221,23 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             kind = StatementKind::Mutation;
             writes += 1;
             changes_keys |= key != "InsertStmt";
+            // A MERGE that acts where the source matches no target row joins the source on the
+            // nullable side (`transformMergeStmt`), as a LEFT JOIN of it would.
+            if key == "MergeStmt" {
+                let clauses = node.get("merge_when_clauses").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or_default();
+                let by_source = clauses.iter().filter_map(|c| c.get("node").and_then(|n| n.get("MergeWhenClause"))).any(|c| {
+                    c.get("match_kind").and_then(|k| k.as_i64()) == Some(protobuf::MergeMatchKind::MergeWhenNotMatchedBySource as i64)
+                        && c.get("command_type").and_then(|k| k.as_i64()) != Some(protobuf::CmdType::CmdNothing as i64)
+                });
+                if let (true, Some(source)) = (by_source, node.get("source_relation")) {
+                    has_outer_join = true;
+                    for rel in relnames_in(source) {
+                        if !nullable_tables.contains(&rel) {
+                            nullable_tables.push(rel);
+                        }
+                    }
+                }
+            }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
             }
@@ -224,7 +247,15 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let schema = node.get("relation").and_then(|r| r.get("schemaname")).and_then(|r| r.as_str()).unwrap_or("");
             let relation = relation_name(schema, relname);
             let relation = relation.as_str();
-            let mut set = |targets: Option<&Value>| {
+            // The target is a reading of its table as a FROM item is, which the parse holds apart.
+            *occurrences.entry(relname.to_string()).or_default() += 1;
+            if relnames.iter().any(|r| r == relname) {
+                has_repeated_table = true;
+            } else {
+                relnames.push(relname.to_string());
+            }
+            // `reaching`: the write reaches the rows of the relation's children of plain inheritance.
+            let mut set = |targets: Option<&Value>, reaching: bool| {
                 for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
                     let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };
                     // `SET (a, b) = ($1, $2)` is a target per column, each the `colno`th element
@@ -235,16 +266,20 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     };
                     if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
                         filled.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        if reaching {
+                            inherited_fills.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        }
                         if val.and_then(bare_param_number).is_some() {
                             bare.push((n, relation.to_string(), Filled::Name(name.to_string())));
                         }
                     }
                 }
             };
+            let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
             match key {
-                "UpdateStmt" => set(node.get("target_list")),
+                "UpdateStmt" => set(node.get("target_list"), inherited),
                 "InsertStmt" => {
-                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")));
+                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")), false);
                     let columns: Vec<&str> = node
                         .get("cols")
                         .and_then(|c| c.as_array())
@@ -445,6 +480,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         filled,
         bare,
         selected,
+        inherited_fills,
         has_returning,
         has_outer_join,
         nullable_tables,

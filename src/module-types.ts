@@ -39,7 +39,7 @@ export type ModuleTypes = {
  */
 export function queryErrorType(dialect: Dialect, errors: Analysis["errors"]): string {
   if (!errors) return `import("reylo").QueryError<${JSON.stringify(dialect)}>`;
-  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError" }[dialect];
+  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError", sqlserver: "SqlserverQueryError" }[dialect];
   const names = (field: string, list: string[]) => list.map((n) => (field === "columns" ? `readonly [${n.split(", ").map((c) => JSON.stringify(c)).join(", ")}]` : JSON.stringify(n))).join(" | ");
   // MySQL's error is keyed by its number, which the engine names by its name.
   const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? unknownMysqlName(code)) : JSON.stringify(code));
@@ -63,19 +63,6 @@ function mysqlErrno(name: string): number | undefined {
 function paramType(q: Analysis["params"][number], rendered: string): string {
   if (q.type.kind === "unknown") return "unknown";
   return q.nullable ? orNull(rendered) : rendered;
-}
-
-/**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
- * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
- * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
- * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
- * a string.
- */
-export function reyloImport(...types: string[]): string {
-  const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
 }
 
 /**

@@ -143,6 +143,9 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
   return { ...(schema !== undefined && { schema }), entries };
 }
 
+/** A merge's conflict markers, by the rule of `conflicted` in engine/migrate/src/lock.rs: a line of seven or more `<` or `>` alone or before a space, which git and jj lengthen past a line in the file that starts like one. */
+const CONFLICT = /^(<{7,}|>{7,})( |\r?$)/m;
+
 /** A migration's file name, as `is_migration` reads it (engine/migrate/src/commands.rs), to which tests/migration-text.test.ts holds both. */
 // The engine's `\d` is Unicode's decimal digits, so a name with those is a migration there too.
 const MIGRATION = /^(init\.sql|\p{Nd}{14}_[a-z0-9_]+\.sql)$/u;
@@ -158,6 +161,19 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
   const engine = await anyEngine();
   if (!(engine instanceof MissingEngine)) return engine;
   return projectFileReader().then((reader) => reader as Pick<Engine, "call">, () => engine);
+}
+
+/**
+ * The refusal of a `schema.sql` beside the project file's `migrate.schema`, as every migration command
+ * refuses it (`declared` in engine/cli/src/lib.rs), so that the schema has one source. A bundle runs
+ * none of the key's commands, as a deploy runs none: it holds no schema to check, and the lock's
+ * checksum of it is held by the commands of development and CI.
+ */
+function declaredBeside(project: { root: string; file: string | undefined; schemaDeclared: boolean }, schemaPath: string): string | undefined {
+  if (!project.schemaDeclared || !existsSync(schemaPath)) return undefined;
+  const shown = (p: string) => relative(project.root, p).split(sep).join("/");
+  const file = project.file === undefined ? ".reylo.yaml" : shown(project.file);
+  return `${file} sets migrate.schema, and ${shown(schemaPath)} is here too: the schema is declared in one place, so delete ${shown(schemaPath)}, or take migrate.schema out of ${file}`;
 }
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
@@ -177,9 +193,11 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
   if (project.unread !== undefined) return { error: project.unread, watched };
+  const both = declaredBeside(project, schemaPath);
+  if (both !== undefined) return { error: both, watched };
   if (!existsSync(migrationsDir)) return { watched };
   if (existsSync(oldPath)) {
-    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock are here: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml` : `The lock's old name is ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock`;
+    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock exist: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock still has its old name, ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
     return { error, watched };
   }
   // Every other entry but a hidden one is refused, lock or not (`stray_problem`).
@@ -192,8 +210,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   let names: string[];
   if (existsSync(lockPath)) {
     const lock = readFileSync(lockPath, "utf8");
-    // Two branches that each added a migration leave git's markers in the lock.
-    if (/^(<{7}|={7}|>{7})( |$)/m.test(lock)) return { error: `The lock has a merge conflict, in ${shown}/reylo.lock: keep main's lines, then run reylo migrate dev, which adds this branch's migrations back`, watched };
+    // Two branches that each added a migration leave a merge's conflict markers in the lock.
+    if (CONFLICT.test(lock)) return { error: `The lock has a merge conflict, in ${shown}/reylo.lock: keep main's lines, then run reylo migrate dev, which adds this branch's migrations back`, watched };
     const read = readLock(lock);
     if ("newer" in read) return { error: `A newer Reylo wrote ${shown}/reylo.lock: it is a lock of version ${read.newer}, and this reylo reads version ${LOCK_VERSION} and older, so upgrade reylo to read it`, watched };
     if ("error" in read) return { error: `Reylo can't read ${shown}/reylo.lock as a lock, since ${read.error}: write it again from a database that ran its migrations, with reylo migrate history pull`, watched };
@@ -214,13 +232,13 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     // A migration the lock doesn't list yet is a draft, which only development runs (`lock_problems`).
     const drafts = migrations.filter((n) => !names.includes(n));
     if (drafts.length) {
-      const error = drafts.length === 1 ? `The lock doesn't list ${shown}/migrations/${drafts[0]} yet: run it in development, which locks it, with reylo migrate dev` : `The lock doesn't list ${drafts.length} migrations yet, ${drafts.join(", ")}: run them in development, which locks them, with reylo migrate dev`;
+      const error = drafts.length === 1 ? `The lock doesn't list ${shown}/migrations/${drafts[0]} yet: run it in development to lock it, with reylo migrate dev` : `The lock doesn't list ${drafts.length} migrations yet, ${drafts.join(", ")}: run them in development to lock them, with reylo migrate dev`;
       return { error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
     }
     // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
     const schemaSum = read.schema;
     if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readFileSync(schemaPath, "utf8")) !== schemaSum) {
-      return { error: `The schema changed since the lock was written, in ${shown}/schema.sql: if the schema changed, write its migration and run it with reylo migrate new <name> and reylo migrate dev; if only formatting or comments changed, check it again with reylo migrate dev`, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+      return { error: `The schema changed since the lock was written, in ${shown}/schema.sql: if the schema changed, write and run a migration with reylo migrate new <name> and reylo migrate dev; if only formatting or comments changed, update the lock with reylo migrate dev`, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
   } else {
     names = migrations;
@@ -242,6 +260,8 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
   const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
   if (project.unread !== undefined) return { watched, error: project.unread };
+  const both = declaredBeside(project, schemaPath);
+  if (both !== undefined) return { watched, error: both };
   if (!existsSync(migrationsDir)) return { watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort(compareNames);
   // A migration's text, a link's as what it names; one that can't be read is refused, as the command

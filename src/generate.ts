@@ -10,31 +10,31 @@ import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
-import { moduleTypes, reyloImport } from "./module-types.ts";
+import { moduleTypes } from "./module-types.ts";
+import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
 import type { Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
 export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file.sql | directory | 'glob'> ... --out <file.ts>
 
-Writes every .sql file's query into one TypeScript module, typed by the project's database: an
-export each, named after its file in camelCase, so get_user.sql is getUser, with its parameters'
-and row's types as getUser.Params and getUser.Row. Two files with one name fail. A directory is
-searched for .sql files, leaving out node_modules, dist, build, out, target, coverage, hidden
-directories and what git ignores in it, unless git ignores the directory itself; a glob in quotes
-is expanded by Reylo. The module imports reylo's run time and needs no build step or content
-mapper. Exits with 1 when any statement fails, writing nothing.`;
+Writes every .sql file's query into one TypeScript module, typed by the project's database. Each
+is an export named after its file in camelCase: get_user.sql is getUser, with getUser.Params and
+getUser.Row as its types. Two files with one name fail.
+
+A directory is searched for .sql files, skipping node_modules, dist, build, out, target, coverage,
+hidden directories and what git ignores (unless git ignores the directory itself). A glob in
+quotes is expanded by Reylo.
+
+The module imports reylo's run time and needs no build step or content mapper. It takes the
+drivers the package it is written into, or any other package of its workspace, declares, or those
+js.drivers names in the project file. Exits with 1 when any statement fails, writing nothing.`;
 
 /** The first line of the file the generator writes, which it looks for before it writes over one. */
 const MARK = "// Written by `reylo generate typescript`";
 
 /** The directories a directory's search leaves out: dependencies and build output, as `reylo generate rust-sqlx` does (rust/reylo-build/src/files.rs). */
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "target", "coverage"]);
-
-/** Names no export may take: JavaScript's reserved words, those of strict code and modules, and `reylo`, the module's own import of the run time. The module's other imports are capitalized, as no export is. */
-const RESERVED = new Set(
-  "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval undefined reylo".split(" "),
-);
 
 const paint = (format: Parameters<typeof styleText>[0], text: string) => styleText(format, text);
 
@@ -104,7 +104,7 @@ export async function generate(inputs: string[], out: string, base: string): Pro
 
   const queries: Query[] = [];
   for (const [name, file] of [...named].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const query = await queryOf(name, file, base);
+    const query = await queryOf(name, file, base, out);
     if (Array.isArray(query)) errors.push(...query);
     else queries.push(query);
   }
@@ -133,8 +133,13 @@ export async function generate(inputs: string[], out: string, base: string): Pro
 
 type Query = { text: string; types: string[]; imports: string[]; libraries: Library[]; geojson: boolean };
 
-/** One file's export: its definition and its types, with the libraries it imports; or why it cannot be written, each line naming the file. */
-async function queryOf(name: string, file: string, base: string): Promise<Query | string[]> {
+/**
+ * One file's export: its definition and its types, with the libraries it imports; or why it cannot
+ * be written, each line naming the file. The module at `out` passes the drivers of the package it
+ * is written into, and of every package of its workspace, any of which may import it
+ * (src/installed-drivers.ts).
+ */
+async function queryOf(name: string, file: string, base: string, out: string): Promise<Query | string[]> {
   const where = shown(base, file);
   let sql: string;
   try {
@@ -145,8 +150,7 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
   let input: ModuleInput;
   let session: Session;
   try {
-    // The file runs wherever it is imported, on whichever driver, and passes every one.
-    ({ input, session } = await moduleInputOf(file, sql));
+    ({ input, session } = await moduleInputOf(file, sql, out, true));
   } catch (e) {
     // The build's errors start with the file's absolute path.
     const message = (e as Error).message;
@@ -164,13 +168,13 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
   if (types.diagnostics.length) return types.diagnostics.map((d) => `${where}:${place(sql, d.start)}: ${d.message}`);
   const { imports } = moduleImports(input);
   const definition = moduleDefinition(input, { raw: JSON.stringify(input.raw), sql: JSON.stringify(compiledText(input)), params: JSON.stringify(input.params), piece: (name) => `reylo.${name}` }, true);
-  const standard = [types.columns === undefined ? "" : `readonly columns: ${types.columns}`, input.analysis.ordered ? "readonly ordered: true" : ""].filter(Boolean);
+  const standard = standardQuery(types.columns, input.analysis.ordered);
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
     `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
-    ...(standard.length ? [`  readonly "~standard": { readonly query: { ${standard.join("; ")} } };`] : []),
+    ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
   ].join("\n");
   const leading = leadingComment(sql, input.dialect);
@@ -181,6 +185,7 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
     `  type Params = ${indent(types.params)};`,
     `  type Row = ${indent(types.row)};`,
     `  type QueryError = ${indent(types.queryError)};`,
+    ...(standard === undefined ? [] : [`  interface StandardQuery ${indent(standard)}`]),
     `}`,
   ].join("\n");
   // A type names GeoJSON's only where the project's codecs say so, and outside the doc comments a
@@ -193,24 +198,6 @@ async function queryOf(name: string, file: string, base: string): Promise<Query 
 /** `type` indented to sit inside the namespace, its first line where it starts. */
 function indent(type: string): string {
   return type.replaceAll("\n", "\n  ");
-}
-
-/**
- * A file's stem as an export's name: its words in camelCase. Words are ASCII letters and digits,
- * which `_`, `-`, `.` and spaces separate and a capital starts (`get_user`, `get-user` and `GetUser`
- * are each `getUser`; `HTTPStatus` is `httpStatus`), as `reylo generate rust-sqlx` names a module
- * in snake_case (rust/reylo-build/src/generate.rs, `file_words`). A stem with any other character,
- * or whose name would start with a digit, has none.
- */
-export function exportName(stem: string): string | undefined {
-  if (!/^[A-Za-z0-9_\-. ]+$/.test(stem)) return undefined;
-  const words = stem
-    .split(/[_\-. ]+/)
-    .filter(Boolean)
-    .flatMap((part) => part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
-    .map((w) => w.toLowerCase());
-  const name = words.map((w, i) => (i === 0 ? w : w[0]!.toUpperCase() + w.slice(1))).join("");
-  return /^[a-z]/.test(name) ? name : undefined;
 }
 
 /** The `.sql` files a path names, and those a directory's search left out because git ignores them, which a message saying none was found names. */

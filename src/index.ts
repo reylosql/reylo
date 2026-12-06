@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { compile, execute, refuseSync, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -13,14 +13,16 @@ import { allReaders, DecodeError, numbersInJson, READ_KINDS, withKinds, writeJso
 import { postgresTypes } from "./postgres-types.ts";
 import { codecRuntime } from "./codecs.ts";
 import type { QueryError } from "./query-error.ts";
+import type { AbortSignal, RunOptions } from "./execute.ts";
 import { installPostgresCatalog, postgres, postgresCatalog, postgresDrivers } from "./decode.ts";
 import { mysql, mysqlDrivers } from "./decode-mysql.ts";
 import { sqlite, sqliteDrivers } from "./decode-sqlite.ts";
 import { clickhouse } from "./decode-clickhouse.ts";
+import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 
-export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";
+export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export { checks } from "./checks.ts";
@@ -31,7 +33,7 @@ export { migrate, type MigrationStorage, type MigrationConnection } from "./migr
 export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
-export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError } from "./query-error.ts";
+export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError, SqlserverErrorFields, SqlserverQueryError } from "./query-error.ts";
 export type { MysqlErrno } from "./error-codes-mysql.ts";
 export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";
 
@@ -125,8 +127,10 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Runs the statement on the client, or on a transaction or connection taken from it. The
    * parameters are an object keyed by name (by number, `{ 1: … }`, for positional placeholders),
    * left out when the statement takes none. Always a promise, which rejects with the driver's own error.
+   * After them, `{ signal }` cancels the statement: it rejects with `signal.reason`, unless the
+   * database finished the statement first.
    */
-  run(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<Materialize<Row, C>>;
+  run(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<Materialize<Row, C>>;
   /**
    * Runs the statement on a synchronous SQLite client (better-sqlite3, node:sqlite, bun:sqlite)
    * and returns the result itself, throwing the driver's error, so it works inside their
@@ -137,17 +141,61 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * Runs the statement as `run` does, and resolves to `{ value }`, or to `{ error }` where the
    * database raised an error: its code from the database's own list, and the constraint, table or
    * column it names. Every other error rejects, as from `run`: a refused connection, a client
-   * Reylo cannot run on, a value Reylo refuses.
+   * Reylo cannot run on, a value Reylo refuses, and a statement `{ signal }` cancelled, which rejects
+   * with `signal.reason`.
    */
-  try(client: ClientFor<D>, ...params: ParamsArg<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
+  try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
+  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bind({ id: 1 }), …])`. */
+  bind(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
+}
+
+/** A query with its parameters bound (`.bind()`), which `batch()` runs. */
+export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialect> {
+  readonly query: Query<Params, Row, C, D>;
+  readonly params: Params;
+}
+
+/** Each bound query's result, as its `.run()` resolves to it, in the queries' order. */
+export type BatchResults<T extends readonly BoundQuery<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: BatchResult<T[K]> };
+/** One bound query's result; a union of bound queries gives each one's own. */
+type BatchResult<B> = B extends BoundQuery<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never;
+
+/** What `batch()` reads of each query that `define` made, kept off the query object: its module, the naming of Reylo's errors about it, and its result from the batch's rows, published on the tracing channel as `.run()`'s is. */
+type Batched = { readonly module: QueryModule; named(error: unknown): unknown; result(client: unknown, params: Record<string, unknown>, rows: () => Promise<unknown[]>): Promise<unknown> };
+const batched = new WeakMap<object, Batched>();
+
+/**
+ * Runs the bound queries on Cloudflare D1 as one batch, which writes all of them or none, and
+ * resolves to each one's result as its `.run()` would. Each value is checked before anything is
+ * sent. A statement that fails rejects with D1's error, and nothing is written.
+ */
+export function batch<const T extends readonly BoundQuery<any, any, Cardinality, "sqlite">[]>(db: BatchClient, queries: T): Promise<BatchResults<T>> {
+  try {
+    const each = queries.map((bound) => {
+      const b = batched.get(bound?.query);
+      if (b === undefined) throw new TypeError("batch() takes queries with their parameters bound, as query.bind(params) returns them.");
+      return { b, params: bound.params as Record<string, unknown> };
+    });
+    // The batch is sent when the first query's result is read, inside its trace, as `.run()` sends its
+    // statement inside its own. An error before the commit fails the batch, so each query's trace
+    // reports it; each query's rows are read in its own.
+    let all: Promise<(() => Promise<unknown[]>)[]> | undefined;
+    const sent = () => (all ??= executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
+    return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((read) => read[i]!())))) as Promise<BatchResults<T>>;
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
+
+/** The parameters argument, then the options (`{ signal }`): the parameters may be left out, as `{}` or `undefined` before options, when the statement takes none. */
+export type RunArgs<Params> = {} extends Params ? [params?: Params, options?: RunOptions] : [params: Params, options?: RunOptions];
 
 export type QueryDefinition = {
   dialect: Dialect;
@@ -232,15 +280,15 @@ function checkReaders(columns: Columns | undefined, readers: Readers | undefined
 }
 
 /** Each dialect's drivers, every one, for a query defined by hand; a dialect whose module names none runs on its runtime's own. */
-const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined };
+const DRIVERS: { readonly [D in Dialect]: readonly DriverClient<D, any>[] | undefined } = { postgres: postgresDrivers, mysql: mysqlDrivers, sqlite: sqliteDrivers, clickhouse: undefined, sqlserver: undefined };
 
 /** Each dialect's half of the run time, for a query defined by hand, which names its dialect. */
-const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse };
+const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sqlite, clickhouse, sqlserver };
 
 /**
  * A query, from its definition: a query defined by hand names its dialect. A module a build step
  * writes calls its dialect's own define function instead (`definePostgresQuery`, `defineMysqlQuery`,
- * `defineSqliteQuery`), which alone names that dialect's half of the run time,
+ * `defineSqliteQuery`, `defineSqlserverQuery`), which alone names that dialect's half of the run time,
  * so that a bundle holds no other dialect's drivers and error codes.
  */
 export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> {
@@ -272,6 +320,11 @@ export function defineSqliteQuery<Params, Row, C extends Cardinality>(def: Omit<
   return define(sqlite, def);
 }
 
+/** A SQL Server query, as a module a build step writes defines one (`defineQuery`). */
+export function defineSqlserverQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlserver"> {
+  return define(sqlserver, def);
+}
+
 /** A ClickHouse query, as a module a build step writes defines one (`defineQuery`). */
 export function defineClickhouseQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "clickhouse"> {
   return define(clickhouse, def);
@@ -301,6 +354,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     ordered: def.ordered,
     cardinality,
     value: def.value,
+    readOnly: def.readOnly,
     codecs: def.codecs,
     libraries: def.libraries,
     codecRuntime: def.codecRuntime,
@@ -329,7 +383,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       query: standardQuery(module, (rows) => materialize(rows as Row[])) as ReturnType<typeof standardQuery<D, Materialize<Row, C>>> & { readonly cardinality: C },
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
-    run: ((client: ClientFor<D>, params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["run"],
+    run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
     runSync: ((client: SyncClientFor<D>, params?: Params) => {
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
@@ -343,10 +397,13 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       const tracing = listening();
       return tracing ? tracing.traceSync(runOnce, trace(client, values, true)) : runOnce();
     }) as Query<Params, Row, C, D>["runSync"],
-    try: ((client: ClientFor<D>, params?: Params) =>
-      run(client, params ?? ({} as Params)).then(
+    try: ((client: ClientFor<D>, params?: Params, options?: RunOptions) =>
+      call(client, params, options).then(
         (value) => ({ value }),
         async (error) => {
+          // A statement the signal cancelled rejects with its reason, even where the database
+          // reported the cancellation as its own error, or the reason is one.
+          if (options?.signal?.aborted && error === options.signal.reason) throw error;
           const read = await runtime.readError(error);
           if (read) return { error: read };
           throw error;
@@ -361,29 +418,64 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) => (params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["with"],
+    with: ((client: ClientFor<D>) => (params?: Params) => call(client, params, undefined)) as Query<Params, Row, C, D>["with"],
+    bind: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bind"],
   };
+  batched.set(query, {
+    module,
+    named,
+    result(client, params, rows) {
+      const read = (context?: QueryTrace) =>
+        rows().then((r) => {
+          try {
+            return materialize(retyped(r, context) as Row[]);
+          } catch (error) {
+            throw committed(named(error));
+          }
+        });
+      const tracing = listening();
+      if (!tracing) return read();
+      const context = trace(client, params, false);
+      return tracing.tracePromise(() => read(context), context);
+    },
+  });
+  // `.run()`, `.try()` and the function `.with()` returns, `.run()` and `.try()` with the options after the parameters.
+  function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
+    let signal: AbortSignal | undefined;
+    try {
+      signal = signalOf(options);
+      // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
+      if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
+        throw new TypeError(`${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`);
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return run(client, params ?? ({} as Params), signal);
+  }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
-  function run(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {
+  function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined): Promise<Materialize<Row, C>> {
     const tracing = listening();
-    if (!tracing) return runOnce(client, params);
+    if (!tracing) return runOnce(client, params, signal);
     const context = trace(client, params as Record<string, unknown>, false);
-    return tracing.tracePromise(() => runOnce(client, params, context), context);
+    return tracing.tracePromise(() => runOnce(client, params, signal, context), context);
   }
   function trace(client: unknown, params: Record<string, unknown>, sync: boolean): QueryTrace {
     return { query: query as unknown as QueryTrace["query"], client, params, sync };
   }
   // A synchronous client answers before run returns, but its rows and its error still come
   // back through the promise, so run means the same on every client.
-  function runOnce(client: ClientFor<D>, params: Params, context?: QueryTrace): Promise<Materialize<Row, C>> {
+  // A signal already aborted sends nothing (src/execute.ts, `takeSignal`, for one that aborts later).
+  function runOnce(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined, context?: QueryTrace): Promise<Materialize<Row, C>> {
     try {
-      const rows = execute(client, module, params as Record<string, unknown>);
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      const rows = execute(client, module, params as Record<string, unknown>, signal);
       return Array.isArray(rows)
         ? Promise.resolve(materialize(rows as Row[]))
         : rows.then(
             (rows) => materialize(retyped(rows, context) as Row[]),
-            (error) => Promise.reject(named(retyped(error, context))),
+            (error) => Promise.reject(signal?.aborted && error === signal.reason ? error : named(retyped(error, context))),
           );
     } catch (error) {
       return Promise.reject(named(error));

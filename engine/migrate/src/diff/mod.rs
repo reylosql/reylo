@@ -10,6 +10,7 @@
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
+pub mod sqlserver;
 
 use crate::db::Db;
 use crate::{Dialect, Error};
@@ -21,6 +22,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
         Dialect::Postgres => postgres::read(db).await,
         Dialect::Mysql => mysql::read(db).await,
         Dialect::Sqlite => sqlite::read(db).await,
+        Dialect::Sqlserver => sqlserver::read(db).await,
     }
 }
 
@@ -33,6 +35,7 @@ pub async fn alterer(db: &mut Db) -> Result<Box<dyn Alterer>, Error> {
         }
         Dialect::Mysql => Box::new(mysql::MysqlAlterer::default()),
         Dialect::Sqlite => Box::new(sqlite::SqliteAlterer::default()),
+        Dialect::Sqlserver => Box::new(sqlserver::SqlserverAlterer),
     })
 }
 
@@ -235,6 +238,44 @@ pub trait Alterer: Send {
         let _ = (from, to);
         None
     }
+    /// Whether a blocking change of an object refuses `dependent`, which depends on it without being
+    /// its own, so that it is dropped before the change and created again after. Postgres and MySQL
+    /// rebuild an index or a constraint themselves; SQL Server refuses those too.
+    fn refused_by(&self, dependent: &Object) -> bool {
+        matches!(dependent.kind, Some(Kind::View | Kind::Rule | Kind::Policy | Kind::Trigger))
+    }
+    /// Whether this change of an object whose changes block (`Change::Alter { blocks: true }`)
+    /// blocks: SQL Server changes a column's default without `alter column`, which nothing refuses.
+    fn blocks(&self, from: &Object, to: &Object) -> bool {
+        let _ = (from, to);
+        true
+    }
+    /// Where a column's change of type can fail on a value it holds, the change as "from
+    /// character varying(10) to character varying(5)"; None where the type stays, or the new one
+    /// holds every value of the old as it is (a wider integer, a longer string). The plan's
+    /// statements on a shadow meet none of a database's rows, so this is what they can't try.
+    fn refuses(&self, from: &Object, to: &Object) -> Option<String> {
+        let _ = (from, to);
+        None
+    }
+    /// The columns, of other objects, whose values a change of `from` to `to` converts so that one
+    /// can fail (an enum made again without a label, a domain's new base type or check, a composite
+    /// type's attribute), each the column's id, as `refuses` answers for a column of its own.
+    fn refuses_columns(&self, from: &Object, to: &Object) -> Vec<String> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The columns whose values a change of another object converts so that they can be lost (a
+    /// domain whose base type changes), each the column's id and what it loses, as `narrows` says it.
+    fn narrows_columns(&self, from: &Object, to: &Object) -> Vec<(String, String)> {
+        let _ = (from, to);
+        Vec::new()
+    }
+    /// The schemas a plan goes between, given before it asks anything else: the types a column's
+    /// values convert by (an enum, a domain's base type) are theirs.
+    fn know(&self, from: &Schema, to: &Schema) {
+        let _ = (from, to);
+    }
     /// What a change of `from` to `to` in place drops with its rows, beside the objects the plan
     /// drops: a MySQL partition taken out of its table, `partition measurements.p2026`.
     fn loses(&self, from: &Object, to: &Object) -> Vec<String> {
@@ -354,7 +395,7 @@ pub enum TypeClass {
     Numeric(Option<u32>),
     Date,
     Timestamp { zone: bool, precision: u32 },
-    Time { precision: u32 },
+    Time { zone: bool, precision: u32 },
     /// An interval, with the fields it keeps (`day`, `hour to minute`), or all of them.
     Interval(Option<String>),
     /// Text: a string type, or SQLite's text or no affinity, for which numbers are kept as written.
@@ -373,6 +414,17 @@ pub const GENERATED: &str = "generated";
 /// full-text index, which holds only an index of its content table's rows, made again from them.
 pub const ROWS_ELSEWHERE: &str = "its rows are another table's";
 
+/// Why a change of a column's type through its values' text is refused: the database has no cast
+/// between the types, so what the text means to the new type need not be what it meant (an integer
+/// of milliseconds read as seconds of an interval). A conversion the migration writes itself is
+/// its own, so a check of a written migration leaves this out.
+pub const NO_CAST: &str = "which Postgres has no cast for";
+
+/// Why a change that moves a column through its text is refused where a cast the database has
+/// would convert its values differently: a composite type's column, around a change of its
+/// attribute's type, goes through the composite's text.
+pub const THROUGH_TEXT: &str = "which converts each value through its text";
+
 /// What a change of a column's values from one type to another loses without failing, written
 /// after "which": None where every value is kept or the change fails on one it can't hold.
 pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
@@ -383,7 +435,8 @@ pub fn narrowing(from: &TypeClass, to: &TypeClass) -> Option<String> {
         (Timestamp { .. }, Date) => Some("keeps only the date".into()),
         (Timestamp { .. }, Time { .. }) => Some("keeps only the time of day".into()),
         (Timestamp { zone: true, .. }, Timestamp { zone: false, .. }) => Some("keeps the local time, not the moment".into()),
-        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a }, Time { precision: b }) if b < a => Some(places(*b)),
+        (Timestamp { precision: a, .. }, Timestamp { precision: b, .. }) | (Time { precision: a, .. }, Time { precision: b, .. }) if b < a => Some(places(*b)),
+        (Time { zone: true, .. }, Time { zone: false, .. }) => Some("keeps the local time, not its offset".into()),
         (Numeric(a), Numeric(Some(b))) if a.is_none_or(|a| *b < a) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Float(_), Numeric(Some(b))) => Some(if *b == 0 { "rounds to whole numbers".into() } else { format!("rounds to {b} decimal places") }),
         (Numeric(s), Int(_)) if *s != Some(0) => Some("rounds to whole numbers".into()),
@@ -486,8 +539,7 @@ impl Plan {
             out.push_str(&format!("-- loses data: {} {why}\n", column.trim_start_matches("column ")));
         }
         for s in &self.statements {
-            out.push_str(s.trim_end());
-            out.push_str(if s.starts_with("--") { "\n" } else { ";\n" });
+            out.push_str(&if s.starts_with("--") { format!("{}\n", s.trim_end()) } else { format!("{}\n", ended(s)) });
         }
         out
     }
@@ -497,6 +549,8 @@ impl Plan {
         self.statements.iter().filter(|s| !s.starts_with("--"))
     }
 }
+
+pub use crate::sql::{ended, GO};
 
 /// The objects `id` is dropped with: its owners, and what the server drops it with, nearest first.
 fn owners<'a>(schema: &'a Schema, id: &str) -> Vec<&'a str> {
@@ -723,6 +777,7 @@ fn table_parts(id: &str) -> Vec<String> {
             Some(q) if ch == q => quoted = None,
             Some(_) => out.last_mut().unwrap().push(ch),
             None if ch == '"' || ch == '`' => quoted = Some(ch),
+            None if ch == '[' => quoted = Some(']'),
             None if ch == '.' => out.push(String::new()),
             None => out.last_mut().unwrap().push(ch),
         }
@@ -991,6 +1046,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
         let without = |s: &Schema| Schema { objects: s.objects.iter().filter(|(_, o)| o.kind != Some(Kind::Grant)).map(|(k, o)| (k.clone(), o.clone())).collect(), grants_unread: false, ..s.clone() };
         return plan_with(&without(from), &without(to), alterer, renames_stated, dropped);
     }
+    alterer.know(from, to);
     // The renames are decided first, once, for this planner and for the alterer, whose table
     // statements (MySQL's alter table, SQLite's rebuild) write them. A column that goes while one of
     // the same definition comes, alone in its table with that definition, is renamed, keeping its
@@ -1114,7 +1170,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     let mut drops: BTreeSet<String> = BTreeSet::new();
     let mut creates: BTreeSet<String> = BTreeSet::new();
     let mut alters: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // Altered in a way a view, rule, policy or trigger on it blocks, and of those, made again.
+    // Altered in a way that what depends on it can block (`Alterer::refused_by`), and of those, made again.
     let mut blocking: BTreeSet<String> = BTreeSet::new();
     let mut remade: BTreeSet<String> = BTreeSet::new();
     // What the server renames with a renamed column (a key on it, a foreign key to it), whose
@@ -1168,7 +1224,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Some(b) if a.def != b.def => match (&b.change, alterer.alter(a, b)) {
                 (Change::Alter { blocks }, Some(statements)) => {
                     let remakes = alterer.remakes(a, b);
-                    if *blocks || remakes {
+                    if (*blocks && alterer.blocks(a, b)) || remakes {
                         blocking.insert(id.clone());
                     }
                     if remakes {
@@ -1404,10 +1460,11 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         continue;
                     }
                 }
-                // A blocking change refuses only views, rules, policies and triggers on it; the server
-                // rebuilds an index or a constraint itself. A column of a type changed so changes
-                // type too, and so blocks what is on it.
-                if !replaced && d.kind == Some(Kind::Column) && !owned {
+                // A blocking change refuses what its alterer says (views, rules, policies and triggers
+                // on it, where the server rebuilds an index or a constraint itself). A column of a type
+                // changed so changes type too, and so blocks what is on it, but for one the alterer says
+                // the change refuses, as SQL Server's computed columns refuse a change to what they read.
+                if !replaced && d.kind == Some(Kind::Column) && !owned && !alterer.refused_by(d) {
                     // What the column takes off around the change (a child's own default under its
                     // parent's retype) and puts back.
                     if !drops.contains(*dependent) {
@@ -1457,7 +1514,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                         continue;
                     }
                 }
-                if !replaced && !owned && !made_again && !matches!(d.kind, Some(Kind::View | Kind::Rule | Kind::Policy | Kind::Trigger)) {
+                if !replaced && !owned && !made_again && !alterer.refused_by(d) {
                     continue;
                 }
                 if !replaced && owned {
@@ -2254,6 +2311,15 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             }
         }
     }
+    // And one whose values another object's change converts, the column itself kept as it is.
+    for (id, a) in from.objects.iter().filter(|(id, o)| o.kind != Some(Kind::Column) && alters.contains_key(*id)) {
+        let Some(b) = to.objects.get(id) else { continue };
+        for (column, why) in alterer.narrows_columns(a, b) {
+            if !drops.contains(&column) && !plan.narrowings.iter().any(|(c, _)| *c == column) {
+                plan.narrowings.push((column, why));
+            }
+        }
+    }
     // What can't be made again, and why, where the op would make it: the object itself, changed in
     // place or set again, or made, with each object made inside its owner's statement.
     let refused = |id: &str, made: bool| -> Option<(String, String)> {
@@ -2272,6 +2338,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // A table or column dropped loses its rows, made again or not; a column whose table
                 // goes is the table's loss.
                 let in_lost_table = o.kind == Some(Kind::Column) && o.owner.as_ref().is_some_and(|t| drops.contains(t));
+                // A computed column (an extra line `computed`) loses nothing: its values are its expression's.
+                let computed = o.extra.iter().any(|l| l == "computed");
                 // A foreign table's rows are its server's, and an external-content index's its
                 // content table's, unless it is made again as a table that holds its own.
                 let table = if o.kind == Some(Kind::Column) { o.owner.as_ref().and_then(|t| from.objects.get(t)) } else { Some(o) };
@@ -2281,7 +2349,7 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
                 // are those of a column held from one (a partition's).
                 let marked = |c: &Object| c.extra.iter().any(|l| l == GENERATED);
                 let generated = marked(o) || (o.kind == Some(Kind::Column) && o.deps.iter().any(|d| from.objects.get(d).is_some_and(|c| c.kind == Some(Kind::Column) && c.owner != o.owner && marked(c))));
-                if matches!(o.kind, Some(Kind::Table | Kind::Column)) && !in_lost_table && !foreign && !generated {
+                if matches!(o.kind, Some(Kind::Table | Kind::Column)) && !in_lost_table && !foreign && !computed && !generated {
                     plan.losses.push(id.clone());
                 }
                 plan.statements.extend(o.drop.clone());

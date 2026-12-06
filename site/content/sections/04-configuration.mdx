@@ -45,6 +45,11 @@ DATABASE_URL=sqlite:./app.db
 DATABASE_URL=clickhouse+http://default@localhost:8123/app
 ```
 
+```sh title=".env" tab="SQL Server" tab-group="dialect"
+# or mssql://
+DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
+```
+
 Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
 
 Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD` or the other PG variables. Interpolate variables from your environment to build it:
@@ -74,6 +79,8 @@ To keep a password out of every file, use `$(…)`. It runs a command, such as a
 direct_url: postgres://app:$(op read op://dev/db/password)@db:5432/app
 ```
 
+Every `$(…)` command runs in `sh` on macOS and Linux, and in a built-in shell with `sh` syntax on Windows. Pipes, globs and built-ins like `cat` work on Windows too, so `$(cat a.sql b.sql)` runs on every OS.
+
 A type check or build reads this database, while `.run()` uses the client you pass in. Apply your migrations first in CI and on your host. To type-check a script against production directly:
 
 ```sh
@@ -95,9 +102,10 @@ DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
 
 The defaults, and the other settings each reads:
 
-- With no setting, a Postgres connection is encrypted where the server offers it, and a MySQL connection isn't.
-- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey` and `channel_binding`, and node-postgres's `ssl=true`.
+- With no setting, a Postgres connection is encrypted where the server offers it, a SQL Server connection is encrypted, and a MySQL connection isn't.
+- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
 - MySQL also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
+- SQL Server reads `encrypt=false` (login encrypted only), `trustServerCertificate=true`, and [`authentication=`](/docs/sqlserver#entra-id) for Microsoft Entra ID.
 - A certificate is also checked against the certificates `NODE_EXTRA_CA_CERTS` names, as Node checks it.
 
 ## `env`
@@ -162,6 +170,32 @@ The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [mig
 dir: db
 ```
 
+## `js.drivers`
+
+The JavaScript drivers kept in bundled queries and generated files, in place of the ones Reylo detects. On SQLite, it also sets which drivers the type check prepares statements on:
+
+```yaml title=".reylo.yaml"
+js:
+  drivers: [d1]
+```
+
+Without `js.drivers`, Reylo reads drivers from `package.json`, including adapters like `@prisma/adapter-libsql` or `@astrojs/db`. When none are listed, every driver is kept. Two cases need no driver package:
+
+- **Node SQLite, Cloudflare D1, and Durable Objects** have no package and stay in every SQLite query. A Cloudflare tool like `wrangler` counts as declaring D1 and Durable Objects.
+- **Bun's drivers** are kept when Bun's lockfile, its types, or a `packageManager` field names Bun.
+
+Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/adapter-pg`, or these built-in names:
+
+| Value | Driver |
+| --- | --- |
+| `node:sqlite` | Node's built-in SQLite |
+| `bun:sqlite` | Bun's SQLite `Database` |
+| `bun` | `Bun.sql` |
+| `d1` | Cloudflare D1 |
+| `durable-object` | Cloudflare Durable Objects SQLite |
+
+Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
+
 ## `shadow_url`
 
 The server where [migrations](/docs/migrate) build their shadow databases, for a database whose own server refuses `create database`:
@@ -172,6 +206,40 @@ shadow_url: ${SHADOW_URL}
 ```
 
 On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+
+## `migrate.schema`
+
+The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written and generated SQL files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Mix inline SQL with command output:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    create table users (id bigint primary key, email text not null);
+    $(cat schema/generated.sql)
+```
+
+How `migrate.schema` behaves across commands:
+
+- **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile checksums the output to catch unmigrated changes.
+- **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` in CI does, so install what the command needs there.
+- **One schema source.** Having `reylo/schema.sql` beside `migrate.schema` is refused by every command. Running `reylo migrate init` with the key set writes `init.sql` and the lockfile, with no `schema.sql`.
+- **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
+- **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
 
 ## `migrate.exclude`
 
@@ -197,3 +265,16 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 | `publications` | ✓ | | |
 | `event_triggers` | ✓ | | |
 | `events` | | ✓ | |
+
+Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
+
+## `migrate.strict_checks`
+
+On Postgres, `reylo migrate new` prepends a lock-free pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
+
+```yaml title=".reylo.yaml"
+migrate:
+  strict_checks: false
+```
+
+The pre-check runs before `ADD CONSTRAINT … NOT VALID`, so bad existing rows roll back the migration without blocking writes. Override the setting for one command with `--no-strict-checks` or `--strict-checks`.

@@ -41,8 +41,8 @@ test("an env file reads as dotenv reads it, and as the binary reads it", () => {
   assert.deepEqual({ ...readEnvFile(join(root, "bytes.env")) }, { A: "caf�", B: "2" });
 });
 
-// A project file's command runs in the system's shell, cmd.exe on Windows, and these tests write theirs for a POSIX shell.
-const posixShell = process.platform === "win32" && "its command is written for a POSIX shell, and Windows runs it in cmd.exe";
+// A project file's command runs in sh, and on Windows in Reylo's own shell, which has no printf, which these tests' commands use.
+const posixShell = process.platform === "win32" && "its command uses printf, which Reylo's shell on Windows doesn't have";
 
 test("without a project file, DATABASE_URL comes from the environment, then .env.local, then .env", async () => {
   const e = await engine("postgres");
@@ -64,6 +64,8 @@ test("without a project file, DATABASE_URL comes from the environment, then .env
   // The sqlcommenter comment is on unless the project file turns it off.
   assert.equal(local.sqlcommenter, true);
   assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nsqlcommenter: false\n" }), {}).sqlcommenter, false);
+  // `migrate.strict_checks` is accepted by the project file parser.
+  assert.equal(resolveProject(e, tree({ "package.json": "{}", ".reylo.yaml": "direct_url: file:./x.db\nmigrate:\n  strict_checks: false\n" }), {}).error, undefined);
 });
 
 test("inside a dry run's command, the analyses read its shadow, over direct_url and DATABASE_URL", async () => {
@@ -315,4 +317,21 @@ test("reylo/.cache/ names an entry by its statement, then its server: never by u
   assert.equal((await entry("allow_untyped_params: false\n", {}))[0], statement);
   // Another dialect is another statement.
   assert.notEqual((await entry("allow_untyped_params: false\n", { DATABASE_URL: "mysql://root@127.0.0.1:3306/app" }))[0], statement);
+});
+
+test("js.drivers names drivers of the project's dialect, each by a name the dialect's run time knows", async () => {
+  const e = await engine("sqlite");
+  const dir = tree({ "package.json": "{}", ".env": "DATABASE_URL=file:./app.db\n", ".reylo.yaml": "js:\n  drivers: [d1, node:sqlite, \"@astrojs/db\"]\n" });
+  const project = resolveProject(e, dir, {});
+  assert.deepEqual([project.error, project.drivers], [undefined, ["d1", "node:sqlite", "@astrojs/db"]]);
+  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers:\n    - d1\n    - bettersqlite3\n");
+  assert.match(resolveProject(e, dir, {}).error ?? "", /^\.reylo\.yaml:4:7: js\.drivers: bettersqlite3 is no sqlite driver Reylo runs on\. It takes .*\bbetter-sqlite3\b/);
+  // A wrapper runs on a driver, which is the name to give.
+  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: [knex]\n");
+  assert.match(resolveProject(e, dir, {}).error ?? "", /js\.drivers: knex is no sqlite driver/);
+  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: []\n");
+  assert.match(resolveProject(e, dir, {}).error ?? "", /^\.reylo\.yaml:2:3: js\.drivers names no driver/);
+  writeFileSync(join(dir, ".env"), "DATABASE_URL=clickhouse+http://default@127.0.0.1:8123/db\n");
+  writeFileSync(join(dir, ".reylo.yaml"), "js:\n  drivers: [pg]\n");
+  assert.match(resolveProject(e, dir, {}).error ?? "", /js\.drivers: a clickhouse query runs on the one client it is given/);
 });

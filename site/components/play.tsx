@@ -1,4 +1,4 @@
-import { useTheme } from 'fumadocs-ui/provider/base';
+import { useTheme } from 'darjeeling/components';
 import { useCallback, useMemo } from 'react';
 import { githubUrl } from '@/lib/layout.shared';
 import { REYLO_API } from '@/lib/live/api-docs';
@@ -12,13 +12,13 @@ const labels = { loading: 'Starting Postgres 18…', failed: 'Postgres could not
 
 // Where the playground analyzes each query: here, all of it in the reader's tab.
 const about = {
-  runs: "Postgres 18 runs in this tab, compiled to WebAssembly (PGlite), holding a sample schema of users, posts and events, or your own: View schema shows it, and Edit replaces it. Reylo's engine analyzes each query against it, also in this tab: nothing is run, and nothing is sent anywhere.",
+  runs: "Postgres 18 (PGlite) and Reylo's Rust engine both run in WebAssembly inside this tab. Queries are analyzed against the sample schema or your edits, with nothing executed and nothing leaving your browser.",
 };
 
 // The one line a reader arriving from a link reads first, centred in the bar.
 const pitch = (
   <>
-    A type inference engine for Postgres, SQLite, and MySQL. <a href={githubUrl}>Go to repo 👉</a>
+    SQL type inference for Postgres, MySQL, SQLite, and ClickHouse <span aria-hidden="true">·</span> <a href={githubUrl}>GitHub</a>
   </>
 );
 

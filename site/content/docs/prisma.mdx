@@ -339,7 +339,7 @@ To enforce non-null arrays in Postgres, create an empty data migration for the b
 ```terminal
 $ reylo migrate new fill_tags
 ✓ Wrote reylo/migrations/20261126053028_fill_tags.sql
-» Empty: reylo/schema.sql has nothing new, so it's for a change to data
+» Empty file for data changes (reylo/schema.sql has nothing new)
 ```
 
 Write the backfill into it:
@@ -365,14 +365,10 @@ Reylo Migrate splits the migration in two so neither blocks writes while validat
 
 ```terminal
 $ reylo migrate new tags_not_null
-✓ Wrote 2 migrations, so that none blocks writes to a table while it reads every row:
-    reylo/migrations/20261126053029_tags_not_null.sql
-    reylo/migrations/20261126053030_tags_not_null_2.sql
-  + column users.tags text[] not null
-  + constraint users_tags_no_nulls on users: check ((array_position(tags, null::text) is null))
-  - column users.tags text[]
-
-» Backfill existing rows before add constraint … not valid: Postgres enforces a not valid check on every row update (even unrelated columns), and it stays applied if validation fails
+✓ Wrote reylo/migrations/20261126053029_tags_not_null.sql
+✓ Wrote reylo/migrations/20261126053030_tags_not_null_2.sql
+  ~ column users.tags
+  + constraint users_tags_no_nulls on users
 ```
 
 ## Migrations

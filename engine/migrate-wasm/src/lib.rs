@@ -208,10 +208,12 @@ fn options(request: &Value) -> Result<(Options, Dialect, Command, bool), String>
         shadow_url: None,
         dir: home.join("migrations"),
         schema: home.join("schema.sql"),
+        declared: None,
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: PathBuf::new(),
         exclude,
+        strict_checks: true,
         embedded: Some(Arc::new(Embedded { files, lock: text("lock"), schema: text("schema"), old_lock: request["oldLock"].as_bool().unwrap_or(false) })),
     };
     Ok((options, dialect, command, dialect == Dialect::Sqlite && request["turso"].as_bool().unwrap_or(false)))

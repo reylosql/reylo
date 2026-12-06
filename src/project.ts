@@ -12,15 +12,17 @@
 // `reylo analyze` and `reylo play`, once, and by the error a project with no connection gets; never by an error of
 // its own, since TypeScript makes every content mapper diagnostic one. With no URL, the dialect
 // is the one the entries of the project's cache (`reylo/.cache/`) record.
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Engine, MissingEngine } from "./engine.ts";
+import { nativeBinary } from "./native.ts";
 import { DECIMAL_LIBRARIES, type Codecs, type DecimalLibrary, type Library } from "./codecs.ts";
+import { driverNames } from "./installed-drivers.ts";
 
-export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse";
+export type Dialect = "postgres" | "sqlite" | "mysql" | "clickhouse" | "sqlserver";
 
 /** What the engine reads out of `.reylo.yaml`: the keys the library looks at. */
 export type ProjectFile = {
@@ -33,9 +35,9 @@ export type ProjectFile = {
   sqlcommenter?: boolean;
   /** The directory of the project's own files, `reylo` beside the project file when absent. */
   dir?: string;
-  js?: { codecs?: Codecs };
+  js?: { codecs?: Codecs; drivers?: string[] };
   /** Reylo Migrate's settings, which its own code reads. */
-  migrate?: { exclude?: unknown };
+  migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
 };
 
 export type ResolvedProject = {
@@ -54,6 +56,8 @@ export type ResolvedProject = {
   sqlcommenter: boolean;
   /** The type `.run()` gives each family of values where the file's `js.codecs` names one (src/codecs.ts). */
   codecs: Codecs;
+  /** The drivers the app runs on where the file's `js.drivers` names them, which a bundle and the type check take in place of the ones the app declares (src/installed-drivers.ts). */
+  drivers?: readonly string[];
   /** The connection the type check uses: a dry run's shadow inside its command, else `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
   url: string | undefined;
   /** Where the URL came from, for a diagnostic: never the URL itself. */
@@ -73,6 +77,8 @@ export type ResolvedProject = {
   unread?: string | undefined;
   /** The project file's `migrate.exclude`, as the engine read it, for Reylo Migrate's own code. */
   exclude?: unknown;
+  /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
+  schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What the project is told when it has no connection: where to set one. */
@@ -141,7 +147,7 @@ function cachedDialects(cache: string): Dialect[] {
   for (const name of names.slice(0, CACHED_READ)) {
     try {
       const { dialect } = JSON.parse(readFileSync(join(dir, name), "utf8")) as { dialect?: unknown };
-      if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite" || dialect === "clickhouse") found.add(dialect);
+      if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite" || dialect === "clickhouse" || dialect === "sqlserver") found.add(dialect);
     } catch {}
     if (found.size > 1) break;
   }
@@ -154,6 +160,7 @@ export function dialectOf(url: string): Dialect | undefined {
   if (scheme === "postgres" || scheme === "postgresql") return "postgres";
   if (scheme === "mysql" || scheme === "mariadb") return "mysql";
   if (scheme === "file" || scheme === "sqlite") return "sqlite";
+  if (scheme === "sqlserver" || scheme === "mssql") return "sqlserver";
   // ClickHouse is named by the URL of its HTTP interface, as an app gives it to @clickhouse/client,
   // after `clickhouse+`: a bare http:// or https:// names no one database.
   if (scheme === "clickhouse+http" || scheme === "clickhouse+https") return "clickhouse";
@@ -353,12 +360,26 @@ function inUserinfo(parts: UrlPart[]): Set<UrlPart> {
 /** What each command printed, by directory and command: run once per process, and again on a refused login or after a failure has stood a minute. */
 const commandOutputs = new Map<string, { value: string } | { error: string; at: number }>();
 
+/** The engine binary, whose `reylo shell -c` runs a command on Windows, or why there is none. */
+function windowsShell(): { binary: string } | { error: string } {
+  try {
+    return { binary: nativeBinary() };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
 /** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
-  const run = spawnSync(command, { shell: true, cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
+  // as the engine runs every other `$(…)` of the file (engine/native/src/shell.rs).
+  const shell = process.platform === "win32" ? windowsShell() : undefined;
+  if (shell && "error" in shell) return { error: `which could not start: ${shell.error}` };
+  const options: SpawnSyncOptionsWithStringEncoding = { cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
+  const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
   const said = run.stderr?.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 300);
   let outcome: { value: string } | { error: string };
   if (run.error) {
@@ -389,8 +410,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
   let config: ProjectFile = {};
   let error: string | undefined;
+  let text: string | undefined;
   if (file) {
-    let text: string | undefined;
     try {
       text = readFileSync(file, "utf8");
     } catch (e) {
@@ -504,7 +525,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     if (hit) urlSource = hit.source;
   }
   let dialect = url ? dialectOf(url) : "postgres";
-  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
+  if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
   const unusable = url && dialect === "sqlite" ? sqliteUrlProblem(url) : undefined;
   if (unusable) error ??= `Cannot read the SQLite URL ${url} (${urlSource}): ${unusable}.`;
   // Either name, created or removed, changes the project, and on SQLite so do the package.json and
@@ -515,7 +536,31 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), notice, missingUrl };
+  // Checked against the dialect a URL or the cache names, and taken only then: with neither, a build
+  // reads whichever dialect's cache entries it finds, which a list of another's drivers would refuse.
+  const known = url ? dialect !== undefined : cached.length === 1;
+  const drivers = known ? config.js?.drivers : undefined;
+  if (drivers !== undefined) {
+    // The place of a name in the key's list, or of the key.
+    const at = (name?: string) => {
+      const key = /^([ \t]*)drivers[ \t]*:/m.exec(text ?? "");
+      const from = key ? key.index + key[1]!.length : 0;
+      const found = name === undefined ? -1 : (text ?? "").indexOf(name, from);
+      return `${shown(file!)}:${place(text ?? "", Buffer.byteLength((text ?? "").slice(0, found < 0 ? from : found)))}`;
+    };
+    error ??= driversProblem(drivers, dialect!, at);
+  }
+  return { file, root, cache, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, ...(drivers !== undefined && { drivers }), url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl };
+}
+
+/** Why `js.drivers` can't name the drivers of a `dialect` project, the place of a name, or of the key, written by `at`. */
+function driversProblem(drivers: readonly string[], dialect: Dialect, at: (name?: string) => string): string | undefined {
+  const known = driverNames(dialect);
+  if (known === undefined) return `${at()}: js.drivers: a ${dialect} query runs on the one client it is given, so there are no drivers to name. Delete js.drivers.`;
+  if (!drivers.length) return `${at()}: js.drivers names no driver. Name the drivers the app runs on, or delete js.drivers to read them from the app.`;
+  const unknown = drivers.find((d) => !known.includes(d));
+  if (unknown !== undefined) return `${at(unknown)}: js.drivers: ${unknown} is no ${dialect} driver Reylo runs on. It takes ${known.join(", ")}.`;
+  return undefined;
 }
 
 /**

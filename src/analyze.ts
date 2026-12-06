@@ -68,13 +68,15 @@ const BUILD_IDLE = 250;
  * host and path, as each dialect's engine reads them (engine/native/src/): libpq's, among them
  * `user`, which names the role as the URL's user part does, and `options`, which may set the
  * search path a name is read through; mysql2's socket; and ClickHouse's database, the header that
- * names it, and the path in front of its interface. They name a session's entries with its server
- * (`#server`), as `server` in rust/reylo-build/src/analysis.rs names them.
+ * names it, and the path in front of its interface; and SQL Server's database, a name the engine reads
+ * in any case. They name a session's entries with its server (`#server`), as `server` in
+ * rust/reylo-build/src/analysis.rs names them.
  */
 const CHOOSING: Record<Dialect, readonly string[]> = {
   postgres: ["dbname", "host", "hostaddr", "options", "port", "user"],
   mysql: ["socket", "socketPath"],
   clickhouse: ["ch_database", "clickhouse_setting_database", "http_header_x-clickhouse-database", "pathname"],
+  sqlserver: ["database"],
   sqlite: [],
 };
 
@@ -148,9 +150,9 @@ export class Session {
     // From the package's directory, so that a message names a file as the project sees it.
     const dir = packageDir(from, env);
     const { project, engine } = await openProject(dir, env);
-    // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, and `dir`, which places the cache) is part of
-    // the key, so a change to it in the project file reaches a running watch process.
-    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.cache, engine instanceof MissingEngine ? engine.message : null]);
+    // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
+    // cache) is part of the key, so a change to it in the project file reaches a running watch process.
+    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
     if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env)));
     return session;
@@ -466,7 +468,7 @@ export class Session {
    */
   async identity(): Promise<string> {
     const value = this.project.url ? (await this.schema()).value : null;
-    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.root) : [];
+    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.root, this.project.drivers) : [];
     return JSON.stringify([REYLO_VERSION, this.#engineFingerprint, value ?? `offline ${process.pid} ${Date.now()}`, drivers]);
   }
 
@@ -638,9 +640,9 @@ export class Session {
     let drivers: SqliteDriver[] | undefined;
     // The drivers are opened again once the package.json that names them changes, so a build step's
     // session that outlives an edit of it asks the drivers the app has now.
-    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root)) : "";
+    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root, this.project.drivers)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(root, target) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(root, target, this.project.drivers) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -650,10 +652,10 @@ export class Session {
     const current = async (): Promise<SqliteDriver[]> => {
       // A refresh that failed (a package moved as it was read) leaves the next to try again.
       refreshed = refreshed.catch(() => {}).then(async () => {
-        const now = JSON.stringify(projectDriverVersions(root));
+        const now = JSON.stringify(projectDriverVersions(root, this.project.drivers));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(root, target);
+        drivers = await openProjectDrivers(root, target, this.project.drivers);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });
@@ -704,7 +706,7 @@ function serverName(url: string, dialect: Dialect): string {
   const [authority, path] = p < 0 ? [rest, ""] : [rest.slice(0, p), rest.slice(p)];
   const a = authority.lastIndexOf("@");
   const [user, host] = a < 0 ? ["", authority] : [authority.slice(0, a).split(":")[0]!, authority.slice(a + 1)];
-  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(listed(pair))) : [];
+  const chosen = query ? query.split("&").filter((pair) => CHOOSING[dialect].includes(dialect === "sqlserver" ? listed(pair).toLowerCase() : listed(pair))) : [];
   return `${scheme}://${user}@${host}${path}${chosen.length ? `?${chosen.join("&")}` : ""}`;
 }
 

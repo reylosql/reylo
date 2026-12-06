@@ -34,6 +34,12 @@ pub struct Existing {
     pub relations: BTreeMap<String, String>,
     /// Each foreign key, by its table's qualified name and its own.
     pub foreign_keys: BTreeMap<(String, String), ForeignKey>,
+    /// Qualified names of tables that have `force row level security` (or an inheriting child that
+    /// does): a pre-check `select` as a non-`bypassrls` owner would silently skip hidden rows.
+    pub force_rls: BTreeSet<String>,
+    /// Unqualified stored names of user/extension functions marked `volatile` (`provolatile = 'v'`):
+    /// a `check` calling one is skipped so the pre-check never executes side effects twice.
+    pub volatile_functions: BTreeSet<String>,
 }
 
 /// A foreign key of a table that has rows.
@@ -124,7 +130,29 @@ pub async fn existing(db: &mut Db) -> Result<Existing, Error> {
             where co.contype = 'f' and co.conparentid = 0 and {OWN}"
         ))
         .await?;
-    let mut out = Existing { names: names.iter().map(|r| r.text("stored").to_string()).collect(), ..Existing::default() };
+    let force_rls = db
+        .rows(&format!(
+            "with recursive tree(root, rel) as (
+               select c.oid, c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
+               where c.relkind in ('r', 'm') and {OWN}
+               union all
+               select t.root, i.inhrelid from tree t join pg_inherits i on i.inhparent = t.rel
+             )
+             select distinct format('%I.%I', n.nspname, c.relname) as qualified
+             from tree t join pg_class c on c.oid = t.root join pg_namespace n on n.oid = c.relnamespace
+               join pg_class r on r.oid = t.rel
+             where r.relrowsecurity and r.relforcerowsecurity"
+        ))
+        .await?;
+    let volatile_functions = db
+        .rows("select distinct p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.provolatile = 'v' and n.nspname not in ('pg_catalog', 'information_schema')")
+        .await?;
+    let mut out = Existing {
+        names: names.iter().map(|r| r.text("stored").to_string()).collect(),
+        force_rls: force_rls.iter().map(|r| r.text("qualified").to_string()).collect(),
+        volatile_functions: volatile_functions.iter().map(|r| r.text("name").to_string()).collect(),
+        ..Existing::default()
+    };
     for r in names.iter().filter(|r| r.flag("table")) {
         for name in [r.text("shown"), r.text("qualified")] {
             out.relations.insert(name.to_string(), r.text("qualified").to_string());
@@ -263,11 +291,199 @@ enum Shape {
     Kept,
     /// In the file being written; then, in the last file, a validation (a scan that blocks no
     /// writes) and what finishes the change once every validation has run (`set not null`, which
-    /// holds a lock that blocks reads and writes until the file commits).
-    Later(String, String, Vec<String>),
+    /// holds a lock that blocks reads and writes until the file commits); plus an optional
+    /// lock-free `do` pre-check to place at the top of the file before any DDL when `strict_checks`
+    /// is on.
+    Later(String, String, Vec<String>, Option<Precheck>),
     /// An index built concurrently in a file of its own, then what takes it as the plan's in the
     /// file after.
     Built(Build),
+}
+
+/// A lock-free `do` pre-check for a split Postgres `check` or `set not null` constraint, placed at
+/// the top of the file that adds it `not valid` so existing violating rows roll back the file
+/// before any constraint is dropped or added.
+struct Precheck {
+    /// The table's qualified name (from `existing.tables`, e.g. `public.users`).
+    table: String,
+    /// The table target in `from` (`users`, `only users`, `billing.invoices`).
+    from: String,
+    /// The table as written (without `only `), for the error message.
+    rel: String,
+    /// Candidate column identifiers referenced by the check (stored/lowercased names).
+    columns: BTreeSet<String>,
+    kind: PrecheckKind,
+}
+
+enum PrecheckKind {
+    Check { constraint: String, expr: String },
+    NotNull { column: String },
+}
+
+impl Precheck {
+    fn sql(&self) -> String {
+        let mut using = Vec::new();
+        let (schema, table_name) = match split_qualified(&self.table) {
+            Some((s, t)) => (Some(s), t),
+            None => (None, stored(&self.table)),
+        };
+        let (condition, message) = match &self.kind {
+            PrecheckKind::Check { constraint, expr } => {
+                using.push("errcode = 'check_violation'".to_string());
+                if let Some(s) = &schema {
+                    using.push(format!("schema = {}", sql_string(s)));
+                }
+                using.push(format!("table = {}", sql_string(&table_name)));
+                using.push(format!("constraint = {}", sql_string(constraint)));
+                let close_nl = if crate::sql::has_trailing_line_comment(expr) { "\n" } else { "" };
+                (format!("not ({expr}{close_nl})"), format!("existing rows in {} violate check constraint \"{}\"", self.rel, constraint))
+            }
+            PrecheckKind::NotNull { column } => {
+                using.push("errcode = 'not_null_violation'".to_string());
+                if let Some(s) = &schema {
+                    using.push(format!("schema = {}", sql_string(s)));
+                }
+                using.push(format!("table = {}", sql_string(&table_name)));
+                using.push(format!("column = {}", sql_string(column)));
+                (format!("{} is null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
+            }
+        };
+        // PL/pgSQL declares an implicit `FOUND` variable in every `do` block; when the check
+        // references a column named `found`, resolve ambiguous names to the table column.
+        let conflict = if self.columns.contains("found") { "\n#variable_conflict use_column" } else { "" };
+        let body = format!(
+            "{conflict}\nbegin\n  if exists (select 1 from {} where {condition}) then\n    raise exception {}\n      using {};\n  end if;\nend ",
+            self.from,
+            raise_message(&message),
+            using.join(", ")
+        );
+        let tag = dollar_tag(&body);
+        format!("do {tag}{body}{tag}")
+    }
+}
+
+/// Stored names of functions called (`<ident>(`) in `expr`.
+fn expr_called_functions(expr: &str) -> BTreeSet<String> {
+    use crate::sql::{tokenize, TokenKind};
+    let t = tokenize(expr, Dialect::Postgres);
+    (0..t.len())
+        .filter(|&k| matches!(t[k].kind, TokenKind::Word | TokenKind::Quoted) && t.get(k + 1).is_some_and(|n| n.kind == TokenKind::Symbol && n.text == "("))
+        .map(|k| stored(&t[k].text))
+        .collect()
+}
+
+/// A dollar-quote tag absent from `body`: `$$`, else `$reylo$`, `$reylo_1$`, ….
+fn dollar_tag(body: &str) -> String {
+    if !body.contains("$$") {
+        return "$$".to_string();
+    }
+    if !body.contains("$reylo$") {
+        return "$reylo$".to_string();
+    }
+    for n in 1.. {
+        let tag = format!("$reylo_{n}$");
+        if !body.contains(&tag) {
+            return tag;
+        }
+    }
+    unreachable!()
+}
+
+fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A PL/pgSQL `raise exception` literal: `%` is doubled so an identifier holding `%` is never read
+/// as a format placeholder.
+fn raise_message(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''").replace('%', "%%"))
+}
+
+/// The expression inside `check (<expr>)` of an `alter table … add constraint … check (…)`, as
+/// written, with redundant outer wrapping parentheses stripped.
+fn extract_check_expr(statement: &str) -> Option<String> {
+    use crate::sql::{tokenize, TokenKind};
+    let t = tokenize(statement, Dialect::Postgres);
+    let mut depth = 0i32;
+    let mut seen_add = false;
+    let mut open = None;
+    for k in 0..t.len() {
+        if t[k].kind == TokenKind::Symbol {
+            match t[k].text.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+        } else if depth == 0 && t[k].kind == TokenKind::Word {
+            let up = t[k].upper();
+            if up == "ADD" {
+                seen_add = true;
+            } else if seen_add && up == "CHECK" && t.get(k + 1).is_some_and(|n| n.kind == TokenKind::Symbol && n.text == "(") {
+                open = Some(k + 1);
+                break;
+            }
+        }
+    }
+    let open = open?;
+    let mut d = 0i32;
+    let mut close = None;
+    for k in open..t.len() {
+        if t[k].kind == TokenKind::Symbol {
+            match t[k].text.as_str() {
+                "(" => d += 1,
+                ")" => {
+                    d -= 1;
+                    if d == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let close = close?;
+    let mut inner = statement[t[open].end..t[close].start].trim();
+    while inner.starts_with('(') && inner.ends_with(')') {
+        let inner_tokens = tokenize(inner, Dialect::Postgres);
+        if inner_tokens.len() < 2 {
+            break;
+        }
+        let mut d = 0i32;
+        let mut wraps_all = true;
+        for (i, tok) in inner_tokens.iter().enumerate() {
+            if tok.kind == TokenKind::Symbol {
+                match tok.text.as_str() {
+                    "(" => d += 1,
+                    ")" => {
+                        d -= 1;
+                        if d == 0 && i + 1 < inner_tokens.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if wraps_all && d == 0 {
+            inner = inner[1..inner.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// Every word or quoted identifier in `expr`, in its stored Postgres form: a sound superset of the
+/// column names `expr` reads.
+fn expr_identifiers(expr: &str) -> BTreeSet<String> {
+    use crate::sql::{tokenize, TokenKind};
+    tokenize(expr, Dialect::Postgres)
+        .into_iter()
+        .filter(|t| matches!(t.kind, TokenKind::Word | TokenKind::Quoted))
+        .map(|t| stored(&t.text))
+        .collect()
 }
 
 /// An index the plan builds on a table that has rows.
@@ -367,7 +583,23 @@ fn shape(statement: &str, tree: Option<&N>, tables: &BTreeMap<String, String>, n
                 }
                 // Added without reading a row, then validated later, which blocks no writes.
                 if is(c.contype, ConstrType::ConstrCheck) || is(c.contype, ConstrType::ConstrForeign) {
-                    return Shape::Later(format!("{} not valid", statement.trim_end()), format!("alter table {rel} validate constraint {}", quote_ident(&c.conname)), vec![]);
+                    let precheck = if is(c.contype, ConstrType::ConstrCheck) {
+                        extract_check_expr(statement).and_then(|expr| {
+                            let columns = expr_identifiers(&expr);
+                            // A check that calls sequence functions (`nextval`/`setval`/`currval`/`lastval`)
+                            // has session/sequence side effects, so running a pre-check before
+                            // `validate constraint` would advance it twice or fail in a fresh session.
+                            if ["nextval", "setval", "currval", "lastval"].iter().any(|f| columns.contains(*f)) {
+                                return None;
+                            }
+                            let only = c.is_no_inherit || !a.relation.as_ref().is_some_and(|r| r.inh);
+                            let from = if only { format!("only {rel}") } else { rel.clone() };
+                            Some(Precheck { table: table.clone(), from, rel: rel.clone(), columns, kind: PrecheckKind::Check { constraint: c.conname.clone(), expr } })
+                        })
+                    } else {
+                        None
+                    };
+                    return Shape::Later(format!("{} not valid", statement.trim_end()), format!("alter table {rel} validate constraint {}", quote_ident(&c.conname)), vec![], precheck);
                 }
                 // Its index built concurrently, then taken as the constraint's: an index takes no
                 // other storage parameters or tablespace in that place. Not a deferrable key's, whose
@@ -387,10 +619,14 @@ fn shape(statement: &str, tree: Option<&N>, tables: &BTreeMap<String, String>, n
             if is(cmd.subtype, At::AtSetNotNull) && !cmd.name.is_empty() && !needs_not_null.contains(&(rel.clone(), cmd.name.clone())) && !needs_not_null.contains(&(rel.clone(), "*".to_string())) {
                 let column = quote_ident(&cmd.name);
                 let check = quote_ident(&not_null_check(&cmd.name));
+                let only = !a.relation.as_ref().is_some_and(|r| r.inh);
+                let from = if only { format!("only {rel}") } else { rel.clone() };
+                let precheck = Some(Precheck { table: table.clone(), from, rel: rel.clone(), columns: BTreeSet::from([cmd.name.clone()]), kind: PrecheckKind::NotNull { column: cmd.name.clone() } });
                 return Shape::Later(
                     format!("alter table {rel} add constraint {check} check ({column} is not null) not valid"),
                     format!("alter table {rel} validate constraint {check}"),
                     vec![statement.trim_end().to_string(), format!("alter table {rel} drop constraint {check}")],
+                    precheck,
                 );
             }
             kept()
@@ -628,19 +864,203 @@ fn temporary(name: &str, taken: &mut BTreeSet<String>) -> String {
 /// comments kept with the statement they come before; `None` where the plan holds no such lock.
 /// An index (or a key's) the plan drops on a table it builds another on goes once that one is
 /// built: where the new one takes its name, the new one is built under a temporary name and takes
-/// it in the same transaction as the drop.
+/// it in the same transaction as the drop. Split `check` and `set not null` constraints get a
+/// lock-free `do` pre-check at the top of their file by default ([`lock_safe_with`]).
 pub fn lock_safe(plan: &Plan, existing: &Existing) -> Option<Vec<Vec<String>>> {
+    lock_safe_with(plan, existing, true)
+}
+
+/// [`lock_safe`] with `strict_checks` choosing whether eligible split `check` and `set not null`
+/// constraints prepend a lock-free `do` pre-check at the top of the file that adds them `not valid`.
+pub fn lock_safe_with(plan: &Plan, existing: &Existing, strict_checks: bool) -> Option<Vec<Vec<String>>> {
     // A statement's tree is cloned and dropped here, a level at a time.
-    syntax::postgres::on_deep_stack(|| plan_lock_safe(plan, existing, true))
+    syntax::postgres::on_deep_stack(|| plan_lock_safe(plan, existing, true, strict_checks))
 }
 
 /// `lock_safe`, but with each index the plan drops dropped where the plan has it, before what
 /// replaces it is built: for a plan whose replacements, built first, don't reach its target.
 pub fn lock_safe_dropping_first(plan: &Plan, existing: &Existing) -> Option<Vec<Vec<String>>> {
-    syntax::postgres::on_deep_stack(|| plan_lock_safe(plan, existing, false))
+    lock_safe_dropping_first_with(plan, existing, true)
 }
 
-fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option<Vec<Vec<String>>> {
+/// [`lock_safe_dropping_first`] with `strict_checks` controlling pre-checks.
+pub fn lock_safe_dropping_first_with(plan: &Plan, existing: &Existing, strict_checks: bool) -> Option<Vec<Vec<String>>> {
+    syntax::postgres::on_deep_stack(|| plan_lock_safe(plan, existing, false, strict_checks))
+}
+
+/// Records what an earlier statement in the same file changes that would make a top-of-file `do`
+/// pre-check run against a table, column, function, type, or search path that does not match what
+/// the check expects yet. `tainted_resolution` tracks schema/search-path changes that affect even
+/// simple `col is not null` table lookups; `tainted_env` tracks functions, types, sequences, and
+/// other objects referenced by general `check` expressions.
+fn record_precheck_taint(
+    tree: Option<&N>,
+    tables: &BTreeMap<String, String>,
+    tainted_tables: &mut BTreeSet<String>,
+    tainted_columns: &mut BTreeSet<String>,
+    tainted_env: &mut bool,
+    tainted_resolution: &mut bool,
+) {
+    let Some(node) = tree else { return };
+    match node {
+        N::AlterTableStmt(a) => {
+            let table = a.relation.as_ref().map(named).and_then(|r| tables.get(&r).cloned());
+            for cmd in &a.cmds {
+                let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
+                if is(cmd.subtype, At::AtAddColumn) {
+                    if let Some(t) = &table {
+                        tainted_tables.insert(t.clone());
+                    }
+                    if let Some(N::ColumnDef(col)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
+                        if !col.colname.is_empty() {
+                            tainted_columns.insert(col.colname.clone());
+                        }
+                    }
+                } else if is(cmd.subtype, At::AtDropColumn) || is(cmd.subtype, At::AtAlterColumnType) || is(cmd.subtype, At::AtSetExpression) || is(cmd.subtype, At::AtDropExpression) {
+                    if let Some(t) = &table {
+                        tainted_tables.insert(t.clone());
+                    }
+                    if !cmd.name.is_empty() {
+                        tainted_columns.insert(cmd.name.clone());
+                    }
+                } else if is(cmd.subtype, At::AtAddInherit) || is(cmd.subtype, At::AtDropInherit) {
+                    if let Some(t) = &table {
+                        tainted_tables.insert(t.clone());
+                    }
+                    // Inheritance changes also change which rows `select 1 from <parent>` scans.
+                    if let Some(N::RangeVar(parent)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
+                        if let Some(p) = tables.get(&named(parent)) {
+                            tainted_tables.insert(p.clone());
+                        }
+                    }
+                } else if is(cmd.subtype, At::AtAttachPartition) || is(cmd.subtype, At::AtDetachPartition) {
+                    if let Some(t) = &table {
+                        tainted_tables.insert(t.clone());
+                    }
+                    if let Some(N::PartitionCmd(part)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
+                        if let Some(p) = part.name.as_ref().and_then(|r| tables.get(&named(r))) {
+                            tainted_tables.insert(p.clone());
+                        }
+                    }
+                } else if is(cmd.subtype, At::AtAddOf) || is(cmd.subtype, At::AtDropOf) || is(cmd.subtype, At::AtEnableRowSecurity) || is(cmd.subtype, At::AtForceRowSecurity) {
+                    if let Some(t) = &table {
+                        tainted_tables.insert(t.clone());
+                    }
+                }
+            }
+        }
+        N::RenameStmt(r) => {
+            if is(r.rename_type, ObjectType::ObjectColumn) {
+                if let Some(t) = r.relation.as_ref().map(named).and_then(|n| tables.get(&n)) {
+                    tainted_tables.insert(t.clone());
+                }
+                if !r.subname.is_empty() {
+                    tainted_columns.insert(r.subname.clone());
+                }
+                if !r.newname.is_empty() {
+                    tainted_columns.insert(r.newname.clone());
+                }
+            } else if is(r.rename_type, ObjectType::ObjectTable) {
+                if let Some(t) = r.relation.as_ref().map(named).and_then(|n| tables.get(&n)) {
+                    tainted_tables.insert(t.clone());
+                }
+                if !r.newname.is_empty() {
+                    tainted_tables.insert(r.newname.clone());
+                }
+            } else if is(r.rename_type, ObjectType::ObjectSchema) {
+                *tainted_env = true;
+                *tainted_resolution = true;
+            } else if !(is(r.rename_type, ObjectType::ObjectIndex)
+                || is(r.rename_type, ObjectType::ObjectTabconstraint)
+                || is(r.rename_type, ObjectType::ObjectTrigger)
+                || is(r.rename_type, ObjectType::ObjectPolicy)
+                || is(r.rename_type, ObjectType::ObjectRule)
+                || is(r.rename_type, ObjectType::ObjectView)
+                || is(r.rename_type, ObjectType::ObjectMatview))
+            {
+                // Covers composite attributes (`ObjectAttribute`), types, domains, functions,
+                // routines, aggregates, collations, operators, etc.
+                *tainted_env = true;
+            }
+        }
+        N::AlterObjectSchemaStmt(o) => {
+            if let Some(t) = o.relation.as_ref().map(named).and_then(|n| tables.get(&n)) {
+                tainted_tables.insert(t.clone());
+            }
+            *tainted_env = true;
+            *tainted_resolution = true;
+        }
+        N::CreateSchemaStmt(_) => {
+            *tainted_env = true;
+            *tainted_resolution = true;
+        }
+        N::CreateFunctionStmt(_)
+        | N::AlterFunctionStmt(_)
+        | N::CreateSeqStmt(_)
+        | N::AlterSeqStmt(_)
+        | N::CreateStmt(_)
+        | N::CreateTableAsStmt(_)
+        | N::ViewStmt(_)
+        | N::CreateEnumStmt(_)
+        | N::AlterEnumStmt(_)
+        | N::CompositeTypeStmt(_)
+        | N::CreateDomainStmt(_)
+        | N::AlterDomainStmt(_)
+        | N::CreateRangeStmt(_)
+        | N::DefineStmt(_)
+        | N::CreateCastStmt(_)
+        | N::CreateConversionStmt(_)
+        | N::CreateOpClassStmt(_)
+        | N::CreateOpFamilyStmt(_)
+        | N::CreateExtensionStmt(_)
+        | N::AlterExtensionStmt(_) => {
+            *tainted_env = true;
+        }
+        N::DropStmt(d) => {
+            if is(d.remove_type, ObjectType::ObjectTable) {
+                for o in &d.objects {
+                    if let Some(N::List(parts)) = &o.node {
+                        if let Some(t) = named_parts(&parts.items).and_then(|n| tables.get(&n)) {
+                            tainted_tables.insert(t.clone());
+                        }
+                    }
+                }
+            } else if is(d.remove_type, ObjectType::ObjectSchema) {
+                *tainted_env = true;
+                *tainted_resolution = true;
+            } else if !(is(d.remove_type, ObjectType::ObjectIndex)
+                || is(d.remove_type, ObjectType::ObjectView)
+                || is(d.remove_type, ObjectType::ObjectMatview)
+                || is(d.remove_type, ObjectType::ObjectTrigger)
+                || is(d.remove_type, ObjectType::ObjectPolicy)
+                || is(d.remove_type, ObjectType::ObjectRule))
+            {
+                *tainted_env = true;
+            }
+        }
+        N::VariableSetStmt(v) if v.name.eq_ignore_ascii_case("search_path") => {
+            *tainted_env = true;
+            *tainted_resolution = true;
+        }
+        _ => {}
+    }
+}
+
+/// Places `prechecks` at the top of `current`, after any leading session `set` statements and
+/// before every DDL statement (and its attached comments), so they run under `access share` before
+/// any table lock is taken.
+fn prepend_prechecks(current: &mut Vec<String>, prechecks: &mut Vec<String>) {
+    if prechecks.is_empty() {
+        return;
+    }
+    let at = current
+        .iter()
+        .position(|s| !s.trim_start().to_ascii_lowercase().starts_with("set "))
+        .unwrap_or(current.len());
+    current.splice(at..at, std::mem::take(prechecks));
+}
+
+fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_checks: bool) -> Option<Vec<Vec<String>>> {
     let trees: Vec<Option<N>> = plan.statements.iter().map(|s| if s.starts_with("--") || s == crate::diff::COMMIT { None } else { parsed(s) }).collect();
     // A table or materialized view the plan makes (again, perhaps partitioned now) holds no rows the
     // plan reads under a lock: none of it is the database's as it stands.
@@ -747,6 +1167,11 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option
 
     let mut files: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
+    let mut file_prechecks: Vec<String> = Vec::new();
+    let mut tainted_tables: BTreeSet<String> = BTreeSet::new();
+    let mut tainted_columns: BTreeSet<String> = BTreeSet::new();
+    let mut tainted_env = false;
+    let mut tainted_resolution = false;
     // The last file: every validation first, then what finishes the changes, so that no
     // validation reads a table under the lock a finishing statement before it holds.
     let (mut validations, mut finishes): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -772,11 +1197,17 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option
             changed = true;
             current.append(&mut comments);
             if does_something(&current) {
+                prepend_prechecks(&mut current, &mut file_prechecks);
                 current.extend(resets(&settings));
                 files.push(std::mem::take(&mut current));
             } else {
+                file_prechecks.clear();
                 current.retain(|s| s.starts_with("--"));
             }
+            tainted_tables.clear();
+            tainted_columns.clear();
+            tainted_env = false;
+            tainted_resolution = false;
             current.extend(settings.iter().cloned());
             continue;
         }
@@ -803,24 +1234,48 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option
             None | Some(Shape::Kept) => {
                 current.append(&mut comments);
                 current.push(statement.clone());
+                record_precheck_taint(trees[k].as_ref(), &tables, &mut tainted_tables, &mut tainted_columns, &mut tainted_env, &mut tainted_resolution);
             }
-            Some(Shape::Later(s, validation, finish)) => {
+            Some(Shape::Later(s, validation, finish, precheck)) => {
                 changed = true;
                 current.append(&mut comments);
                 current.push(s);
                 validations.push(validation);
                 finishes.extend(finish);
+                if strict_checks {
+                    if let Some(p) = precheck {
+                        let env_ok = !tainted_resolution && (matches!(p.kind, PrecheckKind::NotNull { .. }) || !tainted_env);
+                        let volatile = match &p.kind {
+                            PrecheckKind::Check { expr, .. } => expr_called_functions(expr).iter().any(|f| existing.volatile_functions.contains(f)),
+                            PrecheckKind::NotNull { .. } => false,
+                        };
+                        if env_ok
+                            && !volatile
+                            && !existing.force_rls.contains(&p.table)
+                            && !tainted_tables.contains(&p.table)
+                            && !p.columns.iter().any(|c| tainted_columns.contains(c))
+                        {
+                            file_prechecks.push(p.sql());
+                        }
+                    }
+                }
             }
             Some(Shape::Built(build)) => {
                 changed = true;
                 // What came before goes in a file of its own, unless it is only settings, which
                 // the file after this one repeats.
                 if does_something(&current) {
+                    prepend_prechecks(&mut current, &mut file_prechecks);
                     current.extend(resets(&settings));
                     files.push(std::mem::take(&mut current));
                 } else {
+                    file_prechecks.clear();
                     current.retain(|s| s.starts_with("--"));
                 }
+                tainted_tables.clear();
+                tainted_columns.clear();
+                tainted_env = false;
+                tainted_resolution = false;
                 let under = temporary_names.get(&k).cloned().unwrap_or_else(|| build.name.clone());
                 let mut alone = std::mem::take(&mut current);
                 alone.append(&mut comments);
@@ -837,18 +1292,20 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option
                 };
                 for d in w.keys.iter().chain(&w.drops) {
                     current.extend(stash.remove(d).unwrap_or_default());
+                    record_precheck_taint(trees[*d].as_ref(), &tables, &mut tainted_tables, &mut tainted_columns, &mut tainted_env, &mut tainted_resolution);
                 }
                 current.extend(held_finishes.remove(&k).unwrap_or_default());
                 current.extend(own);
                 for d in &w.named {
                     current.extend(stash.remove(d).unwrap_or_default());
+                    record_precheck_taint(trees[*d].as_ref(), &tables, &mut tainted_tables, &mut tainted_columns, &mut tainted_env, &mut tainted_resolution);
                 }
                 // Each foreign key back, in the shape it has where it stands.
                 for d in &w.back {
                     emitted.insert(*d);
                     let text = stash.remove(d).unwrap_or_else(|| vec![plan.statements[*d].clone()]);
                     match shapes[*d].take() {
-                        Some(Shape::Later(s, validation, finish)) => {
+                        Some(Shape::Later(s, validation, finish, _)) => {
                             current.extend(text.iter().filter(|t| t.starts_with("--")).cloned());
                             current.push(s);
                             validations.push(validation);
@@ -865,6 +1322,7 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool) -> Option
         return None;
     }
     if does_something(&current) {
+        prepend_prechecks(&mut current, &mut file_prechecks);
         files.push(current);
     }
     if !validations.is_empty() {
@@ -911,11 +1369,24 @@ pub fn file_texts(plan: &Plan, files: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `files` adds an unvalidated `check` or `not null` constraint (`not valid`) on a
-/// surviving table in `existing` and validates it in a later file. Postgres checks such a
-/// constraint on every `update` to a row, even on unrelated columns, and the earlier file stays
-/// applied if the later validation fails — so existing rows that break it must be backfilled
-/// before that `add constraint` runs.
+/// The column named by a `check (<col> is not null)` expression, if `expr` has that shape.
+fn not_null_expr_column(expr: Option<&syntax::postgres::protobuf::Node>) -> Option<String> {
+    let N::NullTest(nt) = expr?.node.as_ref()? else { return None };
+    if nt.nulltesttype != syntax::postgres::protobuf::NullTestType::IsNotNull as i32 {
+        return None;
+    }
+    let N::ColumnRef(cr) = nt.arg.as_deref()?.node.as_ref()? else { return None };
+    let [field] = cr.fields.as_slice() else { return None };
+    match &field.node {
+        Some(N::String(s)) => Some(s.sval.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `files` adds an unguarded, unvalidated `check` or `not null` constraint (`not valid`)
+/// on a surviving table in `existing` and validates it in a later file. A check preceded in the
+/// same file by Reylo's lock-free `do` pre-check already fails and rolls back before `add
+/// constraint` runs, so it is not flagged here.
 pub fn has_unvalidated_check(files: &[String], existing: &Existing) -> bool {
     if existing.relations.is_empty() || files.len() < 2 {
         return false;
@@ -926,8 +1397,27 @@ pub fn has_unvalidated_check(files: &[String], existing: &Existing) -> bool {
         let mut validated: Vec<(usize, String, String)> = Vec::new();
         for (file_idx, sql) in files.iter().enumerate() {
             let Ok(result) = syntax::postgres::parse(sql, 0) else { continue };
+            let mut guarded_checks: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut guarded_not_nulls: BTreeSet<(String, String)> = BTreeSet::new();
             for raw in &result.protobuf.stmts {
                 match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
+                    Some(N::DoStmt(_)) => {
+                        let (at, len) = (raw.stmt_location.max(0) as usize, raw.stmt_len.max(0) as usize);
+                        let text = sql.get(at..if len == 0 { sql.len() } else { (at + len).min(sql.len()) }).unwrap_or_default();
+                        if let Some(pre) = crate::sql::parse_check_precheck(text) {
+                            let qualified = match &pre.schema {
+                                Some(s) => format!("{}.{}", quote_ident(s), quote_ident(&pre.table)),
+                                None => quote_ident(&pre.table),
+                            };
+                            let table = existing.relations.get(&qualified).cloned().unwrap_or(qualified);
+                            if let Some(con) = pre.constraint {
+                                guarded_checks.insert((table.clone(), con));
+                            }
+                            if let Some(col) = pre.column {
+                                guarded_not_nulls.insert((table, col));
+                            }
+                        }
+                    }
                     Some(N::CreateStmt(c)) => {
                         if let Some(rel) = c.relation.as_ref().map(named) {
                             made.insert(existing.relations.get(&rel).cloned().unwrap_or(rel));
@@ -946,7 +1436,11 @@ pub fn has_unvalidated_check(files: &[String], existing: &Existing) -> bool {
                             if is(cmd.subtype, At::AtAddConstraint) {
                                 let Some(N::Constraint(c)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
                                 if (is(c.contype, ConstrType::ConstrCheck) || is(c.contype, ConstrType::ConstrNotnull)) && c.skip_validation && !c.conname.is_empty() {
-                                    added.push((file_idx, table.clone(), c.conname.clone()));
+                                    let guarded = guarded_checks.contains(&(table.clone(), c.conname.clone()))
+                                        || not_null_expr_column(c.raw_expr.as_deref()).is_some_and(|col| guarded_not_nulls.contains(&(table.clone(), col)));
+                                    if !guarded {
+                                        added.push((file_idx, table.clone(), c.conname.clone()));
+                                    }
                                 }
                             } else if is(cmd.subtype, At::AtValidateConstraint) && !cmd.name.is_empty() {
                                 validated.push((file_idx, table.clone(), cmd.name.clone()));
@@ -1080,6 +1574,8 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Watched, Error> {
 async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::Statement], there: &BTreeSet<String>) -> Result<Watched, Error> {
     let options = mysql_reading(db).await?;
     let engines = mysql_engines(db).await?;
+    // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm of its own.
+    let old_alter = db.rows("select cast(@@session.old_alter_table as char) as o").await.ok().and_then(|rows| rows.first().map(|r| matches!(r.text("o"), "1" | "ON"))).unwrap_or(false);
     // A name no table or view of the database has.
     let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !engines.contains_key(c)).expect("a free name");
     // Each table's engine, and whether it has a primary key of its own: without one, InnoDB takes its
@@ -1132,7 +1628,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let key = table.to_lowercase();
         let steady = is_steady(&key);
         // What MySQL copies the table for, it copies the rows of where its engine keeps them; and what it
-        // refuses the copy, it copies the table for, where the copy has no check the table has lost.
+        // refuses the copy, it copies the table for, where the copy has no check the table has lost
+        // that it couldn't follow.
         let copies_rows = steady && engines.get(&key).is_some_and(|e| holds_rows(e));
         let copies = copies_rows && !unchecked.contains(&key);
         // A table whose engine isn't known only since another table's statement, which keeps its rows.
@@ -1143,21 +1640,22 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         // Whether the copy has the indexes as the earlier statements left them.
         let mut faithful = true;
         let answer = match &read.asks {
+            _ if old_alter && read.old_copies && known => copies_rows.then_some(true),
             Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
-                    faithful = copied;
-                    let refused = copies || t.guessed && guessable;
-                    let (mut answer, failed) = probe(db, &copy, t, refused).await?;
+                    faithful = copied.faithful;
+                    let refused = copies || t.assumed && engines.get(&key).is_some_and(|e| holds_rows(e)) && !unchecked.contains(&key) || t.guessed && guessable;
+                    let (mut answer, failed) = probe(db, &copy, t, refused, copied.stricter).await?;
                     // A copy that took the earlier statements may not take this one where the table would,
                     // as a foreign key to a column the copy alone has changed: the table as it was before
                     // the file is tried instead, and only what MySQL copies it for is taken.
                     if failed && indexes.get(&key).is_some_and(|changes| !changes.is_empty()) {
                         db.exec(&copy_of(&copy, &table)).await?;
-                        answer = probe(db, &copy, t, refused).await?.0.filter(|blocks| *blocks);
+                        answer = probe(db, &copy, t, refused, false).await?.0.filter(|blocks| *blocks);
                     }
                     answer
                 }
@@ -1170,10 +1668,10 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 Some(Text::Copy) => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                     Ok(copied) => {
-                        faithful = copied;
+                        faithful = copied.faithful;
                         let answer = match db.script(&tried).await {
                             Ok(()) => (!own).then_some(false),
-                            Err(e) => online_refused(&e).then_some(true),
+                            Err(e) => (online_refused(&e) && !copied.stricter).then_some(true),
                         };
                         db.exec(&format!("drop table {copy}")).await?;
                         answer
@@ -1305,29 +1803,45 @@ fn index_as_alter(tokens: &[crate::sql::Token]) -> Option<crate::sql::Statement>
 
 /// What MySQL answers `t` with on the empty copy `copy`, which it then drops; and whether it refused the
 /// change for another reason than how it would run it. Refused it in place too, MySQL is taken to copy
-/// the table where `refused` says so.
-async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool) -> Result<(Option<bool>, bool), Error> {
+/// the table where `refused` says so. A copy `stricter` than the table says only what reads every row
+/// whatever else the table has: an index built.
+async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool, stricter: bool) -> Result<(Option<bool>, bool), Error> {
+    let copies = |blocks: bool| (blocks && !stricter).then_some(true);
     let answer = match db.script(&t.instant).await {
         Ok(()) => ((!t.in_place).then_some(false), false),
         Err(e) if online_refused(&e) => match &t.own {
             Some(in_place) => {
-                let before = table_id(db, copy).await;
+                let before = innodb_ids(db, copy).await;
                 match db.script(in_place).await {
-                    Err(e) if online_refused(&e) => (refused.then_some(true), false),
+                    Err(e) if online_refused(&e) => (copies(refused), false),
                     Ok(()) => match t.beside {
                         None => (None, false),
                         Some(true) => (Some(true), false),
-                        // A table InnoDB rebuilds in place is a new one, with an id of its own; where the
-                        // ids can't be read, it is taken to read every row.
-                        Some(false) => match (before, table_id(db, copy).await) {
-                            (Some(before), Some(after)) => (Some(before != after), false),
-                            _ => (Some(true), false),
+                        // A table InnoDB rebuilds in place, and an index it builds or builds again, has an
+                        // id of its own, in each partition there before: a partition only added or
+                        // dropped reads no other's row. Where the ids can't be read, it is taken to read
+                        // every row; another engine makes in place only what reads no row.
+                        Some(false) => match (before, innodb_ids(db, copy).await) {
+                            (Some(before), Some(after)) => {
+                                // An index dropped takes its id away; one built, or built again, brings one. Where
+                                // InnoDB doesn't list a partition's indexes, the table's id says only whether it
+                                // was rebuilt: a change tried in place only to see whether it reads no row keeps
+                                // its instant try's refusal.
+                                let kept: Vec<_> = before.iter().filter_map(|(p, ids)| Some((ids, after.get(p)?))).collect();
+                                let listed = kept.iter().all(|((_, indexes), (_, those))| !indexes.is_empty() && !those.is_empty());
+                                match !kept.is_empty() && kept.iter().all(|((table, indexes), (now, those))| table == now && those.is_subset(indexes)) {
+                                    true if listed || !t.assumed => (Some(false), false),
+                                    _ => (copies(true), false),
+                                }
+                            }
+                            _ if !innodb(db, copy).await => (Some(false), false),
+                            _ => (copies(true), false),
                         },
                     },
                     Err(_) => (None, false),
                 }
             }
-            None => (Some(true), false),
+            None => (copies(true), false),
         },
         // The copy has none of the table's foreign keys, nor what an earlier statement made.
         Err(_) => (None, true),
@@ -1336,37 +1850,101 @@ async fn probe(db: &mut Db, copy: &str, t: &Try, refused: bool) -> Result<(Optio
     Ok(answer)
 }
 
-/// The ids InnoDB gives `table` of the database, or each of its partitions, which a rebuild changes; None
-/// where they can't be read, as without the PROCESS privilege.
-async fn table_id(db: &mut Db, table: &str) -> Option<String> {
+/// The ids InnoDB gives `table` of the database and each of its indexes, by each of its partitions (or
+/// the table where it has none): an index MySQL builds, builds again or rebuilds with the table has a
+/// new one. A partition's indexes InnoDB doesn't list, which are then none. None where they can't be
+/// read, as without the PROCESS privilege, or of another engine.
+async fn innodb_ids(db: &mut Db, table: &str) -> Option<BTreeMap<String, (String, BTreeSet<String>)>> {
     let name = format!("concat(database(), '/', '{table}')");
-    let rows = db.rows(&format!("select group_concat(table_id order by name) as id from information_schema.innodb_tables where name = {name} or left(name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
-    rows.first().map(|r| r.text("id").to_string()).filter(|id| !id.is_empty())
+    let rows = db.rows(&format!("select t.name as p, cast(t.table_id as char) as t, coalesce(cast(i.index_id as char), '') as i from information_schema.innodb_tables t left join information_schema.innodb_indexes i on i.table_id = t.table_id where t.name = {name} or left(t.name, char_length({name}) + 3) = concat({name}, '#p#')")).await.ok()?;
+    let mut ids: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for r in &rows {
+        let entry = ids.entry(r.text("p").to_string()).or_insert_with(|| (r.text("t").to_string(), BTreeSet::new()));
+        if !r.text("i").is_empty() {
+            entry.1.insert(r.text("i").to_string());
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
 }
 
-/// Makes an empty copy of `table` named `copy`, with its columns and indexes as the earlier statements
-/// of the file that change them (`changes`, each statement's clauses together) left them, where those
-/// are `known`. Whether the copy took them all: one it couldn't add is left off; and where it couldn't
-/// drop or rename one, the copy keeps only its primary key and the indexes MySQL won't drop, as an
-/// AUTO_INCREMENT column's, since an index only adds to what MySQL copies a table for, and the table
-/// may no longer have one the copy has.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<bool, Error> {
+/// Whether `table` of the database is InnoDB's.
+async fn innodb(db: &mut Db, table: &str) -> bool {
+    db.rows(&format!("select engine as e from information_schema.tables where table_schema = database() and table_name = '{table}'")).await.ok().is_some_and(|rows| rows.first().is_some_and(|r| r.text("e").eq_ignore_ascii_case("InnoDB")))
+}
+
+/// What a copy took of the earlier statements of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Copied {
+    /// Whether it took them all: where it didn't, it may lack what the table has.
+    faithful: bool,
+    /// Whether it keeps what the table no longer has (a column, the primary key, a table option or a
+    /// check an earlier statement changed), for which MySQL may copy it where it wouldn't the table.
+    stricter: bool,
+}
+
+/// Makes an empty copy of `table` named `copy`, with its columns, indexes, checks and options as the
+/// earlier statements of the file that change them (`changes`, each statement's clauses together) left
+/// them, where those are `known`. One it couldn't add is left off; and where it couldn't drop or rename
+/// one, the copy keeps only its primary key and the indexes MySQL won't drop, as an AUTO_INCREMENT
+/// column's, since an index only adds to what MySQL copies a table for, and the table may no longer
+/// have one the copy has. A check is the copy's under a name of its own, matched by what it checks.
+async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<Replay>>>, known: bool) -> Result<Copied, Error> {
     db.exec(&copy_of(copy, table)).await?;
-    let mut faithful = known;
+    let mut copied = Copied { faithful: known, stricter: false };
     // Each index's columns whose drops the copy was left without, by every statement so far.
     let mut gone: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Each of the table's checks by the copy's name for it, and the checks an earlier statement added.
+    let mut checks = check_names(db, copy, table).await;
+    let mut added: BTreeSet<String> = BTreeSet::new();
     for change in changes.into_iter().flatten().filter(|_| known) {
-        let mut clauses = Vec::new();
+        let mut clauses: Vec<Replay> = Vec::new();
         for replay in change {
+            if let Some((name, op)) = &replay.check {
+                let key = name.to_lowercase();
+                let on_copy = checks.as_ref().and_then(|c| c.get(&key)).cloned();
+                match (op, on_copy) {
+                    (CheckOp::Add(enforced), _) => {
+                        // Left off the copy, which then lacks what the table checks.
+                        added.insert(key);
+                        copied.faithful &= !enforced;
+                        continue;
+                    }
+                    (op, Some(on_copy)) => {
+                        let quoted = format!("`{}`", on_copy.replace('`', "``"));
+                        let clause = match op {
+                            CheckOp::Alter(true) => format!("alter check {quoted} enforced"),
+                            CheckOp::Alter(false) => format!("alter check {quoted} not enforced"),
+                            _ => format!("drop check {quoted}"),
+                        };
+                        if *op == CheckOp::Drop {
+                            checks.as_mut().map(|c| c.remove(&key));
+                        }
+                        clauses.push(Replay { clause, only_if: None, check: None, ..replay.clone() });
+                        continue;
+                    }
+                    // A constraint dropped that is no check of the copy's may be an index.
+                    _ if replay.only_if.is_some() => {}
+                    // One an earlier statement added is on neither; else the copy keeps it.
+                    _ => {
+                        copied.stricter |= !added.contains(&key);
+                        continue;
+                    }
+                }
+            }
             let has = match &replay.only_if {
                 Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
                 _ => true,
             };
             if has {
-                clauses.push(replay);
+                clauses.push(replay.clone());
             }
         }
-        let alter = |kept: &[&Replay]| format!("alter table {copy} {}", kept.iter().map(|r| r.clause.as_str()).collect::<Vec<_>>().join(", "));
+        // A partitioning clause goes last, after the others with no comma.
+        let alter = |kept: &[&Replay]| {
+            let (last, rest): (Vec<&&Replay>, Vec<&&Replay>) = kept.iter().partition(|r| r.partition);
+            let joined = rest.iter().map(|r| r.clause.as_str()).collect::<Vec<_>>().join(", ");
+            format!("alter table {copy} {joined}{}", last.iter().map(|r| format!(" {}", r.clause)).collect::<String>())
+        };
         // What is kept of an index's columns follows the index as the copy drops or renames it, drops
         // first and each rename from the names before any, as MySQL makes them.
         let follow = |gone: &mut BTreeMap<String, BTreeSet<String>>, applied: &[&Replay]| {
@@ -1380,17 +1958,18 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 }
             }
         };
-        if !clauses.is_empty() && db.exec(&alter(&clauses)).await.is_ok() {
-            follow(&mut gone, &clauses);
-        } else if !clauses.is_empty() {
+        let all: Vec<&Replay> = clauses.iter().collect();
+        if !all.is_empty() && db.exec(&alter(&all)).await.is_ok() {
+            follow(&mut gone, &all);
+        } else if !all.is_empty() {
             // An index added on what the copy lacks, as a column the statement adds, is left off it: a
             // copy with fewer of the table's indexes is copied for no change the table isn't. A primary
             // key stays with the one it replaces, and else both stay as they were. A column's change the
-            // copy refuses, as one a check it keeps names, is left off it, the indexes' changes kept.
-            let (mut last, mut took) = (clauses.len(), false);
+            // copy refuses is left off it, the indexes' changes kept.
+            let (mut last, mut took) = (all.len(), false);
             let steps: [fn(&Replay) -> bool; 4] = [|r| !r.adds || r.primary, |r| !r.adds && !r.primary, |r| !r.column && (!r.adds || r.primary), |r| !r.column && !r.adds && !r.primary];
             for keep in steps {
-                let kept: Vec<&Replay> = clauses.iter().copied().filter(|r| keep(r)).collect();
+                let kept: Vec<&Replay> = all.iter().copied().filter(|r| keep(r)).collect();
                 if kept.len() == last {
                     continue;
                 }
@@ -1398,9 +1977,10 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 if kept.is_empty() || db.exec(&alter(&kept)).await.is_ok() {
                     took = true;
                     follow(&mut gone, &kept);
+                    copied.stricter |= all.iter().any(|r| !keep(r) && r.keeps);
                     // A column whose drop is left off leaves each index the copy has on it without it,
                     // which MySQL drops once it is on no other column, as the table has lost it.
-                    let dropped: Vec<String> = clauses.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
+                    let dropped: Vec<String> = all.iter().filter(|r| !keep(r)).filter_map(|r| r.drops.as_deref()).map(str::to_lowercase).collect();
                     if !dropped.is_empty() {
                         let mut parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
                         for r in db.rows(&format!("select index_name as i, coalesce(column_name, '') as c from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await? {
@@ -1419,19 +1999,42 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
                 }
             }
             if !took {
-                return strip(db, copy).await;
+                copied.stricter |= all.iter().any(|r| r.keeps);
+                strip(db, copy).await?;
+                return Ok(Copied { faithful: false, ..copied });
             }
-            faithful = false;
+            copied.faithful = false;
         }
     }
     if !known {
-        return strip(db, copy).await;
+        strip(db, copy).await?;
+        return Ok(Copied { faithful: false, stricter: true });
     }
-    Ok(faithful)
+    Ok(copied)
+}
+
+/// Each check of `table` by its name in lowercase, with the name the copy `copy` has for it, matched by
+/// what it checks and whether it is enforced; None where they can't be read.
+async fn check_names(db: &mut Db, copy: &str, table: &str) -> Option<BTreeMap<String, String>> {
+    if table.contains('\\') {
+        return None;
+    }
+    let rows = db.rows(&format!("select tc.table_name as t, tc.constraint_name as n, concat(tc.enforced, ' ', cc.check_clause) as c from information_schema.table_constraints tc join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.table_name in ('{}', '{copy}') order by tc.constraint_name", table.replace('\'', "''"))).await.ok()?;
+    let (mut theirs, mut ours) = (Vec::new(), Vec::new());
+    for r in &rows {
+        let entry = (r.text("n").to_string(), r.text("c").to_string());
+        if r.text("t") == copy { ours.push(entry) } else { theirs.push(entry) }
+    }
+    let mut names = BTreeMap::new();
+    for (name, clause) in theirs {
+        let at = ours.iter().position(|(_, c)| *c == clause)?;
+        names.insert(name.to_lowercase(), ours.remove(at).0);
+    }
+    Some(names)
 }
 
 /// Drops each index of `copy` but its primary key that MySQL lets it.
-async fn strip(db: &mut Db, copy: &str) -> Result<bool, Error> {
+async fn strip(db: &mut Db, copy: &str) -> Result<(), Error> {
     let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await;
     let names = match names {
         Ok(names) => names,
@@ -1443,7 +2046,7 @@ async fn strip(db: &mut Db, copy: &str) -> Result<bool, Error> {
     for r in names {
         let _ = db.exec(&format!("alter table {copy} drop index `{}`", r.text("i").replace('`', "``"))).await;
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Makes an empty copy of `table` named `copy`.
@@ -1479,6 +2082,21 @@ struct Replay {
     drops: Option<String>,
     /// The index it drops, or renames and to what.
     index: Option<(String, Option<String>)>,
+    /// The check it drops, alters or adds, by its name on the table.
+    check: Option<(String, CheckOp)>,
+    /// Whether it partitions the table anew, or removes its partitioning, which goes last.
+    partition: bool,
+    /// Whether the copy without it keeps what the table no longer has: a column it changes, the
+    /// primary key, a table option, a check.
+    keeps: bool,
+}
+
+/// What a clause does to a check the copy may hold under a name of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckOp {
+    Drop,
+    Alter(bool),
+    Add(bool),
 }
 
 /// An `alter table` under `lock tables`, as its grammar says it, or its text alone where the grammar
@@ -1499,6 +2117,11 @@ struct Read {
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
     neutral: bool,
+    /// Whether MySQL copies the table for it where `old_alter_table` is on: it names no algorithm of its
+    /// own but `default`, and does more than rename the table or switch its keys; a partition or a
+    /// tablespace truncated, exchanged, discarded, imported, analyzed, checked or repaired is made apart
+    /// from the algorithm.
+    old_copies: bool,
     asks: Option<Asks>,
 }
 
@@ -1540,7 +2163,14 @@ struct Try {
     /// Whether it is tried in place only as an index's change on a table whose engine isn't known:
     /// refused that, MySQL is taken to copy the table, as its instant try refused says.
     guessed: bool,
+    /// Whether it is tried in place only to see whether MySQL makes it so with no row read: refused
+    /// that, MySQL is taken to copy the table, as its instant try refused says.
+    assumed: bool,
 }
+
+/// The statements on a partition or a tablespace that MySQL makes apart from the algorithm it would take
+/// for the rest, `old_alter_table`'s included.
+const APART: &[&str] = &["TRUNCATE", "EXCHANGE", "DISCARD", "IMPORT", "ANALYZE", "CHECK", "REPAIR"];
 
 /// The statements on a partition that run apart from the algorithm they name, and read its rows or
 /// another table's.
@@ -1618,7 +2248,7 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
         let words = words_of(&crate::sql::tokenize(statement, Dialect::Mysql));
         // A name the server's version may not read is the tree's, and else the text's.
         let table = table.filter(|_| !crate::sql::gates(statement, Dialect::Mysql).is_empty());
-        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, asks: None };
+        return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, indexes: vec![], neutral: false, old_copies: !words.iter().any(|w| w == "ALGORITHM") && !words.windows(2).any(|w| APART.contains(&w[0].as_str()) && matches!(w[1].as_str(), "PARTITION" | "TABLESPACE")), asks: None };
     }
     let string = |leaf: &str| !leaf.starts_with('`') && (leaf.contains('\'') || leaf.contains('"') && !options.ansi_quotes);
     let plain = written(tree.root, &|leaf| if string(tree.slice(leaf)) { "''".into() } else { tree.slice(leaf).to_string() });
@@ -1637,7 +2267,8 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
             _ => None,
         }
     };
-    let unchecks = clauses.iter().any(|&id| matches!(check(id), Some(Check::Drop | Check::Alter(false))) || begins(id, "DROP", &["CONSTRAINT"]));
+    // A check dropped or no longer enforced goes off the copies too ([`make_copy`]).
+    let unchecks = false;
     let single = of("AlterTableSpecSingleOpt").first().copied().filter(|&id| !words(id).is_empty());
     let of_partition = |id: u32, what: &[&str]| what.iter().any(|w| begins(id, w, &["PARTITION"]));
     // An index added, which MySQL builds from every row.
@@ -1663,8 +2294,31 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     // have other names, and it has no foreign key. An index added goes on the copy too, so that what
     // replaces one is there for a later statement; a foreign key doesn't, as the copy has none. Each
     // column's change goes on it, with what that does to the column's indexes.
-    let indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
-        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, drops: None, index: Some((unquote(tree.slice(name)), None)) }),
+    // A check's name as the clause writes it, where it has one: `drop check c`, `alter check c …`,
+    // `add constraint c check …`.
+    let check_name = |id: u32| {
+        let leaves: Vec<u32> = tree.leaves_of(id).collect();
+        let at = match check(id)? {
+            Check::Drop | Check::Alter(_) => 2,
+            Check::Add(_) => (words(id).get(1).is_some_and(|w| w == "CONSTRAINT") && words(id).get(2).is_some_and(|w| w != "CHECK")).then_some(2)?,
+        };
+        leaves.get(at).map(|&leaf| unquote(tree.slice(leaf)))
+    };
+    // A table option, as its engine, row format or default character set, which a later change of a
+    // column may take after.
+    let table_option = |id: u32| words(id)[0] == "CONVERT" || of("TableOption").into_iter().any(|o| tree.node(o).start >= tree.node(id).start && tree.node(o).end <= tree.node(id).end);
+    let plain_replay = |clause: String| Replay { clause, only_if: None, adds: false, primary: false, column: false, drops: None, index: None, check: None, partition: false, keeps: true };
+    let mut indexes: Vec<Replay> = clauses.iter().copied().filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => (unquote(tree.slice(name)).to_ascii_uppercase() != "PRIMARY").then(|| Replay { clause: format!("drop index {}", tree.slice(name)), only_if: Some(unquote(tree.slice(name))), adds: false, primary: false, column: false, drops: None, index: Some((unquote(tree.slice(name)), None)), check: Some((unquote(tree.slice(name)), CheckOp::Drop)), partition: false, keeps: false }),
+        _ if check(id).is_some() => {
+            let op = match check(id)? {
+                Check::Drop => CheckOp::Drop,
+                Check::Alter(enforced) => CheckOp::Alter(enforced),
+                Check::Add(enforced) => CheckOp::Add(enforced),
+            };
+            Some(Replay { check: check_name(id).map(|name| (name, op)), keeps: !matches!(op, CheckOp::Add(_)), ..plain_replay(text(id)) })
+        }
+        _ if table_option(id) => Some(plain_replay(text(id))),
         _ => {
             let adds = builds(id) && !words(id).iter().any(|w| w == "FOREIGN");
             let primary = begins(id, "DROP", &["PRIMARY"]) || begins(id, "DROP", &["INDEX", "KEY"]) && words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY") || adds && words(id).iter().any(|w| w == "PRIMARY");
@@ -1673,10 +2327,19 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
             let drops = (column && words(id)[0] == "DROP").then(|| tree.leaves_of(id).nth(at).map(|leaf| unquote(tree.slice(leaf)))).flatten();
             let leaf = |k: usize| tree.leaves_of(id).nth(k).map(|leaf| unquote(tree.slice(leaf)));
             let index = if begins(id, "DROP", &["INDEX", "KEY"]) { leaf(2).map(|name| (name, None)) } else if begins(id, "RENAME", &["INDEX", "KEY"]) { leaf(2).zip(leaf(4)).map(|(from, to)| (from, Some(to))) } else { None };
-            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column, drops, index })
+            let keeps = column && words(id)[0] != "ADD" || primary;
+            (begins(id, "DROP", &["INDEX", "KEY", "PRIMARY"]) || begins(id, "RENAME", &["INDEX", "KEY"]) || adds || column).then(|| Replay { clause: text(id), only_if: None, adds, primary, column, drops, index, check: None, partition: false, keeps })
         }
     }).collect();
-    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
+    // A table partitioned anew, or no longer.
+    if let Some(id) = single.filter(|&id| matches!(words(id)[0].as_str(), "PARTITION" | "REMOVE")) {
+        indexes.push(Replay { partition: true, ..plain_replay(text(id)) });
+    }
+    let named_algorithm = of("AlgorithmClause").last().and_then(|&id| words(id).pop()).is_some_and(|a| a != "DEFAULT");
+    let only_renames = clauses.iter().all(|&id| options_of(id) || renames(id) || begins(id, "ENABLE", &["KEYS"]) || begins(id, "DISABLE", &["KEYS"])) && single.is_none();
+    let apart = clauses.iter().copied().chain(single).any(|id| !column(id) && APART.contains(&words(id)[0].as_str()) && words(id).get(1).is_some_and(|w| w == "PARTITION" || w == "TABLESPACE"));
+    let old_copies = !named_algorithm && !only_renames && !apart;
+    let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, old_copies, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
     if clauses.is_empty() && single.is_none() || clauses.iter().copied().chain(single).any(|id| of_partition(id, PARTITION_ADMIN)) {
         return read(Asks::Unknown, false);
@@ -1756,8 +2419,12 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id));
     let adds = single.is_none() && clauses.iter().all(|&id| words(id)[0] == "ADD");
     let guessed = beside && !own && engine.is_none() && !clauses.iter().any(|&id| keys(id));
-    let beside = beside.then(|| clauses.iter().any(|&id| builds(id)));
-    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside, guessed }), adds)
+    // A change MySQL can't make instantly may still be one it makes in place, reading no row, as a
+    // column made longer within its length's bytes: it is tried so too, where it names no algorithm or
+    // lock of its own, and refused that, it copies the table as its instant try refused says.
+    let assumed = !beside && !own;
+    let beside = (beside || !own).then(|| clauses.iter().any(|&id| builds(id)));
+    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside, guessed, assumed }), adds)
 }
 
 /// How an `alter table` the grammar doesn't read is tried, by its words alone.
@@ -2542,9 +3209,17 @@ mod tests {
         let reads = |s: &str| read_alter(s, "probe", options, engine).asks;
         let tried = |instant: &str, own: bool, in_place: bool, beside: Option<bool>| {
             let with = |algorithm: &str| format!("alter table probe algorithm={algorithm}{instant}");
-            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), beside, guessed: false }))
+            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), beside, guessed: false, assumed: false }))
         };
-        let tries = |instant: &str, own: bool, in_place: bool| tried(instant, own, in_place, None);
+        // One that names its own algorithm or lock is tried as it names; else in place too, its instant
+        // try's refusal standing where MySQL refuses that as well.
+        let tries = |instant: &str, own: bool, in_place: bool| match own {
+            true => tried(instant, true, in_place, None),
+            false => tried(instant, true, in_place, Some(false)).map(|asks| match asks {
+                Asks::Try(t) => Asks::Try(Try { assumed: true, ..t }),
+                other => other,
+            }),
+        };
         for (sql, instant) in [
             ("alter table `order` rename column n to m", ", rename column n to m"),
             ("alter table t rename to u, modify column v bigint", ", modify column v bigint"),
@@ -2659,7 +3334,7 @@ mod tests {
             assert_eq!(after(not), (None, not.contains("invisible"), false), "{not}");
         }
         for (sql, neutral) in [("alter table t drop check c", true), ("alter table m drop check c", false), ("alter table t add column n int, drop check c", true), ("alter table t drop constraint c", true), ("alter table t alter check c not enforced", true), ("alter table t algorithm=copy, drop check c", false)] {
-            assert_eq!(after(sql), (None, true, neutral), "{sql}");
+            assert_eq!(after(sql), (None, false, neutral), "{sql}");
         }
         for renames in ["alter table t rename to u", "alter table t rename `u`", "alter table t add column n int, rename as u", "alter table t algorithm=copy, rename = u", "alter table t rename to v, rename to u"] {
             assert_eq!(after(renames).0, Some(Some("u".into())), "{renames}");
@@ -2719,14 +3394,14 @@ mod tests {
         db.exec("alter table keyed disable keys").await.unwrap();
         db.exec("create table ck (id int not null, v int, primary key (id), constraint ck_v check (v < 100))").await.unwrap();
         // A table InnoDB keeps has an id, which a table of another engine hasn't, nor one a user can't read.
-        assert!(table_id(&mut db, "spare").await.is_some());
-        assert_eq!(table_id(&mut db, "keyed").await, None);
+        assert!(innodb_ids(&mut db, "spare").await.is_some());
+        assert_eq!(innodb_ids(&mut db, "keyed").await, None);
         let user = format!("reylo_np_{}", std::process::id());
         db.exec(&format!("create user '{user}'@'%'")).await.unwrap();
         db.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
         let at = url.find('@').expect("a user in the URL");
         let mut plain = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}{}/{name}", url[at..].trim_end_matches('/'))).await.unwrap());
-        let unread = table_id(&mut plain, "spare").await;
+        let unread = innodb_ids(&mut plain, "spare").await;
         db.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
         assert_eq!(unread, None);
         for (sql, says) in [
@@ -2751,6 +3426,16 @@ mod tests {
             let found = run_watched(&mut db, &file).await.unwrap();
             assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
         }
+        // With `old_alter_table` on, MySQL copies the table for a change that names no algorithm.
+        db.exec("create table aged (id int not null, v int, primary key (id))").await.unwrap();
+        db.exec("create table split (id int not null, v int, primary key (id)) partition by range (id) (partition p0 values less than (10))").await.unwrap();
+        db.exec("set session old_alter_table = on").await.unwrap();
+        for (sql, says) in [("lock tables aged write; alter table aged add column n int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged add column m int, algorithm=instant; unlock tables", ""), ("lock tables aged write; alter table aged add column o int, algorithm=default; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables aged write; alter table aged comment 'x'; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split truncate partition p0; unlock tables", ""), ("lock tables aged write; alter table aged add tablespace int; unlock tables", "blocks reads and writes to aged while it reads every row"), ("lock tables split write; alter table split optimize partition p0; unlock tables", "blocks reads and writes to split while it reads every row")] {
+            let file = Migration { name: "aged".into(), time: String::new(), path: Default::default(), sql: sql.into() };
+            let found = run_watched(&mut db, &file).await.unwrap();
+            assert_eq!(found.hazards.iter().chain(&found.unknown).map(|h| h.what.as_str()).collect::<Vec<_>>().join(" / "), says, "{sql}");
+        }
+        db.exec("set session old_alter_table = off").await.unwrap();
         assert!(mysql_reading(&mut db).await.unwrap().backslash_escapes);
         db.exec("set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')").await.unwrap();
         assert!(!mysql_reading(&mut db).await.unwrap().backslash_escapes);
@@ -2796,7 +3481,24 @@ mod tests {
 
     #[test]
     fn validates_constraints_in_a_later_file() {
-        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (n > 0)", "alter table posts add constraint posts_user_id_fkey foreign key (user_id) references users(id)"]), &existing(&["users", "posts"])).unwrap();
+        let p = plan(&["alter table users add constraint n_pos check (n > 0)", "alter table posts add constraint posts_user_id_fkey foreign key (user_id) references users(id)"]);
+        let at = existing(&["users", "posts"]);
+        // By default (`strict_checks` on), split checks get a lock-free `do` pre-check at the top
+        // of File 1; foreign keys do not.
+        let files = lock_safe(&p, &at).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                vec![
+                    "do $$\nbegin\n  if exists (select 1 from users where not (n > 0)) then\n    raise exception 'existing rows in users violate check constraint \"n_pos\"'\n      using errcode = 'check_violation', table = 'users', constraint = 'n_pos';\n  end if;\nend $$".to_string(),
+                    "alter table users add constraint n_pos check (n > 0) not valid".to_string(),
+                    "alter table posts add constraint posts_user_id_fkey foreign key (user_id) references users(id) not valid".to_string(),
+                ],
+                vec!["alter table users validate constraint n_pos".to_string(), "alter table posts validate constraint posts_user_id_fkey".to_string()],
+            ]
+        );
+        // With `strict_checks` off, no `do` pre-check is prepended.
+        let files = lock_safe_with(&p, &at, false).unwrap();
         assert_eq!(
             files,
             vec![
@@ -2808,7 +3510,20 @@ mod tests {
 
     #[test]
     fn proves_not_null_with_a_check_first() {
-        let files = lock_safe(&plan(&["alter table users alter column email set not null"]), &existing(&["users"])).unwrap();
+        let p = plan(&["alter table users alter column email set not null"]);
+        let at = existing(&["users"]);
+        let files = lock_safe(&p, &at).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                vec![
+                    "do $$\nbegin\n  if exists (select 1 from users where email is null) then\n    raise exception 'existing rows in users have null values in column \"email\"'\n      using errcode = 'not_null_violation', table = 'users', column = 'email';\n  end if;\nend $$".to_string(),
+                    "alter table users add constraint email_not_null check (email is not null) not valid".to_string(),
+                ],
+                vec!["alter table users validate constraint email_not_null".to_string(), "alter table users alter column email set not null".to_string(), "alter table users drop constraint email_not_null".to_string()],
+            ]
+        );
+        let files = lock_safe_with(&p, &at, false).unwrap();
         assert_eq!(
             files,
             vec![
@@ -2841,9 +3556,17 @@ mod tests {
         // The key's index is built concurrently after it, all the same.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v add constraint v_pkey primary key (r)"]), &existing(&["v"])).unwrap();
         assert_eq!(files[0], strings(&["alter table v alter column r set not null"]));
-        // Another column's is still proven first.
+        // Another column's is still proven first, with its pre-check before any alter table.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v alter column s set not null"]), &existing(&["v"])).unwrap();
-        assert_eq!(files[0], vec!["alter table v alter column r set not null".to_string(), "alter table v alter column r add generated always as identity".to_string(), "alter table v add constraint s_not_null check (s is not null) not valid".to_string()]);
+        assert_eq!(
+            files[0],
+            vec![
+                "do $$\nbegin\n  if exists (select 1 from v where s is null) then\n    raise exception 'existing rows in v have null values in column \"s\"'\n      using errcode = 'not_null_violation', table = 'v', column = 's';\n  end if;\nend $$".to_string(),
+                "alter table v alter column r set not null".to_string(),
+                "alter table v alter column r add generated always as identity".to_string(),
+                "alter table v add constraint s_not_null check (s is not null) not valid".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -3326,5 +4049,72 @@ mod tests {
         assert!(!has_unvalidated_check(&["create index concurrently users_n_idx on users (n);".into(), "select 1;".into()], &at));
         assert!(!has_unvalidated_check(&["create table fresh (id int); alter table fresh add constraint c check (id > 0) not valid;".into(), "alter table fresh validate constraint c;".into()], &at));
         assert!(!has_unvalidated_check(&["drop table users; create table users (id int); alter table users add constraint c check (id > 0) not valid;".into(), "alter table users validate constraint c;".into()], &at));
+        // A split check guarded by Reylo's `do` pre-check in the same file is not flagged.
+        let guarded = lock_safe(&plan(&["alter table users add constraint c check (n > 0)"]), &at).unwrap();
+        let guarded_texts = file_texts(&plan(&["alter table users add constraint c check (n > 0)"]), &guarded);
+        assert!(!has_unvalidated_check(&guarded_texts, &at));
+        let guarded_nn = lock_safe(&plan(&["alter table users alter column n set not null"]), &at).unwrap();
+        let guarded_nn_texts = file_texts(&plan(&["alter table users alter column n set not null"]), &guarded_nn);
+        assert!(!has_unvalidated_check(&guarded_nn_texts, &at));
+        // A pre-check in another schema (`other.users`) does NOT guard `users`.
+        let wrong_schema = "do $$\nbegin\n  if exists (select 1 from other.users where not (n > 0)) then\n    raise exception 'x' using errcode = 'check_violation', schema = 'other', table = 'users', constraint = 'c';\n  end if;\nend $$;\nalter table users add constraint c check (n > 0) not valid;";
+        assert!(has_unvalidated_check(&[wrong_schema.into(), "alter table users validate constraint c;".into()], &at));
+    }
+
+    #[test]
+    fn strict_check_prechecks_handle_edge_cases_and_tainted_files() {
+        let at = existing(&["users", "billing.invoices", "parent", "child"]);
+        // Modified check: pre-check sits BEFORE `drop constraint`, so bad rows keep the old check.
+        let files = lock_safe(&plan(&["alter table users drop constraint n_pos", "alter table users add constraint n_pos check (n > 10)"]), &at).unwrap();
+        assert!(files[0][0].starts_with("do $$") && files[0][1] == "alter table users drop constraint n_pos", "{files:?}");
+        // Leading comment attached to the first statement stays with that statement, below the pre-check.
+        let files = lock_safe(&plan(&["-- drop old", "alter table users drop constraint n_pos", "alter table users add constraint n_pos check (n > 10)"]), &at).unwrap();
+        assert!(files[0][0].starts_with("do $$") && files[0][1] == "-- drop old" && files[0][2] == "alter table users drop constraint n_pos", "{files:?}");
+        // `no inherit` queries `only <table>`.
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (n > 0) no inherit"]), &at).unwrap();
+        assert!(files[0][0].contains("select 1 from only users where not (n > 0)"), "{files:?}");
+        // Dollar-quote collision (`$$` in expr) and `%` in constraint name.
+        let files = lock_safe(&plan(&["alter table billing.invoices add constraint \"rate%check\" check (tag <> '$$')"]), &at).unwrap();
+        assert!(files[0][0].starts_with("do $reylo$") && files[0][0].contains("rate%%check") && files[0][0].contains("schema = 'billing', table = 'invoices', constraint = 'rate%check'"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        // Trailing `--` comment inside check expression stays on its own line before `)`.
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (\n  n > 0 -- positive\n)"]), &at).unwrap();
+        assert!(files[0][0].contains("where not (n > 0 -- positive\n)"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        // Column named `found` emits `#variable_conflict use_column` to avoid PL/pgSQL's implicit `FOUND`.
+        let files = lock_safe(&plan(&["alter table users add constraint found_ok check (found)"]), &at).unwrap();
+        assert!(files[0][0].contains("#variable_conflict use_column\nbegin"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        let files = lock_safe(&plan(&["alter table users alter column found set not null"]), &at).unwrap();
+        assert!(files[0][0].contains("#variable_conflict use_column\nbegin"), "{files:?}");
+        assert!(crate::sql::parse_check_precheck(&files[0][0]).is_some(), "{}", files[0][0]);
+        // Tables with `force row level security` and checks calling volatile user functions skip pre-checks.
+        let mut rls = existing(&["users"]);
+        rls.force_rls.insert("users".into());
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (n > 0)"]), &rls).unwrap();
+        assert!(!files[0].iter().any(|s| s.starts_with("do ")), "{files:?}");
+        let mut vol = existing(&["users"]);
+        vol.volatile_functions.insert("audit_row".into());
+        let files = lock_safe(&plan(&["alter table users add constraint n_pos check (audit_row(n))"]), &vol).unwrap();
+        assert!(!files[0].iter().any(|s| s.starts_with("do ")), "{files:?}");
+        // Skips pre-check when the same file adds/retypes/renames a column, changes inheritance on parent,
+        // renames a composite attribute, changes search_path/schema, or creates a function/sequence.
+        for tainted in [
+            vec!["alter table users add column score int default 0", "alter table users add constraint score_pos check (score > 0)"],
+            vec!["alter table users alter column n type bigint", "alter table users add constraint n_pos check (n > 0)"],
+            vec!["alter table users rename column old_n to n", "alter table users alter column n set not null"],
+            vec!["create function f() returns int language sql immutable as 'select 1'", "alter table users add constraint n_pos check (n > f())"],
+            vec!["create sequence check_seq", "alter table users add constraint n_pos check (n >= nextval('check_seq'::regclass))"],
+            vec!["alter table users add constraint n_pos check (n >= nextval('check_seq'::regclass))"],
+            vec!["alter table users add constraint n_pos check (n >= currval('check_seq'::regclass))"],
+            vec!["alter table child no inherit parent", "alter table parent add constraint c check (n > 0)"],
+            vec!["alter table child inherit parent", "alter table parent add constraint c check (n > 0)"],
+            vec!["alter type addr rename attribute zip to postal_code", "alter table users add constraint c check ((address).postal_code <> '')"],
+            vec!["alter schema old_s rename to new_s", "alter table users alter column n set not null"],
+            vec!["set search_path = other", "alter table users alter column n set not null"],
+        ] {
+            let files = lock_safe(&plan(&tainted), &at).unwrap();
+            assert!(!files[0].iter().any(|s| s.starts_with("do ")), "should skip pre-check for {tainted:?}: {files:?}");
+        }
     }
 }

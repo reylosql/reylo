@@ -278,8 +278,9 @@ fn aggregate_type(name: &str) -> Ty {
         "avg" => Ty::Avg,
         "min" | "max" => Ty::Exact(MIN_MAX_TYPES),
         "bit_and" | "bit_or" => Ty::Exact(&[oid::INT2, oid::INT4, oid::INT8]),
-        // `any_value(anyelement)` returns its argument as it is.
-        "any_value" => Ty::Shared,
+        // `any_value(anyelement)` returns its argument as it is, and `string_agg` the type of its
+        // values, `text` or `bytea`, which its delimiter shares.
+        "any_value" | "string_agg" => Ty::Shared,
         "bool_and" | "bool_or" | "every" => Ty::Is(oid::BOOL),
         _ => Ty::Unknown,
     }
@@ -293,6 +294,31 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// JSON array, a NULL input written as a JSON null, and its `json_object_agg` an object, a NULL
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
+
+/// What a call of a built-in aggregate of these families gives, which both readings of a call
+/// take, whether or not a user also defined the name: a JSON document, an array of its argument's
+/// values, or one value of its argument's of the type [`aggregate_type`] names. Where the call has
+/// its rows ([`Reader::has_its_rows`]) each is NULL only as its argument makes it; anywhere else it
+/// may see no rows and be NULL.
+#[derive(Clone, Copy)]
+enum Aggregate {
+    Json,
+    Array,
+    Value(Ty),
+}
+
+fn aggregate(name: &str, arity: usize) -> Option<Aggregate> {
+    if !matches!(arity, 1 | 2) {
+        return None;
+    }
+    if POSTGRES_GROUPED_JSON.contains(&name) {
+        Some(Aggregate::Json)
+    } else if POSTGRES_GROUPED_NEVER_NULL.contains(&name) {
+        Some(Aggregate::Array)
+    } else {
+        POSTGRES_GROUPED.contains(&name).then(|| Aggregate::Value(aggregate_type(name)))
+    }
+}
 
 /// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
 /// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
@@ -872,7 +898,7 @@ pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Pl
 fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
     let text = match dialect {
         Dialect::Postgres => sql.to_string(),
-        Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse => dollar_placeholders(sql),
+        Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse | Dialect::Sqlserver => dollar_placeholders(sql),
     };
     let Ok(parsed) = crate::stack::parse(&text) else { return Plan::default() };
     let version = parsed.protobuf.version;
@@ -1235,7 +1261,10 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
     // The fact, and what the value may be where the rules name no type for it.
     let (fact, untyped) = match expr {
         Expr::NonNull(type_oid) => (Fact { non_null: true, type_oid: *type_oid }, May { jsonb: false, path: true }),
-        Expr::Unknown | Expr::Unread(_) => (NOTHING, May::ANYTHING),
+        Expr::Unknown => (NOTHING, May::ANYTHING),
+        // A column no probe answers for proves nothing non-null, but its type is the catalog's,
+        // which says what it may be.
+        Expr::Unread(type_oid) => (Fact { non_null: false, type_oid: *type_oid }, May::ANYTHING),
         Expr::Nullable(inner) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: false, ..fact }, may)
@@ -2493,7 +2522,7 @@ impl Reader<'_> {
                 }
                 let accepted = match self.dialect {
                     Dialect::Postgres => POSTGRES_OPERATORS.contains(&op.as_str()),
-                    Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse => SQLITE_OPERATORS.contains(&op.as_str()),
+                    Dialect::Sqlite | Dialect::Mysql | Dialect::Clickhouse | Dialect::Sqlserver => SQLITE_OPERATORS.contains(&op.as_str()),
                 };
                 let Some(right) = a.rexpr.as_deref() else { return Expr::Unknown };
                 // A prefix operator: a sign, and on Postgres a root, absolute value or bitwise not.
@@ -2736,6 +2765,18 @@ impl Reader<'_> {
                 _ => call,
             };
         }
+        if let (Dialect::Postgres, Some(aggregate)) = (self.dialect, aggregate(&name, f.args.len()).filter(|_| self.trust.builtin(&name))) {
+            let rows = self.has_its_rows(f);
+            match aggregate {
+                Aggregate::Json if rows => return Expr::NonNull(None),
+                Aggregate::Json => {}
+                Aggregate::Array => return Expr::Array { non_null: rows, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None },
+                Aggregate::Value(ty) => {
+                    let value = Expr::Every(self.args(f, projection).into_iter().take(1).collect(), ty);
+                    return if rows { value } else { Expr::Nullable(Box::new(value)) };
+                }
+            }
+        }
         match (self.dialect, name.as_str(), f.args.len()) {
             // `count(*)`, `count(x)`, `count(DISTINCT x)`, filtered or windowed: a count of
             // nothing is 0.
@@ -2757,22 +2798,6 @@ impl Reader<'_> {
             (Dialect::Sqlite, "total", 1) => Expr::Nullable(Box::new(Expr::NonNull(Some(oid::FLOAT8)))),
             // "The ifnull() function is equivalent to coalesce() with two arguments."
             (Dialect::Sqlite, "ifnull", 2) => Expr::Any(f.args.iter().map(|a| self.read(a)).collect(), Ty::Shared),
-            // Under a plain GROUP BY every group has a row, and a window frame that always holds
-            // the current row has that row, so there an aggregate that is NULL only over no rows
-            // or only NULLs follows its argument. A FILTER can leave it no rows, any other frame
-            // can be empty, and SQLite's sum of `1e999` and `-1e999` is NaN, stored as NULL.
-            (Dialect::Postgres, n, 1 | 2) if f.agg_filter.is_none() && self.has_a_row(f) && self.trust.builtin(n) && (POSTGRES_GROUPED.contains(&n) || POSTGRES_GROUPED_NEVER_NULL.contains(&n) || POSTGRES_GROUPED_JSON.contains(&n)) => {
-                if POSTGRES_GROUPED_JSON.contains(&n) {
-                    Expr::NonNull(None)
-                } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
-                    Expr::Array { non_null: true, items: f.args.iter().take(1).map(|a| self.read(a)).collect(), converted: None }
-                } else {
-                    Expr::Every(self.args(f, projection).into_iter().take(1).collect(), Ty::Unknown)
-                }
-            }
-            // Anywhere else `array_agg` may see no rows and be NULL, but its elements are still the
-            // values of its argument.
-            (Dialect::Postgres, "array_agg", 1) if self.trust.builtin("array_agg") => Expr::Array { non_null: false, items: f.args.iter().map(|a| self.read(a)).collect(), converted: None },
             // `random(min, max)` is strict, and raises rather than answering NULL where `min > max`.
             (Dialect::Postgres, "random", 2) if self.trust.builtin("random") => Expr::Every(self.args(f, projection), Ty::Unknown),
             (Dialect::Postgres, n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
@@ -2839,6 +2864,12 @@ impl Reader<'_> {
         }
     }
 
+    /// Whether an aggregate call sees its rows and no others: no FILTER, which can leave it none,
+    /// and a row to aggregate ([`Reader::has_a_row`]).
+    fn has_its_rows(&self, f: &protobuf::FuncCall) -> bool {
+        f.agg_filter.is_none() && self.has_a_row(f)
+    }
+
     /// Whether an aggregate call always has a row to aggregate: a plain one under a plain `GROUP
     /// BY`, and a window call whose frame always holds the current row
     /// ([`frame_holds_current_row`]).
@@ -2895,6 +2926,15 @@ impl Reader<'_> {
     /// reads it, in terms of its arguments, with the types of its first argument for which it
     /// holds; `None` where no rule reads the call.
     fn builtin_claim(&self, f: &protobuf::FuncCall, name: &str) -> Option<(Claim, Option<(usize, &'static [u32])>)> {
+        if let Some(aggregate) = aggregate(name, f.args.len()) {
+            let rows = self.has_its_rows(f);
+            return match aggregate {
+                Aggregate::Json if rows => Some((Claim::NonNull(None), None)),
+                Aggregate::Json => None,
+                Aggregate::Array => Some((Claim::Array(rows), None)),
+                Aggregate::Value(ty) => Some((if rows { Claim::Every(Some(1), ty) } else { Claim::Nullable(ty) }, None)),
+            };
+        }
         let window = f.over.is_some();
         Some(match (name, f.args.len()) {
             ("count", 0 | 1) => (Claim::NonNull(Some(oid::INT8)), None),
@@ -2902,18 +2942,6 @@ impl Reader<'_> {
             ("percent_rank" | "cume_dist", 0) if window => (Claim::NonNull(Some(oid::FLOAT8)), None),
             ("ntile", 1) if window => (Claim::Every(None, Ty::Is(oid::INT4)), None),
             ("lag" | "lead", 3) if window => (Claim::Every(None, Ty::Unknown), None),
-            (n, 1 | 2) if self.grouped && !window && f.agg_filter.is_none() && (POSTGRES_GROUPED.contains(&n) || POSTGRES_GROUPED_NEVER_NULL.contains(&n) || POSTGRES_GROUPED_JSON.contains(&n)) => {
-                if POSTGRES_GROUPED_JSON.contains(&n) {
-                    (Claim::NonNull(None), None)
-                } else if POSTGRES_GROUPED_NEVER_NULL.contains(&n) {
-                    (Claim::Array(true), None)
-                } else {
-                    (Claim::Every(Some(1), aggregate_type(n)), None)
-                }
-            }
-            // Anywhere else, filtered or over a frame, it may see no rows and be NULL.
-            (n @ ("sum" | "avg" | "min" | "max"), 1) => (Claim::Nullable(aggregate_type(n)), None),
-            ("array_agg", 1) => (Claim::Array(false), None),
             ("array_remove", 2) => (Claim::Removed(is_null_literal(&f.args[1])), None),
             ("random", 2) => (Claim::Every(None, Ty::Unknown), None),
             (n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) => (Claim::NonNull(never_null_type(n)), None),
@@ -3226,9 +3254,10 @@ thread_local! {
     static READS: std::cell::RefCell<Vec<(String, Option<(Vec<ItemRead>, Vec<ItemQuery>)>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Per target of the select list, what it reads of the FROM items that are statements of their
-/// own, and those items. `None` when the statement is not a plain SELECT that reads one, or when
-/// a `(row).*` hides how many columns a target is.
+/// Per target of the select list, or of a write's RETURNING list, what it reads of the FROM items
+/// that are statements of their own, and those items. `None` when the statement is a set
+/// operation or a `VALUES`, reads no such item, or when a `(row).*` hides how many columns a
+/// target is.
 pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let (reads, queries) = crate::stack::kept(&READS, sql, || crate::stack::run(|| reads_here(sql)))?;
     let read = |i: usize| reads.iter().any(|r| matches!(r, ItemRead::Column { item, .. } | ItemRead::Bare { item, .. } | ItemRead::Defaulted { item, .. } | ItemRead::Star { item: Some(item) } if *item == i));
@@ -3245,14 +3274,22 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let parsed = crate::stack::parse(sql).ok()?;
     let version = parsed.protobuf.version;
     let top = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref())?;
-    let NodeEnum::SelectStmt(select) = top else { return None };
-    if set_kind(select).is_some() || !select.values_lists.is_empty() {
+    if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
         return None;
     }
-    let mut items = Items { version, with: select.with_clause.as_ref(), names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
-    for (at, item) in select.from_clause.iter().enumerate() {
-        items.before = Some(select.from_clause[..at].to_vec());
-        items.beside = select.from_clause[..at].to_vec();
+    // A write's RETURNING list reads its target and what it joined in as a select list reads its
+    // FROM, and its old and new rows by the target's name.
+    let (targets, from, with) = crate::jsonshape::top_context(top)?;
+    // A write's target is the table even where a WITH query goes by its name, which the items
+    // would read in its place.
+    if target_named_by_with(top, with.as_ref()) {
+        return None;
+    }
+    let rows = Rows::of(top);
+    let mut items = Items { version, with: with.as_ref(), names: Vec::new(), shows: Vec::new(), merged: false, before: None, beside: Vec::new(), queries: Vec::new() };
+    for (at, item) in from.iter().enumerate() {
+        items.before = Some(from[..at].to_vec());
+        items.beside = from[..at].to_vec();
         items.read(item, false)?;
     }
     let strings = |fields: &[Node]| -> Option<Vec<String>> {
@@ -3261,9 +3298,19 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
             _ => None,
         }).collect()
     };
-    let mut reads = Vec::with_capacity(select.target_list.len());
-    for target in &select.target_list {
+    let mut reads = Vec::with_capacity(targets.len());
+    for target in &targets {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
+        let mut rt = rt.clone();
+        if let (Some(rows), Some(val)) = (&rows, rt.val.as_deref()) {
+            let (val, missing) = rows.returned(val);
+            // A row the statement may not have is no read of the target's own.
+            if missing {
+                reads.push(ItemRead::Other);
+                continue;
+            }
+            rt.val = Some(Box::new(val));
+        }
         // A bare reference to a column of an item with a statement of its own.
         let column_of = |c: &protobuf::ColumnRef| match strings(&c.fields).as_deref() {
             Some([name, column]) => items.named(name).map(|item| (item, column.clone())),
@@ -4351,7 +4398,8 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
-/// a built-in type, every column an operand answers NULL for.
+/// a built-in type, every column an operand answers NULL for, and through a CASE, every column
+/// each of its results answers NULL for.
 pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
@@ -4370,6 +4418,26 @@ pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
         Some(NodeEnum::FuncCall(f)) if f.over.is_none() && f.agg_filter.is_none() && !f.agg_star && !f.agg_distinct && !f.func_variadic && f.agg_order.is_empty() => {
             let Some(name) = builtin_name(&f.funcname).filter(|n| POSTGRES_STRICT.contains(&n.as_str())) else { return Vec::new() };
             f.args.iter().flat_map(nulls_with).map(|s| s.calling(Kind::Function, &name, f.args.clone())).collect()
+        }
+        // A CASE is NULL for a column where each result it can give is, a NULL or NULL for that
+        // column, a CASE with no ELSE giving NULL where no WHEN holds: whichever WHEN holds, it
+        // is NULL. Its claim rests on the calls of every result's.
+        Some(NodeEnum::CaseExpr(c)) => {
+            let mut results: Vec<&Node> = Vec::new();
+            for when in &c.args {
+                match when.node.as_ref() {
+                    Some(NodeEnum::CaseWhen(w)) if w.result.is_some() => results.extend(w.result.as_deref()),
+                    _ => return Vec::new(),
+                }
+            }
+            results.extend(c.defresult.as_deref());
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !is_null_literal(r)).map(nulls_with).collect();
+            let Some((first, rest)) = each.split_first() else { return Vec::new() };
+            first
+                .iter()
+                .filter(|s| rest.iter().all(|r| r.iter().any(|t| t.column == s.column)))
+                .map(|s| Strict { column: s.column.clone(), calls: s.calls.iter().chain(rest.iter().flatten().filter(|t| t.column == s.column).flat_map(|t| t.calls.iter())).cloned().collect() })
+                .collect()
         }
         Some(NodeEnum::TypeCast(t)) => {
             let target = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names));
@@ -6086,8 +6154,10 @@ mod tests {
         assert!(fact("SELECT length(name || 'x') FROM t", &[col(false, oid::TEXT)], &plain));
         assert!(fact("SELECT abs(length(name)) FROM t", &[col(false, oid::TEXT)], &plain));
         assert!(fact("SELECT md5('x')", &[], &plain));
-        // `max` of a row may be a row, and a column of its own over a `record` before 16.
-        assert!(!fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, oid::TEXT)], &plain));
+        // `max` of a row may be a row, and a column of its own over a `record` before 16; `max` of
+        // text is text.
+        assert!(!fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, PAIR)], &plain));
+        assert!(fact("SELECT length(max(p)) FROM t GROUP BY id", &[col(false, oid::TEXT)], &plain));
         // A function of no argument over one is that column alone; `concat_ws` of one too.
         assert_eq!(pg("SELECT now(t) FROM t").head[0], Some(Expr::Unknown));
         assert!(!fact("SELECT concat_ws(p) FROM t", &[col(false, PAIR)], &plain));

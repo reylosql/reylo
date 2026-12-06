@@ -77,7 +77,7 @@ use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
 use reylo_engine::AnswerCache;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -187,7 +187,13 @@ pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(S
         let mut conn = session(&server.opts, Some(&db), None).await?;
         let mut checked = crate::generate::Checked::default();
         for (file, sql) in statements {
-            checked.add(file, sql, analyze(&mut conn, sql).await);
+            match analyze(&mut conn, sql).await {
+                Err(e) => match refused_when_run(&mut conn, sql, &e).await {
+                    Some(why) => checked.refused.push((file.clone(), why)),
+                    None => checked.add(file, sql, Err(e)),
+                },
+                analysis => checked.add(file, sql, analysis),
+            }
         }
         if let Err(e) = same_under_other_settings(server, &db, None, &name, &checked.analyzed, &Map::new()).await {
             checked.problems.push(e);
@@ -205,6 +211,21 @@ pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(S
     .await;
     let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
     outcome
+}
+
+/// The server's error where running a statement fails as the engine's analysis of it did: a probe
+/// the engine prepared hit what the statement's own run hits (`EXTRACTVALUE` and `UPDATEXML` take
+/// an XPath that is no constant at prepare, and refuse it when they run), so the statement is the
+/// database's refusal rather than the engine's failure. Run once, in a transaction rolled back;
+/// a statement with placeholders runs as text the server refuses with an error of its own.
+async fn refused_when_run(conn: &mut Conn, sql: &str, engine_error: &str) -> Option<String> {
+    conn.query_drop("START TRANSACTION").await.ok()?;
+    let run = conn.query_drop(sql).await;
+    let _ = conn.query_drop("ROLLBACK").await;
+    match run {
+        Err(mysql_async::Error::Server(e)) if !e.message.is_empty() && engine_error.contains(&e.message) => Some(format!("{} ({})", e.message, e.code)),
+        _ => None,
+    }
 }
 
 /// The first row of each query on a database built by the case's `setup.sql` alone, each value
@@ -1065,7 +1086,12 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                     // The rows are checked as they come, so a statement that returns rows without end
                     // holds none of them.
                     let mut found: Vec<String> = Vec::new();
+                    // The pairs of columns whose values differed in some row.
+                    let mut unequal: HashSet<(usize, usize)> = HashSet::new();
                     let mut each = |returned: &[Returned], row: &[My]| {
+                        for i in 0..row.len() {
+                            unequal.extend((i + 1..row.len()).filter(|&j| row[i] != row[j]).map(|j| (i, j)));
+                        }
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
                             match row.get(i) {
@@ -1123,12 +1149,21 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             if returned.len() != columns.len() {
                                 problems.push(format!("{file}: typed with {} column(s), returned {} with ({shown})", columns.len(), returned.len()));
                             }
-                            for (col, returned) in columns.iter().zip(&returned) {
-                                let name = col["name"].as_str().unwrap_or("?");
-                                if returned.name != name {
-                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", returned.name));
+                            let names: Vec<&str> = columns.iter().map(|col| col["name"].as_str().unwrap_or("?")).collect();
+                            for (i, (col, came)) in columns.iter().zip(&returned).enumerate() {
+                                let name = names[i];
+                                // MySQL before 26.10 names a column by the alias of a later one where
+                                // both select the same expression of a derived table or a view and the
+                                // result goes through a temporary table (its bug 120918): the later
+                                // column keeps its alias, and the two come back under one name, with
+                                // the same value in every row.
+                                let later = server.version < 261000 && names.iter().zip(&returned).enumerate().skip(i + 1).any(|(j, (n, r))| *n == came.name && r.name == *n && !unequal.contains(&(i, j)));
+                                if came.name != name && later {
+                                    notes.push(format!("{file}: column {name} came back named {} with ({shown}), the alias of a later column, which keeps it: MySQL's bug 120918, fixed in MySQL 26.10", came.name));
+                                } else if came.name != name {
+                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", came.name));
                                 }
-                                if let Some(why) = type_contradiction(&col["type"], returned.code, returned.charset) {
+                                if let Some(why) = type_contradiction(&col["type"], came.code, came.charset) {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }
                             }

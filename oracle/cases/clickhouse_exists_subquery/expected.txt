@@ -1,0 +1,3 @@
+in_left_operand.sql: many (p1: Float64, p2: Int64, p3: String(UTF-8, ill-formed), p4: Int64, p5: String(UTF-8, ill-formed), p6: Date, p7: Int64?) -> { c0: DateTime64?, c1: String(UTF-8, ill-formed), c2: DateTime?, c3: Float64? }
+union_branch.sql: many (p1: Float64, p2: Int64, p3: String(UTF-8, ill-formed), p4: Int64, p5: String(UTF-8, ill-formed), p6: Date, p7: Int64?) -> { c0: DateTime64?, c1: String(UTF-8, ill-formed), c2: DateTime?, c3: Float64? }
+with_scalar.sql: many (p1: Float64, p2: Int64, p3: String(UTF-8, ill-formed), p4: Int64, p5: String(UTF-8, ill-formed), p6: Date, p7: Int64?) -> { c0: DateTime64?, c1: String(UTF-8, ill-formed), c2: DateTime?, c3: Float64? }
