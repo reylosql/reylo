@@ -4914,7 +4914,7 @@ mod on_turso {
 on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
 on!(Mysql, a_table_comment_is_no_clause_of_its_table);
 on!(Mysql, a_reserved_word_stays_quoted);
-on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions);
+on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions, a_partitions_options_come_and_go_with_it);
 on!(
     Postgres,
     a_narrowing_type_change_fails_rather_than_cuts,
@@ -4935,6 +4935,7 @@ on!(
     a_database_whose_partitions_were_made_or_dropped_at_run_time_is_recorded,
     the_dry_run_tries_pending_migrations_on_the_databases_own_partitions,
     a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is,
+    a_keys_copy_for_a_partition_made_at_run_time_is_data,
     a_database_that_ran_every_migration_is_recorded_whole,
     history_push_records_past_a_replaced_function_and_a_dropped_partition,
     history_push_moves_no_migration_on_a_match_it_doesnt_show,
@@ -10145,6 +10146,22 @@ mod adversarial {
         assert_has!(p.output(), r"! The pending migrations weren't tested on this database's own partitions, which a shadow couldn't take");
     }
 
+    pub async fn a_keys_copy_for_a_partition_made_at_run_time_is_data(mut p: P) {
+        // A key referencing a partitioned table has a copy for each of its partitions, which comes
+        // and goes with the partition.
+        let schema = "create table events (id int, at date, primary key (id, at)) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table orders (id int primary key, event_id int, event_at date, foreign key (event_id, event_at) references events (id, at));";
+        p.schema(schema);
+        p.file("20261027100000_events.sql", schema);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01'); alter table events detach partition events_2025; drop table events_2025").await;
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"^✓ Up to date$");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        p.exec("drop table __reylo_migrations").await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    }
+
     pub async fn a_schemas_table_is_never_read_as_a_renamed_tables_column(mut p: P) {
         p.file("20261027100000_t.sql", "create schema billing; create table billing.invoices (id int); create table billing (id int, total int);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10272,6 +10289,21 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 1, "{}", p.peek());
         assert_has!(p.output(), r"Migration 20261027110000_retire\.sql fails on this database's partitions");
+    }
+
+    pub async fn a_partitions_options_come_and_go_with_it(mut p: P) {
+        let table = "create table sales (id int not null, y int not null, primary key (id, y)) partition by range (y) (partition p2025 values less than (2026) comment = 'old', partition p2026 values less than (2027));";
+        p.schema(table);
+        p.file("20261027100000_sales.sql", table);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        // A job adds next year's partition with a comment of its own, and retention drops the oldest
+        // with its own: both data, with their options.
+        p.exec("alter table sales add partition (partition p2027 values less than (2028) comment = 'next')").await;
+        p.exec("alter table sales drop partition p2025").await;
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
     pub async fn a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy(mut p: P) {

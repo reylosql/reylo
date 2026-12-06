@@ -662,7 +662,12 @@ fn of_table(line: &str, name: &str) -> bool {
     let first = name_at(rest);
     let column = first.strip_prefix(name).is_some_and(|tail| tail.starts_with('.'));
     match kind {
-        "table" | "constraint" | "policy" | "replica" | "owner" => first == name,
+        // A foreign key's copy for each partition of the table it references is that partition's,
+        // which it comes and goes with: `constraint <table> <key> for <partition> …`.
+        "constraint" => first == name || after_word(rest, " for ").is_some_and(|on| name_at(on) == name),
+        // A MySQL partition's own options: `partition options <table>.<partition> …`.
+        "partition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).replace('`', "") == name),
+        "table" | "policy" | "replica" | "owner" => first == name,
         "column" => column,
         "grant" | "comment" => first == name || column,
         "index" | "trigger" => after_word(rest, " ON ").is_some_and(|on| name_at(on.strip_prefix("ONLY ").unwrap_or(on)) == name),
