@@ -3205,11 +3205,11 @@ fn draws_from(def: &str, sequence: &str) -> bool {
     })
 }
 
-/// What precedes the name of an identity's sequence where it isn't the one Postgres would choose.
 /// What a partitioned table's index's definition goes on with where some partition has no index
 /// attached to it, followed by the partitions it is made after.
 pub(crate) const PARTITIONED_INVALID: &str = "\n(invalid)";
 
+/// What precedes the name of an identity's sequence where it isn't the one Postgres would choose.
 const IDENTITY_SEQUENCE: &str = "identity sequence ";
 
 /// What precedes the name of an identity's sequence, whichever it is: what a table's rename renames.

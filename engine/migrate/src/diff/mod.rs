@@ -724,8 +724,9 @@ pub fn comparable(current: &mut Schema, target: &mut Schema) {
     }
 }
 
-/// `schema` with the children (partitions and inheriting children, at any depth) that `other` has
-/// of the tables both have, and none that `other` lacks, each with what it owns: a replay given a
+/// `schema` with the children (partitions and inheriting children, at any depth, and a MySQL
+/// table's partitions) that `other` has of the tables both have, and none that `other` lacks, each
+/// with what it owns: a replay given a
 /// live database's children, which are data, so that what runs on it meets the partitions that
 /// database has rather than those the migrations made.
 pub fn with_children_of(schema: &Schema, other: &Schema) -> Schema {
@@ -744,6 +745,7 @@ pub fn with_children_of(schema: &Schema, other: &Schema) -> Schema {
             out.objects.insert(o.to_string(), other.objects[o].clone());
         }
     }
+    mysql::with_partitions_of(&mut out, other);
     out
 }
 

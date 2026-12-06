@@ -3552,14 +3552,14 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
     if !crate::catalog::same_schema(run.live, &checkpoint) {
         return drift(shadows, target, run, &checkpoint).await;
     }
-    if let Some(problem) = fails_on_children(shadows, target, run, &checkpoint).await? {
-        return Ok(vec![problem]);
-    }
     shadows.push(b_lane, run.pending.iter().map(Step::of));
     let b = match shadows.lines(b_lane).await? {
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(error)]),
     };
+    if let Some(problem) = fails_on_children(shadows, target, run, &checkpoint).await? {
+        return Ok(vec![problem]);
+    }
 
     let Some(schema_sql) = run.schema_sql else { return Ok(vec![]) };
     schema_problems(shadows, b_lane, &b, schema_sql, &run.schema).await
@@ -3572,6 +3572,8 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
 /// statement that names a partition this database lacks fails there, and so does one whose new
 /// partition overlaps one the app made. None where the children are alike, which the replay tries,
 /// and where this database's children can't be made on a shadow, which leaves the replay's try.
+/// It runs after the replay has tried them, so a migration that fails there is never blamed on
+/// the children.
 #[cfg(feature = "cli")]
 async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Option<Problem>, Error> {
     if run.pending.is_empty() || crate::catalog::child_tables(checkpoint) == crate::catalog::child_tables(run.live) {
@@ -3583,13 +3585,12 @@ async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run
         return Ok(None);
     }
     shadows.taint(lane);
-    let made = crate::diff::read(shadows.db(lane)).await?;
-    let given = crate::diff::with_children_of(&made, &crate::diff::read(target).await?);
-    let alterer = crate::diff::alterer(shadows.db(lane)).await?;
-    for statement in crate::diff::plan(&made, &given, alterer.as_ref()).statements.iter().filter(|s| !s.starts_with("--")) {
-        if shadows.db(lane).script(&format!("{};", statement.trim_end().trim_end_matches(';'))).await.is_err() {
-            return Ok(None);
-        }
+    let (Ok(made), Ok(theirs)) = (crate::diff::read(shadows.db(lane)).await, crate::diff::read(target).await) else { return Ok(None) };
+    let Ok(alterer) = crate::diff::alterer(shadows.db(lane)).await else { return Ok(None) };
+    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, &theirs), alterer.as_ref());
+    let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
+    if !script.is_empty() && shadows.db(lane).script(&script.join("\n")).await.is_err() {
+        return Ok(None);
     }
     for m in &run.pending {
         if let Err(e) = shadows.run(lane, m).await {
@@ -3705,6 +3706,13 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
 /// database did. The index in `pending` of the newest such, of the last three.
 #[cfg(feature = "cli")]
 async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migration], live: &[String]) -> Result<Option<usize>, Error> {
+    // A database that already reads as `ran` leaves it, shows no later migration's change: one
+    // whose change the comparison can't see (data, a child table) would match it too.
+    let lane = shadows.lane();
+    shadows.push(lane, ran.iter().map(Step::of));
+    if matches!(shadows.lines(lane).await?, Ok(lines) if crate::catalog::same_schema(live, &lines)) {
+        return Ok(None);
+    }
     for j in (1..pending.len()).rev().take(3) {
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().chain([&pending[j]]).map(Step::of));
@@ -3787,10 +3795,10 @@ fn run_of(migrations: &[Migration]) -> String {
 /// by, as `stages` (the catalog after each prefix) shows, the latest first among equals: a few
 /// replays, and never one per migration, which decide. A line can hold what two migrations change
 /// (a column's default and its nullability), so a change need not account for all of it. With the
-/// longest run after it, but for the migrations at its end that change data and nothing a schema
-/// shows, which can't be told to have run.
+/// longest run after it, but for the migrations at its end whose change the comparison can't see
+/// (data, or a child table), which can't be told to have run.
 #[cfg(feature = "cli")]
-async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<String>], from: usize, live: &[String], d: Dialect) -> Result<Option<(usize, usize)>, Error> {
+async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<String>], from: usize, live: &[String]) -> Result<Option<(usize, usize)>, Error> {
     if stages.len() <= order.len() {
         return Ok(None);
     }
@@ -3826,7 +3834,7 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
             }
         }
         if let Some(mut m) = hits.last().copied() {
-            while m > k + 2 && hits.contains(&(m - 1)) && !data_statements(&order[m - 1].sql, d).is_empty() {
+            while m > k + 2 && hits.contains(&(m - 1)) {
                 m -= 1;
             }
             return Ok(Some((k, m)));
@@ -8400,14 +8408,15 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             return Err(e);
         }
     };
-    // A migration at the end of the run that changes data and nothing a schema shows can't be told
-    // to have run: it stays pending, to run.
+    // A migration is recorded as run only where this database shows its change: one at the end of
+    // the run whose change the comparison can't see (it changes data, or only makes or drops a child
+    // table, which is data too) can't be told to have run, so it stays pending, to run.
     // One the history says ran, as written, stays recorded, and so does one a cut-off run started,
     // under its name or renamed since: where its change is in place, or the schema can't say, a
     // deploy refused to run it again, and this command is how it is recorded as run.
     let ran = |m: &Migration| before_rows.iter().any(|r| if r.applied { r.name == m.name && same_statements(&r.sql, &m.sql, d) } else { started_file(r, &files, d).is_some_and(|f| f.name == m.name) });
     let matched = matches.last().copied().map(|mut n| {
-        while n > 0 && !data_statements(&order[n - 1].sql, d).is_empty() && matches.contains(&(n - 1)) && !ran(&order[n - 1]) {
+        while n > 0 && matches.contains(&(n - 1)) && !ran(&order[n - 1]) {
             n -= 1;
         }
         n
@@ -8449,7 +8458,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // it can move there ([`unskippable`] says where it can't); the run is recorded. Where it can't,
     // its change is made here instead, and the migrations recorded in their order.
     if moved.is_none() && matched.is_none() && !init && (applied.is_empty() || history_run.is_some()) {
-        let found = match skipped(&mut shadows, &order, &stages, history_run.unwrap_or(0), &live, d).await {
+        let found = match skipped(&mut shadows, &order, &stages, history_run.unwrap_or(0), &live).await {
             Ok(Some((k, m))) => unskippable(&mut shadows, &order, k, m, d).await.map(|why| Some((k, m, why))),
             other => other.map(|_| None),
         };

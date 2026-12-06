@@ -4914,7 +4914,7 @@ mod on_turso {
 on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
 on!(Mysql, a_table_comment_is_no_clause_of_its_table);
 on!(Mysql, a_reserved_word_stays_quoted);
-on!(Mysql, a_partition_added_at_run_time_is_data);
+on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions);
 on!(
     Postgres,
     a_narrowing_type_change_fails_rather_than_cuts,
@@ -4934,6 +4934,7 @@ on!(
     partitions_made_at_run_time_are_data,
     a_database_whose_partitions_were_made_or_dropped_at_run_time_is_recorded,
     the_dry_run_tries_pending_migrations_on_the_databases_own_partitions,
+    a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is,
     the_fingerprint_leaves_out_only_what_is_a_childs,
     a_comment_above_a_cut_off_build_is_read_past,
     table_guesses_name_their_schema,
@@ -10052,6 +10053,26 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
     }
 
+    pub async fn a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is(mut p: P) {
+        let (events, seed, next) = ("20261027100000_events.sql", "20261027110000_seed.sql", "20261027120000_next_year.sql");
+        p.file(events, "create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table settings (k text primary key, v text);");
+        p.file(seed, "insert into settings values ('retention', '30 days');");
+        p.file(next, "create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01');");
+        p.schema("create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table settings (k text primary key, v text); create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01');");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        // A database that ran only the first, recorded from nothing: neither the seed's rows nor next
+        // year's partition can be told to be here, so both stay pending.
+        p.exec("drop table events_2026; delete from settings; drop table __reylo_migrations").await;
+        p.output();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"20261027100000_events\.sql\s+recorded: already in place");
+        assert_has!(&out, r"This database hasn't run 20261027110000_seed\.sql, 20261027120000_next_year\.sql");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select k from settings").await.len(), 1);
+        assert_eq!(p.rows("select 1 from pg_class where relname = 'events_2026'").await.len(), 1);
+    }
+
     pub async fn a_schemas_table_is_never_read_as_a_renamed_tables_column(mut p: P) {
         p.file("20261027100000_t.sql", "create schema billing; create table billing.invoices (id int); create table billing (id int, total int);");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10166,6 +10187,19 @@ mod adversarial {
         p.exec("alter table sales drop partition p2026").await;
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn the_dry_run_tries_pending_migrations_on_a_tables_own_partitions(mut p: P) {
+        let table = "create table sales (id int not null, y int not null, primary key (id, y)) partition by range (y) (partition p2025 values less than (2026), partition p2026 values less than (2027));";
+        p.file("20261027100000_sales.sql", table);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        // Retention drops the oldest partition, and a migration written before it drops it too.
+        p.exec("alter table sales drop partition p2025").await;
+        p.schema("create table sales (id int not null, y int not null, primary key (id, y)) partition by range (y) (partition p2026 values less than (2027));");
+        p.file("20261027110000_retire.sql", "alter table sales drop partition p2025;");
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        assert_has!(p.output(), r"Migration 20261027110000_retire\.sql fails on this database's partitions");
     }
 
     pub async fn a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy(mut p: P) {
