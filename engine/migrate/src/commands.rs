@@ -3669,7 +3669,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     let mut ahead = None;
     if hint.is_empty() {
         let ran: Vec<Migration> = run.applied_files.iter().chain(&run.records).cloned().collect();
-        if let Some(j) = behind(shadows, &ran, &run.pending, &live).await? {
+        if let Some(j) = behind(shadows, &ran, &run.pending, &crate::catalog::without_comments(run.live)).await? {
             let (it, rest) = (&run.pending[j], &run.pending[..j]);
             if let Some(why) = unmovable(shadows, &ran, &run.pending, j, run.d).await? {
                 return Ok(vec![behind_problem(shadows, target, run.url, &ran, it, rest, &live, Some(why)).await]);
@@ -3715,7 +3715,7 @@ async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migrati
         if let Ok(lines) = shadows.lines(lane).await? {
             // One whose change the database doesn't show (a partition it lacks) matches it with the
             // change or without: it shows nothing ran here.
-            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines) != Some(false) {
+            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) != Some(false) {
                 return Ok(Some(j));
             }
         }
@@ -3836,7 +3836,7 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
             at.insert(m + 1, lines);
         }
         if let Some(mut m) = hits.last().copied() {
-            while m > k + 2 && hits.contains(&(m - 1)) && unseen(live, &at[&(m - 1)], &at[&m], &order[m - 1], d) {
+            while m > k + 2 && hits.contains(&(m - 1)) && unseen(live, &at[&(m - 1)], &at[&m], &at[&m], &order[m - 1], d) {
                 m -= 1;
             }
             return Ok(Some((k, m)));
@@ -3845,31 +3845,37 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
     Ok(None)
 }
 
-/// Whether `live` shows that a migration ran, its replay taking `before` to `after`: some line it
-/// adds is there, or some line it takes away is gone, comments aside, and grants too where the
-/// database's went unread. A migration runs whole, so any of its change is enough. None where it
-/// changes no line the catalog reads. Its change can be absent from a database that ran it only where
-/// the comparison sets it aside as data, as a partition retention dropped since: so absence is no
-/// evidence that it didn't run, only no evidence that it did.
+/// Whether `live` shows that a migration ran, its replay taking `before` to `after`, in a run that
+/// ends at `end`: some line it adds that lasts to `end` is there, or some line it takes away that
+/// `end` lacks too is gone, comments aside, and grants too where the database's went unread. A
+/// migration runs whole, so any of its change is enough. The lines of a child table `before` has
+/// and the database lacks show nothing either way: the child is data, dropped at run time. None
+/// where nothing the catalog reads is left to show. A change can be absent from a database that ran
+/// it only where the comparison sets it aside as data (a partition retention dropped since), so
+/// absence is no evidence that it didn't run, only no evidence that it did.
 #[cfg(feature = "cli")]
-fn ran_shown(live: &[String], before: &[String], after: &[String]) -> Option<bool> {
+fn ran_shown(live: &[String], before: &[String], after: &[String], end: &[String]) -> Option<bool> {
     let unread = live.iter().any(|l| l == crate::catalog::GRANTS_UNREAD);
-    let compared = |l: &&String| !l.starts_with("comment ") && !(unread && l.starts_with("grant "));
+    let have: BTreeSet<&String> = live.iter().collect();
+    let ends: BTreeSet<&String> = end.iter().collect();
+    let gone_children: BTreeSet<String> = crate::catalog::child_tables(before).difference(&crate::catalog::child_tables(live)).cloned().collect();
+    let compared = |l: &&String| !l.starts_with("comment ") && !(unread && l.starts_with("grant ")) && !crate::catalog::of_any(l, &gone_children);
     let (gone, came) = difference(before, after);
-    let (gone, came): (Vec<&String>, Vec<&String>) = (gone.iter().filter(compared).collect(), came.iter().filter(compared).collect());
+    let came: Vec<&String> = came.iter().filter(compared).filter(|l| ends.contains(*l)).collect();
+    let gone: Vec<&String> = gone.iter().filter(compared).filter(|l| !ends.contains(*l)).collect();
     if gone.is_empty() && came.is_empty() {
         return None;
     }
-    let have: BTreeSet<&String> = live.iter().collect();
     Some(came.iter().any(|l| have.contains(*l)) || gone.iter().any(|l| !have.contains(*l)))
 }
 
-/// Whether nothing on `live` can tell that `m` ran ([`ran_shown`]): it changes data, which no schema
-/// shows, or the database shows none of its change. Such a migration is recorded as run only where a
-/// later one the database does show proves the run past it, and stays pending at the run's end.
+/// Whether nothing on `live` can tell that `m` ran ([`ran_shown`]): it changes data, which no
+/// schema shows, or the database shows none of its change. Such a migration is recorded as run only
+/// where a later one the database does show proves the run past it, and stays pending at the run's
+/// end.
 #[cfg(feature = "cli")]
-fn unseen(live: &[String], before: &[String], after: &[String], m: &Migration, d: Dialect) -> bool {
-    !data_statements(&m.sql, d).is_empty() || ran_shown(live, before, after) == Some(false)
+fn unseen(live: &[String], before: &[String], after: &[String], end: &[String], m: &Migration, d: Dialect) -> bool {
+    !data_statements(&m.sql, d).is_empty() || ran_shown(live, before, after, end) == Some(false)
 }
 
 /// `order` with `order[k]` moved after `order[k + 1..m]`.
@@ -8445,7 +8451,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // deploy refused to run it again, and this command is how it is recorded as run.
     let ran = |m: &Migration| before_rows.iter().any(|r| if r.applied { r.name == m.name && same_statements(&r.sql, &m.sql, d) } else { started_file(r, &files, d).is_some_and(|f| f.name == m.name) });
     let matched = matches.last().copied().map(|mut n| {
-        while n > 0 && matches.contains(&(n - 1)) && !ran(&order[n - 1]) && unseen(&live, &stages[n - 1], &stages[n], &order[n - 1], d) {
+        while n > 0 && matches.contains(&(n - 1)) && !ran(&order[n - 1]) && unseen(&live, &stages[n - 1], &stages[n], &stages[n], &order[n - 1], d) {
             n -= 1;
         }
         n
@@ -8456,7 +8462,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // where it can't be). It is looked for too where a run that changes data also matches, which
     // can't be recorded by its schema alone. Where it can't move, the change is undone instead, for
     // deploy to run the migrations in their order.
-    let unproven = |n: usize| history_run.is_some_and(|h| (h.min(n)..n).any(|i| unseen(&live, &stages[i], &stages[i + 1], &order[i], d) && !ran(&order[i])));
+    let unproven = |n: usize| history_run.is_some_and(|h| (h.min(n)..n).any(|i| unseen(&live, &stages[i], &stages[i + 1], &stages[n], &order[i], d) && !ran(&order[i])));
     let mut moved: Option<(Vec<Migration>, usize, String, String)> = None;
     let mut unskipped: Option<String> = None;
     if let Some(h) = history_run.filter(|&h| !init && h < order.len() && matched.is_none_or(unproven)) {

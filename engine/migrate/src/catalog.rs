@@ -616,6 +616,11 @@ fn children(lines: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether the line is one of the tables `names` names: the table, its columns, and what is on it.
+pub fn of_any(line: &str, names: &BTreeSet<String>) -> bool {
+    names.iter().any(|name| of_table(line, name))
+}
+
 /// The names of the child tables the lines hold, as [`children`] finds them.
 pub fn child_tables(lines: &[String]) -> BTreeSet<String> {
     children(lines).into_iter().map(|(name, _)| name).collect()

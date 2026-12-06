@@ -4936,6 +4936,7 @@ on!(
     the_dry_run_tries_pending_migrations_on_the_databases_own_partitions,
     a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is,
     a_database_that_ran_every_migration_is_recorded_whole,
+    history_push_records_past_a_replaced_function_and_a_dropped_partition,
     the_fingerprint_leaves_out_only_what_is_a_childs,
     a_comment_above_a_cut_off_build_is_read_past,
     table_guesses_name_their_schema,
@@ -10090,6 +10091,25 @@ mod adversarial {
         assert_has!(&out, r"✓ Recorded 3 migrations without running them");
         assert!(!out.contains("hasn't run"), "{out}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    }
+
+    pub async fn history_push_records_past_a_replaced_function_and_a_dropped_partition(mut p: P) {
+        // A function a later migration replaces shows its change no longer, and an index on a
+        // partition retention dropped since shows nothing either way: neither is evidence that a
+        // migration didn't run.
+        let (events, replace, index) = ("20261027100000_events.sql", "20261027110000_replace.sql", "20261027120000_index.sql");
+        let made = "create table events (id int, at date) partition by range (at); create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01'); create function f() returns int language sql as 'select 1';";
+        p.file(events, made);
+        p.file(replace, "create or replace function f() returns int language sql as 'select 2';");
+        p.file(index, "create index events_2024_id on events_2024 (id);");
+        p.schema("create table events (id int, at date) partition by range (at); create table events_2024 partition of events for values from ('2024-01-01') to ('2025-01-01'); create function f() returns int language sql as 'select 2'; create index events_2024_id on events_2024 (id);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("delete from __reylo_migrations where name <> '20261027100000_events.sql'; drop table events_2024").await;
+        p.output();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(!out.contains("hasn't run"), "{out}");
+        assert_eq!(p.history().await.len(), 3, "{out}");
     }
 
     pub async fn a_schemas_table_is_never_read_as_a_renamed_tables_column(mut p: P) {
