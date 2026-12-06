@@ -10075,14 +10075,15 @@ mod adversarial {
     }
 
     pub async fn a_database_that_ran_every_migration_is_recorded_whole(mut p: P) {
-        // Its last two make what a comparison sets aside where the reference lacks it, a partition
-        // and an extension: this database has both, so both ran here.
+        // Its last two make what a comparison sets aside where the reference lacks it, partitions and
+        // an extension: this database has the extension and one of the partitions, retention having
+        // dropped the other, and a migration runs whole, so both ran here.
         p.file("20261027100000_events.sql", "create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01');");
-        p.file("20261027110000_next_year.sql", "create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01');");
+        p.file("20261027110000_next_years.sql", "create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01'); create table events_2027 partition of events for values from ('2027-01-01') to ('2028-01-01');");
         p.file("20261027120000_trgm.sql", "create extension pg_trgm;");
-        p.schema("create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01'); create extension pg_trgm;");
+        p.schema("create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01'); create table events_2027 partition of events for values from ('2027-01-01') to ('2028-01-01'); create extension pg_trgm;");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec("drop table __reylo_migrations").await;
+        p.exec("drop table __reylo_migrations; drop table events_2026").await;
         p.output();
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         let out = p.output();
