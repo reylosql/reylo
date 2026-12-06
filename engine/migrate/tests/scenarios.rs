@@ -4914,7 +4914,7 @@ mod on_turso {
 on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
 on!(Mysql, a_table_comment_is_no_clause_of_its_table);
 on!(Mysql, a_reserved_word_stays_quoted);
-on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions, a_partitions_options_come_and_go_with_it);
+on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions, a_partitions_options_come_and_go_with_it, a_subpartitions_options_come_and_go_with_its_partition);
 on!(
     Postgres,
     a_narrowing_type_change_fails_rather_than_cuts,
@@ -10299,6 +10299,19 @@ mod adversarial {
         // A job adds next year's partition with a comment of its own, and retention drops the oldest
         // with its own: both data, with their options.
         p.exec("alter table sales add partition (partition p2027 values less than (2028) comment = 'next')").await;
+        p.exec("alter table sales drop partition p2025").await;
+        p.output();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_has!(p.output(), "Up to date");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    }
+
+    pub async fn a_subpartitions_options_come_and_go_with_its_partition(mut p: P) {
+        let table = "create table sales (id int not null, y int not null, primary key (id, y)) partition by range (y) subpartition by hash (id) (partition p2025 values less than (2026) (subpartition s2025a comment = 'old', subpartition s2025b), partition p2026 values less than (2027) (subpartition s2026a, subpartition s2026b));";
+        p.schema(table);
+        p.file("20261027100000_sales.sql", table);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("alter table sales add partition (partition p2027 values less than (2028) (subpartition s2027a comment = 'next', subpartition s2027b))").await;
         p.exec("alter table sales drop partition p2025").await;
         p.output();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());

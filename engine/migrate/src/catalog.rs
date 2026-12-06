@@ -665,8 +665,9 @@ fn of_table(line: &str, name: &str) -> bool {
         // A foreign key's copy for each partition of the table it references is that partition's,
         // which it comes and goes with: `constraint <table> <key> for <partition> …`.
         "constraint" => first == name || after_word(rest, " for ").is_some_and(|on| name_at(on) == name),
-        // A MySQL partition's own options: `partition options <table>.<partition> …`.
-        "partition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).replace('`', "") == name),
+        // A MySQL partition's own options, and its subpartitions': `partition options
+        // <table>.<partition> …` and `subpartition options <table>.<partition>.<subpartition> …`.
+        "partition" | "subpartition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).strip_prefix(name).is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))),
         "table" | "policy" | "replica" | "owner" => first == name,
         "column" => column,
         "grant" | "comment" => first == name || column,
@@ -2675,6 +2676,8 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
     let found = |re: &regex::Regex, line: &str| -> Vec<String> { re.captures_iter(line).map(|c| c[1].to_string()).collect() };
     let mut out = Vec::new();
     let mut body = true;
+    // The partition the subpartitions that follow belong to, whose options go with it.
+    let mut outer = String::new();
     for line in text.lines().skip(1) {
         let line = line.trim().trim_end_matches(',');
         if line.starts_with(')') {
@@ -2703,9 +2706,15 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
                 out.push(format!("partitioning options {table} {} {}", &c[1], &c[2]));
             }
             if let Some(c) = PARTITION.captures(line) {
+                let name = c[2].replace('`', "");
                 let limits = found(&LIMITS, line);
-                if !limits.is_empty() {
-                    out.push(format!("{} options {table}.{} {}", c[1].to_lowercase(), &c[2], limits.join(" ")));
+                if c[1].eq_ignore_ascii_case("PARTITION") {
+                    outer = name.clone();
+                    if !limits.is_empty() {
+                        out.push(format!("partition options {table}.{name} {}", limits.join(" ")));
+                    }
+                } else if !limits.is_empty() {
+                    out.push(format!("subpartition options {table}.{outer}.{name} {}", limits.join(" ")));
                 }
             }
         }
