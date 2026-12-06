@@ -4935,6 +4935,7 @@ on!(
     a_database_whose_partitions_were_made_or_dropped_at_run_time_is_recorded,
     the_dry_run_tries_pending_migrations_on_the_databases_own_partitions,
     a_migration_that_only_makes_a_partition_is_recorded_only_where_it_is,
+    a_database_that_ran_every_migration_is_recorded_whole,
     the_fingerprint_leaves_out_only_what_is_a_childs,
     a_comment_above_a_cut_off_build_is_read_past,
     table_guesses_name_their_schema,
@@ -10071,6 +10072,23 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select k from settings").await.len(), 1);
         assert_eq!(p.rows("select 1 from pg_class where relname = 'events_2026'").await.len(), 1);
+    }
+
+    pub async fn a_database_that_ran_every_migration_is_recorded_whole(mut p: P) {
+        // Its last two make what a comparison sets aside where the reference lacks it, a partition
+        // and an extension: this database has both, so both ran here.
+        p.file("20261027100000_events.sql", "create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01');");
+        p.file("20261027110000_next_year.sql", "create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01');");
+        p.file("20261027120000_trgm.sql", "create extension pg_trgm;");
+        p.schema("create table events (id int, at date) partition by range (at); create table events_2025 partition of events for values from ('2025-01-01') to ('2026-01-01'); create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01'); create extension pg_trgm;");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("drop table __reylo_migrations").await;
+        p.output();
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✓ Recorded 3 migrations without running them");
+        assert!(!out.contains("hasn't run"), "{out}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
     }
 
     pub async fn a_schemas_table_is_never_read_as_a_renamed_tables_column(mut p: P) {
