@@ -379,7 +379,9 @@ fn min_versions(case: &Path) -> (i32, Vec<(String, i32)>) {
     for line in fs::read_to_string(case.join("min_version")).unwrap_or_default().lines() {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
             [version] => min = version.parse().unwrap_or(0),
-            [file, version] => statements.push((file.to_string(), version.parse().unwrap_or(0))),
+            // A line that names no statement of the case would skip nothing, on any server.
+            [file, version] if case.join(file).is_file() => statements.push((file.to_string(), version.parse().unwrap_or(0))),
+            [file, _] => panic!("{}: min_version names {file}, which is no statement of the case", case.display()),
             _ => {}
         }
     }
