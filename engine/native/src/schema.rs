@@ -6,11 +6,15 @@
 //! domains, validated CHECK bounds, JSON Schema CHECKs, arrays and SQLite non-STRICT affinity
 //! unions match `reylo analyze` exactly without duplicating type-inference logic.
 
-use reylo_engine_core::types::{DialectVersion, Kind, Type};
+use reylo_engine_core::types::{DialectVersion, Type};
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
+use reylo_engine_core::types::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(any(feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
+use std::collections::BTreeMap;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -331,7 +335,7 @@ fn text_nonempty(row: &[Value], i: usize) -> Option<String> {
     text(row, i).filter(|s| !s.is_empty())
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn flag(row: &[Value], i: usize) -> bool {
     match row.get(i) {
         Some(Value::Bool(b)) => *b,
@@ -341,7 +345,7 @@ fn flag(row: &[Value], i: usize) -> bool {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn int(row: &[Value], i: usize) -> i64 {
     match row.get(i) {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
@@ -395,7 +399,7 @@ fn is_connection_failure(err: &crate::Failure) -> bool {
     matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn optional_rows(res: Result<Vec<Vec<Value>>, crate::Failure>) -> Result<Vec<Vec<Value>>, crate::Failure> {
     match res {
         Ok(rows) => Ok(rows),

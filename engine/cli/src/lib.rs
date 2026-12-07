@@ -156,7 +156,7 @@ const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate"
 /// takes dim. Piped, it is the text alone.
 fn painted_usage(group: &str) -> String {
     use reylo_migrate::commands::paint;
-    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( <\S+)?(\s{2}.*)$").unwrap();
+    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( [<\[]\S+)?(\s{2}.*)$").unwrap();
     let lines = usage(group).lines().map(|line| {
         if let Some(rest) = line.strip_prefix("Usage: ") {
             return format!("{} {rest}", paint("bold", "Usage:"));

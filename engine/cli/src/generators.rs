@@ -62,12 +62,11 @@ pub struct GenerateResult {
 /// Whether `arg` looks like a `.sql` file, path or glob rather than a generator name.
 fn is_path_like(arg: &str, cwd: &Path) -> bool {
     reylo_build::files::is_glob(arg)
-        || arg.ends_with(".sql")
-        || arg.ends_with(".SQL")
+        || Path::new(arg).extension().is_some_and(|e| e.eq_ignore_ascii_case("sql"))
         || arg.contains('/')
         || arg.contains('\\')
         || matches!(arg, "." | "..")
-        || cwd.join(arg).is_file()
+        || cwd.join(arg).exists()
 }
 
 /// Runs either every configured generator or one named custom generator, optionally scoping

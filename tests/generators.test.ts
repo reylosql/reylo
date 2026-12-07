@@ -233,7 +233,8 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   assert.equal(getUser.descriptor.comment, "Fetch one user.");
   assert.equal(getUser.descriptor.params[0]!.name, "id");
 
-  // 2. Scoped run for a single generator: `reylo generate gen-a 'queries/users/*.sql'`.
+  // 2. Scoped run for a single generator: `reylo generate gen-a 'queries/users/*.sql'`,
+  //    and bare directory scoping across all generators: `reylo generate queries`.
   const scoped = reylo(root, ["generate", "gen-a", "queries/users/*.sql"]);
   assert.equal(scoped.status, 0, scoped.err + scoped.out);
   const scopedPayload = JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams;
@@ -241,6 +242,14 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   assert.deepEqual(
     scopedPayload.queries.map((q) => q.file),
     ["queries/users/get_user.sql"],
+  );
+  const dirScoped = reylo(root, ["generate", "queries"]);
+  assert.equal(dirScoped.status, 0, dirScoped.err + dirScoped.out);
+  const dirPayloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
+  assert.equal(dirPayloadB.scoped, true);
+  assert.deepEqual(
+    dirPayloadB.queries.map((q) => q.file),
+    ["queries/posts/list_posts.sql", "queries/users/get_user.sql"],
   );
 
   // 3. Broken query aborts before invoking any generator.
