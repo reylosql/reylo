@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { committed, compile, execute, executeBatch, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -424,7 +424,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     with: ((client: ClientFor<D>) =>
       (params?: Params, ...rest: unknown[]) => {
         try {
-          argumentsOf("the function .with() returns", params, rest, false);
+          argumentsOf("the function .with() returns", params, rest, false, true);
         } catch (error) {
           return Promise.reject(error);
         }
@@ -462,10 +462,12 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   }
   // What follows the client in every way to run the statement: the parameters, then the options,
   // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
-  // parameters, rather than run a statement nothing can cancel as though it could be.
-  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean): AbortSignal | undefined {
+  // parameters, rather than run a statement nothing can cancel as though it could be. The function
+  // `.with()` returns is also a callback (`inputs.map(q.with(db))`), so it refuses only an argument
+  // that carries a signal, and lets a caller's index and array through.
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
     const options = rest[0];
-    if (!takesOptions && rest.some((a) => a !== undefined)) {
+    if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
       throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
     }
     const signal = takesOptions ? signalOf(options) : undefined;
@@ -478,6 +480,9 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       );
     }
     return signal;
+  }
+  function carriesSignal(a: unknown): boolean {
+    return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
   }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
