@@ -270,6 +270,7 @@ Commands:
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora DSQL)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -337,6 +338,14 @@ Writes the lock from your database's history ([details](/docs/migrate/cli#lock))
 
 ```sh
 reylo migrate lock
+```
+
+### `release`
+
+Frees an [Aurora DSQL](/docs/aurora-dsql#migrations) database left held by an interrupted run ([details](/docs/migrate/cli#release)):
+
+```sh
+reylo migrate release --url $PROD_URL
 ```
 
 ### `history push`
