@@ -1445,7 +1445,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             // A partitioned table's index is valid once every partition's is attached to it: one the
             // target has valid where this one isn't is made again, attaching them as it is made.
             if r.flag("partitioned") && !r.flag("valid") {
-                o.def.push_str("\n(invalid)");
+                o.def.push_str(PARTITIONED_INVALID);
                 // A partition made under it takes a copy of it, which the target may not have: it
                 // is made again over its table's partitions, after them.
                 let mut over: Vec<String> = rels.iter().filter(|p| p.get("bound").is_some() && p.get("parent") == Some(r.text("table_name"))).map(|p| format!("table {}", p.text("name"))).collect();
@@ -3205,6 +3205,10 @@ fn draws_from(def: &str, sequence: &str) -> bool {
     })
 }
 
+/// What a partitioned table's index's definition goes on with where some partition has no index
+/// attached to it, followed by the partitions it is made after.
+pub(crate) const PARTITIONED_INVALID: &str = "\n(invalid)";
+
 /// What precedes the name of an identity's sequence where it isn't the one Postgres would choose.
 const IDENTITY_SEQUENCE: &str = "identity sequence ";
 
@@ -4940,7 +4944,7 @@ impl Alterer for PostgresAlterer {
         // An index made on a partitioned table alone, not yet valid, which the server would make
         // again on every partition around a change of its column, making it valid: dropped before,
         // and made again after as the target has it.
-        if from.kind == Some(Kind::Index) && from.def.contains("\n(invalid)") && to.def.contains("\n(invalid)") {
+        if from.kind == Some(Kind::Index) && from.def.contains(PARTITIONED_INVALID) && to.def.contains(PARTITIONED_INVALID) {
             return Some((from.drop.clone(), to.create.clone()));
         }
         // A child's column whose type changes with its parent's has its own default taken off

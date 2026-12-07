@@ -2422,6 +2422,9 @@ pub struct Plan {
     /// What a deploy with no fingerprint to compare runs, in its order, as the check read it: the
     /// pending migrations with the landed ones in their places, which it runs again.
     pub deploys: Vec<Migration>,
+    /// Why the pending migrations weren't tried on this database's own partitions, where they differ
+    /// from the migrations' and a shadow couldn't take them: the check is incomplete.
+    pub untried: Option<String>,
     /// Migrations the database ran after every one of the files, which the files don't have, as
     /// where the code was rolled back past a migration a newer build ran ([`check`]): nothing runs.
     /// Each holds the text the history kept of it, which is all there is of it here.
@@ -3498,11 +3501,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         // which, and one that landed is recorded, as the row it started says it ran.
         let started: Vec<String> = history.iter().filter(|r| !r.applied).map(|r| r.name.clone()).collect();
         let deploys = pending.clone();
-        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], d };
+        let mut run = Run { live: &live, url: &opts.url, schema_sql: schema_sql.as_deref(), schema: opts.schema_shown(), applied_files: &applied_files, records, pending, started, landed: vec![], untried: None, d };
         let result = check_in_shadows(&mut shadows, db, &mut run).await;
         shadows.finish().await;
         let problems: Vec<Problem> = cut_off.into_iter().chain(result?).collect();
-        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead })
+        Ok(Plan { problems, records: run.records, pending: run.pending, unchanged, resumed, landed: run.landed, leftovers, ran: applied_files.clone(), deploys, ahead, untried: run.untried })
     }
 }
 
@@ -3520,6 +3523,9 @@ struct Run<'a> {
     /// Migrations whose row is marked started: a lone statement cut off before its row was finished.
     started: Vec<String>,
     landed: Vec<String>,
+    /// Why the pending migrations couldn't be tried on this database's own partitions, which a
+    /// shadow couldn't take ([`fails_on_children`]).
+    untried: Option<String>,
     d: Dialect,
 }
 
@@ -3537,7 +3543,6 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
             }
         }
     }
-    let run = &*run;
     // B: the target's history, as the files read now, then compared with the live target. With
     // migrations pending, the target's history is where the next check starts, so it is kept.
     let b_lane = shadows.lane();
@@ -3557,9 +3562,64 @@ async fn check_in_shadows(shadows: &mut Shadows<'_>, target: &mut Db, run: &mut 
         Ok(lines) => lines,
         Err((m, error)) => return Ok(vec![Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(error)]),
     };
+    match fails_on_children(shadows, target, run, &checkpoint).await? {
+        Ok(()) => {}
+        Err(Ok(problem)) => return Ok(vec![problem]),
+        Err(Err(why)) => run.untried = Some(why),
+    }
 
     let Some(schema_sql) = run.schema_sql else { return Ok(vec![]) };
     schema_problems(shadows, b_lane, &b, schema_sql, &run.schema).await
+}
+
+/// The first pending migration that fails on this database's own children (partitions and
+/// inheriting children), where they differ from those its history makes, as an app makes and drops
+/// them at run time: they are data, so the replay of the history has the migrations' children, and
+/// the pending migrations are tried again on it given this database's, as a deploy meets them. A
+/// statement that names a partition this database lacks fails there, and so does one whose new
+/// partition overlaps one the app made. It runs after the replay has tried them, so a migration
+/// that fails there is never blamed on the children. `Ok(())` where they pass, or the children are
+/// alike, which the replay tried; where this database's children can't be made on a shadow (rows
+/// the replay holds refuse them), why, since the check is then incomplete.
+#[cfg(feature = "cli")]
+async fn fails_on_children(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Result<(), Result<Problem, String>>, Error> {
+    if run.pending.is_empty() || crate::catalog::child_tables(checkpoint) == crate::catalog::child_tables(run.live) {
+        return Ok(Ok(()));
+    }
+    let lane = shadows.lane();
+    shadows.push(lane, run.applied_files.iter().chain(&run.records).map(Step::of));
+    if let Err((m, e)) = shadows.open(lane).await? {
+        return Ok(Err(Err(format!("{m}: {e}"))));
+    }
+    shadows.taint(lane);
+    let made = match crate::diff::read(shadows.db(lane)).await {
+        Ok(made) => made,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    let theirs = match crate::diff::read(target).await {
+        Ok(theirs) => theirs,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    let alterer = match crate::diff::alterer(shadows.db(lane)).await {
+        Ok(alterer) => alterer,
+        Err(e) => return Ok(Err(Err(e.message))),
+    };
+    let plan = crate::diff::plan(&made, &crate::diff::with_children_of(&made, &theirs), alterer.as_ref());
+    let script: Vec<String> = plan.statements.iter().filter(|s| !s.starts_with("--") && *s != crate::diff::COMMIT).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect();
+    if !script.is_empty() {
+        if let Err(e) = shadows.db(lane).script(&script.join("\n")).await {
+            return Ok(Err(Err(e.message)));
+        }
+    }
+    for m in &run.pending {
+        if let Err(e) = shadows.run(lane, m).await {
+            return Ok(Err(Ok(Problem::new("pending-fails-here", format!("Migration {} fails on this database's partitions", m.name))
+                .note(e.message)
+                .note("Its partitions differ from those the migrations make, as partitions made or dropped at run time do, and the migration was tried on them, as a deploy would run it.")
+                .fix("Change the migration where no database has run it yet, then try again", &["reylo migrate dev", "reylo migrate deploy --dry-run"]))));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// schema.sql held against `b`, what the migrations in `b_lane` make: where they differ, the SQL that
@@ -3596,8 +3656,7 @@ async fn schema_problems(shadows: &mut Shadows<'_>, b_lane: usize, b: &[String],
 #[cfg(feature = "cli")]
 async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkpoint: &[String]) -> Result<Vec<Problem>, Error> {
     // Partitions made at run time are data, and comments aren't compared: no part of what differs.
-    let checkpoint = crate::catalog::without_comments(&crate::catalog::without_missing_children(checkpoint, run.live));
-    let live = crate::catalog::without_comments(&crate::catalog::without_extra_children(run.live, &checkpoint));
+    let (live, checkpoint) = crate::catalog::comparable(run.live, checkpoint);
     let (only_history, only_live) = difference(&checkpoint, &live);
     if !run.records.is_empty() {
         let names = run.records.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -3627,7 +3686,7 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
     let mut ahead = None;
     if hint.is_empty() {
         let ran: Vec<Migration> = run.applied_files.iter().chain(&run.records).cloned().collect();
-        if let Some(j) = behind(shadows, &ran, &run.pending, &live).await? {
+        if let Some(j) = behind(shadows, &ran, &run.pending, &crate::catalog::without_comments(run.live)).await? {
             let (it, rest) = (&run.pending[j], &run.pending[..j]);
             if let Some(why) = unmovable(shadows, &ran, &run.pending, j, run.d).await? {
                 return Ok(vec![behind_problem(shadows, target, run.url, &ran, it, rest, &live, Some(why)).await]);
@@ -3664,12 +3723,16 @@ async fn drift(shadows: &mut Shadows<'_>, target: &mut Db, run: &Run<'_>, checkp
 /// database did. The index in `pending` of the newest such, of the last three.
 #[cfg(feature = "cli")]
 async fn behind(shadows: &mut Shadows<'_>, ran: &[Migration], pending: &[Migration], live: &[String]) -> Result<Option<usize>, Error> {
+    let lane = shadows.lane();
+    shadows.push(lane, ran.iter().map(Step::of));
+    let Ok(before) = shadows.lines(lane).await? else { return Ok(None) };
     for j in (1..pending.len()).rev().take(3) {
         let lane = shadows.lane();
         shadows.push(lane, ran.iter().chain([&pending[j]]).map(Step::of));
         if let Ok(lines) = shadows.lines(lane).await? {
-            let made = crate::catalog::without_comments(&lines);
-            if crate::catalog::without_extra_children(live, &made) == made {
+            // Only one whose change the database shows ran here ahead of the others: one it doesn't
+            // show (a partition it lacks, or one dropped since) matches it with the change or without.
+            if crate::catalog::same_schema(live, &lines) && ran_shown(live, &before, &lines, &lines) == Some(true) {
                 return Ok(Some(j));
             }
         }
@@ -3747,14 +3810,20 @@ fn run_of(migrations: &[Migration]) -> String {
 /// by, as `stages` (the catalog after each prefix) shows, the latest first among equals: a few
 /// replays, and never one per migration, which decide. A line can hold what two migrations change
 /// (a column's default and its nullability), so a change need not account for all of it. With the
-/// longest run after it, but for the migrations at its end that change data and nothing a schema
-/// shows, which can't be told to have run.
+/// longest run after it, but for the migrations at its end whose change the comparison can't see
+/// (data, or a child table), which can't be told to have run.
 #[cfg(feature = "cli")]
 async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<String>], from: usize, live: &[String], d: Dialect) -> Result<Option<(usize, usize)>, Error> {
     if stages.len() <= order.len() {
         return Ok(None);
     }
-    let apart: Vec<(Vec<String>, Vec<String>)> = stages.iter().map(|stage| difference(stage, &crate::catalog::without_extra_children(live, stage))).collect();
+    let apart: Vec<(Vec<String>, Vec<String>)> = stages
+        .iter()
+        .map(|stage| {
+            let (live, stage) = crate::catalog::comparable(live, stage);
+            difference(&stage, &live)
+        })
+        .collect();
     // How much of the difference at its best later prefix a migration's change accounts for.
     let share = |k: usize| -> f64 {
         let (gone, came) = difference(&stages[k], &stages[k + 1]);
@@ -3771,23 +3840,59 @@ async fn skipped(shadows: &mut Shadows<'_>, order: &[Migration], stages: &[Vec<S
     for k in candidates {
         let lane = shadows.lane();
         shadows.push(lane, order[..k].iter().map(Step::of));
+        let Ok(start) = shadows.lines(lane).await? else { continue };
+        // The catalog after each run that skips `order[k]`, by where it ends.
+        let mut at: BTreeMap<usize, Vec<String>> = BTreeMap::from([(k + 1, start)]);
         let mut hits: Vec<usize> = Vec::new();
         for m in k + 1..order.len() {
             shadows.push(lane, [Step::of(&order[m])]);
             let Ok(lines) = shadows.lines(lane).await? else { break };
-            let made = crate::catalog::without_comments(&lines);
-            if crate::catalog::without_extra_children(live, &made) == made {
+            if crate::catalog::same_schema(live, &lines) {
                 hits.push(m + 1);
             }
+            at.insert(m + 1, lines);
         }
         if let Some(mut m) = hits.last().copied() {
-            while m > k + 2 && hits.contains(&(m - 1)) && !data_statements(&order[m - 1].sql, d).is_empty() {
+            while m > k + 2 && hits.contains(&(m - 1)) && unseen(live, &at[&(m - 1)], &at[&m], &at[&m], &order[m - 1], d) {
                 m -= 1;
             }
             return Ok(Some((k, m)));
         }
     }
     Ok(None)
+}
+
+/// Whether `live` shows that a migration ran, its replay taking `before` to `after`, in a run that
+/// ends at `end`: some line it adds that lasts to `end` is there, or some line it takes away that
+/// `end` lacks too is gone, comments aside, and grants too where the database's went unread. A
+/// migration runs whole, so any of its change is enough. The lines of a child table `before` has
+/// and the database lacks show nothing either way: the child is data, dropped at run time. None
+/// where nothing the catalog reads is left to show. A change can be absent from a database that ran
+/// it only where the comparison sets it aside as data (a partition retention dropped since), so
+/// absence is no evidence that it didn't run, only no evidence that it did.
+#[cfg(feature = "cli")]
+fn ran_shown(live: &[String], before: &[String], after: &[String], end: &[String]) -> Option<bool> {
+    let unread = live.iter().any(|l| l == crate::catalog::GRANTS_UNREAD);
+    let have: BTreeSet<&String> = live.iter().collect();
+    let ends: BTreeSet<&String> = end.iter().collect();
+    let gone_children: BTreeSet<String> = crate::catalog::child_tables(before).difference(&crate::catalog::child_tables(live)).cloned().collect();
+    let compared = |l: &&String| !l.starts_with("comment ") && !(unread && l.starts_with("grant ")) && !crate::catalog::of_any(l, &gone_children);
+    let (gone, came) = difference(before, after);
+    let came: Vec<&String> = came.iter().filter(compared).filter(|l| ends.contains(*l)).collect();
+    let gone: Vec<&String> = gone.iter().filter(compared).filter(|l| !ends.contains(*l)).collect();
+    if gone.is_empty() && came.is_empty() {
+        return None;
+    }
+    Some(came.iter().any(|l| have.contains(*l)) || gone.iter().any(|l| !have.contains(*l)))
+}
+
+/// Whether nothing on `live` can tell that `m` ran ([`ran_shown`]): it changes data, which no
+/// schema shows, or the database shows none of its change. Such a migration is recorded as run only
+/// where a later one the database does show proves the run past it, and stays pending at the run's
+/// end.
+#[cfg(feature = "cli")]
+fn unseen(live: &[String], before: &[String], after: &[String], end: &[String], m: &Migration, d: Dialect) -> bool {
+    !data_statements(&m.sql, d).is_empty() || ran_shown(live, before, after, end) == Some(false)
 }
 
 /// `order` with `order[k]` moved after `order[k + 1..m]`.
@@ -3915,9 +4020,9 @@ async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option
     if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
         crate::diff::postgres::declare(to, &mut target, sql).await.ok()?;
     }
-    let current = crate::diff::read(from).await.ok()?;
-    // Partitions the database made at run time are data, not a difference.
-    crate::diff::without_extra_children(&mut target, &current);
+    let mut current = crate::diff::read(from).await.ok()?;
+    // Partitions the database made or dropped at run time are data, not a difference.
+    crate::diff::comparable(&mut current, &mut target);
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
     style(from, &mut plan, &target).await.ok()?;
@@ -4236,8 +4341,7 @@ async fn api_began_replaying(server: &mut Server, opts: &Options, order: &[Migra
             let mut end = Vec::new();
             for k in 0..=order.len() {
                 end = catalog(shadows.db(lane)).await?;
-                let now = crate::catalog::without_comments(&end);
-                if first.is_none() && crate::catalog::without_extra_children(live, &now) == now {
+                if first.is_none() && crate::catalog::same_schema(live, &end) {
                     first = Some(k);
                 }
                 if k < order.len() && shadows.run(lane, &order[k]).await.is_err() {
@@ -5858,6 +5962,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             }
         }
     }
+    // Where this database's partitions differ from the migrations' and a shadow couldn't take them,
+    // what a deploy meets there went untried: said, so that no one reads the run as having tried it.
+    if let Some(why) = &plan.untried {
+        log(&format!("{} The pending migrations weren't tested on this database's own partitions, which a shadow couldn't take", paint("yellow", "!")));
+        log(&format!("  {}", paint("dim", why)));
+    }
     for (_, f) in findings.iter().filter(|(name, _)| name.is_empty()) {
         log(&note(&f.what));
     }
@@ -6601,6 +6711,24 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
         };
         one.is_some_and(|one| one == id)
     };
+    // A table copied whole that ends under its name again keeps its rows, as SQLite changes one (a
+    // deploy runs SQLite's migrations with foreign keys off, so its drop deletes no row elsewhere):
+    // whole, each column it keeps copied as it is.
+    let kept_columns = |key: &str| -> Vec<String> {
+        let named: Named = match key.rsplit_once('.') {
+            Some((schema, name)) => (Some(schema.to_string()), name.to_string()),
+            None => (None, key.to_string()),
+        };
+        let Some(table) = tables.iter().map(|(id, _)| *id).find(|id| means(&named, id)) else { return vec!["*".to_string()] };
+        // A generated column's values are its expression's, which the table computes again.
+        let generated = |o: &crate::diff::Object| o.extra.iter().any(|l| l == crate::diff::GENERATED) || (d == Dialect::Sqlite && o.def.split(' ').collect::<Vec<_>>().windows(2).any(|w| w[0] == "as" && w[1].starts_with('(')));
+        before.objects.iter().filter(|(id, o)| o.owner.as_ref() == Some(table) && after.objects.get(*id).is_some_and(|a| !(generated(o) && generated(a)))).filter_map(|(id, _)| id.strip_prefix(&format!("column {}.", table.strip_prefix("table ").unwrap_or(table)))).map(|c| folded(&unquoted(c, d), d)).collect()
+    };
+    // A copy into a table whose constraint ignores or replaces a row that conflicts may leave rows
+    // out, even one it had, as a column's new type or collation can make two values one.
+    let drops_conflicts = |key: &str| after.objects.get(&format!("table {key}")).is_some_and(|t| t.def.contains("on conflict ignore") || t.def.contains("on conflict replace"));
+    let kept: Vec<String> = rows_kept(sql, d, &kept_columns).into_iter().filter(|t| !drops_conflicts(t)).collect();
+    let drop_tables: Vec<Named> = drop_tables.into_iter().filter(|(schema, name)| !kept.contains(&schema.iter().chain(std::iter::once(name)).map(|p| folded(p, d)).collect::<Vec<_>>().join("."))).collect();
     for (id, o) in &before.objects {
         if !after.objects.contains_key(id) || lost.contains(id) {
             continue;
@@ -6846,6 +6974,158 @@ fn name_parts(name: &str, d: Dialect) -> Vec<String> {
     }
     parts.push(unquoted(&name[at..], d));
     parts
+}
+
+/// The tables a migration drops that end it holding their own rows, by their names as the database
+/// keeps them: copied whole into another table, which renames and whole copies bring back under the
+/// name, as SQLite changes a table. A whole copy names its columns, the same on both sides, and reads
+/// every row (`insert into x (a, b) select a, b from t`, or `create table x as select a, b from t`,
+/// with nothing after the table), and a table keeps its rows where the copies carried each column
+/// `columns` says it keeps. A copy with a filter, a join, a limit or `distinct`, one that leaves a
+/// column out, a table made again empty, or a statement whose words don't say what it writes keeps nothing.
+#[cfg(feature = "cli")]
+fn rows_kept(sql: &str, d: Dialect, columns: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    use crate::sql::TokenKind;
+    // Whose rows each table holds so far, by name, and which of their columns (None for all): its own
+    // until a statement says otherwise, none for one made or dropped.
+    type Rows = Option<(String, Option<Vec<String>>)>;
+    let mut holds: BTreeMap<String, Rows> = BTreeMap::new();
+    let of = |holds: &BTreeMap<String, Rows>, name: &str| holds.get(name).cloned().unwrap_or_else(|| Some((name.to_string(), None)));
+    let mut dropped: Vec<String> = Vec::new();
+    for s in split_statements(sql, d) {
+        let t = &s.tokens;
+        let up: Vec<String> = t.iter().map(|x| x.upper()).collect();
+        let symbol = |k: usize, c: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
+        let ident = |k: usize| t.get(k).is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
+        // A dotted name from token `k`, each part as the database keeps it, and the token after:
+        // a name written with its schema and one without are told apart, and keep nothing.
+        let name_at = |k: usize| -> Option<(String, usize)> {
+            if !ident(k) {
+                return None;
+            }
+            let mut parts = vec![folded(&unquoted(&t[k].text, d), d)];
+            let mut end = k;
+            while symbol(end + 1, ".") && ident(end + 2) {
+                end += 2;
+                parts.push(folded(&unquoted(&t[end].text, d), d));
+            }
+            // SQLite's `main` is the schema a bare name means.
+            if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                parts.remove(0);
+            }
+            Some((parts.join("."), end + 1))
+        };
+        // Bare names from `k`, separated by commas, up to the token `until`: the names and the token after.
+        let names_at = |mut k: usize, until: &dyn Fn(usize) -> bool| -> Option<(Vec<String>, usize)> {
+            let mut out = Vec::new();
+            loop {
+                if !ident(k) || symbol(k + 1, ".") {
+                    return None;
+                }
+                out.push(folded(&unquoted(&t[k].text, d), d));
+                k += 1;
+                if until(k) {
+                    return Some((out, k));
+                }
+                if !symbol(k, ",") {
+                    return None;
+                }
+                k += 1;
+            }
+        };
+        // What a query from `k` reads: every row of a table, `select a, b from t` and nothing after,
+        // with its columns.
+        let whole = |k: usize| -> Option<(String, Vec<String>)> {
+            if up.get(k).map(String::as_str) != Some("SELECT") {
+                return None;
+            }
+            let (list, from) = names_at(k + 1, &|j| up.get(j).map(String::as_str) == Some("FROM"))?;
+            let (table, next) = name_at(from + 1)?;
+            (next >= t.len() || (symbol(next, ";") && next + 1 == t.len())).then_some((table, list))
+        };
+        // Rows copied from `from`'s, with the columns `list` names of them.
+        let copied = |holds: &BTreeMap<String, Rows>, from: &str, list: Vec<String>| -> Rows {
+            let (origin, had) = of(holds, from)?;
+            Some((origin, Some(list.into_iter().filter(|c| had.as_ref().is_none_or(|h| h.contains(c))).collect())))
+        };
+        match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
+            (Some("INSERT"), Some("INTO")) => {
+                let Some((into, k)) = name_at(2) else { return Vec::new() };
+                // Into an empty table, a whole copy of the columns it names holds the rows it reads;
+                // anything else mixes them, or leaves them out.
+                let rows = match (symbol(k, "(").then(|| names_at(k + 1, &|j| symbol(j, ")"))).flatten(), of(&holds, &into)) {
+                    (Some((named, close)), None) => whole(close + 1).filter(|(_, list)| *list == named).and_then(|(from, list)| copied(&holds, &from, list)),
+                    _ => None,
+                };
+                holds.insert(into, rows);
+            }
+            (Some("CREATE"), _) if up.iter().take(6).any(|w| w == "TABLE") => {
+                let at = up.iter().position(|w| w == "TABLE").unwrap_or(0) + 1;
+                // One made only where none is, and so perhaps not made, holds what it held.
+                let guarded = up.get(at).map(String::as_str) == Some("IF");
+                let k = (at..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "NOT" | "EXISTS")).unwrap_or(at);
+                let Some((made, next)) = name_at(k) else { return Vec::new() };
+                let rows = (!guarded && up.get(next).map(String::as_str) == Some("AS")).then(|| whole(next + 1)).flatten().and_then(|(from, list)| copied(&holds, &from, list));
+                holds.insert(made, rows);
+            }
+            (Some("DROP"), Some("TABLE")) => {
+                let mut k = (2..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "EXISTS")).unwrap_or(2);
+                while let Some((table, next)) = name_at(k) {
+                    if !dropped.contains(&table) {
+                        dropped.push(table.clone());
+                    }
+                    holds.insert(table, None);
+                    if !symbol(next, ",") {
+                        break;
+                    }
+                    k = next + 1;
+                }
+            }
+            (Some("ALTER"), Some("TABLE")) => {
+                let k = (2..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "EXISTS" | "ONLY")).unwrap_or(2);
+                let Some((table, k)) = name_at(k) else { continue };
+                match (up.get(k).map(String::as_str), up.get(k + 1).map(String::as_str)) {
+                    (Some("RENAME"), Some("TO")) => {
+                        let Some((to, _)) = name_at(k + 2) else { return Vec::new() };
+                        // A table renamed stays in its schema.
+                        let to = match table.rsplit_once('.') {
+                            Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
+                            _ => to,
+                        };
+                        let rows = of(&holds, &table);
+                        holds.insert(table, None);
+                        holds.insert(to, rows);
+                    }
+                    // Any other change to a table whose rows a copy holds may change their values.
+                    _ => {
+                        if holds.get(&table).is_some_and(|r| r.as_ref().is_some_and(|(origin, _)| *origin != table)) {
+                            holds.insert(table, None);
+                        }
+                    }
+                }
+            }
+            _ if crate::sql::changes_data(&s, d) => match written(&s, d) {
+                Some(w) => {
+                    for (table, _) in w.tables {
+                        let mut parts: Vec<String> = name_parts(&table, d).iter().map(|p| folded(p, d)).collect();
+                        if d == Dialect::Sqlite && parts.len() == 2 && parts[0] == "main" {
+                            parts.remove(0);
+                        }
+                        holds.insert(parts.join("."), None);
+                    }
+                }
+                None => return Vec::new(),
+            },
+            _ => {}
+        }
+    }
+    dropped
+        .into_iter()
+        .filter(|t| match of(&holds, t) {
+            Some((origin, had)) => origin == *t && had.is_none_or(|had| columns(t).iter().all(|c| had.contains(c))),
+            None => false,
+        })
+        .collect()
 }
 
 /// The tables and columns a migration's statements rename, by their old names as the database keeps
@@ -8148,10 +8428,11 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
         for k in 0..=order.len() {
             let now = crate::catalog::without_comments(&catalog(shadows.db(lane)).await?);
             stages.push(now.clone());
-            if crate::catalog::without_extra_children(&live, &now) == now {
+            if crate::catalog::same_schema(&live, &now) {
                 matches.push(k);
             } else {
-                let (a, b) = difference(&now, &live);
+                let (here, now) = crate::catalog::comparable(&live, &now);
+                let (a, b) = difference(&now, &here);
                 if Some(k) == history_run {
                     at_history = Some((a.len() + b.len(), now.clone()));
                 }
@@ -8185,14 +8466,15 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
             return Err(e);
         }
     };
-    // A migration at the end of the run that changes data and nothing a schema shows can't be told
-    // to have run: it stays pending, to run.
+    // A migration at the end of the run that nothing here can tell ran ([`unseen`]: it changes data,
+    // or none of its change is here, as a partition it makes that this database lacks) stays
+    // pending, to run.
     // One the history says ran, as written, stays recorded, and so does one a cut-off run started,
     // under its name or renamed since: where its change is in place, or the schema can't say, a
     // deploy refused to run it again, and this command is how it is recorded as run.
     let ran = |m: &Migration| before_rows.iter().any(|r| if r.applied { r.name == m.name && same_statements(&r.sql, &m.sql, d) } else { started_file(r, &files, d).is_some_and(|f| f.name == m.name) });
     let matched = matches.last().copied().map(|mut n| {
-        while n > 0 && !data_statements(&order[n - 1].sql, d).is_empty() && matches.contains(&(n - 1)) && !ran(&order[n - 1]) {
+        while n > 0 && matches.contains(&(n - 1)) && !ran(&order[n - 1]) && unseen(&live, &stages[n - 1], &stages[n], &stages[n], &order[n - 1], d) {
             n -= 1;
         }
         n
@@ -8203,7 +8485,7 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     // where it can't be). It is looked for too where a run that changes data also matches, which
     // can't be recorded by its schema alone. Where it can't move, the change is undone instead, for
     // deploy to run the migrations in their order.
-    let unproven = |n: usize| history_run.is_some_and(|h| order[h.min(n)..n].iter().any(|m| !data_statements(&m.sql, d).is_empty() && !ran(m)));
+    let unproven = |n: usize| history_run.is_some_and(|h| (h.min(n)..n).any(|i| unseen(&live, &stages[i], &stages[i + 1], &stages[n], &order[i], d) && !ran(&order[i])));
     let mut moved: Option<(Vec<Migration>, usize, String, String)> = None;
     let mut unskipped: Option<String> = None;
     if let Some(h) = history_run.filter(|&h| !init && h < order.len() && matched.is_none_or(unproven)) {
@@ -8973,8 +9255,7 @@ async fn history_as_it_stands(db: &mut Db, server: &mut Server, opts: &Options) 
         sql = plan_text(shadows.db(lane), db, None).await;
     }
     shadows.finish().await;
-    let made = crate::catalog::without_comments(&crate::catalog::without_missing_children(&made, &live));
-    let live = crate::catalog::without_comments(&crate::catalog::without_extra_children(&live, &made));
+    let (live, made) = crate::catalog::comparable(&live, &made);
     let (only_history, only_live) = difference(&made, &live);
     let problem = Problem::new("database-drift", CHANGED_OUTSIDE);
     let problem = match sql {
@@ -13028,8 +13309,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         // doesn't replay is everywhere.
         Err((m, e)) => return Ok(Some(Problem::new("history-replay-fails", format!("Migration {m} fails when this database's history runs from scratch")).note(e).note("So Reylo can't tell what else changed this database, and rewinds nothing.").fix("Rebuild this database from the migrations", &["reylo db reset"]))),
     };
-    let at_ran = crate::catalog::without_comments(&crate::catalog::without_missing_children(&at_ran, live));
-    let here = crate::catalog::without_comments(&crate::catalog::without_extra_children(live, &at_ran));
+    let (here, at_ran) = crate::catalog::comparable(live, &at_ran);
     let (extra, missing) = difference(&here, &at_ran);
     if extra.is_empty() && missing.is_empty() {
         return Ok(None);
@@ -14104,6 +14384,41 @@ mod tests {
         assert_eq!(renames_of("rename table a to b, `C` to d;", m), (names(&["a", "C"]), vec![]));
         assert_eq!(renames_of("alter table users change column bio about text, change n n bigint;", m), (vec![], pairs(&[("users", "bio")])));
         assert_eq!(renames_of("alter table users drop column bio;", p), (vec![], vec![]));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_table_copied_whole_under_its_name_keeps_its_rows() {
+        use super::rows_kept;
+        let (s, p) = (Dialect::Sqlite, Dialect::Postgres);
+        let columns = |_: &str| vec!["id".to_string(), "code".to_string()];
+        let kept = |sql: &str, d: Dialect| rows_kept(sql, d, &columns);
+        let t = || vec!["t".to_string()];
+        // Copied, then renamed back, as SQLite changes a table.
+        assert_eq!(kept("create table \"new_t\" (id integer primary key, code integer);\ninsert into \"new_t\" (rowid, \"id\", code) select rowid, \"id\", code from \"t\";\ndrop table \"t\";\nalter table \"new_t\" rename to \"t\";", s), t());
+        // Set aside, then copied back into the table made again.
+        assert_eq!(kept("create table \"reylo_aside_t\" as select id, code from \"t\";\ndrop table \"t\";\ncreate table \"t\" (id integer primary key, code integer);\ninsert into \"t\" (id, code) select id, code from \"reylo_aside_t\";\ndrop table \"reylo_aside_t\";", s), t());
+        // Made again empty, filtered, limited, joined, distinct, from another table, mixed with rows
+        // it had, a column left out, a column swapped, or a value changed after the copy.
+        for sql in [
+            "create table new_t (id integer);\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t where id > 1;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t limit 0;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t join u on u.id = t.id;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select distinct id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from other;\ndrop table t;\nalter table new_t rename to t;",
+            "insert into new_t (id, code) select id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id) select id from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select code, id from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t select * from t;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t;\nupdate new_t set code = null;\ndrop table t;\nalter table new_t rename to t;",
+            "create table new_t (id integer);\ninsert into new_t (id, code) select id, code from t;\nalter table new_t drop column code;\nalter table new_t add column code int;\ndrop table t;\nalter table new_t rename to t;",
+            "create table if not exists new_t as select id, code from t;\ndrop table t;\nalter table new_t rename to t;",
+        ] {
+            assert!(kept(sql, s).is_empty(), "{sql}");
+        }
+        // A copy from another schema's table of that name is not its own.
+        assert!(kept("create table new_t (id int);\ninsert into new_t (id, code) select id, code from archive.t;\ndrop table public.t;\nalter table new_t rename to t;", p).is_empty());
     }
 
     #[cfg(feature = "cli")]
