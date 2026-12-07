@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn is_false(b: &bool) -> bool {
@@ -59,20 +59,15 @@ pub struct GenerateResult {
     pub warnings: Vec<String>,
 }
 
-/// A JSON-RPC 2.0 response line read from a generator's stdout.
-#[derive(Debug, Deserialize)]
-struct RpcResponse {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    result: Option<Value>,
-    error: Option<RpcError>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RpcError {
-    code: Option<i64>,
-    message: String,
+/// Whether `arg` looks like a `.sql` file, path or glob rather than a generator name.
+fn is_path_like(arg: &str, cwd: &Path) -> bool {
+    reylo_build::files::is_glob(arg)
+        || arg.ends_with(".sql")
+        || arg.ends_with(".SQL")
+        || arg.contains('/')
+        || arg.contains('\\')
+        || matches!(arg, "." | "..")
+        || cwd.join(arg).is_file()
 }
 
 /// Runs either every configured generator or one named custom generator, optionally scoping
@@ -116,7 +111,10 @@ pub fn run(args: &[String]) -> i32 {
     let (selected, paths): (Vec<(&str, &Generator)>, &[String]) = if let Some((first, tail)) = positional.split_first() {
         if let Some(gen) = project.config.generators.get(first.as_str()) {
             (vec![(first.as_str(), gen)], tail)
-        } else if !project.config.generators.is_empty() && (reylo_build::files::is_glob(first) || cwd.join(first).exists()) {
+        } else if matches!(first.as_str(), "typescript" | "rust-sqlx") {
+            eprintln!("reylo generate: built-in generator `{first}` must be named first (`reylo generate {first} ... --out <file>`) and does not take --url");
+            return 2;
+        } else if !project.config.generators.is_empty() && is_path_like(first, &cwd) {
             // Positional arg is a path or glob: run every configured generator scoped to those paths.
             (project.config.generators.iter().map(|(k, v)| (k.as_str(), v)).collect(), &positional)
         } else {
@@ -165,7 +163,7 @@ pub fn run(args: &[String]) -> i32 {
     // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
     // (excluding the project's `reylo/` directory, migrations, and build/dependency folders).
     let scoped = !paths.is_empty();
-    let sql_paths = match discover_queries(&project, &cwd, &paths) {
+    let sql_paths = match discover_queries(&project, &cwd, paths) {
         Ok(list) => list,
         Err(errors) => {
             for line in errors {
@@ -274,6 +272,8 @@ async fn run_all(
     if has_errors {
         return 1;
     }
+    // Sort deterministically by normalized forward-slash `file` path across all platforms.
+    queries.sort_by(|a, b| a.file.cmp(&b.file));
 
     // 2. Introspect the schema once and share it across every generator.
     let schema = match read_schema(&mut session).await {
@@ -323,6 +323,23 @@ async fn run_all(
     i32::from(failed)
 }
 
+/// Lexically normalizes `.` and `..` components so path prefix checks agree with `sql_files`.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            _ => out.push(component),
+        }
+    }
+    out
+}
+
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
 /// `.sql` file under `project.root` outside the project's `reylo/` directory (schema & migrations).
 fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
@@ -330,8 +347,8 @@ fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<V
         return reylo_build::files::gather(paths, cwd);
     }
     let found = reylo_build::files::sql_files(".", &project.root).map_err(|e| vec![e])?;
-    let reylo_dir = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
-    Ok(found.files.into_iter().filter(|p| !p.starts_with(&reylo_dir)).collect())
+    let reylo_dir = normalize_path(&project.root.join(project.config.dir.as_deref().unwrap_or("reylo")));
+    Ok(found.files.into_iter().filter(|p| !normalize_path(p).starts_with(&reylo_dir)).collect())
 }
 
 /// Whether a statement's diagnostics report a multi-statement file (such as a migration or schema
@@ -343,9 +360,68 @@ fn is_multi_statement(descriptor: &StatementDescriptor) -> bool {
     })
 }
 
+/// Builds a `Command` for `(program, args)`. On Windows, resolves `.cmd`/`.bat` shims (such as
+/// `npx`, `pnpm`, `yarn`, or `node_modules/.bin/*`) via `PATH` + `PATHEXT` and runs them through
+/// `cmd.exe /d /c`.
+fn build_command(program: &str, args: &[String], root: &Path, env: &HashMap<String, String>) -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = resolve_windows_program(program, root, env) {
+            let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if ext == "cmd" || ext == "bat" {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/d").arg("/c").arg(&resolved).args(args);
+                cmd.current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+                return cmd;
+            }
+            let mut cmd = Command::new(resolved);
+            cmd.args(args).current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+    cmd
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(program: &str, root: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    let p = Path::new(program);
+    let pathext: Vec<String> = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, v)| v.split(';').filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_else(|| vec![".COM".into(), ".EXE".into(), ".BAT".into(), ".CMD".into()]);
+    let has_ext = p.extension().is_some();
+    let probe = |dir: &Path| -> Option<PathBuf> {
+        let base = dir.join(program);
+        if has_ext {
+            return base.is_file().then_some(base);
+        }
+        for ext in &pathext {
+            let candidate = PathBuf::from(format!("{}{}", base.display(), ext));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+    if program.contains('\\') || program.contains('/') {
+        let base_dir = if p.is_absolute() { Path::new("") } else { root };
+        return probe(base_dir);
+    }
+    let path_var = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.as_str()).unwrap_or_default();
+    for dir in std::env::split_paths(path_var) {
+        if let Some(found) = probe(&dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Spawns one generator command, writes a single NDJSON JSON-RPC 2.0 `generate` request line to
-/// its stdin, reads one JSON-RPC 2.0 response line from its stdout, closes stdin and waits for
-/// exit 0.
+/// its stdin and closes stdin (one-shot v1), reads one JSON-RPC 2.0 response line from its stdout,
+/// closes stdout and waits for exit 0.
 pub(crate) fn invoke_generator(
     name: &str,
     command: &[String],
@@ -363,11 +439,7 @@ pub(crate) fn invoke_generator(
     let mut payload = serde_json::to_string(&request).map_err(|e| format!("failed to serialize generate request: {e}"))?;
     payload.push('\n');
 
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .envs(env)
-        .env("REYLO_PROJECT_ROOT", root)
+    let mut child = build_command(program, args, root, env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -377,13 +449,15 @@ pub(crate) fn invoke_generator(
     let mut stdin = child.stdin.take().ok_or_else(|| "cannot open generator stdin".to_string())?;
     let stdout = child.stdout.take().ok_or_else(|| "cannot open generator stdout".to_string())?;
 
-    // Write the request on a separate thread so payloads larger than the OS pipe buffer never
-    // deadlock if the generator starts writing before it finishes draining stdin, while keeping
-    // stdin open until the response line arrives.
-    let writer = std::thread::spawn(move || -> Result<std::process::ChildStdin, std::io::Error> {
+    // Write the one-shot request and immediately close stdin on a background thread so:
+    // 1. Payloads larger than the OS pipe buffer never deadlock if the child replies early.
+    // 2. Generators that read stdin to EOF (e.g. `json.load(sys.stdin)`, `fs.readFileSync(0)`)
+    //    receive EOF immediately after the single line and never hang waiting for stdin to close.
+    let writer = std::thread::spawn(move || -> Result<(), std::io::Error> {
         stdin.write_all(payload.as_bytes())?;
         stdin.flush()?;
-        Ok(stdin)
+        drop(stdin);
+        Ok(())
     });
 
     let mut reader = BufReader::new(stdout);
@@ -397,11 +471,11 @@ pub(crate) fn invoke_generator(
             Err(e) => break Err(e),
         }
     };
+    // Close our read end of stdout before waiting so a misbehaving child writing >pipe-buffer
+    // bytes after line 1 receives EPIPE instead of blocking forever in `child.wait()`.
+    drop(reader);
 
-    // Wait for the writer thread and drop stdin so the child sees EOF and exits cleanly.
-    let write_res = writer.join().map_err(|_| "generator stdin writer panicked".to_string())?;
-    drop(write_res);
-
+    let _write_res = writer.join().map_err(|_| "generator stdin writer panicked".to_string())?;
     let status = child.wait().map_err(|e| format!("failed waiting for `{program}`: {e}"))?;
 
     let got_line = read_res.map_err(|e| format!("failed reading generator stdout: {e}"))?;
@@ -413,30 +487,46 @@ pub(crate) fn invoke_generator(
         });
     }
 
-    let response: RpcResponse = serde_json::from_str(line.trim()).map_err(|e| {
-        let snippet: String = line.trim().chars().take(120).collect();
-        format!("invalid JSON-RPC response on stdout ({e}); got `{snippet}` (generators must write logs to stderr, not stdout)")
-    })?;
+    let trimmed = line.trim();
+    let obj: Map<String, Value> = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => {
+            let snippet: String = trimmed.chars().take(120).collect();
+            return Err(format!("invalid JSON-RPC response on stdout (expected a JSON object); got `{snippet}` (generators must write logs to stderr, not stdout)"));
+        }
+        Err(e) => {
+            let snippet: String = trimmed.chars().take(120).collect();
+            return Err(format!("invalid JSON-RPC response on stdout ({e}); got `{snippet}` (generators must write logs to stderr, not stdout)"));
+        }
+    };
 
-    if let Some(id) = &response.id {
-        if id != &Value::from(1) {
-            return Err(format!("unexpected JSON-RPC response id {id} (expected 1)"));
+    if let Some(version) = obj.get("jsonrpc").and_then(Value::as_str) {
+        if version != "2.0" {
+            return Err(format!("unsupported JSON-RPC version `{version}` (expected `2.0`)"));
         }
     }
-    if let Some(err) = response.error {
-        return Err(match err.code {
-            Some(code) => format!("{} (code {code})", err.message),
-            None => err.message,
+    if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+        let code = err_val.get("code").and_then(Value::as_i64);
+        let message = err_val.get("message").and_then(Value::as_str).unwrap_or("unknown generator error").to_string();
+        return Err(match code {
+            Some(c) => format!("{message} (code {c})"),
+            None => message,
         });
+    }
+    match obj.get("id") {
+        Some(id) if id == &Value::from(1) => {}
+        Some(id) => return Err(format!("unexpected JSON-RPC response id {id} (expected 1)")),
+        None => return Err("JSON-RPC response is missing `id` (expected 1)".to_string()),
     }
     if !status.success() {
         return Err(format!("exited with {}", describe_status(status)));
     }
-    let result_val = response.result.ok_or_else(|| "JSON-RPC response had neither `result` nor `error`".to_string())?;
+    // Check key presence directly so `"result": null` is distinguished from a missing `result` key.
+    let result_val = obj.get("result").ok_or_else(|| "JSON-RPC response had neither `result` nor `error`".to_string())?;
     let parsed: GenerateResult = if result_val.is_null() {
         GenerateResult::default()
     } else {
-        serde_json::from_value(result_val).map_err(|e| format!("invalid `result` in JSON-RPC response: {e}"))?
+        serde_json::from_value(result_val.clone()).map_err(|e| format!("invalid `result` in JSON-RPC response: {e}"))?
     };
     Ok(parsed)
 }
@@ -488,18 +578,26 @@ mod tests {
             queries: &[],
             options: Some(&opts),
         };
-        // A tiny cross-platform shell-less command: read one line via python3 or sh.
-        #[cfg(unix)]
-        let cmd = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            r#"read -r line; printf '{"jsonrpc":"2.0","id":1,"result":{"files":["out.txt"],"warnings":["heads up"]}}\n'"#.to_string(),
-        ];
         #[cfg(unix)]
         {
+            let cmd = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"read -r line; printf '{"jsonrpc":"2.0","id":1,"result":{"files":["out.txt"],"warnings":["heads up"]}}\n'"#.to_string(),
+            ];
             let res = invoke_generator("demo", &cmd, &dir, &HashMap::new(), &params).unwrap();
             assert_eq!(res.files, vec!["out.txt"]);
             assert_eq!(res.warnings, vec!["heads up"]);
+
+            // `"result": null` is valid JSON-RPC 2.0 for a void response, and reading stdin to EOF
+            // (e.g. `cat >/dev/null`) must not deadlock.
+            let eof_null_cmd = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"cat >/dev/null; printf '{"jsonrpc":"2.0","id":1,"result":null}\n'"#.to_string(),
+            ];
+            let res = invoke_generator("eof-null", &eof_null_cmd, &dir, &HashMap::new(), &params).unwrap();
+            assert!(res.files.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -531,6 +629,15 @@ mod tests {
 
             let noisy_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; echo "hello from console.log""#.to_string()];
             let err = invoke_generator("noisy", &noisy_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            assert!(err.contains("stderr"), "{err}");
+
+            // A child that prints >128 KB of non-JSON to stdout must not deadlock on child.wait().
+            let flood_cmd = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"read -r line; i=0; while [ $i -lt 2000 ]; do echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; i=$((i+1)); done"#.to_string(),
+            ];
+            let err = invoke_generator("flood", &flood_cmd, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("stderr"), "{err}");
         }
     }

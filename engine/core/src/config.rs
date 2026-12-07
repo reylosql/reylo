@@ -402,14 +402,15 @@ pub fn parse(text: &str) -> Result<Project, ConfigError> {
 /// Checks each entry under `generators:`: non-empty name, not shadowing a built-in generator, and
 /// a non-empty `command` whose program (`command[0]`) is non-empty.
 fn validate_generators(text: &str, generators: &BTreeMap<String, Generator>) -> Result<(), ConfigError> {
+    let section = text.find("generators:").unwrap_or(0);
     let locate = |needle: &str| -> (usize, usize) {
-        let start = text.find(needle).unwrap_or(0);
+        let start = text[section..].find(needle).map_or(section, |rel| section + rel);
         let end = (start + needle.len()).min(text.len());
         (start, end)
     };
     for (name, generator) in generators {
         if name.trim().is_empty() || name.starts_with('-') {
-            let (start, end) = locate("generators:");
+            let (start, end) = (section, (section + "generators:".len()).min(text.len()));
             return Err(ConfigError { message: format!("invalid generator name `{name}`: a generator name must be non-empty and cannot start with `-`"), start, end });
         }
         if BUILTIN_GENERATORS.contains(&name.as_str()) {
@@ -433,7 +434,19 @@ fn unmasked(project: Project) -> Project {
         match value {
             serde_yaml::Value::String(s) => *s = unmask_placeholders(s),
             serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(walk),
-            serde_yaml::Value::Mapping(map) => map.iter_mut().for_each(|(_, v)| walk(v)),
+            serde_yaml::Value::Mapping(map) => {
+                let entries: Vec<(serde_yaml::Value, serde_yaml::Value)> = std::mem::take(map)
+                    .into_iter()
+                    .map(|(mut k, mut v)| {
+                        walk(&mut k);
+                        walk(&mut v);
+                        (k, v)
+                    })
+                    .collect();
+                for (k, v) in entries {
+                    map.insert(k, v);
+                }
+            }
             _ => {}
         }
     }
@@ -661,5 +674,14 @@ mod tests {
         assert!(e.message.contains("non-empty command"), "{}", e.message);
         let e = parse("generators:\n  bad:\n    command: [node, gen.js]\n    unknown: true\n").unwrap_err();
         assert!(e.message.contains("unknown") || e.message.contains("did not match"), "{}", e.message);
+        // Error span points into `generators:`, not an earlier occurrence of the same name.
+        let text = "url: postgres://localhost/typescript\ngenerators:\n  typescript: [node, gen.js]\n";
+        let e = parse(text).unwrap_err();
+        assert!(e.start > text.find("generators:").unwrap(), "span {}..{} should be inside generators", e.start, e.end);
+        assert_eq!(&text[e.start..e.end], "typescript");
+        // `${VAR}` placeholders in mapping keys under `options` survive masking.
+        let text = "generators:\n  gen:\n    command: [node, gen.js]\n    options:\n      ${KEY}: ${VAL}\n";
+        let p = parse(text).unwrap();
+        assert_eq!(serde_json::to_value(p.generators["gen"].options()).unwrap(), serde_json::json!({ "${KEY}": "${VAL}" }));
     }
 }

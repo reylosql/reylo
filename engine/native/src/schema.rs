@@ -390,6 +390,167 @@ fn non_empty_map(map: Map<String, Value>) -> Option<Map<String, Value>> {
     (!map.is_empty()).then_some(map)
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+fn is_connection_failure(err: &crate::Failure) -> bool {
+    matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+fn optional_rows(res: Result<Vec<Vec<Value>>, crate::Failure>) -> Result<Vec<Vec<Value>>, crate::Failure> {
+    match res {
+        Ok(rows) => Ok(rows),
+        Err(err) if is_connection_failure(&err) => Err(err),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
+fn analyzed_columns(res: Result<crate::Analysis, crate::Failure>) -> Result<HashMap<String, (Type, bool, Option<String>)>, crate::Failure> {
+    match res {
+        Ok(a) if a.diagnostics.is_empty() => Ok(a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect()),
+        Ok(_) => Ok(HashMap::new()),
+        Err(err) if is_connection_failure(&err) => Err(err),
+        Err(_) => Ok(HashMap::new()),
+    }
+}
+
+/// Strips Postgres's `CHECK (...)` wrapper plus trailing `NO INHERIT` / `NOT VALID` modifiers.
+#[cfg(any(feature = "postgres", test))]
+fn strip_pg_check_def(def: &str) -> String {
+    let mut s = def.trim();
+    loop {
+        if let Some(rest) = s.strip_suffix(" NOT VALID") {
+            s = rest;
+        } else if let Some(rest) = s.strip_suffix(" NO INHERIT") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.strip_prefix("CHECK (").and_then(|inner| inner.strip_suffix(')')).unwrap_or(def).to_string()
+}
+
+/// Lightweight SQLite token scanner that skips comments, string literals, and quoted identifiers,
+/// tracking parenthesis depth so DDL inspection never matches inside comments or strings.
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut tokens = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < len {
+                    if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                i += 1;
+                while i < len && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                tokens.push(("(".into(), i, i + 1, depth));
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                tokens.push((")".into(), i, i + 1, depth));
+                i += 1;
+            }
+            b',' => {
+                tokens.push((",".into(), i, i + 1, depth));
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                    i += 1;
+                }
+                tokens.push((sql[start..i].to_ascii_uppercase(), start, i, depth));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// True when `CREATE TABLE` DDL declares `PRIMARY KEY ... AUTOINCREMENT` as SQL keywords
+/// (ignoring comments, string literals, and quoted column names).
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_has_autoincrement(create_sql: &str) -> bool {
+    let tokens = sqlite_scan_tokens(create_sql);
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if tokens[i].3 == 1 && tokens[i].0 == "PRIMARY" && tokens[i + 1].3 == 1 && tokens[i + 1].0 == "KEY" {
+            let mut j = i + 2;
+            if j < tokens.len() && tokens[j].3 == 1 && matches!(tokens[j].0.as_str(), "ASC" | "DESC") {
+                j += 1;
+            }
+            if j + 2 < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "ON" && tokens[j + 1].0 == "CONFLICT" {
+                j += 3;
+            }
+            if j < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "AUTOINCREMENT" {
+                return true;
+            }
+            if j < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "(" {
+                // Table-level constraint: PRIMARY KEY (col [ASC|DESC] AUTOINCREMENT)
+                let mut k = j + 1;
+                while k < tokens.len() && tokens[k].3 >= 2 {
+                    if tokens[k].3 == 2 && tokens[k].0 == "AUTOINCREMENT" {
+                        return true;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts the top-level `WHERE` predicate of a SQLite `CREATE INDEX` statement.
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_index_where(create_sql: &str) -> Option<String> {
+    let tokens = sqlite_scan_tokens(create_sql);
+    let (_, _, end, _) = tokens.into_iter().find(|(tok, _, _, depth)| *depth == 0 && tok == "WHERE")?;
+    let pred = create_sql[end..].trim();
+    (!pred.is_empty()).then(|| pred.to_string())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Postgres.
 
@@ -402,7 +563,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     let schema_rows = session
         .query(
             "select nspname::text from pg_catalog.pg_namespace \
-             where nspname not like 'pg_%' and nspname <> 'information_schema' \
+             where nspname not like 'pg!_%' escape '!' and nspname <> 'information_schema' \
              and nspname not in ('drizzle', 'atlas_schema_revisions') \
              order by nspname",
         )
@@ -421,7 +582,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
              where c.relkind in ('r', 'p', 'v', 'm', 'f') \
-             and n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
+             and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
              and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
              order by n.nspname, c.relname",
@@ -477,7 +638,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              left join pg_catalog.pg_collation coll on coll.oid = a.attcollation \
              where a.attnum > 0 and not a.attisdropped \
              and c.relkind in ('r', 'p', 'v', 'm', 'f') \
-             and n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
+             and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              order by a.attrelid, a.attnum",
         )
         .await?;
@@ -529,7 +690,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              left join pg_catalog.pg_namespace rn on rn.oid = rc.relnamespace \
              left join pg_catalog.pg_index ix on ix.indexrelid = con.conindid \
              where con.contype in ('p', 'u', 'f', 'c') \
-             and n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
+             and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              order by con.conrelid, con.conname"
         ))
         .await?;
@@ -570,7 +731,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             }
             "c" => {
                 let def = text(&r, 12).unwrap_or_default();
-                let expression = def.strip_prefix("CHECK (").and_then(|s| s.strip_suffix(") NOT VALID").or_else(|| s.strip_suffix(')'))).unwrap_or(&def).to_string();
+                let expression = strip_pg_check_def(&def);
                 checks.entry(relid).or_default().push(CheckConstraint { name, expression, not_valid: !flag(&r, 11) });
             }
             _ => {}
@@ -591,7 +752,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              join pg_catalog.pg_class c on c.oid = ix.indrelid \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
              join pg_catalog.pg_am am on am.oid = i.relam \
-             where ix.indisvalid and n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
+             where ix.indisvalid and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              order by ix.indrelid, i.relname",
         )
         .await?;
@@ -633,10 +794,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     let mut tables = Vec::with_capacity(table_metas.len());
     for meta in table_metas {
         let qualified = format!("{}.{}", quote_double(&meta.schema), quote_double(&meta.name));
-        let analyzed: HashMap<String, (Type, bool, Option<String>)> = match session.analyze(&format!("select * from {qualified}")).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect(),
-            _ => HashMap::new(),
-        };
+        let analyzed = analyzed_columns(session.analyze(&format!("select * from {qualified}")).await)?;
         let mut columns = Vec::new();
         for c in cols_by_rel.remove(&meta.oid).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), !c.notnull, c.comment.clone()));
@@ -696,7 +854,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              from pg_catalog.pg_type t \
              join pg_catalog.pg_namespace n on n.oid = t.typnamespace \
              left join pg_catalog.pg_class c on c.oid = t.typrelid \
-             where n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
+             where n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
              and (t.typtype in ('e', 'd', 'r') or (t.typtype = 'c' and c.relkind = 'c')) \
              and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_type'::regclass and d.objid = t.oid and d.deptype = 'e') \
@@ -716,10 +874,11 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         };
         let comment = text_nonempty(&r, 3);
         let qualified = format!("{}.{}", quote_double(&schema), quote_double(&name));
-        let ty = match session.analyze(&format!("select null::{qualified} as v")).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
-            _ => unknown_type(),
-        };
+        let ty = analyzed_columns(session.analyze(&format!("select null::{qualified} as v")).await)?
+            .into_values()
+            .next()
+            .map(|(ty, _, _)| ty)
+            .unwrap_or_else(unknown_type);
         types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, comment });
     }
 
@@ -727,59 +886,79 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     let ext_rows = session.query("select extname::text from pg_catalog.pg_extension where extname <> 'plpgsql' order by extname").await?;
     let extensions: Vec<String> = ext_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
-    let fn_rows = session
-        .query(
-            "select n.nspname::text, p.proname::text, pg_catalog.pg_get_functiondef(p.oid) \
-             from pg_catalog.pg_proc p \
-             join pg_catalog.pg_namespace n on n.oid = p.pronamespace \
-             where n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
-             and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
-             and p.prokind in ('f', 'p') \
-             and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype in ('e', 'i')) \
-             order by n.nspname, p.proname, p.oid",
-        )
-        .await
-        .unwrap_or_default();
+    let fn_rows = optional_rows(
+        session
+            .query(
+                "select n.nspname::text, p.proname::text, pg_catalog.pg_get_functiondef(p.oid) \
+                 from pg_catalog.pg_proc p \
+                 join pg_catalog.pg_namespace n on n.oid = p.pronamespace \
+                 where n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
+                 and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
+                 and p.prokind in ('f', 'p') \
+                 and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype in ('e', 'i')) \
+                 order by n.nspname, p.proname, p.oid",
+            )
+            .await,
+    )?;
     let functions: Vec<SchemaFunction> = fn_rows
         .into_iter()
         .filter_map(|r| Some(SchemaFunction { schema: text(&r, 0)?, name: text(&r, 1)?, definition: text(&r, 2)? }))
         .collect();
 
-    let pol_rows = session
-        .query(
-            "select n.nspname::text, c.relname::text, pol.polname::text, \
-             concat_ws(' ', \
-               case when pol.polpermissive then 'permissive' else 'restrictive' end, \
-               case pol.polcmd when 'r' then 'for select' when 'a' then 'for insert' when 'w' then 'for update' when 'd' then 'for delete' else 'for all' end, \
-               case when pol.polqual is not null then 'using (' || pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) || ')' end, \
-               case when pol.polwithcheck is not null then 'with check (' || pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) || ')' end) \
-             from pg_catalog.pg_policy pol \
-             join pg_catalog.pg_class c on c.oid = pol.polrelid \
-             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             where n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
-             order by n.nspname, c.relname, pol.polname",
-        )
-        .await
-        .unwrap_or_default();
+    let pol_rows = optional_rows(
+        session
+            .query(
+                "select n.nspname::text, c.relname::text, pol.polname::text, \
+                 concat_ws(' ', \
+                   case when pol.polpermissive then 'permissive' else 'restrictive' end, \
+                   case pol.polcmd when 'r' then 'for select' when 'a' then 'for insert' when 'w' then 'for update' when 'd' then 'for delete' else 'for all' end, \
+                   case when pol.polqual is not null then 'using (' || pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) || ')' end, \
+                   case when pol.polwithcheck is not null then 'with check (' || pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) || ')' end) \
+                 from pg_catalog.pg_policy pol \
+                 join pg_catalog.pg_class c on c.oid = pol.polrelid \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                 where n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
+                 and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
+                 and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
+                 order by n.nspname, c.relname, pol.polname",
+            )
+            .await,
+    )?;
     let policies: Vec<SchemaPolicy> = pol_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaPolicy { schema: text(&r, 0)?, table: text(&r, 1)?, name: text(&r, 2)?, definition: text(&r, 3)? }))
+        .filter_map(|r| {
+            let table = text(&r, 1)?;
+            if is_history_table(&table) {
+                return None;
+            }
+            Some(SchemaPolicy { schema: text(&r, 0)?, table, name: text(&r, 2)?, definition: text(&r, 3)? })
+        })
         .collect();
 
-    let trig_rows = session
-        .query(
-            "select n.nspname::text, c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid) \
-             from pg_catalog.pg_trigger t \
-             join pg_catalog.pg_class c on c.oid = t.tgrelid \
-             join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
-             where not t.tgisinternal and n.nspname not like 'pg_%' and n.nspname <> 'information_schema' \
-             order by n.nspname, c.relname, t.tgname",
-        )
-        .await
-        .unwrap_or_default();
+    let trig_rows = optional_rows(
+        session
+            .query(
+                "select n.nspname::text, c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid) \
+                 from pg_catalog.pg_trigger t \
+                 join pg_catalog.pg_class c on c.oid = t.tgrelid \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                 where not t.tgisinternal and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
+                 and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
+                 and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
+                 and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_trigger'::regclass and d.objid = t.oid and d.deptype = 'e') \
+                 order by n.nspname, c.relname, t.tgname",
+            )
+            .await,
+    )?;
     let triggers: Vec<SchemaTrigger> = trig_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaTrigger { schema: Some(text(&r, 0)?), table: text(&r, 1)?, name: text(&r, 2)?, definition: text(&r, 3)? }))
+        .filter_map(|r| {
+            let table = text(&r, 1)?;
+            if is_history_table(&table) {
+                return None;
+            }
+            Some(SchemaTrigger { schema: Some(text(&r, 0)?), table, name: text(&r, 2)?, definition: text(&r, 3)? })
+        })
         .collect();
 
     Ok(SchemaDescriptor {
@@ -930,25 +1109,26 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
     }
 
     // Check constraints.
-    let chk_rows = session
-        .query(
-            "select tc.table_name, tc.constraint_name, cc.check_clause \
-             from information_schema.table_constraints tc \
-             join information_schema.check_constraints cc \
-               on cc.constraint_schema = tc.constraint_schema \
-              and cc.constraint_name = tc.constraint_name \
-             where tc.table_schema = database() and tc.constraint_type = 'CHECK' \
-             order by tc.table_name, tc.constraint_name",
-        )
-        .await
-        .unwrap_or_default();
+    let chk_rows = optional_rows(
+        session
+            .query(
+                "select tc.table_name, tc.constraint_name, cc.check_clause, tc.enforced \
+                 from information_schema.table_constraints tc \
+                 join information_schema.check_constraints cc \
+                   on cc.constraint_schema = tc.constraint_schema \
+                  and cc.constraint_name = tc.constraint_name \
+                 where tc.table_schema = database() and tc.constraint_type = 'CHECK' \
+                 order by tc.table_name, tc.constraint_name",
+            )
+            .await,
+    )?;
     let mut checks: HashMap<String, Vec<CheckConstraint>> = HashMap::new();
     for r in chk_rows {
         let tname = text(&r, 0).unwrap_or_default();
         checks.entry(tname).or_default().push(CheckConstraint {
             name: text_nonempty(&r, 1),
             expression: text(&r, 2).unwrap_or_default(),
-            not_valid: false,
+            not_valid: text(&r, 3).as_deref().is_some_and(|s| s.eq_ignore_ascii_case("NO")),
         });
     }
 
@@ -960,11 +1140,8 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
             continue;
         }
         let kind = if text(&r, 1).as_deref() == Some("VIEW") { TableKind::View } else { TableKind::Table };
-        let comment = text_nonempty(&r, 2);
-        let analyzed: HashMap<String, (Type, bool, Option<String>)> = match session.analyze(&format!("select * from {}", quote_backtick(&name))).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect(),
-            _ => HashMap::new(),
-        };
+        let comment = text_nonempty(&r, 2).filter(|c| !(kind == TableKind::View && c == "VIEW"));
+        let analyzed = analyzed_columns(session.analyze(&format!("select * from {}", quote_backtick(&name))).await)?;
         let mut columns = Vec::new();
         for c in cols_by_table.remove(&name).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), c.nullable, c.comment.clone()));
@@ -1015,22 +1192,30 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
     }
 
     // Routines & triggers.
-    let routine_rows = session
-        .query("select routine_name, lower(routine_type), routine_definition from information_schema.routines where routine_schema = database() order by routine_name")
-        .await
-        .unwrap_or_default();
+    let routine_rows = optional_rows(
+        session
+            .query("select routine_name, lower(routine_type), routine_definition from information_schema.routines where routine_schema = database() order by routine_name")
+            .await,
+    )?;
     let routines: Vec<MysqlRoutine> = routine_rows
         .into_iter()
         .filter_map(|r| Some(MysqlRoutine { name: text(&r, 0)?, kind: text(&r, 1)?, definition: text(&r, 2).unwrap_or_default() }))
         .collect();
 
-    let trig_rows = session
-        .query("select event_object_table, trigger_name, action_statement from information_schema.triggers where trigger_schema = database() order by event_object_table, trigger_name")
-        .await
-        .unwrap_or_default();
+    let trig_rows = optional_rows(
+        session
+            .query("select event_object_table, trigger_name, action_statement from information_schema.triggers where trigger_schema = database() order by event_object_table, trigger_name")
+            .await,
+    )?;
     let triggers: Vec<SchemaTrigger> = trig_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaTrigger { schema: None, table: text(&r, 0)?, name: text(&r, 1)?, definition: text(&r, 2)? }))
+        .filter_map(|r| {
+            let table = text(&r, 0)?;
+            if is_history_table(&table) {
+                return None;
+            }
+            Some(SchemaTrigger { schema: None, table, name: text(&r, 1)?, definition: text(&r, 2)? })
+        })
         .collect();
 
     Ok(SchemaDescriptor {
@@ -1048,15 +1233,13 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
 #[cfg(feature = "sqlite")]
 pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescriptor, crate::Failure> {
     let table_rows = session
-        .query("select type, name, sql from sqlite_schema where type in ('table', 'view') and name not like 'sqlite_%' order by name")?;
+        .query("select type, name, sql from sqlite_schema where type in ('table', 'view') and name not like 'sqlite!_%' escape '!' order by name")?;
 
     // strict & without_rowid flags from pragma_table_list.
     let mut table_flags: HashMap<String, (bool, bool)> = HashMap::new();
-    if let Ok(list_rows) = session.query("select name, wr, strict from pragma_table_list where schema = 'main'") {
-        for r in list_rows {
-            if let Some(name) = text(&r, 0) {
-                table_flags.insert(name, (flag(&r, 1), flag(&r, 2)));
-            }
+    for r in optional_rows(session.query("select name, wr, strict from pragma_table_list where schema = 'main'"))? {
+        if let Some(name) = text(&r, 0) {
+            table_flags.insert(name, (flag(&r, 1), flag(&r, 2)));
         }
     }
 
@@ -1072,27 +1255,33 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let quoted = quote_double(&name);
         let literal_name = format!("'{}'", name.replace('\'', "''"));
 
-        let analyzed: HashMap<String, (Type, bool, Option<String>)> = match session.analyze(&format!("select * from {quoted}")) {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect(),
-            _ => HashMap::new(),
-        };
+        let analyzed = analyzed_columns(session.analyze(&format!("select * from {quoted}")))?;
 
         let col_rows = session.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
-        let has_autoincrement = create_sql.to_ascii_uppercase().contains("AUTOINCREMENT");
+        let (without_rowid, strict) = table_flags.get(&name).copied().unwrap_or((false, false));
+        let has_autoincrement = sqlite_has_autoincrement(&create_sql);
+        let pk_count = col_rows.iter().filter(|c| int(c, 6) != 1 && int(c, 5) > 0).count();
         let mut pk_cols: Vec<(i64, String)> = Vec::new();
         let mut columns = Vec::new();
         for c in col_rows {
+            let hidden = int(&c, 6);
+            if hidden == 1 {
+                // Virtual-table hidden column (e.g. FTS5 internal columns): not part of the row shape.
+                continue;
+            }
             let col_name = text(&c, 1).unwrap_or_default();
             let declared_type = text_nonempty(&c, 2);
             let notnull = flag(&c, 3);
             let default_sql = text(&c, 4);
             let pk_ord = int(&c, 5);
-            let hidden = int(&c, 6);
             if pk_ord > 0 {
                 pk_cols.push((pk_ord, col_name.clone()));
             }
-            let (ty, nullable, comment) = analyzed.get(&col_name).cloned().unwrap_or_else(|| (unknown_type(), !notnull && pk_ord == 0, None));
-            let is_int_pk = pk_ord == 1 && declared_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("INTEGER"));
+            let is_int_pk = pk_count == 1 && pk_ord == 1 && !without_rowid && declared_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("INTEGER"));
+            let (ty, nullable, comment) = analyzed
+                .get(&col_name)
+                .cloned()
+                .unwrap_or_else(|| (unknown_type(), !notnull && !(is_int_pk || (without_rowid && pk_ord > 0)), None));
             let generated = match hidden {
                 2 => Some(GeneratedKind::Virtual),
                 3 => Some(GeneratedKind::Stored),
@@ -1122,53 +1311,47 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let mut unique = Vec::new();
         let mut indexes = Vec::new();
         if kind == TableKind::Table {
-            if let Ok(idx_list) = session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq")) {
-                for ix in idx_list {
-                    let idx_name = text(&ix, 0).unwrap_or_default();
-                    let is_unique = flag(&ix, 1);
-                    let origin = text(&ix, 2).unwrap_or_default();
-                    let partial = flag(&ix, 3);
-                    let idx_lit = format!("'{}'", idx_name.replace('\'', "''"));
-                    let xinfo = session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno")).unwrap_or_default();
-                    let mut cols = Vec::new();
-                    for ic in xinfo {
-                        if !flag(&ic, 4) {
-                            continue;
-                        }
-                        let cid = int(&ic, 1);
-                        let cname = text_nonempty(&ic, 2);
-                        let desc = flag(&ic, 3);
-                        cols.push(IndexColumn {
-                            name: (cid >= 0).then_some(cname).flatten(),
-                            expression: (cid == -2).then(|| "<expression>".to_string()),
-                            desc,
-                            nulls: None,
-                        });
+            for ix in optional_rows(session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq")))? {
+                let idx_name = text(&ix, 0).unwrap_or_default();
+                let is_unique = flag(&ix, 1);
+                let origin = text(&ix, 2).unwrap_or_default();
+                let partial = flag(&ix, 3);
+                let idx_lit = format!("'{}'", idx_name.replace('\'', "''"));
+                let xinfo = optional_rows(session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno")))?;
+                let mut cols = Vec::new();
+                for ic in xinfo {
+                    if !flag(&ic, 4) {
+                        continue;
                     }
-                    if origin == "u" && cols.iter().all(|c| c.name.is_some()) {
-                        unique.push(UniqueConstraint {
-                            name: (!idx_name.starts_with("sqlite_autoindex_")).then(|| idx_name.clone()),
-                            columns: cols.iter().filter_map(|c| c.name.clone()).collect(),
-                            nulls_not_distinct: false,
-                        });
-                    }
-                    if origin == "c" {
-                        // Extract WHERE predicate for partial indexes from sqlite_schema if present.
-                        let where_clause = if partial {
-                            session
-                                .query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}"))
-                                .ok()
-                                .and_then(|rows| rows.into_iter().next())
-                                .and_then(|row| text(&row, 0))
-                                .and_then(|sql| {
-                                    let lower = sql.to_ascii_lowercase();
-                                    lower.rfind(" where ").map(|pos| sql[pos + 7..].trim().to_string())
-                                })
-                        } else {
-                            None
-                        };
-                        indexes.push(Index { name: idx_name, columns: cols, unique: is_unique, method: Some("btree".into()), where_clause });
-                    }
+                    let cid = int(&ic, 1);
+                    let cname = text_nonempty(&ic, 2);
+                    let desc = flag(&ic, 3);
+                    cols.push(IndexColumn {
+                        name: (cid >= 0).then_some(cname).flatten(),
+                        expression: (cid == -2).then(|| "<expression>".to_string()),
+                        desc,
+                        nulls: None,
+                    });
+                }
+                if origin == "u" && cols.iter().all(|c| c.name.is_some()) {
+                    unique.push(UniqueConstraint {
+                        name: (!idx_name.starts_with("sqlite_autoindex_")).then(|| idx_name.clone()),
+                        columns: cols.iter().filter_map(|c| c.name.clone()).collect(),
+                        nulls_not_distinct: false,
+                    });
+                }
+                if origin == "c" {
+                    // Extract WHERE predicate for partial indexes from sqlite_schema if present.
+                    let where_clause = if partial {
+                        optional_rows(session.query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}")))?
+                            .into_iter()
+                            .next()
+                            .and_then(|row| text(&row, 0))
+                            .and_then(|sql| sqlite_index_where(&sql))
+                    } else {
+                        None
+                    };
+                    indexes.push(Index { name: idx_name, columns: cols, unique: is_unique, method: Some("btree".into()), where_clause });
                 }
             }
         }
@@ -1176,37 +1359,33 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         // Foreign keys.
         let mut fk_grouped: BTreeMap<i64, ForeignKey> = BTreeMap::new();
         if kind == TableKind::Table {
-            if let Ok(fk_rows) = session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq")) {
-                for fk in fk_rows {
-                    let id = int(&fk, 0);
-                    let ref_table = text(&fk, 2).unwrap_or_default();
-                    let from_col = text(&fk, 3).unwrap_or_default();
-                    let to_col = text(&fk, 4).unwrap_or_default();
-                    let entry = fk_grouped.entry(id).or_insert_with(|| ForeignKey {
-                        name: None,
-                        columns: Vec::new(),
-                        references: ForeignKeyTarget { schema: None, table: ref_table, columns: Vec::new() },
-                        on_delete: text(&fk, 6).and_then(|s| fk_action_str(&s)),
-                        on_update: text(&fk, 5).and_then(|s| fk_action_str(&s)),
-                        deferrable: false,
-                    });
-                    entry.columns.push(from_col);
-                    if !to_col.is_empty() {
-                        entry.references.columns.push(to_col);
-                    }
+            for fk in optional_rows(session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq")))? {
+                let id = int(&fk, 0);
+                let ref_table = text(&fk, 2).unwrap_or_default();
+                let from_col = text(&fk, 3).unwrap_or_default();
+                let to_col = text(&fk, 4).unwrap_or_default();
+                let entry = fk_grouped.entry(id).or_insert_with(|| ForeignKey {
+                    name: None,
+                    columns: Vec::new(),
+                    references: ForeignKeyTarget { schema: None, table: ref_table, columns: Vec::new() },
+                    on_delete: text(&fk, 6).and_then(|s| fk_action_str(&s)),
+                    on_update: text(&fk, 5).and_then(|s| fk_action_str(&s)),
+                    deferrable: false,
+                });
+                entry.columns.push(from_col);
+                if !to_col.is_empty() {
+                    entry.references.columns.push(to_col);
                 }
             }
         }
         let foreign_keys: Vec<ForeignKey> = fk_grouped.into_values().collect();
 
         let mut table_extras = Map::new();
-        if let Some(&(wr, strict)) = table_flags.get(&name) {
-            if strict {
-                table_extras.insert("strict".into(), Value::Bool(true));
-            }
-            if wr {
-                table_extras.insert("without_rowid".into(), Value::Bool(true));
-            }
+        if strict {
+            table_extras.insert("strict".into(), Value::Bool(true));
+        }
+        if without_rowid {
+            table_extras.insert("without_rowid".into(), Value::Bool(true));
         }
         tables.push(SchemaTable {
             schema: None,
@@ -1223,12 +1402,36 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         });
     }
 
-    let trig_rows = session
-        .query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite_%' order by tbl_name, name")
-        .unwrap_or_default();
+    // Resolve SQLite foreign keys that omitted the parent column list (`REFERENCES parent`), which
+    // `pragma_foreign_key_list` reports with `to = NULL`: SQLite binds them to the parent table's PK.
+    let pk_by_table: HashMap<String, Vec<String>> = tables
+        .iter()
+        .filter_map(|t| t.primary_key.as_ref().map(|pk| (t.name.to_ascii_lowercase(), pk.columns.clone())))
+        .collect();
+    for table in &mut tables {
+        for fk in &mut table.foreign_keys {
+            if fk.references.columns.is_empty() {
+                if let Some(pk_cols) = pk_by_table.get(&fk.references.table.to_ascii_lowercase()) {
+                    if pk_cols.len() == fk.columns.len() {
+                        fk.references.columns = pk_cols.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let trig_rows = optional_rows(
+        session.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
+    )?;
     let triggers: Vec<SchemaTrigger> = trig_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaTrigger { schema: None, table: text(&r, 0)?, name: text(&r, 1)?, definition: text(&r, 2)? }))
+        .filter_map(|r| {
+            let table = text(&r, 0)?;
+            if is_history_table(&table) {
+                return None;
+            }
+            Some(SchemaTrigger { schema: None, table, name: text(&r, 1)?, definition: text(&r, 2)? })
+        })
         .collect();
 
     Ok(SchemaDescriptor {
@@ -1247,10 +1450,11 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<SchemaDescriptor, crate::Failure> {
     let default_schema = session.query("select schema_name()").await?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
 
-    let schema_rows = session
-        .query("select name from sys.schemas where principal_id = 1 or schema_id >= 5 and schema_id < 16384 order by name")
-        .await
-        .unwrap_or_default();
+    let schema_rows = optional_rows(
+        session
+            .query("select name from sys.schemas where principal_id = 1 or schema_id >= 5 and schema_id < 16384 order by name")
+            .await,
+    )?;
     let schemas: Vec<String> = schema_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
     let table_rows = session
@@ -1308,19 +1512,20 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Indexes, PKs and UNIQUE constraints.
-    let idx_rows = session
-        .query(
-            "select i.object_id, i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, \
-             i.type_desc, i.filter_definition, ic.key_ordinal, c.name, ic.is_descending_key \
-             from sys.indexes i \
-             join sys.objects o on o.object_id = i.object_id \
-             join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0 \
-             join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
-             where o.type in ('U', 'V') and o.is_ms_shipped = 0 and i.name is not null \
-             order by i.object_id, i.name, ic.key_ordinal",
-        )
-        .await
-        .unwrap_or_default();
+    let idx_rows = optional_rows(
+        session
+            .query(
+                "select i.object_id, i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, \
+                 i.type_desc, i.filter_definition, ic.key_ordinal, c.name, ic.is_descending_key \
+                 from sys.indexes i \
+                 join sys.objects o on o.object_id = i.object_id \
+                 join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0 and ic.key_ordinal > 0 \
+                 join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
+                 where o.type in ('U', 'V') and o.is_ms_shipped = 0 and i.name is not null and i.is_disabled = 0 \
+                 order by i.object_id, i.name, ic.key_ordinal",
+            )
+            .await,
+    )?;
     let mut idx_grouped: BTreeMap<(i64, String), (bool, bool, bool, Option<String>, Option<String>, Vec<IndexColumn>)> = BTreeMap::new();
     for r in idx_rows {
         let obj_id = int(&r, 0);
@@ -1345,20 +1550,21 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Foreign keys.
-    let fk_rows = session
-        .query(
-            "select fk.parent_object_id, fk.name, pc.name, rs.name, ro.name, rc.name, \
-             fk.delete_referential_action_desc, fk.update_referential_action_desc \
-             from sys.foreign_keys fk \
-             join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
-             join sys.columns pc on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
-             join sys.objects ro on ro.object_id = fkc.referenced_object_id \
-             join sys.schemas rs on rs.schema_id = ro.schema_id \
-             join sys.columns rc on rc.object_id = fkc.referenced_object_id and rc.column_id = fkc.referenced_column_id \
-             order by fk.parent_object_id, fk.name, fkc.constraint_column_id",
-        )
-        .await
-        .unwrap_or_default();
+    let fk_rows = optional_rows(
+        session
+            .query(
+                "select fk.parent_object_id, fk.name, pc.name, rs.name, ro.name, rc.name, \
+                 fk.delete_referential_action_desc, fk.update_referential_action_desc \
+                 from sys.foreign_keys fk \
+                 join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
+                 join sys.columns pc on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
+                 join sys.objects ro on ro.object_id = fkc.referenced_object_id \
+                 join sys.schemas rs on rs.schema_id = ro.schema_id \
+                 join sys.columns rc on rc.object_id = fkc.referenced_object_id and rc.column_id = fkc.referenced_column_id \
+                 order by fk.parent_object_id, fk.name, fkc.constraint_column_id",
+            )
+            .await,
+    )?;
     let mut fk_grouped: BTreeMap<(i64, String), ForeignKey> = BTreeMap::new();
     for r in fk_rows {
         let obj_id = int(&r, 0);
@@ -1384,10 +1590,11 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Check constraints.
-    let chk_rows = session
-        .query("select parent_object_id, name, definition, is_not_trusted from sys.check_constraints order by parent_object_id, name")
-        .await
-        .unwrap_or_default();
+    let chk_rows = optional_rows(
+        session
+            .query("select parent_object_id, name, definition, is_not_trusted from sys.check_constraints order by parent_object_id, name")
+            .await,
+    )?;
     let mut checks: HashMap<i64, Vec<CheckConstraint>> = HashMap::new();
     for r in chk_rows {
         checks.entry(int(&r, 0)).or_default().push(CheckConstraint {
@@ -1407,10 +1614,7 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
         }
         let kind = if text(&r, 3).as_deref().map(str::trim) == Some("V") { TableKind::View } else { TableKind::Table };
         let qualified = format!("{}.{}", quote_bracket(&schema), quote_bracket(&name));
-        let analyzed: HashMap<String, (Type, bool, Option<String>)> = match session.analyze(&format!("select * from {qualified}")).await {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect(),
-            _ => HashMap::new(),
-        };
+        let analyzed = analyzed_columns(session.analyze(&format!("select * from {qualified}")).await)?;
         let mut columns = Vec::new();
         for c in cols_by_obj.remove(&obj_id).unwrap_or_default() {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), c.nullable, None));
@@ -1454,20 +1658,27 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
         });
     }
 
-    let trig_rows = session
-        .query(
-            "select s.name, o.name, tr.name, m.definition \
-             from sys.triggers tr \
-             join sys.objects o on o.object_id = tr.parent_id \
-             join sys.schemas s on s.schema_id = o.schema_id \
-             left join sys.sql_modules m on m.object_id = tr.object_id \
-             where tr.is_ms_shipped = 0 order by s.name, o.name, tr.name",
-        )
-        .await
-        .unwrap_or_default();
+    let trig_rows = optional_rows(
+        session
+            .query(
+                "select s.name, o.name, tr.name, m.definition \
+                 from sys.triggers tr \
+                 join sys.objects o on o.object_id = tr.parent_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 left join sys.sql_modules m on m.object_id = tr.object_id \
+                 where tr.is_ms_shipped = 0 order by s.name, o.name, tr.name",
+            )
+            .await,
+    )?;
     let triggers: Vec<SchemaTrigger> = trig_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaTrigger { schema: Some(text(&r, 0)?), table: text(&r, 1)?, name: text(&r, 2)?, definition: text(&r, 3).unwrap_or_default() }))
+        .filter_map(|r| {
+            let table = text(&r, 1)?;
+            if is_history_table(&table) {
+                return None;
+            }
+            Some(SchemaTrigger { schema: Some(text(&r, 0)?), table, name: text(&r, 2)?, definition: text(&r, 3).unwrap_or_default() })
+        })
         .collect();
 
     Ok(SchemaDescriptor {
@@ -1484,13 +1695,13 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
 
 #[cfg(feature = "clickhouse")]
 pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<SchemaDescriptor, crate::Failure> {
-    let default_schema = session.query("select currentDatabase()").ok().and_then(|rows| rows.into_iter().next()).and_then(|r| text_nonempty(&r, 0));
+    let default_schema = session.query("select currentDatabase()")?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
 
     let table_rows = session
         .query(
             "select name, engine, comment, sorting_key, primary_key, partition_key \
              from system.tables \
-             where database = currentDatabase() and is_temporary = 0 \
+             where database = currentDatabase() and is_temporary = 0 and name not like '.inner%' \
              order by name",
         )?;
 
@@ -1535,28 +1746,42 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
             _ => TableKind::Table,
         };
         let comment = text_nonempty(&r, 2);
-        let analyzed: HashMap<String, (Type, bool, Option<String>)> = match session.analyze(&format!("select * from {}", quote_backtick(&name))) {
-            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().map(|c| (c.name, (c.ty, c.nullable, c.comment))).collect(),
-            _ => HashMap::new(),
+        let table_cols = cols_by_table.remove(&name).unwrap_or_default();
+        // List non-EPHEMERAL columns explicitly so MATERIALIZED and ALIAS columns (omitted by
+        // `SELECT *` in ClickHouse) get analyzed for their real RTD types, while EPHEMERAL
+        // input-only columns don't break the query.
+        let select_list: Vec<String> = table_cols.iter().filter(|c| c.default_kind != "EPHEMERAL").map(|c| quote_backtick(&c.name)).collect();
+        let analyzed = if select_list.is_empty() {
+            HashMap::new()
+        } else {
+            let select_sql = format!("select {} from {}", select_list.join(", "), quote_backtick(&name));
+            analyzed_columns(session.analyze(&select_sql))?
         };
         let mut columns = Vec::new();
-        for c in cols_by_table.remove(&name).unwrap_or_default() {
+        for c in table_cols {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), false, c.comment.clone()));
             let generated = match c.default_kind.as_str() {
                 "MATERIALIZED" => Some(GeneratedKind::Stored),
                 "ALIAS" => Some(GeneratedKind::Virtual),
                 _ => None,
             };
+            let is_generated = generated.is_some();
             let has_default = !c.default_kind.is_empty();
-            let readonly = matches!(c.default_kind.as_str(), "MATERIALIZED" | "ALIAS");
+            let readonly = is_generated;
+            let default_sql = if is_generated { None } else { c.default_expr.clone() };
             let mut col_extras = Map::new();
             put_str(&mut col_extras, "declared_type", c.declared_type);
+            if is_generated {
+                put_str(&mut col_extras, "generated_expression", c.default_expr);
+            } else if c.default_kind == "EPHEMERAL" {
+                col_extras.insert("default_kind".into(), Value::String("EPHEMERAL".into()));
+            }
             columns.push(SchemaColumn {
                 name: c.name,
                 ty,
                 nullable,
                 has_default,
-                default_sql: c.default_expr,
+                default_sql,
                 generated,
                 readonly,
                 comment: comment.or(c.comment),
@@ -1636,5 +1861,36 @@ mod tests {
         assert_eq!(col["type"]["kind"], Value::String("integer".into()));
         assert!(value["tables"][0].get("foreign_keys").is_none());
         assert_eq!(value["extras"]["dialect"], Value::String("sqlite".into()));
+    }
+
+    #[test]
+    fn strips_pg_check_modifiers() {
+        assert_eq!(strip_pg_check_def("CHECK ((age >= 0))"), "(age >= 0)");
+        assert_eq!(strip_pg_check_def("CHECK ((age >= 0)) NOT VALID"), "(age >= 0)");
+        assert_eq!(strip_pg_check_def("CHECK ((age >= 0)) NO INHERIT"), "(age >= 0)");
+        assert_eq!(strip_pg_check_def("CHECK ((age >= 0)) NO INHERIT NOT VALID"), "(age >= 0)");
+    }
+
+    #[test]
+    fn detects_sqlite_autoincrement_without_false_positives() {
+        assert!(sqlite_has_autoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)"));
+        assert!(sqlite_has_autoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY DESC ON CONFLICT REPLACE AUTOINCREMENT)"));
+        assert!(sqlite_has_autoincrement("CREATE TABLE t (id INTEGER, PRIMARY KEY (id AUTOINCREMENT))"));
+        assert!(!sqlite_has_autoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY, \"autoincrement\" TEXT DEFAULT 'autoincrement' -- autoincrement\n)"));
+        assert!(!sqlite_has_autoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT /* PRIMARY KEY AUTOINCREMENT */)"));
+    }
+
+    #[test]
+    fn extracts_sqlite_partial_index_where_predicate() {
+        assert_eq!(sqlite_index_where("CREATE INDEX idx ON posts (title)\nWHERE published = 1").as_deref(), Some("published = 1"));
+        assert_eq!(
+            sqlite_index_where("CREATE INDEX idx ON posts (title) WHERE note != 'foo where bar'").as_deref(),
+            Some("note != 'foo where bar'"),
+        );
+        assert_eq!(
+            sqlite_index_where("CREATE INDEX idx ON posts (\"where\") /* where comment */ WHERE \"where\" IS NOT NULL").as_deref(),
+            Some("\"where\" IS NOT NULL"),
+        );
+        assert_eq!(sqlite_index_where("CREATE INDEX idx ON posts (title)"), None);
     }
 }

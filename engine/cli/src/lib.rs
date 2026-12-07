@@ -68,8 +68,8 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [--url <url>]
-       reylo generate <generator> [<file.sql | directory | 'glob'> ...] [--url <url>] [--out <file>]
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...] [--url <url>]
+       reylo generate <typescript | rust-sqlx> [<file.sql | directory | 'glob'> ...] --out <file>
 
 Runs generators configured under `generators:` in .reylo.yaml, or a built-in generator.
 

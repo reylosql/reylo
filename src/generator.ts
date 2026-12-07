@@ -257,9 +257,9 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
   for await (const rawLine of rl) {
     const line = rawLine.trim();
     if (!line) continue;
-    let request: RpcRequest;
+    let parsed: unknown;
     try {
-      request = JSON.parse(line) as RpcRequest;
+      parsed = JSON.parse(line);
     } catch (err) {
       await writeLine(output, {
         jsonrpc: "2.0",
@@ -268,6 +268,15 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
       });
       continue;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      await writeLine(output, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request: expected a JSON object" },
+      });
+      continue;
+    }
+    const request = parsed as RpcRequest;
     const id = request.id;
     if (request.method === "generate") {
       try {
