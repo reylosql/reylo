@@ -434,10 +434,20 @@ fn strip_pg_check_def(def: &str) -> String {
     s.strip_prefix("CHECK (").and_then(|inner| inner.strip_suffix(')')).unwrap_or(def).to_string()
 }
 
-/// Lightweight SQLite token scanner that skips comments, string literals, and quoted identifiers,
-/// tracking parenthesis depth so DDL inspection never matches inside comments or strings.
+/// Token yielded by [`sqlite_scan_tokens`]: skips comments and single-quoted string literals so
+/// DDL inspection never matches inside comments or strings.
 #[cfg(any(feature = "sqlite", test))]
-fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
+enum SqliteTok {
+    /// Unquoted keyword or identifier.
+    Word { upper: String, raw: String, end: usize, depth: usize },
+    /// Quoted identifier (`"..."`, `` `...` ``, `[...]`) with its unescaped name.
+    QuotedIdent { name: String, depth: usize },
+    /// Delimiter (`(`, `)`, `,`).
+    Punct { ch: u8, start: usize, depth: usize },
+}
+
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -458,12 +468,11 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
                 }
                 i = (i + 2).min(len);
             }
-            b'\'' | b'"' | b'`' => {
-                let q = bytes[i];
+            b'\'' => {
                 i += 1;
                 while i < len {
-                    if bytes[i] == q {
-                        if i + 1 < len && bytes[i + 1] == q {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
                             i += 2;
                         } else {
                             i += 1;
@@ -474,27 +483,50 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
                     }
                 }
             }
+            b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                let start = i;
+                while i < len {
+                    if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                        } else {
+                            let raw = &sql[start..i];
+                            let qstr = if q == b'"' { "\"" } else { "`" };
+                            let doubled = if q == b'"' { "\"\"" } else { "``" };
+                            tokens.push(SqliteTok::QuotedIdent { name: raw.replace(doubled, qstr), depth });
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             b'[' => {
                 i += 1;
+                let start = i;
                 while i < len && bytes[i] != b']' {
                     i += 1;
                 }
                 if i < len {
+                    tokens.push(SqliteTok::QuotedIdent { name: sql[start..i].to_string(), depth });
                     i += 1;
                 }
             }
             b'(' => {
-                tokens.push(("(".into(), i, i + 1, depth));
+                tokens.push(SqliteTok::Punct { ch: b'(', start: i, depth });
                 depth += 1;
                 i += 1;
             }
             b')' => {
                 depth = depth.saturating_sub(1);
-                tokens.push((")".into(), i, i + 1, depth));
+                tokens.push(SqliteTok::Punct { ch: b')', start: i, depth });
                 i += 1;
             }
             b',' => {
-                tokens.push((",".into(), i, i + 1, depth));
+                tokens.push(SqliteTok::Punct { ch: b',', start: i, depth });
                 i += 1;
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
@@ -502,7 +534,8 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
                     i += 1;
                 }
-                tokens.push((sql[start..i].to_ascii_uppercase(), start, i, depth));
+                let raw = sql[start..i].to_string();
+                tokens.push(SqliteTok::Word { upper: raw.to_ascii_uppercase(), raw, end: i, depth });
             }
             _ => {
                 i += 1;
@@ -512,6 +545,11 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<(String, usize, usize, usize)> {
     tokens
 }
 
+#[cfg(any(feature = "sqlite", test))]
+fn is_sqlite_word(tok: &SqliteTok, depth: usize, word: &str) -> bool {
+    matches!(tok, SqliteTok::Word { upper, depth: d, .. } if *d == depth && upper == word)
+}
+
 /// True when `CREATE TABLE` DDL declares `PRIMARY KEY ... AUTOINCREMENT` as SQL keywords
 /// (ignoring comments, string literals, and quoted column names).
 #[cfg(any(feature = "sqlite", test))]
@@ -519,22 +557,25 @@ fn sqlite_has_autoincrement(create_sql: &str) -> bool {
     let tokens = sqlite_scan_tokens(create_sql);
     let mut i = 0;
     while i + 1 < tokens.len() {
-        if tokens[i].3 == 1 && tokens[i].0 == "PRIMARY" && tokens[i + 1].3 == 1 && tokens[i + 1].0 == "KEY" {
+        if is_sqlite_word(&tokens[i], 1, "PRIMARY") && is_sqlite_word(&tokens[i + 1], 1, "KEY") {
             let mut j = i + 2;
-            if j < tokens.len() && tokens[j].3 == 1 && matches!(tokens[j].0.as_str(), "ASC" | "DESC") {
+            if j < tokens.len() && (is_sqlite_word(&tokens[j], 1, "ASC") || is_sqlite_word(&tokens[j], 1, "DESC")) {
                 j += 1;
             }
-            if j + 2 < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "ON" && tokens[j + 1].0 == "CONFLICT" {
+            if j + 2 < tokens.len() && is_sqlite_word(&tokens[j], 1, "ON") && is_sqlite_word(&tokens[j + 1], 1, "CONFLICT") {
                 j += 3;
             }
-            if j < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "AUTOINCREMENT" {
+            if j < tokens.len() && is_sqlite_word(&tokens[j], 1, "AUTOINCREMENT") {
                 return true;
             }
-            if j < tokens.len() && tokens[j].3 == 1 && tokens[j].0 == "(" {
+            if j < tokens.len() && matches!(tokens[j], SqliteTok::Punct { ch: b'(', depth: 1, .. }) {
                 // Table-level constraint: PRIMARY KEY (col [ASC|DESC] AUTOINCREMENT)
                 let mut k = j + 1;
-                while k < tokens.len() && tokens[k].3 >= 2 {
-                    if tokens[k].3 == 2 && tokens[k].0 == "AUTOINCREMENT" {
+                while k < tokens.len() {
+                    if matches!(tokens[k], SqliteTok::Punct { ch: b')', depth: 1, .. }) {
+                        break;
+                    }
+                    if is_sqlite_word(&tokens[k], 2, "AUTOINCREMENT") {
                         return true;
                     }
                     k += 1;
@@ -546,11 +587,51 @@ fn sqlite_has_autoincrement(create_sql: &str) -> bool {
     false
 }
 
+/// Extracts column-level and table-level `CHECK (...)` constraints from SQLite `CREATE TABLE` DDL.
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_extract_checks(create_sql: &str) -> Vec<CheckConstraint> {
+    let tokens = sqlite_scan_tokens(create_sql);
+    let mut checks = Vec::new();
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if is_sqlite_word(&tokens[i], 1, "CHECK") {
+            if let SqliteTok::Punct { ch: b'(', start: open_pos, depth: 1 } = tokens[i + 1] {
+                let name = if i >= 2 && is_sqlite_word(&tokens[i - 2], 1, "CONSTRAINT") {
+                    match &tokens[i - 1] {
+                        SqliteTok::Word { raw, depth: 1, .. } => Some(raw.clone()),
+                        SqliteTok::QuotedIdent { name, depth: 1 } => Some(name.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let mut j = i + 2;
+                while j < tokens.len() {
+                    if let SqliteTok::Punct { ch: b')', start: close_pos, depth: 1 } = tokens[j] {
+                        let expression = create_sql[open_pos + 1..close_pos].trim().to_string();
+                        if !expression.is_empty() {
+                            checks.push(CheckConstraint { name, expression, not_valid: false });
+                        }
+                        i = j;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    checks
+}
+
 /// Extracts the top-level `WHERE` predicate of a SQLite `CREATE INDEX` statement.
 #[cfg(any(feature = "sqlite", test))]
 fn sqlite_index_where(create_sql: &str) -> Option<String> {
     let tokens = sqlite_scan_tokens(create_sql);
-    let (_, _, end, _) = tokens.into_iter().find(|(tok, _, _, depth)| *depth == 0 && tok == "WHERE")?;
+    let end = tokens.into_iter().find_map(|tok| match tok {
+        SqliteTok::Word { upper, end, depth: 0, .. } if upper == "WHERE" => Some(end),
+        _ => None,
+    })?;
     let pred = create_sql[end..].trim();
     (!pred.is_empty()).then(|| pred.to_string())
 }
@@ -1145,9 +1226,17 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
         }
         let kind = if text(&r, 1).as_deref() == Some("VIEW") { TableKind::View } else { TableKind::Table };
         let comment = text_nonempty(&r, 2).filter(|c| !(kind == TableKind::View && c == "VIEW"));
-        let analyzed = analyzed_columns(session.analyze(&format!("select * from {}", quote_backtick(&name))).await)?;
+        let table_cols = cols_by_table.remove(&name).unwrap_or_default();
+        // List every catalog column explicitly so MySQL 8+ `INVISIBLE` columns (omitted by
+        // `SELECT *`) get analyzed for their real RTD types.
+        let analyzed = if table_cols.is_empty() {
+            HashMap::new()
+        } else {
+            let select_list: Vec<String> = table_cols.iter().map(|c| quote_backtick(&c.name)).collect();
+            analyzed_columns(session.analyze(&format!("select {} from {}", select_list.join(", "), quote_backtick(&name))).await)?
+        };
         let mut columns = Vec::new();
-        for c in cols_by_table.remove(&name).unwrap_or_default() {
+        for c in table_cols {
             let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), c.nullable, c.comment.clone()));
             let extra_lower = c.extra.to_ascii_lowercase();
             let generated = if extra_lower.contains("auto_increment") {
@@ -1262,8 +1351,16 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let analyzed = analyzed_columns(session.analyze(&format!("select * from {quoted}")))?;
 
         let col_rows = session.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
+        let idx_list = if kind == TableKind::Table {
+            optional_rows(session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq")))?
+        } else {
+            Vec::new()
+        };
         let (without_rowid, strict) = table_flags.get(&name).copied().unwrap_or((false, false));
         let has_autoincrement = sqlite_has_autoincrement(&create_sql);
+        // SQLite creates a separate `origin = 'pk'` index whenever the primary key is NOT a rowid
+        // alias (including `INTEGER PRIMARY KEY DESC`, `WITHOUT ROWID`, composite and non-INTEGER PKs).
+        let has_pk_index = idx_list.iter().any(|ix| text(ix, 2).as_deref() == Some("pk"));
         let pk_count = col_rows.iter().filter(|c| int(c, 6) != 1 && int(c, 5) > 0).count();
         let mut pk_cols: Vec<(i64, String)> = Vec::new();
         let mut columns = Vec::new();
@@ -1281,7 +1378,11 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
             if pk_ord > 0 {
                 pk_cols.push((pk_ord, col_name.clone()));
             }
-            let is_int_pk = pk_count == 1 && pk_ord == 1 && !without_rowid && declared_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("INTEGER"));
+            let is_int_pk = pk_count == 1
+                && pk_ord == 1
+                && !without_rowid
+                && !has_pk_index
+                && declared_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("INTEGER"));
             let (ty, nullable, comment) = analyzed
                 .get(&col_name)
                 .cloned()
@@ -1314,8 +1415,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         // Unique constraints and indexes.
         let mut unique = Vec::new();
         let mut indexes = Vec::new();
-        if kind == TableKind::Table {
-            for ix in optional_rows(session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq")))? {
+        for ix in idx_list {
                 let idx_name = text(&ix, 0).unwrap_or_default();
                 let is_unique = flag(&ix, 1);
                 let origin = text(&ix, 2).unwrap_or_default();
@@ -1357,7 +1457,6 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                     };
                     indexes.push(Index { name: idx_name, columns: cols, unique: is_unique, method: Some("btree".into()), where_clause });
                 }
-            }
         }
 
         // Foreign keys.
@@ -1391,6 +1490,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         if without_rowid {
             table_extras.insert("without_rowid".into(), Value::Bool(true));
         }
+        let checks = if kind == TableKind::Table { sqlite_extract_checks(&create_sql) } else { Vec::new() };
         tables.push(SchemaTable {
             schema: None,
             name,
@@ -1401,7 +1501,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
             unique,
             foreign_keys,
             indexes,
-            checks: Vec::new(),
+            checks,
             extras: non_empty_map(table_extras),
         });
     }
@@ -1475,7 +1575,7 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
         .query(
             "select c.object_id, c.column_id, c.name, c.is_nullable, c.is_identity, \
              c.is_computed, coalesce(cc.is_persisted, 0), dc.definition, cc.definition, \
-             t.name, c.collation_name \
+             t.name, c.collation_name, c.system_type_id \
              from sys.columns c \
              join sys.objects o on o.object_id = c.object_id \
              join sys.types t on t.user_type_id = c.user_type_id \
@@ -1492,6 +1592,7 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
         is_identity: bool,
         is_computed: bool,
         is_persisted: bool,
+        is_rowversion: bool,
         default_sql: Option<String>,
         computed_expr: Option<String>,
         declared_type: Option<String>,
@@ -1502,12 +1603,16 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     for r in col_rows {
         let obj_id = int(&r, 0);
         let name = text(&r, 2).unwrap_or_default();
+        // SQL Server system_type_id 189 is `timestamp` / `rowversion`, which is server-generated
+        // on every INSERT and UPDATE and cannot be written explicitly.
+        let is_rowversion = int(&r, 11) == 189;
         cols_by_obj.entry(obj_id).or_default().push(MssqlColRow {
             name,
             nullable: flag(&r, 3),
             is_identity: flag(&r, 4),
             is_computed: flag(&r, 5),
             is_persisted: flag(&r, 6),
+            is_rowversion,
             default_sql: text_nonempty(&r, 7),
             computed_expr: text_nonempty(&r, 8),
             declared_type: text_nonempty(&r, 9),
@@ -1629,8 +1734,8 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
             } else {
                 None
             };
-            let has_default = c.default_sql.is_some() || generated.is_some();
-            let readonly = c.is_identity || c.is_computed;
+            let has_default = c.default_sql.is_some() || generated.is_some() || c.is_rowversion;
+            let readonly = c.is_identity || c.is_computed || c.is_rowversion;
             let mut col_extras = Map::new();
             put_str(&mut col_extras, "declared_type", c.declared_type);
             put_str(&mut col_extras, "collation", c.collation);
@@ -1896,5 +2001,28 @@ mod tests {
             Some("\"where\" IS NOT NULL"),
         );
         assert_eq!(sqlite_index_where("CREATE INDEX idx ON posts (title)"), None);
+    }
+
+    #[test]
+    fn extracts_sqlite_check_constraints() {
+        let sql = r#"
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                age INTEGER CHECK (age >= 0),
+                note TEXT DEFAULT 'check (1=1)' /* CHECK (0=1) */,
+                "check" TEXT,
+                CONSTRAINT age_cap CHECK ((age <= 150) AND (note != ')')),
+                CONSTRAINT "quoted name" CHECK (length("check") > 0)
+            )
+        "#;
+        let checks = sqlite_extract_checks(sql);
+        assert_eq!(
+            checks,
+            vec![
+                CheckConstraint { name: None, expression: "age >= 0".into(), not_valid: false },
+                CheckConstraint { name: Some("age_cap".into()), expression: "(age <= 150) AND (note != ')')".into(), not_valid: false },
+                CheckConstraint { name: Some("quoted name".into()), expression: "length(\"check\") > 0".into(), not_valid: false },
+            ]
+        );
     }
 }

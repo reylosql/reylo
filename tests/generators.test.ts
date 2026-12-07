@@ -3,14 +3,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { runGenerator, type GenerateParams } from "../src/generator.ts";
-import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive } from "./helpers.ts";
+import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const GENERATOR_MOD = pathToFileURL(join(import.meta.dirname, "..", "src", "generator.ts")).href;
@@ -49,6 +49,8 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     "null",
     "123",
     "[]",
+    JSON.stringify({ id: 3, method: "generate", params: { version: 1 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 2 } }),
   ].join("\n") + "\n";
 
   const chunks: string[] = [];
@@ -67,7 +69,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     output,
   );
   const responses = chunks.join("").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
-  assert.equal(responses.length, 6);
+  assert.equal(responses.length, 8);
   assert.deepEqual(responses[0], { jsonrpc: "2.0", id: 1, result: { files: ["out.ts"], warnings: ["note"] } });
   assert.equal(responses[1]!.id, 2);
   assert.equal(responses[1]!.error.code, -32601);
@@ -77,6 +79,10 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     assert.equal(responses[idx]!.id, null);
     assert.equal(responses[idx]!.error.code, -32600);
   }
+  assert.equal(responses[6]!.id, 3);
+  assert.equal(responses[6]!.error.code, -32600);
+  assert.equal(responses[7]!.id, 4);
+  assert.equal(responses[7]!.error.code, -32602);
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];
@@ -84,7 +90,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     () => {
       throw new Error("cannot write");
     },
-    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: {} }) + "\n"]),
+    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: 1 } }) + "\n"]),
     new Writable({
       write(chunk, _enc, cb) {
         errChunks.push(chunk.toString());
@@ -109,8 +115,14 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
       email text not null unique,
       name text not null default 'anon',
       bio text,
-      upper_name text generated always as (upper(name)) stored
+      age integer check (age >= 0),
+      upper_name text generated always as (upper(name)) stored,
+      constraint email_nonempty check (length(email) > 0)
     ) strict;
+    create table desc_pk (
+      id integer primary key desc not null,
+      val text not null
+    );
     create table posts (
       id integer primary key,
       user_id integer not null references users on delete cascade,
@@ -178,11 +190,12 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   assert.equal(payloadA.options, undefined);
   assert.deepEqual(payloadB.options, { banner: "generated", zodVersion: 4 });
 
-  // Schema checks: history table excluded, tables + view present, RTD types + PK/FK/unique/index/trigger.
+  // Schema checks: history table excluded, tables + view present, RTD types + PK/FK/unique/index/check/trigger.
   assert.deepEqual(
     payloadA.schema.tables.map((t) => [t.name, t.kind]),
     [
       ["active_users", "view"],
+      ["desc_pk", "table"],
       ["kv", "table"],
       ["posts", "table"],
       ["sqlite3_cache", "table"],
@@ -190,13 +203,19 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
       ["users", "table"],
     ],
   );
-  // Composite PK and WITHOUT ROWID integer PKs are NOT rowid aliases and must not report has_default.
+  // Composite PK, WITHOUT ROWID, and INTEGER PRIMARY KEY DESC are NOT rowid aliases and must not report has_default.
+  const descPk = payloadA.schema.tables.find((t) => t.name === "desc_pk")!;
+  assert.equal(descPk.columns.find((c) => c.name === "id")?.has_default, undefined);
   const tags = payloadA.schema.tables.find((t) => t.name === "tags")!;
   assert.equal(tags.columns.find((c) => c.name === "a")?.has_default, undefined);
   const kv = payloadA.schema.tables.find((t) => t.name === "kv")!;
   assert.equal(kv.extras?.without_rowid, true);
   assert.equal(kv.columns.find((c) => c.name === "id")?.has_default, undefined);
   const users = payloadA.schema.tables.find((t) => t.name === "users")!;
+  assert.deepEqual(users.checks, [
+    { expression: "age >= 0" },
+    { name: "email_nonempty", expression: "length(email) > 0" },
+  ]);
   assert.equal(users.extras?.strict, true);
   assert.deepEqual(users.primary_key, { columns: ["id"] });
   assert.deepEqual(users.unique, [{ columns: ["email"] }]);
@@ -258,6 +277,13 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   const broken = reylo(root, ["generate", "gen-a"]);
   assert.equal(broken.status, 1);
   assert.match(broken.err, /no such column: nope/);
+  assert.equal(readFileSync(join(root, "out-a.json"), "utf8"), outBefore);
+  unlinkSync(join(root, "queries", "users", "broken.sql"));
+
+  // 4. Multi-statement query outside reylo/ also aborts an unscoped run without touching output.
+  writeFileSync(join(root, "queries", "users", "multi.sql"), "select 1;\nselect 2;\n");
+  const multi = reylo(root, ["generate"]);
+  assert.equal(multi.status, 1);
   assert.equal(readFileSync(join(root, "out-a.json"), "utf8"), outBefore);
 });
 
@@ -375,7 +401,8 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
       id bigint unsigned auto_increment primary key,
       email varchar(255) not null unique,
       status enum('active', 'disabled') not null default 'active',
-      active tinyint(1) not null default 1
+      active tinyint(1) not null default 1,
+      secret_code varchar(64) not null default 'x' invisible
     );
     create table posts (
       id bigint unsigned auto_increment primary key,
@@ -404,6 +431,7 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     const users = payload.schema.tables.find((t) => t.name === "users")!;
     assert.equal(users.columns.find((c) => c.name === "id")?.generated, "auto_increment");
     assert.equal(users.columns.find((c) => c.name === "status")?.type.kind, "enum");
+    assert.equal(users.columns.find((c) => c.name === "secret_code")?.type.kind, "text");
     const posts = payload.schema.tables.find((t) => t.name === "posts")!;
     assert.equal(posts.foreign_keys?.[0]?.on_delete, "cascade");
     const scoreChk = posts.checks?.find((c) => c.name === "posts_score_chk");
@@ -414,6 +442,45 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     assert.equal(payload.schema.extras?.dialect, "mysql");
     assert.equal(payload.queries.length, 1);
     assert.equal(payload.queries[0]!.descriptor.result.cardinality, "at_most_one");
+  } finally {
+    await drop();
+  }
+});
+
+test("SQL Server: reylo generate marks identity and rowversion columns as defaulted and readonly", { skip: sqlserverLive }, async () => {
+  const { url, drop } = await sqlserverDatabase(
+    "reylo_gen",
+    `
+    create table items (
+      id bigint identity(1,1) primary key,
+      rv rowversion not null,
+      label nvarchar(100) not null
+    );
+    `,
+  );
+  try {
+    const root = mkdtempSync(join(tmpdir(), "reylo-gen-mssql-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(url)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
+    writeDumpGenerator(root, "gen.ts", "mssql-out.json");
+    mkdirSync(join(root, "queries"), { recursive: true });
+    writeFileSync(join(root, "queries", "item.sql"), "select id, rv, label from items where id = :id\n");
+
+    const run = reylo(root, ["generate"]);
+    assert.equal(run.status, 0, run.err + run.out);
+    const payload = JSON.parse(readFileSync(join(root, "mssql-out.json"), "utf8")) as GenerateParams;
+
+    assert.equal(payload.dialect.name, "sqlserver");
+    const items = payload.schema.tables.find((t) => t.name === "items")!;
+    const idCol = items.columns.find((c) => c.name === "id")!;
+    assert.equal(idCol.generated, "identity_always");
+    assert.equal(idCol.has_default, true);
+    assert.equal(idCol.readonly, true);
+    const rvCol = items.columns.find((c) => c.name === "rv")!;
+    assert.equal(rvCol.type.kind, "bytes");
+    assert.equal(rvCol.has_default, true);
+    assert.equal(rvCol.readonly, true);
+    assert.equal(payload.queries.length, 1);
   } finally {
     await drop();
   }

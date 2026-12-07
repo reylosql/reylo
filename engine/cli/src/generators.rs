@@ -246,9 +246,6 @@ async fn run_all(
                 if project.strict_params() && analysis.diagnostics.is_empty() {
                     descriptor.diagnostics.extend(untyped_params(&raw, &analysis, engine_dialect, project));
                 }
-                if !scoped && is_multi_statement(&descriptor) {
-                    continue;
-                }
                 if !descriptor.diagnostics.is_empty() {
                     for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
                         eprintln!("{line}");
@@ -348,15 +345,6 @@ fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<V
     let found = reylo_build::files::sql_files(".", &project.root).map_err(|e| vec![e])?;
     let reylo_dir = normalize_path(&project.root.join(project.config.dir.as_deref().unwrap_or("reylo")));
     Ok(found.files.into_iter().filter(|p| !normalize_path(p).starts_with(&reylo_dir)).collect())
-}
-
-/// Whether a statement's diagnostics report a multi-statement file (such as a migration or schema
-/// dump outside `reylo/`), which auto-discovery skips.
-fn is_multi_statement(descriptor: &StatementDescriptor) -> bool {
-    descriptor.diagnostics.iter().any(|d| {
-        d.message.starts_with("A typed .sql file holds one statement and this one holds several")
-            || d.message.starts_with("cannot insert multiple commands into a prepared statement")
-    })
 }
 
 /// Builds a `Command` for `(program, args)`. On Windows, resolves `.cmd`/`.bat` shims (such as
@@ -499,10 +487,10 @@ pub(crate) fn invoke_generator(
         }
     };
 
-    if let Some(version) = obj.get("jsonrpc").and_then(Value::as_str) {
-        if version != "2.0" {
-            return Err(format!("unsupported JSON-RPC version `{version}` (expected `2.0`)"));
-        }
+    match obj.get("jsonrpc").and_then(Value::as_str) {
+        Some("2.0") => {}
+        Some(version) => return Err(format!("unsupported JSON-RPC version `{version}` (expected `2.0`)")),
+        None => return Err("JSON-RPC response is missing `jsonrpc: \"2.0\"`".to_string()),
     }
     if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
         let code = err_val.get("code").and_then(Value::as_i64);
@@ -638,6 +626,14 @@ mod tests {
             ];
             let err = invoke_generator("flood", &flood_cmd, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("stderr"), "{err}");
+
+            // Missing or non-string `jsonrpc` version must be rejected.
+            let missing_ver_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; printf '{"id":1,"result":{}}\n'"#.to_string()];
+            let err = invoke_generator("missing-ver", &missing_ver_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            assert!(err.contains("jsonrpc"), "{err}");
+            let bad_ver_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; printf '{"jsonrpc":2,"id":1,"result":{}}\n'"#.to_string()];
+            let err = invoke_generator("bad-ver", &bad_ver_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            assert!(err.contains("jsonrpc"), "{err}");
         }
     }
 }

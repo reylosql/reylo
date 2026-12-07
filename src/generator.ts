@@ -278,7 +278,29 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
     }
     const request = parsed as RpcRequest;
     const id = request.id;
+    if (request.jsonrpc !== "2.0") {
+      await writeLine(output, {
+        jsonrpc: "2.0",
+        id: id ?? null,
+        error: { code: -32600, message: `Invalid Request: expected jsonrpc "2.0"` },
+      });
+      continue;
+    }
     if (request.method === "generate") {
+      const params = request.params as { version?: unknown } | null | undefined;
+      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== 1) {
+        if (id !== undefined) {
+          await writeLine(output, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected 1)`,
+            },
+          });
+        }
+        continue;
+      }
       try {
         const result = (await handler(request.params as GenerateParams)) ?? {};
         if (id !== undefined) {
