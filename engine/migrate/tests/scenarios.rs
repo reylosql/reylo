@@ -369,7 +369,9 @@ impl P {
         let texts: Vec<(String, String)> = files.iter().map(|f| (f.name.clone(), f.sql.replace("\r\n", "\n"))).collect();
         let entries = reylo_migrate::lock::chain(texts.iter().map(|(n, t)| (n.as_str(), t.as_str())));
         if before.as_ref().map(|l| &l.entries) != Some(&entries) {
-            reylo_migrate::lock::write(&path, &reylo_migrate::lock::Lock { schema: None, schemas: None, entries }).unwrap();
+            // The schemas the migrations use stay as the lock said, as development keeps them.
+            let schemas = before.and_then(|l| l.schemas);
+            reylo_migrate::lock::write(&path, &reylo_migrate::lock::Lock { schema: None, schemas, entries }).unwrap();
         }
     }
 
@@ -380,10 +382,15 @@ impl P {
         reylo_migrate::lock::write(&self.dir.join(reylo_migrate::lock::LOCK), &reylo_migrate::lock::Lock::default()).unwrap();
     }
 
-    /// A lock listing `names`, chained as Reylo chains it, from the files' texts.
+    /// A lock listing `names`, chained as Reylo chains it, from the files' texts, with the schemas the
+    /// lock there records.
     fn lock(&self, names: &[&str]) {
         let texts: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), std::fs::read_to_string(self.dir.join("migrations").join(n)).unwrap().replace("\r\n", "\n").trim_end().to_string())).collect();
-        let l = reylo_migrate::lock::Lock { schema: None, schemas: None, entries: reylo_migrate::lock::chain(texts.iter().map(|(n, t)| (n.as_str(), t.as_str()))) };
+        let schemas = match reylo_migrate::lock::read(&self.dir.join(reylo_migrate::lock::LOCK)) {
+            reylo_migrate::lock::State::Lock(l) => l.schemas,
+            _ => None,
+        };
+        let l = reylo_migrate::lock::Lock { schema: None, schemas, entries: reylo_migrate::lock::chain(texts.iter().map(|(n, t)| (n.as_str(), t.as_str()))) };
         reylo_migrate::lock::write(&self.dir.join(reylo_migrate::lock::LOCK), &l).unwrap();
     }
 
