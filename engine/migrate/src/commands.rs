@@ -2148,12 +2148,16 @@ fn moved_tables(steps: &Steps<'_>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `text` with the name `old` (a column's) written `new` wherever it stands whole.
+/// `text` with the name `old` (a column's) written `new` wherever it stands whole, outside a string,
+/// whose text a rename never changes.
 fn swap_word(text: &str, old: &str, new: &str) -> String {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let (mut out, mut rest, mut before) = (String::with_capacity(text.len()), text, None::<char>);
+    let (mut out, mut rest, mut before, mut quoted) = (String::with_capacity(text.len()), text, None::<char>, false);
     while let Some(c) = rest.chars().next() {
-        if !old.is_empty() && rest.starts_with(old) && !before.is_some_and(ident) && !rest[old.len()..].chars().next().is_some_and(ident) {
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        if !quoted && !old.is_empty() && rest.starts_with(old) && !before.is_some_and(ident) && !rest[old.len()..].chars().next().is_some_and(ident) {
             out.push_str(new);
             before = new.chars().last();
             rest = &rest[old.len()..];
@@ -2269,8 +2273,21 @@ fn listed(gone: &[String], came: &[String], before: &[String], after: &[String],
     let constraint_names = |lines: &[String]| -> Vec<String> { lines.iter().filter_map(|l| l.strip_prefix("constraint ")).filter_map(|rest| rest.split(' ').nth(1)).map(str::to_string).collect() };
     let made_by_constraint = |line: &str, names: &[String]| names.iter().any(|n| line.starts_with("index ") && line.contains(&format!(" INDEX {n} ON ")));
     // MySQL's foreign key makes an index of its name on its table, which goes with it.
-    let foreign_keys = |lines: &[String]| -> Vec<String> { lines.iter().filter_map(|l| l.strip_prefix("foreign key ")).filter_map(|rest| { let mut words = rest.split(' '); Some(format!("index {}.{} ", words.next()?, words.next()?)) }).collect() };
-    let made_by_key = |line: &str, keys: &[String]| keys.iter().any(|k| line.starts_with(k.as_str()));
+    // A MySQL foreign key's own index, as the planner tells it apart: named as the key, not unique,
+    // and on exactly the key's columns.
+    let foreign_keys = |lines: &[String]| -> Vec<(String, String)> {
+        lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("foreign key "))
+            .filter_map(|rest| {
+                let mut words = rest.splitn(3, ' ');
+                let (table, name, rest) = (words.next()?, words.next()?, words.next()?);
+                let columns = &rest[..=rest.find(')')?];
+                Some((format!("index {table}.{name} "), format!(" {columns}")))
+            })
+            .collect()
+    };
+    let made_by_key = |line: &str, keys: &[(String, String)]| keys.iter().any(|(index, columns)| line.strip_prefix(index.as_str()).is_some_and(|rest| !rest.starts_with("unique ") && rest.ends_with(columns.as_str())));
     let (gone_keys, came_keys) = (foreign_keys(&gone), foreign_keys(&came));
     let (gone_names, came_names) = (constraint_names(&gone), constraint_names(&came));
     // A SQLite virtual table's own tables (FTS5's `_data`, an R-tree's `_node`) come and go with it,
@@ -15381,6 +15398,15 @@ mod tests {
         assert_eq!(
             summary_lines(&steps, &[], &columns, &[]),
             ["  ~ renamed column posts.title → heading", "  ~ changed constraint posts_title_check on posts", "  ~ changed view recent", "  + added constraint posts_user_fk on posts"]
+        );
+        // A change beside the rename stays listed: a string holding the column's old name, and a
+        // unique index that shares a foreign key's name, which the key didn't make.
+        let before = lines(&["table posts", "column posts.title varchar(200) not null", "column posts.kind varchar(20) default 'title'", "column posts.user_id int null"]);
+        let after = lines(&["table posts", "column posts.heading varchar(200) not null", "column posts.kind varchar(20) default 'heading'", "column posts.user_id int null", "foreign key posts posts_user_fk (user_id) references users (id) on update NO ACTION on delete NO ACTION", "index posts.posts_user_fk unique BTREE (user_id)"]);
+        let steps = Steps { dialect: Dialect::Mysql, before: &before, moved: None, renamed: None, columns: None, after: &after };
+        assert_eq!(
+            summary_lines(&steps, &[], &columns, &[]),
+            ["  ~ renamed column posts.title → heading", "  ~ changed column posts.kind", "  + added constraint posts_user_fk on posts", "  + added index posts_user_fk on posts"]
         );
     }
 
