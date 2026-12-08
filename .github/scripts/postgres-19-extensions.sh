@@ -21,12 +21,15 @@ clone() { # url dir commit
 
 # pgvector, for the pgvector_types case and the spec's example of a vector column. Its default `-march=native`
 # would tie the cached build to the runner's CPU, and a runner without its instructions crashes the server.
-curl -fsSL https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.7.tar.gz | tar xz -C "$work"
+# A download goes to a file before tar reads it, so that curl can retry a server's error from the start.
+curl -fsSL --retry 5 --retry-connrefused -o "$work/pgvector.tar.gz" https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.7.tar.gz
+tar xzf "$work/pgvector.tar.gz" -C "$work"
 make -C "$work/pgvector-0.8.7" PG_CONFIG="$pg_config" OPTFLAGS="" > /dev/null
 make -C "$work/pgvector-0.8.7" PG_CONFIG="$pg_config" OPTFLAGS="" DESTDIR="$stage" install > /dev/null
 
 # PostGIS 3.7.0, the first release that builds on Postgres 19, with the extension alone: no raster or topology
-curl -fsSL https://download.osgeo.org/postgis/source/postgis-3.7.0.tar.gz | tar xz -C "$work"
+curl -fsSL --retry 5 --retry-connrefused -o "$work/postgis.tar.gz" https://download.osgeo.org/postgis/source/postgis-3.7.0.tar.gz
+tar xzf "$work/postgis.tar.gz" -C "$work"
 (
   cd "$work/postgis-3.7.0"
   ./configure --with-pgconfig="$pg_config" --without-protobuf --without-raster --without-topology > /dev/null
