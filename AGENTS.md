@@ -222,7 +222,7 @@ Everything `reylo` prints for a person follows one set of marks and one layout. 
 | ! | yellow | a risk: data lost, a rename taken for granted, a run cut off, a statement that blocks writes |
 | » | dim, the whole line | a note: something to know, and maybe act on |
 | + and - | green and red | added and removed |
-| ~ | yellow | changed in place, a rename or a definition: by name in `migrate new`'s summary (`~ column posts.title → heading`), and in a diff with the words it changes highlighted red and green, or marked `[-old-]{+new+}` where colour is off |
+| ~ | yellow | changed in place, a rename or a definition: by name in `migrate new`'s summary (`~ renamed column posts.title → heading`), and in a diff with the words it changes highlighted red and green, or marked `[-old-]{+new+}` where colour is off |
 | ↺ | yellow | rewound |
 | ↓ | green | pulled |
 | · | dim | a pending migration's row, and the separator before a timing |
@@ -231,6 +231,7 @@ Everything `reylo` prints for a person follows one set of marks and one layout. 
 - A note's leads offer the next step for when the reader is ready, in the form "To run them in development:", since nothing needs fixing. A refusal's or a risk's leads say what to do, in the imperative.
 - Leads that offer alternatives are parallel, as "To run them in development:" and "To run them in production:" are, and none starts with "Or".
 - Every line opens with a capitalized word, never a digit, a path, a command or a migration's name, and says what it means at a glance: as short as it can be without losing a fact, and never a phrase the reader has to work out ("The schema is ahead of the migrations", not "Changes in reylo/schema.sql that no migration makes yet"). A count or a name goes later in the line: "This database hasn't run 2 migrations". A row in a table of migrations opens with its name, which is the row.
+- What a written migration does is listed under its `✓ Wrote` lines, one line each, opening with a lowercase verb after its mark: the objects it changes (`+ added column users.bio`, `- dropped table tags`, `~ changed view recent`, `~ renamed column posts.title → heading`), then its risks (`! drops column users.nick and its data`, `! rewrites users, copying every row while it blocks reads and writes to it`, `! assumes column posts.title was renamed heading, keeping its rows`), each naming the object it is about.
 - Colour never carries a meaning alone, so the text reads the same where colour is off: a pipe, a file, `NO_COLOR`. Dim is for what a reader may skip.
 - A SQL comment a plan carries is shown as the migration file has it, under a `!`.
 - A usage error is one line on stderr, `reylo <group>: <message>`, as other command-line tools print theirs.
