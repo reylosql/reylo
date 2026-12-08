@@ -5454,14 +5454,18 @@ impl Alterer for PostgresAlterer {
                         let named = identity_sequence(to).map(|n| named_identity(kind, &n)).unwrap_or_else(|| kind.clone());
                         out.push(format!("{at} add {named}"));
                         // A new identity starts past the rows the table holds, or its first insert
-                        // collides; one that counts down is left where it starts.
+                        // collides: moved as a sequence's new start is, so that a file that reads
+                        // every row to do it is named. Its start and step are the identity's own,
+                        // Postgres's where it names none. It passes every row, none of which it
+                        // gave: one past its bounds fails the file rather than being passed over.
                         let (_, options) = identity_parts(kind);
+                        let increment = options.get("increment by").map_or("1", |v| v.as_str());
+                        let (first, edge) = if increment.starts_with('-') { ("-1", "maxvalue") } else { ("1", "minvalue") };
+                        let start = options.get("start with").or(options.get(edge)).map_or(first, |v| v.as_str());
                         let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
-                        match (options.get("increment by").map(|i| i.starts_with('-')), options.get("start with").or(options.get("minvalue"))) {
-                            (Some(true), _) => {}
-                            (_, None) => out.push(format!("select setval({sequence}, coalesce(max({name}), 0) + 1, false) from {table}")),
-                            (_, Some(start)) => out.push(format!("select setval({sequence}, greatest(coalesce(max({name}) + 1, {start}), {start}), false) from {table}")),
-                        }
+                        let (read, moved) = moved_to_start(&sequence, start, increment, "'-infinity'::numeric", "'infinity'::numeric", self.dsql);
+                        out.extend(read);
+                        out.push(moved);
                     }
                     (Some(x), Some(y)) if x != y => {
                         let ((kx, ox), (ky, oy)) = (identity_parts(x), identity_parts(y));

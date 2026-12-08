@@ -1,31 +1,39 @@
 ---
 title: MySQL
-description: SQL-first declarative migrations for MySQL, covering schema.sql diffing, lock and table-copy guards, shadow-database preflight dry runs, and programmatic mysql2 deploys.
+description: SQL-first MySQL migrations with LOCK=NONE table-copy guards, single-ALTER batching, atomic trigger swaps, strict-mode deploys, and live-row dry runs.
 ---
 
-<p className="dk-subheader">SQL-first declarative migrations for MySQL</p>
+<p className="dk-subheader">SQL-first migrations for MySQL</p>
 
-Model your MySQL schema in `reylo/schema.sql`, catch table-copying `ALTER TABLE` statements before deploy, and run migrations from the CLI or `mysql2`.
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your MySQL `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+
+<MigrationsDiagram />
+
+What it handles for MySQL (see the [tool comparison](/docs/migrate/compare)):
+
+- **Shadow-probed `LOCK=NONE` table-copy guards.** Probes every change on a shadow database for `LOCK=NONE` and `LOCK=SHARED`. Blocking table copies are refused until you pass `--blocking`.
+- **Single-`ALTER` batching and strict-mode deploys.** Combines changes to one table into a single `ALTER TABLE`. Deploys run in strict mode and keep zero values on `AUTO_INCREMENT` columns.
+- **Atomic trigger swaps, views, and events.** Swaps triggers under `LOCK TABLES` so concurrent writes never miss them. Tracks views, routines, and events alongside generated columns and `CHECK` constraints. Partitions and grants are diffed too.
+- **Live-row dry runs and drift checks.** Dry runs check pending constraints against live rows and print copyable `SELECT` queries for violations. Explicit `--drop` and `--rename` flags block silent data loss.
+
+Supported setups:
 
 | | |
 | --- | --- |
+| Install | Standalone native binary; works with any language or stack, no Node required |
 | MySQL versions | 8.0.38 or later; tested on 8.0.38 and 8.4 |
 | Connection URL | A `mysql://` or `mariadb://` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) |
-| Shadow databases | Created on your server with `CREATE DATABASE`, or on a separate server via [`shadow_url`](/docs/configuration#shadow_url) |
-| Programmatic API | In-process `migrate(pool)` via WebAssembly on `mysql2`, or CLI-backed `migrate()` |
-| Hosted MySQL | Works with [PlanetScale](/docs/planetscale) and managed MySQL using `shadow_url` |
-| Query typing | Full TypeScript type inference for MySQL queries ([MySQL](/docs/mysql)) |
+| Shadow databases | `CREATE DATABASE` on your server, or a separate server via [`shadow_url`](/docs/configuration#shadow_url) |
+| Hosted MySQL | [PlanetScale](/docs/planetscale) and managed MySQL using `shadow_url` |
+| Programmatic API | Optional in-process WebAssembly `migrate(pool)` for JS/TS (`mysql2`), or CLI-backed `migrate()` |
+| Query typing | Optional TypeScript type inference for `.sql` queries ([MySQL queries](/docs/mysql)) |
 
 ## Quick start
 
-Install the `reylo` CLI:
+Install the `reylo` binary:
 
 ```bash tab="Homebrew"
 brew install reylosql/tap/reylo
-```
-
-```bash tab="npm"
-npm install --global reylo
 ```
 
 ```bash tab="curl"
@@ -41,9 +49,14 @@ scoop bucket add reylo https://github.com/reylosql/scoop-bucket
 scoop install reylo
 ```
 
+```bash tab="npm"
+npm install --global reylo
+```
+
 Point `DATABASE_URL` at your development MySQL database, then initialize migrations from it:
 
 ```terminal
+$ export DATABASE_URL=mysql://root@localhost:3306/app
 $ reylo migrate init
 ✓ Initialized reylo/ from mysql://root@localhost:3306/app
   reylo/
@@ -69,7 +82,7 @@ Generate the migration from your schema diff:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + added column users.bio
+  + column users.bio
 ```
 
 Edit the generated SQL file directly whenever you also need data backfills:
@@ -95,6 +108,121 @@ Applying to mysql://app@db.example.com:3306/app
   ✓ 20261104140347_add_bio.sql  applied · 14 ms
 ✓ Applied 1 migration
 ```
+
+## Locks, table copies, and DDL commits
+
+MySQL commits every DDL statement implicitly and copies entire tables while blocking writes for many `ALTER TABLE` changes. Reylo Migrate guards against those hazards when generating and running migrations.
+
+### Blocking table copies
+
+When you run `reylo migrate new`, Reylo tests every `ALTER TABLE` on a shadow database with `LOCK=NONE` first. If MySQL refuses, Reylo probes `LOCK=SHARED` to confirm whether MySQL copies or scans the table while blocking writes.
+
+Changes that block writes are refused until you pass `--blocking`:
+
+- Most column type changes, such as widening `int` to `bigint`
+- Removing a value from an `ENUM` column
+- Adding a foreign key to an existing table
+- Repartitioning a table anew or reorganizing range partitions
+
+Changing a column's type triggers the guard:
+
+```sql title="reylo/schema.sql"
+create table payments (
+  id int auto_increment primary key,
+  amount int not null -- [!code --]
+  amount bigint not null -- [!code ++]
+);
+```
+
+Pass `--blocking` only when the table is small enough to pause writes:
+
+```terminal
+$ reylo migrate new widen_amount
+✗ This migration rewrites payments, copying every row while it blocks writes to it
+  On a large table, writes wait until it finishes.
+  To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.
+  Allow blocking writes if the table is small:
+    reylo migrate new widen_amount --blocking
+
+Nothing was changed.
+
+$ reylo migrate new widen_amount --blocking
+✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
+  ~ column payments.amount
+
+  ! It rewrites payments, copying every row while it blocks writes to it
+```
+
+For large tables, add a new column and backfill it in batches. Swap the columns in a later migration.
+
+### Combined table changes
+
+MySQL commits each DDL statement on its own, so each generated migration holds one schema change. Reylo combines a table's column, index, and check edits with its table options in one `ALTER TABLE`:
+
+```sql title="20261104151000_update_users.sql"
+alter table users
+  drop index old_name_idx,
+  modify column full_name varchar(200) not null,
+  add column joined_on date,
+  add key full_name_idx (full_name),
+  comment='Active accounts';
+```
+
+Foreign keys reference another table, so each foreign key runs in its own `ALTER TABLE` statement. Drops run before referenced table changes, and additions run after both tables are ready.
+
+### Strict mode and auto-increment
+
+During `reylo migrate deploy`, every `ALTER TABLE` runs in strict mode, whatever the server's `sql_mode`. Values a new column type cannot hold fail the migration instead of truncating.
+
+Each `ALTER TABLE` also enables `NO_AUTO_VALUE_ON_ZERO`, so adding `AUTO_INCREMENT` keeps existing `0` values instead of renumbering them. Making a nullable column `NOT NULL AUTO_INCREMENT` emits a separate `NOT NULL` step first, failing on `NULL` rows.
+
+### Trigger swaps
+
+MySQL has no `CREATE OR REPLACE TRIGGER`. Dropping and recreating a trigger normally leaves a gap where writes run without it.
+
+When a trigger changes, Reylo locks the table and replaces the trigger and any `FOLLOWS` triggers atomically:
+
+```sql title="20261104152000_update_orders_audit.sql"
+lock tables orders write;
+drop trigger orders_audit_2;
+drop trigger orders_audit_1;
+create trigger orders_audit_1 before update on orders for each row set new.updated_at = utc_timestamp(3);
+create trigger orders_audit_2 before update on orders for each row follows orders_audit_1 set new.revision = old.revision + 1;
+unlock tables;
+```
+
+Writes wait for the lock and then run with the updated triggers in place.
+
+### Partition changes
+
+Appending a `RANGE` or `LIST` partition runs in place with `ADD PARTITION` and copies no rows:
+
+```sql title="20261104153000_add_2028_partition.sql"
+alter table measurements add partition (partition p2028 values less than (2029) engine = innodb);
+```
+
+Splitting a range partition before `MAXVALUE` emits `REORGANIZE PARTITION`, copying only the affected partitions under `--blocking`. Repartitioning a table anew also requires `--blocking`.
+
+Removing a partition deletes its rows and is refused until `--drop` names it ([Disambiguation](/docs/migrate/usage#disambiguation)):
+
+```terminal
+$ reylo migrate new drop_2026 --drop measurements.p2026
+✓ Wrote reylo/migrations/20261104154000_drop_2026.sql
+  ! Drops the partition measurements.p2026 and its rows
+```
+
+### Interrupted deploys and executable comments
+
+MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy loses its connection mid-migration, the next deploy refuses rather than blindly re-running it.
+
+Recover an interrupted deploy in two steps:
+
+1. If the migration held a non-schema change that did not run, run it with `reylo run --file`.
+2. Run `reylo migrate history push` to record the migration if its change landed, or clear it to run again.
+
+Statements wrapped in MySQL executable comments like `/*!50001 ... */` run as written. Reylo checks every migration both with and without each comment's text so version-gated clauses stay valid.
+
+Concurrent deploys serialize through MySQL's `GET_LOCK`, scoped to the database name, so parallel startups take turns. If a database already ran newer migrations from a later build, `deploy` warns and runs nothing.
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
@@ -215,121 +343,6 @@ grant select on mysql.columns_priv to 'app'@'%';
 grant select on mysql.procs_priv to 'app'@'%';
 ```
 
-## Locks, table copies, and DDL commits
-
-MySQL commits every DDL statement implicitly and copies entire tables while blocking writes for many `ALTER TABLE` changes. Reylo Migrate guards against those hazards when generating and running migrations.
-
-### Blocking table copies
-
-When you run `reylo migrate new`, Reylo tests every `ALTER TABLE` on a shadow database with `LOCK=NONE` first. If MySQL refuses, Reylo probes `LOCK=SHARED` to confirm whether MySQL copies or scans the table while blocking writes.
-
-Changes that block writes are refused until you pass `--blocking`:
-
-- Most column type changes, such as widening `int` to `bigint`
-- Removing a value from an `ENUM` column
-- Adding a foreign key to an existing table
-- Repartitioning a table anew or reorganizing range partitions
-
-Changing a column's type triggers the guard:
-
-```sql title="reylo/schema.sql"
-create table payments (
-  id int auto_increment primary key,
-  amount int not null -- [!code --]
-  amount bigint not null -- [!code ++]
-);
-```
-
-Pass `--blocking` only when the table is small enough to pause writes:
-
-```terminal
-$ reylo migrate new widen_amount
-✗ This migration rewrites payments, copying every row while it blocks writes to it
-  On a large table, writes wait until it finishes.
-  To avoid copying the table, add a new column, fill it in batches, then swap the two, each in its own migration.
-  Allow blocking writes if the table is small:
-    reylo migrate new widen_amount --blocking
-
-Nothing was changed.
-
-$ reylo migrate new widen_amount --blocking
-✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ changed column payments.amount
-
-  ! rewrites payments, copying every row while it blocks writes to it
-```
-
-For large tables, add a new column and backfill it in batches. Swap the columns in a later migration.
-
-### Combined table changes
-
-MySQL commits each DDL statement on its own, so each generated migration holds one schema change. Reylo combines a table's column, index, and check edits with its table options in one `ALTER TABLE`:
-
-```sql title="20261104151000_update_users.sql"
-alter table users
-  drop index old_name_idx,
-  modify column full_name varchar(200) not null,
-  add column joined_on date,
-  add key full_name_idx (full_name),
-  comment='Active accounts';
-```
-
-Foreign keys reference another table, so each foreign key runs in its own `ALTER TABLE` statement. Drops run before referenced table changes, and additions run after both tables are ready.
-
-### Strict mode and auto-increment
-
-During `reylo migrate deploy`, every `ALTER TABLE` runs in strict mode, whatever the server's `sql_mode`. Values a new column type cannot hold fail the migration instead of truncating.
-
-Each `ALTER TABLE` also enables `NO_AUTO_VALUE_ON_ZERO`, so adding `AUTO_INCREMENT` keeps existing `0` values instead of renumbering them. Making a nullable column `NOT NULL AUTO_INCREMENT` emits a separate `NOT NULL` step first, failing on `NULL` rows.
-
-### Trigger swaps
-
-MySQL has no `CREATE OR REPLACE TRIGGER`. Dropping and recreating a trigger normally leaves a gap where writes run without it.
-
-When a trigger changes, Reylo locks the table and replaces the trigger and any `FOLLOWS` triggers atomically:
-
-```sql title="20261104152000_update_orders_audit.sql"
-lock tables orders write;
-drop trigger orders_audit_2;
-drop trigger orders_audit_1;
-create trigger orders_audit_1 before update on orders for each row set new.updated_at = utc_timestamp(3);
-create trigger orders_audit_2 before update on orders for each row follows orders_audit_1 set new.revision = old.revision + 1;
-unlock tables;
-```
-
-Writes wait for the lock and then run with the updated triggers in place.
-
-### Partition changes
-
-Appending a `RANGE` or `LIST` partition runs in place with `ADD PARTITION` and copies no rows:
-
-```sql title="20261104153000_add_2028_partition.sql"
-alter table measurements add partition (partition p2028 values less than (2029) engine = innodb);
-```
-
-Splitting a range partition before `MAXVALUE` emits `REORGANIZE PARTITION`, copying only the affected partitions under `--blocking`. Repartitioning a table anew also requires `--blocking`.
-
-Removing a partition deletes its rows and is refused until `--drop` names it ([Disambiguation](/docs/migrate/usage#disambiguation)):
-
-```terminal
-$ reylo migrate new drop_2026 --drop measurements.p2026
-✓ Wrote reylo/migrations/20261104154000_drop_2026.sql
-  ! drops partition measurements.p2026 and its rows
-```
-
-### Interrupted deploys and executable comments
-
-MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy loses its connection mid-migration, the next deploy refuses rather than blindly re-running it.
-
-Recover an interrupted deploy in two steps:
-
-1. If the migration held a non-schema change that did not run, run it with `reylo run --file`.
-2. Run `reylo migrate history push` to record the migration if its change landed, or clear it to run again.
-
-Statements wrapped in MySQL executable comments like `/*!50001 ... */` run as written. Reylo checks every migration both with and without each comment's text so version-gated clauses stay valid.
-
-Concurrent deploys serialize through MySQL's `GET_LOCK`, scoped to the database name, so parallel startups take turns. If a database already ran newer migrations from a later build, `deploy` warns and runs nothing.
-
 ## Shadow databases and preflight checks
 
 Every command except `deploy`, `status`, and `db wipe` replays migrations on throwaway shadow databases to verify changes.
@@ -344,9 +357,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! blocks writes to users while it reads every row
-      ! drops users.bio, which holds a value in 1403 rows on this database
-      ✗ fails on this database: 8 rows break users_plan_check
+      ! It blocks writes to users while it reads every row
+      ! It drops users.bio, which holds a value in 1403 rows on this database
+      ✗ It fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan in ('free','pro'));
 

@@ -1,31 +1,39 @@
 ---
 title: SQLite
-description: SQL-first declarative migrations for SQLite, covering foreign-key-safe table rebuilds, STRICT and WITHOUT ROWID tables, in-process WebAssembly deploys, Turso, Cloudflare D1, and Durable Objects.
+description: SQL-first SQLite migrations with foreign-key-safe 12-step table rebuilds, STRICT and WITHOUT ROWID tables, FTS5, in-memory shadows, Turso, D1, and Durable Objects.
 ---
 
-<p className="dk-subheader">SQL-first declarative migrations for SQLite</p>
+<p className="dk-subheader">SQL-first migrations for SQLite</p>
 
-[Reylo Migrate](/docs/migrate) writes, checks, and deploys SQLite migrations from your plain SQL schema.
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your SQLite `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+
+<MigrationsDiagram />
+
+What it handles for SQLite (see the [tool comparison](/docs/migrate/compare)):
+
+- **Foreign-key-safe 12-step table rebuilds.** Rebuilds tables while keeping `rowid`, `sqlite_sequence`, and triggers intact. Dependent indexes, views, and referencing child tables rebuild together even with `foreign_keys = ON`.
+- **Triggers, views, and FTS5.** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns and partial or expression indexes. Diffs triggers, views, and FTS4/FTS5 virtual tables. Deploys lock upfront with `BEGIN IMMEDIATE`.
+- **In-memory shadows and drift checks.** Runs shadow checks in memory with no extra server required. Catches schema drift, refuses silent drops, and reports dropped-row counts before deploy.
+- **Local files, Turso, and Cloudflare.** Migrates local SQLite files, Turso Cloud, and Cloudflare D1 from the same schema. Also supports self-migrating Cloudflare Durable Objects via WebAssembly.
+
+Supported setups:
 
 | | |
 | --- | --- |
+| Install | Standalone native binary; works with any language or stack, no Node required |
 | SQLite engine | Bundled SQLite 3.54; libSQL for Turso Cloud, and Turso's own engine |
 | Connection | A `sqlite:./app.db` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), or `libsql://…` for Turso Cloud |
 | Shadow databases | In memory, needing no extra servers or permissions |
-| Programmatic API | In-process WebAssembly `migrate(db)` for `better-sqlite3`, `node:sqlite`, `bun:sqlite`, and `@tursodatabase/database`, plus synchronous `migrate(ctx.storage)` on Durable Objects |
 | Hosted and edge | Turso Cloud, Cloudflare D1, and Cloudflare Durable Objects |
-| Query typing | Static TypeScript inference from `.sql` files ([SQLite query typing](/docs/sqlite)) |
+| Programmatic API | Optional in-process WebAssembly `migrate(db)` for JS/TS (`better-sqlite3`, `node:sqlite`, `bun:sqlite`, `@tursodatabase/database`), plus `migrate(ctx.storage)` on Durable Objects |
+| Query typing | Optional TypeScript type inference from `.sql` files ([SQLite queries](/docs/sqlite)) |
 
 ## Quick start
 
-Install the `reylo` command:
+Install the `reylo` binary:
 
 ```bash tab="Homebrew"
 brew install reylosql/tap/reylo
-```
-
-```bash tab="npm"
-npm install --global reylo
 ```
 
 ```bash tab="curl"
@@ -41,10 +49,14 @@ scoop bucket add reylo https://github.com/reylosql/scoop-bucket
 scoop install reylo
 ```
 
+```bash tab="npm"
+npm install --global reylo
+```
+
 Point `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) at your local SQLite file:
 
 ```yaml title=".reylo.yaml"
-# relative paths start at package.json
+# relative to .reylo.yaml
 direct_url: sqlite:./app.db
 ```
 
@@ -76,7 +88,7 @@ Generate the migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + added column users.bio
+  + column users.bio
 ```
 
 Inspect or edit the plain SQL file directly:
@@ -102,98 +114,6 @@ Applying to sqlite:./prod.db
   ✓ 20261104140347_add_bio.sql  applied · 3 ms
 ✓ Applied 1 migration
 ```
-
-## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
-
-Model your entire SQLite database in `reylo/schema.sql`. Reylo Migrate compares and migrates:
-
-- Tables, columns, and primary keys
-- Column and table constraints including `UNIQUE`, `CHECK`, and `FOREIGN KEY`
-- Table options including `STRICT`, `WITHOUT ROWID`, and `AUTOINCREMENT`
-- Generated columns, both `VIRTUAL` and `STORED`
-- Indexes with `UNIQUE`, partial `WHERE`, and expression keys
-- Views and triggers
-- Virtual tables, including external-content FTS4 and FTS5 indexes
-- Database pragmas `user_version` and `application_id` when declared
-
-### Strict and rowid options
-
-Declare `STRICT` tables, `WITHOUT ROWID` tables, or both together in `schema.sql`:
-
-```sql title="reylo/schema.sql"
-create table users (
-  id integer primary key,
-  email text not null unique,
-  role text not null check (role in ('admin', 'member'))
-) strict;
-
-create table settings (
-  key text primary key,
-  value text not null
-) strict, without rowid;
-```
-
-Toggling `STRICT` or `WITHOUT ROWID` on an existing table triggers a table rebuild.
-
-### Generated columns and indexes
-
-Use `VIRTUAL` and `STORED` generated columns beside partial and expression indexes:
-
-```sql title="reylo/schema.sql"
-create table line_items (
-  id integer primary key,
-  price_cents integer not null,
-  qty integer not null,
-  total_cents integer generated always as (price_cents * qty) stored
-) strict;
-
-create unique index users_email_lower on users (lower(email));
-create index users_admins on users (id) where role = 'admin';
-```
-
-Table rebuilds skip generated columns in `insert … select` statements, letting SQLite recompute every value.
-
-### Views, triggers, and virtual tables
-
-Declare views, triggers, and full-text virtual tables alongside your base tables:
-
-```sql title="reylo/schema.sql"
-create table notes (
-  id integer primary key,
-  body text not null
-) strict;
-
-create view long_notes as
-  select id, body from notes where length(body) > 200;
-
-create virtual table notes_fts using fts5(
-  body,
-  content='notes',
-  content_rowid='id'
-);
-
-create trigger notes_ai after insert on notes begin
-  insert into notes_fts (rowid, body) values (new.id, new.body);
-end;
-```
-
-External-content FTS4 and FTS5 tables (`content='notes'`) recreate without dropping source rows. Reylo appends `insert into notes_fts (notes_fts) values ('rebuild');` when creating or changing the index. It also appends that statement when a rebuild of `notes` changes indexed columns or keys.
-
-Standalone virtual tables and contentless FTS tables (`content=''`) hold their own data. Changing one drops and recreates it, so Reylo refuses until you pass `--drop`. Internal shadow tables like `notes_fts_data` and `notes_fts_idx` are ignored automatically.
-
-### Ignored tables
-
-Reylo Migrate ignores internal and platform-managed tables in every comparison, diff, and wipe:
-
-| Tool or platform | Ignored objects |
-| --- | --- |
-| SQLite | `sqlite_*` internal tables, including `sqlite_sequence` |
-| Litestream | `_litestream_seq` and `_litestream_lock` |
-| Cloudflare D1 and Durable Objects | `_cf_*` tables inside Cloudflare runtime files |
-| Turso engine and libSQL | `__turso_internal_*` tables, `using backing_btree` indexes, and libSQL vector shadow tables |
-| Wrangler and other tools | `d1_migrations`, custom `migrations_table` tables, and other migration tools' history tables |
-
-Add custom ignored tables under [`migrate.exclude`](/docs/configuration#migrateexclude) in `.reylo.yaml`.
 
 ## Table rebuilds
 
@@ -293,6 +213,98 @@ Nothing was changed.
 ```
 
 Column drops, table drops, and ambiguous renames follow the standard [disambiguation flags](/docs/migrate/usage#disambiguation). SQLite never asks for `--blocking`.
+
+## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
+
+Model your entire SQLite database in `reylo/schema.sql`. Reylo Migrate compares and migrates:
+
+- Tables, columns, and primary keys
+- Column and table constraints including `UNIQUE`, `CHECK`, and `FOREIGN KEY`
+- Table options including `STRICT`, `WITHOUT ROWID`, and `AUTOINCREMENT`
+- Generated columns, both `VIRTUAL` and `STORED`
+- Indexes with `UNIQUE`, partial `WHERE`, and expression keys
+- Views and triggers
+- Virtual tables, including external-content FTS4 and FTS5 indexes
+- Database pragmas `user_version` and `application_id` when declared
+
+### Strict and rowid options
+
+Declare `STRICT` tables, `WITHOUT ROWID` tables, or both together in `schema.sql`:
+
+```sql title="reylo/schema.sql"
+create table users (
+  id integer primary key,
+  email text not null unique,
+  role text not null check (role in ('admin', 'member'))
+) strict;
+
+create table settings (
+  key text primary key,
+  value text not null
+) strict, without rowid;
+```
+
+Toggling `STRICT` or `WITHOUT ROWID` on an existing table triggers a table rebuild.
+
+### Generated columns and indexes
+
+Use `VIRTUAL` and `STORED` generated columns beside partial and expression indexes:
+
+```sql title="reylo/schema.sql"
+create table line_items (
+  id integer primary key,
+  price_cents integer not null,
+  qty integer not null,
+  total_cents integer generated always as (price_cents * qty) stored
+) strict;
+
+create unique index users_email_lower on users (lower(email));
+create index users_admins on users (id) where role = 'admin';
+```
+
+Table rebuilds skip generated columns in `insert … select` statements, letting SQLite recompute every value.
+
+### Views, triggers, and virtual tables
+
+Declare views, triggers, and full-text virtual tables alongside your base tables:
+
+```sql title="reylo/schema.sql"
+create table notes (
+  id integer primary key,
+  body text not null
+) strict;
+
+create view long_notes as
+  select id, body from notes where length(body) > 200;
+
+create virtual table notes_fts using fts5(
+  body,
+  content='notes',
+  content_rowid='id'
+);
+
+create trigger notes_ai after insert on notes begin
+  insert into notes_fts (rowid, body) values (new.id, new.body);
+end;
+```
+
+External-content FTS4 and FTS5 tables (`content='notes'`) recreate without dropping source rows. Reylo appends `insert into notes_fts (notes_fts) values ('rebuild');` when creating or changing the index. It also appends that statement when a rebuild of `notes` changes indexed columns or keys.
+
+Standalone virtual tables and contentless FTS tables (`content=''`) hold their own data. Changing one drops and recreates it, so Reylo refuses until you pass `--drop`. Internal shadow tables like `notes_fts_data` and `notes_fts_idx` are ignored automatically.
+
+### Ignored tables
+
+Reylo Migrate ignores internal and platform-managed tables in every comparison, diff, and wipe:
+
+| Tool or platform | Ignored objects |
+| --- | --- |
+| SQLite | `sqlite_*` internal tables, including `sqlite_sequence` |
+| Litestream | `_litestream_seq` and `_litestream_lock` |
+| Cloudflare D1 and Durable Objects | `_cf_*` tables inside Cloudflare runtime files |
+| Turso engine and libSQL | `__turso_internal_*` tables, `using backing_btree` indexes, and libSQL vector shadow tables |
+| Wrangler and other tools | `d1_migrations`, custom `migrations_table` tables, and other migration tools' history tables |
+
+Add custom ignored tables under [`migrate.exclude`](/docs/configuration#migrateexclude) in `.reylo.yaml`.
 
 ## Transactions, locking, and shadows
 

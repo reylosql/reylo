@@ -2900,6 +2900,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let resolve = |name: &str| -> Option<String> { tables.contains(name).then(|| name.to_string()).or_else(|| tables.iter().find(|k| k.rsplit_once('.').is_some_and(|(_, t)| t == name)).cloned()) };
     let mut hazards: Vec<Hazard> = Vec::new();
     let mut truncated: BTreeSet<String> = BTreeSet::new();
+    // Each table truncated, with the line of the file the truncate starts on: a read after it
+    // reads no row.
+    let mut truncated_at: Vec<(String, usize)> = Vec::new();
     let mut validated: BTreeSet<(String, String)> = BTreeSet::new();
     // The tables an earlier statement of the file locked against writes, until it commits.
     let mut locked: BTreeSet<String> = BTreeSet::new();
@@ -2945,6 +2948,10 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // expression: (table, column).
     let mut retyped: Vec<(String, String)> = Vec::new();
     let mut expressed: Vec<(String, String)> = Vec::new();
+    // The named not nulls the file adds unproven, and the columns it gives an identity: one an
+    // identity needs is read as `set not null`'s is, and refused alike; another is said.
+    let mut named_unproven: Vec<(String, String)> = Vec::new();
+    let mut identified: BTreeSet<(String, String)> = BTreeSet::new();
     let mut add = |table: &str, what: String| {
         let hazard = Hazard { table: table.to_string(), what };
         if !hazards.contains(&hazard) {
@@ -3008,7 +3015,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                     let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || validated.contains(&(table.clone(), name.clone()))));
                                     nulled.insert((table.clone(), column.clone()));
                                     if !proven {
-                                        warn(&table, format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&column)));
+                                        named_unproven.push((table.clone(), column));
                                     }
                                 } else if (is(c.contype, ConstrType::ConstrUnique) || is(c.contype, ConstrType::ConstrPrimary) || is(c.contype, ConstrType::ConstrExclusion)) && c.indexname.is_empty() {
                                     add(&table, format!("builds an index on {table} while it blocks reads and writes to it"));
@@ -3024,6 +3031,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                             }
                             At::AtDropConstraint => {
                                 dropped.insert((table.clone(), cmd.name.clone()));
+                            }
+                            At::AtAddIdentity => {
+                                identified.insert((table.clone(), cmd.name.clone()));
                             }
                             At::AtDropNotNull => {
                                 nulled.remove(&(table.clone(), cmd.name.clone()));
@@ -3115,7 +3125,6 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                             | At::AtGenericOptions
                             | At::AtDetachPartition
                             | At::AtDetachPartitionFinalize
-                            | At::AtAddIdentity
                             | At::AtSetIdentity
                             | At::AtDropIdentity => {}
                             // A column's new type rewrites the table or builds its indexes again,
@@ -3178,8 +3187,10 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     }
                 }
                 Some(N::TruncateStmt(t)) => {
+                    let line = m.sql.get(..raw.stmt_location.max(0) as usize).map_or(0, |s| s.matches('\n').count());
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
+                            truncated_at.extend(resolve(&named(r)).map(|t| (t, line)));
                             truncated.extend(resolve(&named(r)));
                         }
                     }
@@ -3189,6 +3200,14 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         }
         }
     });
+    for (table, column) in named_unproven {
+        let what = format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&column));
+        if identified.contains(&(table.clone(), column)) {
+            add(&table, what);
+        } else {
+            warn(&table, what);
+        }
+    }
     // The default partition a table there before became earlier in the file, by its parent as written.
     let mut attached_defaults: BTreeMap<String, String> = BTreeMap::new();
     for (parent, attached, made, is_default) in &partitioned {
@@ -3384,7 +3403,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     }
     run(db, m).await?;
     let mut found: Vec<String> = Vec::new();
-    for (k, ((_, sequence), was)) in reads.iter().zip(&was).enumerate() {
+    for (k, ((at, sequence), was)) in reads.iter().zip(&was).enumerate() {
         let now = db.rows(&fed(sequence)).await.map(|rows| columns(&rows)).unwrap_or_default();
         let ahead = aheads.get(k).cloned().unwrap_or_default();
         let owner = db.rows(&format!("select relname from pg_class where oid = ({sequence})::regclass")).await.ok().and_then(|r| r.first().map(|r| r.text("relname").to_string())).unwrap_or_default();
@@ -3415,13 +3434,15 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             }
         }
         for (table, oid) in read {
-            if before.values().any(|s| s.oid == oid) && !found.contains(&table) {
+            if before.values().any(|s| s.oid == oid) && !truncated_at.iter().any(|(t, line)| *t == table && line < at) && !found.contains(&table) {
                 found.push(table);
             }
         }
     }
     for table in &found {
-        add(table, format!("reads every row of {table} while it blocks writes to it, to move a sequence past them"));
+        // A new identity's file holds the lock its adding takes, which blocks reads too.
+        let blocks = if identified.iter().any(|(t, _)| t == table) { "reads and writes" } else { "writes" };
+        add(table, format!("reads every row of {table} while it blocks {blocks} to it, to move a sequence past them"));
     }
     // A table renamed keeps its storage; one given new storage was copied, but for a truncate,
     // which empties it at once. An index given new storage on a table that wasn't copied was

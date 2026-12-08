@@ -1,0 +1,16 @@
+# sccache over GitHub's cache, as each job that compiles Rust uses it, set for the job's later steps. Its
+# server starts without the read and write it would otherwise make to check the cache, since a refused read
+# there (a 503 while the account's cache egress is over its limit) failed every compile after it; a read
+# refused during the build is a miss, and a write refused only counted. The version is pinned, as the one
+# these settings were checked against.
+name: sccache
+description: Installs sccache and makes it, over GitHub's cache, the job's RUSTC_WRAPPER
+runs:
+  using: composite
+  steps:
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0
+    - shell: bash
+      run: |
+        { echo "SCCACHE_GHA_ENABLED=true"; echo "SCCACHE_SKIP_CACHE_CHECK=true"; echo "RUSTC_WRAPPER=sccache"; } >> "$GITHUB_ENV"
