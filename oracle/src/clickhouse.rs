@@ -596,15 +596,13 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                         problems.push(format!("{file}: column {name} is typed as {} (with {})", column["name"], shown()));
                     }
                     // ClickHouse folds a value it knows as the statement runs into what it computes,
-                    // which comes back as a type the analysis's keeps, and the run time takes it.
-                    let matched = matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
+                    // which comes back as a type the analysis's keeps, and the run time takes it. A
+                    // column the analysis types `unknown` names no type to hold it against.
+                    let matched = described.is_empty() || matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
                     match &came {
                         _ if matched => {
                             held.insert((state, format!("type of {name}")));
                         }
-                        // A column computed from a scalar subquery the server folded in takes its type
-                        // from the rows the subquery finds, past nullability too (a documented limit).
-                        _ if column["folded"].as_bool() == Some(true) => notes.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {}): it is computed from a scalar subquery, whose answer ClickHouse folds into its type", shown())),
                         _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
                     named.push((came, matched));

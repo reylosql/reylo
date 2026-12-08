@@ -190,19 +190,12 @@ pub struct Column {
     /// a type the analysis read. The format's field leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
-    /// Whether the column is computed from a scalar subquery the server folded in as it described the
-    /// statement, so its type follows the rows the subquery found: `described` is the type it has
-    /// where the subquery finds none, a `Nullable` where one holds it, and a result where it finds
-    /// one carries a type `described` keeps (engine/clickhouse/src/types.rs, `kept`), or, where
-    /// the answer changes the type past nullability, one it does not: a documented limit.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub folded: bool,
 }
 
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None, folded: false }
+        Column { name: name.into(), ty, nullable, comment: None, delimiter: None, described: None }
     }
 
     /// The column as the format writes it: a field of the result's record.

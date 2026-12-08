@@ -7,6 +7,10 @@
 -- int_branch.sql (--generate clickhouse --seed 1796450582 --case 26): a parameter's value settles the CASE, which comes back as its branch's UInt8 where the statement computes an Int64.
 CREATE TABLE t0_26 (c0 UInt64 DEFAULT 0, c1 LowCardinality(Nullable(String)), CONSTRAINT k0 CHECK c0 > -100) ENGINE = MergeTree ORDER BY c0;
 
+-- decimal_branch.sql (--generate clickhouse --seed 1796450582 --case 440): a scalar subquery's answer settles the CASE, to no branch, a Nullable(Nothing), where the table holds a row, and to its Decimal branch where it holds none.
+CREATE TABLE t0_440 (c0 Nullable(Int64), c1 Array(String)) ENGINE = Memory;
+INSERT INTO t0_440 (c0, c1) VALUES (7, ['a']), (1, ['a']), (7, ['a']), (0, []);
+
 -- decimal_constant_branch.sql (--generate clickhouse --seed 46840458970 --case 174): a constant settles the CASE past a parameter's branch, which drops the Nullable a CASE with no ELSE has.
 CREATE TABLE t1_174 (c0 Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple();
 CREATE VIEW v1_174 AS SELECT 'a' AS c0 FROM t1_174 AS a3 WHERE (true < false OR 1.5 <> a3.c0);

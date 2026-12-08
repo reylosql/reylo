@@ -71,7 +71,7 @@ Drop the `clickhouse+` prefix when passing the URL to `@clickhouse/client`. Add 
 | `http_header_<name>=` | Sends a custom HTTP header on every request |
 | `pathname=` | Prepends a base path when ClickHouse sits behind a proxy |
 
-A read-only user is enough to type-check `SELECT`, `DELETE` and `UPDATE` statements. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
+A read-only user with `readonly = 2` can type-check `SELECT`, `DELETE`, and `UPDATE` statements. Users with `readonly = 1` are refused, because type checking changes query settings. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
 
 Behind a load balancer, the type check keeps an analysis only once every replica that answered it has shown the schema it was made for. It tells replicas apart by their `display_name`, the host's name by default, so give each replica its own. It types faster where a connection stays on one replica, as with ClickHouse Cloud's [replica-aware routing](https://clickhouse.com/docs/products/cloud/features/infrastructure/replica-aware-routing), which its requests ask for.
 
@@ -98,7 +98,7 @@ How Reylo uses your client:
 
 ## Where types come from [#sources]
 
-Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. Scalar subqueries are the one exception, since ClickHouse evaluates them while describing the query.
+Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
@@ -201,7 +201,7 @@ A column can be null only when ClickHouse types it as `Nullable` or `Variant`. C
 
 - **A `LEFT JOIN`'s missing row** fills non-nullable columns with default values like `0` or `''`. Enable `join_use_nulls` to make them `Nullable` instead (arrays and maps stay empty).
 - **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
-- **A scalar subquery or anything computed from it** is typed nullable, even when ClickHouse describes it as non-nullable.
+- **A scalar subquery** is also described with empty tables. Any `NULL` from an empty table stays nullable even when your dev database has rows.
 
 A default left join returns non-null columns from the joined table:
 
@@ -521,7 +521,7 @@ These column types and statement forms require an explicit projection or your ra
 | Non-UTF-8 bytes in `String` or `FixedString` columns, such as hashes | Encode as text with `hex(x)` or `base64Encode(x)` |
 | Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
 | Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
-| Columns computed from a scalar subquery when its result changes the type beyond nullability, such as decimal scale or array element type | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
+| Columns computed from a scalar subquery over a table function or dictionary (`s3()`, `url()`, `dictGet`) whose rows change the result type | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
 | `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
 | Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
 
