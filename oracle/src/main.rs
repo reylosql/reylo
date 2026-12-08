@@ -851,11 +851,27 @@ pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<R
 
 /// The case's statements run over its seeded states, on libSQL for a libSQL case, with the
 /// engine's connection to the file closed first.
+///
+/// libSQL is built on an older SQLite than the one the engine reads statements with, and answers
+/// some of them otherwise. A problem a libSQL run shows that SQLite, run on the same file with the
+/// same rows and values, does not, is libSQL's own answer, and a note; one SQLite shows too, or
+/// one of a statement SQLite never ran, stays a problem. A case SQLite cannot run keeps them all.
 pub(crate) fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
     if case.join("libsql").exists() {
         drop(db);
         let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
-        return seed::check_sqlite(&lib, analyzed, timeout_ms);
+        let mut report = seed::check_sqlite(&lib, analyzed, timeout_ms)?;
+        drop(lib);
+        if report.problems.is_empty() {
+            return Ok(report);
+        }
+        let Ok(sqlite) = rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) else { return Ok(report) };
+        // SQLite ran the statement on the seeded rows, not only on empty tables.
+        let ran = |problem: &str| problem.split_once(": ").is_some_and(|(statement, _)| analyzed.iter().any(|(f, _, _)| f == statement) && !sqlite.unchecked.iter().chain(&sqlite.empty_only).any(|(f, _)| f == statement));
+        let (kept, own): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| sqlite.problems.contains(p) || !ran(p));
+        report.problems = kept;
+        report.notes.extend(own.into_iter().map(|p| format!("{p}: libSQL's own answer, which SQLite {} does not give on the same rows", rusqlite::version())));
+        return Ok(report);
     }
     seed::check_sqlite(&db, analyzed, timeout_ms)
 }
