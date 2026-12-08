@@ -1,5 +1,5 @@
 // What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -331,43 +331,22 @@ export async function declarations(root: string, files: Record<string, string>):
 
 /** What the content mapper answers for each file of `files` (name to content) in the project at `root`, through its own JSON-RPC process, as the type check runs it: the declaration and its diagnostics. */
 export async function transform(root: string, files: Record<string, string>): Promise<Record<string, { text: string; diagnostics: Diagnostic[] }>> {
-  const child = spawn(process.execPath, [MAPPER], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
-  const pending = new Map<number, (result: unknown) => void>();
-  let buffer = Buffer.alloc(0);
-  child.stdout.on("data", (chunk: Buffer) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (;;) {
-      const end = buffer.indexOf("\r\n\r\n");
-      if (end === -1) return;
-      const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, end).toString("ascii"))![1]);
-      if (buffer.length < end + 4 + length) return;
-      const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
-      buffer = buffer.subarray(end + 4 + length);
-      pending.get(message.id)?.(message.error ? Promise.reject(new Error(message.error.message)) : message.result);
-    }
-  });
-  let id = 0;
-  const call = (method: string, params: unknown) =>
-    new Promise<any>((resolve) => {
-      pending.set(++id, resolve);
-      const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }), "utf8");
-      child.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-      child.stdin.write(body);
-    });
+  const child = spawn(process.execPath, [MAPPER], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  child.stderr.pipe(process.stderr);
+  const server = rpc("the content mapper", child);
   try {
-    await call("initialize", { protocolVersion: 1 });
-    await call("openProject", { projectHandle: "p", configFileName: join(root, "tsconfig.json"), options: {} });
+    await server.request("initialize", { protocolVersion: 1 });
+    await server.request("openProject", { projectHandle: "p", configFileName: join(root, "tsconfig.json"), options: {} });
     const out: Record<string, { text: string; diagnostics: Diagnostic[] }> = {};
     for (const [name, content] of Object.entries(files)) {
-      const result = await call("transform", { fileName: join(root, name), content, projectHandle: "p" });
+      const result = await server.request("transform", { fileName: join(root, name), content, projectHandle: "p" });
       out[name] = { text: result.text, diagnostics: reportedDiagnostics(result) };
     }
-    await call("closeProject", { projectHandle: "p" });
+    await server.request("closeProject", { projectHandle: "p" });
     for (const [name, content] of Object.entries(files)) sameTypescript(root, name, content, out[name]!.text);
     return out;
   } finally {
-    child.stdin.end();
-    await new Promise((resolve) => child.once("exit", resolve));
+    await server.end();
   }
 }
 
@@ -388,14 +367,50 @@ function sameTypescript(root: string, name: string, content: string, module: str
 
 /** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for. */
 export function languageServer(root: string, settings: object | null = null) {
-  const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "ignore"] });
-  const pending = new Map<number, (result: any) => void>();
-  let buffer = Buffer.alloc(0);
+  const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
+  const server = rpc("the language server", child, (method, params: any) => (method === "workspace/configuration" ? params.items.map(() => settings) : null), "result");
+  const close = async () => {
+    await server.request("shutdown", undefined);
+    server.notify("exit", undefined);
+    await server.end();
+  };
+  return { request: server.request, notify: server.notify, close };
+}
+
+/**
+ * A JSON-RPC client over a child's stdio with LSP framing, which answers the child's own requests
+ * with `answer`, and gives an error the child answers as the request's failure, or with `errors` at
+ * "result" as its result, which a language server's error leaves undefined. A request the child leaves unanswered fails rather than waits: when the child exits
+ * first, and when no answer comes within two minutes, either way naming the method and the last of
+ * what the child wrote on stderr, so a test that loses its server fails with the reason instead of
+ * holding the run until its job's timeout.
+ */
+function rpc(name: string, child: ChildProcessWithoutNullStreams, answer: (method: string, params: unknown) => unknown = () => null, errors: "reject" | "result" = "reject") {
+  const pending = new Map<number, { method: string; resolve: (result: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+  });
+  const failure = (what: string) => new Error(`${name} ${what}${stderr.trim() ? `; its stderr ended:\n${stderr.trim()}` : ""}`);
+  const settle = (id: number, outcome: (entry: { resolve: (result: any) => void; reject: (error: Error) => void }) => void) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    outcome(entry);
+  };
+  let exited = false;
+  child.once("exit", (code, signal) => {
+    exited = true;
+    for (const [id, { method }] of pending) settle(id, ({ reject }) => reject(failure(`exited (${signal ?? `code ${code}`}) before it answered ${method}`)));
+  });
   const write = (message: object) => {
     const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...message }), "utf8");
     child.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
     child.stdin.write(body);
   };
+  let buffer = Buffer.alloc(0);
   child.stdout.on("data", (chunk: Buffer) => {
     buffer = Buffer.concat([buffer, chunk]);
     for (;;) {
@@ -405,22 +420,27 @@ export function languageServer(root: string, settings: object | null = null) {
       if (buffer.length < end + 4 + length) return;
       const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
       buffer = buffer.subarray(end + 4 + length);
-      // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
-      if (message.method && message.id !== undefined) write({ id: message.id, result: message.method === "workspace/configuration" ? message.params.items.map(() => settings) : null });
-      else if (message.id !== undefined) pending.get(message.id)?.(message.result);
+      if (message.method && message.id !== undefined) write({ id: message.id, result: answer(message.method, message.params) });
+      else if (message.id !== undefined) settle(message.id, ({ resolve, reject }) => (message.error && errors === "reject" ? reject(new Error(message.error.message)) : resolve(message.result)));
     }
   });
   let id = 0;
   const request = (method: string, params: unknown) =>
-    new Promise<any>((resolve) => {
-      pending.set(++id, resolve);
-      write({ id, method, params });
+    new Promise<any>((resolve, reject) => {
+      if (exited) return reject(failure(`had exited before ${method} was sent`));
+      const sent = ++id;
+      const timer = setTimeout(() => settle(sent, ({ reject }) => reject(failure(`answered no ${method} within two minutes`))), 120_000);
+      pending.set(sent, { method, resolve, reject, timer });
+      write({ id: sent, method, params });
     });
   const notify = (method: string, params: unknown) => write({ method, params });
-  const close = async () => {
-    await request("shutdown", undefined);
-    notify("exit", undefined);
+  // Ends the child: its stdin closed, and killed if it hasn't exited within ten seconds.
+  const end = async () => {
+    child.stdin.end();
+    if (exited) return;
+    const kill = setTimeout(() => child.kill(), 10_000);
     await new Promise((resolve) => child.once("exit", resolve));
+    clearTimeout(kill);
   };
-  return { request, notify, close };
+  return { request, notify, end };
 }
