@@ -3841,7 +3841,9 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
 
 /// The files against the lock, as every command that reads them says it: the lock's own problems,
 /// and how schema.sql stands against the lock's checksum. Status, deploy and its dry run all take
-/// them from here, so that no two say different things of the same files.
+/// them from here, so that no two say different things of the same files. A lock with no checksum
+/// of schema.sql is status's alone to say: a deploy runs the migrations, and needs no proof that
+/// they reach schema.sql.
 struct LockCheck {
     problems: Vec<Problem>,
     /// schema.sql against the lock's checksum: held to it only where the lock agrees with the files
@@ -4093,9 +4095,9 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     if let Some(problem) = missing_dir(opts, &history) {
         return Ok(Plan { problems: vec![problem], ..Plan::default() });
     }
-    // The files against the lock come first, as status says them, then what this database ran: a
-    // migration edited since a database ran it is both, and what to do depends on whether its lock
-    // was written again too.
+    // The files against the lock, as status says them, before what this database ran: a migration
+    // edited since a database ran it is both, and what to do depends on whether its lock was
+    // written again too.
     let lock_check = LockCheck::of(opts, &files, opts.schema_text_unrun().as_deref());
     let schema_stamp = lock_check.stamp_problem(opts);
     problems.extend(lock_check.problems);
@@ -6719,7 +6721,8 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     let mut plan = plan;
     // A deploy refuses a schema.sql that changed since the lock was written, which a dry run holds
     // to the migrations instead: the command after it would build for a deploy that never runs.
-    if command.is_some() {
+    // A database ahead of the files had it from the check already, which held it to the lock's checksum alone.
+    if command.is_some() && !plan.problems.iter().any(|p| p.code == "schema-sql-changed") {
         plan.problems.extend(LockCheck::of(opts, &opts.migrations()?.0, opts.schema_text()?.as_deref()).stamp_problem(opts));
     }
     if !plan.ok() {
@@ -9876,7 +9879,9 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         }
     }
     // The lock against the files, and schema.sql against the lock's checksum, once the lock agrees.
-    let LockCheck { problems: lock_problems, stamp: stamped } = LockCheck::of(opts, &files, schema_sql.as_deref());
+    let lock_check = LockCheck::of(opts, &files, schema_sql.as_deref());
+    let schema_refusal = lock_check.stamp_problem(opts);
+    let LockCheck { problems: lock_problems, stamp: stamped } = lock_check;
     let lock_state: serde_json::Value = match opts.lock_state() {
         lock::State::Missing => {
             said.push(no_lock_line());
@@ -9903,7 +9908,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     match stamped {
         // A draft written from schema.sql makes the change the checksum doesn't hold yet, until development locks it.
         Stamp::Changed if drafts => said.push(then(note(format!("Until the draft migrations are locked, {} isn't checked against the lock", opts.schema_shown())), &[("To lock them", &["reylo migrate dev"])])),
-        Stamp::Changed => problems.push(stamp_problem(opts)),
+        Stamp::Changed => problems.extend(schema_refusal),
         Stamp::Unproven => problems.push(unproven_problem(opts)),
         _ => said.push(stamp_line(opts, stamped)),
     }

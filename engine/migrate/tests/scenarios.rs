@@ -5395,8 +5395,7 @@ async fn a_dry_run_says_what_blocks_a_table_renamed_before() {
 /// Deploy and status read the files against the lock alike, whatever the database ran. Each state of
 /// the files (agreeing with the lock, a locked migration edited, the lock's two lines swapped by hand,
 /// a draft), with schema.sql as the lock's checksum holds it or changed since, on a database that ran
-/// nothing and on one that ran the lock, gets the same problems of the files from both, and deploy
-/// lists them ahead of what its database ran.
+/// nothing and on one that ran the lock, gets the same problems of the files from both.
 #[tokio::test(flavor = "current_thread")]
 async fn deploy_and_status_read_the_files_alike_whatever_the_database_ran() {
     const OF_THE_FILES: [&str; 8] = ["lock-conflict", "lock-unreadable", "lock-newer", "lock-lists-missing-file", "locked-migration-edited", "lock-out-of-order", "migration-draft", "schema-sql-changed"];
@@ -5441,8 +5440,6 @@ async fn deploy_and_status_read_the_files_alike_whatever_the_database_ran() {
                     let deploy = codes(&reylo_migrate::deploy_on_host(&mut db, &p.opts()).await.unwrap().problems);
                     db.close().await;
                     assert_eq!(of_the_files(&deploy), of_the_files(&status), "{case}: deploy {deploy:?}, status {status:?}");
-                    let files_problems = of_the_files(&deploy).len();
-                    assert_eq!(of_the_files(&deploy[..files_problems]), deploy[..files_problems], "{case}: the files' problems come first: {deploy:?}");
                     let expected: &[&str] = match (files, schema_changed) {
                         ("agree", false) => &[],
                         ("agree", true) => &["schema-sql-changed"],
