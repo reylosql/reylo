@@ -1,6 +1,6 @@
--- loses data: readings.label stops being a virtual column, which leaves its rows without the values it computed
--- loses data: readings.later becomes a generated column, which replaces its values with the expression's
--- loses data: readings.plain becomes a generated column, which replaces its values with the expression's
+-- loses data: readings.label changes from a virtual column to a plain one, which leaves its rows without the values it computed
+-- loses data: readings.later changes to a generated column, which replaces its values with the expression's
+-- loses data: readings.plain changes to a generated column, which replaces its values with the expression's
 alter table readings
   drop column doubled,
   drop column tripled,

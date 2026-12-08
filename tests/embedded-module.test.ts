@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { REYLO_VERSION } from "../src/engine.ts";
 import { nativeBinary } from "../src/native.ts";
 import { embeddedModule, lockChecksum, projectMigrations, readLock, schemaChecksum } from "../src/embedded-module.ts";
 
@@ -59,7 +60,7 @@ test("the bundle carries the locked migrations in the lock's order, and a draft 
   // A draft, which the lock doesn't list yet, is refused, as a deploy refuses it.
   await change(root, "age", "create table users (id integer primary key, name text not null, bio text, age int);\n", false);
   const [, , age] = readdirSync(join(root, "reylo", "migrations")).sort();
-  assert.equal((await projectMigrations(root)).error, `The lock doesn't list reylo/migrations/${age} yet: run it in development to lock it, with reylo migrate dev`);
+  assert.equal((await projectMigrations(root)).error, `The lock doesn't list ${age} yet\n  Run it in development to lock it:\n    reylo migrate dev`);
   migrate(root, "dev");
   assert.deepEqual(await names(root), [users, bio, age]);
 });
@@ -75,10 +76,10 @@ test("a file that isn't a migration, or a schema.sql the lock's checksum isn't o
   writeFileSync(schema, `-- the users\n${text.replace(/ /g, "  ")}`);
   assert.deepEqual(await names(root), [users]);
   writeFileSync(schema, text.replace("name text not null", "name text not null, bio text"));
-  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written, in reylo\/schema\.sql: if the schema changed, write and run a migration/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The schema changed since the lock was written\n  The lock holds a checksum of reylo\/schema\.sql from when the migrations last matched it\.\n/);
   writeFileSync(schema, text);
   writeFileSync(join(root, "reylo", "migrations", "notes.sql"), "select 1;\n");
-  const stray = "Not a migration: notes.sql, in reylo/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _";
+  const stray = "A file in reylo/migrations isn't a migration: notes.sql\n  Migrations in reylo/migrations are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _.";
   assert.equal((await projectMigrations(root)).error, stray);
   // With no lock, a stray is refused too, never run as a migration.
   rmSync(join(root, "reylo", "reylo.lock"));
@@ -95,14 +96,14 @@ test("a lock with a merge's conflict markers, or one that lists a file the folde
   const lock = join(root, "reylo", "reylo.lock");
   const text = readFileSync(lock, "utf8");
   writeFileSync(lock, text.replace(/^migrations:\n/m, "migrations:\n<<<<<<< HEAD\n  - name: 20261110000000_a.sql\n    checksum: 0123abcd\n=======\n  - name: 20261110000000_b.sql\n    checksum: 4567cdef\n>>>>>>> branch\n"));
-  assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict, in reylo\/reylo\.lock: keep main's lines, then run reylo migrate dev/);
-  assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock has a merge conflict, in reylo\/reylo\.lock/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict\n  Another branch added migrations too\.\n[\s\S]*\n    git checkout --theirs reylo\/reylo\.lock\n[\s\S]*\n    reylo migrate dev$/);
+  assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock has a merge conflict\\n/);
   // jj's markers, lengthened past a line in the file that starts like one.
   writeFileSync(lock, text.replace(/^migrations:\n/m, "migrations:\n<<<<<<<<<<< conflict 1 of 1\n+++++++++++ side #1\n  - name: 20261110000000_a.sql\n    checksum: 0123abcd\n>>>>>>>>>>> conflict 1 of 1 ends\n"));
-  assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict, in reylo\/reylo\.lock/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The lock has a merge conflict\n/);
   writeFileSync(lock, text);
   renameSync(join(root, "reylo", "migrations", users!), join(root, "aside.sql"));
-  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^The lock lists ${users!.replace(".", "\\.")}, which reylo/migrations doesn't have: write it back from a database that ran it, with reylo migrate history pull`));
+  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^The lock lists ${users!.replace(".", "\\.")}, which isn't in reylo/migrations\n  Restore it from a database that ran it:\n    reylo migrate history pull$`));
 });
 
 test("a migration edited after it was locked, or lines merged out of order, give migrate the deploy's refusal", async () => {
@@ -117,7 +118,7 @@ test("a migration edited after it was locked, or lines merged out of order, give
   writeFileSync(file, `-- the profile's text\r\n${text.replace(/\n/g, "\r\n").replace(/ /g, "  ")}\r\n`);
   assert.deepEqual(await names(root), [users, bio]);
   writeFileSync(file, text.replace("bio text", "bio text not null default ''"));
-  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^Migration reylo/migrations/${bio!.replace(".", "\\.")} changed after it was locked: a database that ran the old text refuses it`));
+  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^Migration ${bio!.replace(".", "\\.")} changed after it was locked\n  A database that ran the old text refuses it`));
   writeFileSync(file, text);
   // Two branches that each locked a migration after users, merged as "accept both": the second
   // line is chained after users, not after the line before it.
@@ -127,7 +128,7 @@ test("a migration edited after it was locked, or lines merged out of order, give
   const age = "20990101000000_age.sql";
   writeFileSync(join(root, "reylo", "migrations", age), "alter table users add column age int;\n");
   writeFileSync(lock, lines.replace(/^  - name: .*\n    checksum: .*\n(?![\s\S]*^  - )/m, (bioEntry) => `  - name: ${age}\n    checksum: '${lockChecksum(sum, age, "alter table users add column age int;")}'\n${bioEntry}`));
-  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^The lock was merged out of order at ${bio!.replace(".", "\\.")}`));
+  assert.match((await projectMigrations(root)).error ?? "", new RegExp(`^The lock was merged out of order at ${bio!.replace(".", "\\.")}\n  It was locked right after ${users!.replace(".", "\\.")}\. `));
 });
 
 test("a lock written up to 0.8.2, each entry one line, gives the same migrations", async () => {
@@ -164,11 +165,11 @@ test("the lock reads as the command line reads it: keys in either order, quoted 
 
 test("the lock refuses what the command line refuses: a key it doesn't know, a key twice, an entry without its name or checksum", () => {
   for (const [text, why] of [
-    ["migrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n", "its line 4 has `transaction`, which an entry doesn't have"],
-    ["migrations:\n  - name: a.sql\n    checksum: 00000000\n    checksum: c86e9de4\n", "its line 4 gives `checksum` a second time"],
+    ["migrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n", "its line 2 has `transaction`, which an entry doesn't have"],
+    ["migrations:\n  - name: a.sql\n    checksum: 00000000\n    checksum: c86e9de4\n", "its line 2 gives `checksum` a second time"],
     ["migrations:\n  - name: a.sql\n", "the entry at its line 2 has no checksum"],
     ["migrations:\n  - checksum: c86e9de4\n", "the entry at its line 2 has no name"],
-    ["migrations:\n  - a.sql\n", '"a.sql" is a migration\'s name and its checksum'],
+    ["migrations:\n  - a.sql\n", 'its line 2 doesn\'t parse: "a.sql" is a migration\'s name and its checksum'],
     ["schema: c7bf681b\nschema:\nmigrations:\n", "its line 2 gives `schema` a second time"],
     ...["0", "01", "+1", "0x2", "1.0", "one"].map((v) => [`version: ${v}\nmigrations:\n`, `\`version: ${v}\` isn't a lock's version`] as const),
     ["version: 'null'\nmigrations:\n", "`version: null` isn't a lock's version"],
@@ -194,12 +195,12 @@ test("a lock the command line refuses gives migrate its error, and a quoted sche
   const text = readFileSync(lock, "utf8");
   // A name that isn't a migration file, a directory's included.
   writeFileSync(lock, text.replace(/^  - name: \S+$/m, "  - name: ."));
-  assert.match((await projectMigrations(root)).error ?? "", /^The lock lists \., which reylo\/migrations doesn't have/);
+  assert.match((await projectMigrations(root)).error ?? "", /^The lock lists \., which isn't in reylo\/migrations\n/);
   assert.match(text, /^# On a conflict, keep main's and run reylo migrate dev\nversion: 1\nschema: /);
   writeFileSync(lock, text.replace(/^version: 1$/m, "version: 2"));
-  assert.match((await projectMigrations(root)).error ?? "", /^A newer Reylo wrote reylo\/reylo\.lock: it is a lock of version 2, and this reylo reads version 1 and older, so upgrade reylo to read it$/);
+  assert.match((await projectMigrations(root)).error ?? "", /^A newer Reylo wrote reylo\/reylo\.lock\n  Its format is version 2, and Reylo \S+ reads up to version 1\.\n  Upgrade Reylo to read it\.$/);
   writeFileSync(lock, text.replace(/^(    checksum: .*)$/m, "$1\n    transaction: false"));
-  assert.match((await projectMigrations(root)).error ?? "", /^Reylo can't read reylo\/reylo\.lock as a lock, since its line \d+ has `transaction`, which an entry doesn't have: write it again from a database that ran its migrations, with reylo migrate history pull$/);
+  assert.match((await projectMigrations(root)).error ?? "", /^Reylo can't read reylo\/reylo\.lock as a lock\n  Its line \d+ doesn't parse\.\n  Write it again from a database that ran its migrations:\n    reylo migrate history pull$/);
   assert.match(text, /^schema: '?[0-9a-f]{8}'?$/m);
   writeFileSync(lock, text.replace(/^schema: '?([0-9a-f]+)'?$/m, 'schema: "$1"'));
   assert.equal((await projectMigrations(root)).error, undefined);
@@ -224,13 +225,31 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
   const old = join(root, "reylo", "reylo-lock.yaml");
   const text = readFileSync(lock, "utf8");
   renameSync(lock, old);
-  assert.equal((await projectMigrations(root)).error, "The lock still has its old name, reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj");
+  assert.match((await projectMigrations(root)).error ?? "", /^The lock still has its old name, reylo\/reylo-lock\.yaml\n[\s\S]*\n    git mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n/);
   assert.match((await embeddedModule(root)).code, /^export const embedded = \{"error":"The lock still has its old name, reylo\/reylo-lock\.yaml/);
   assert.ok((await embeddedModule(root)).watched.includes(old));
   writeFileSync(lock, text);
-  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock exist: .* with git rm reylo\/reylo-lock\.yaml, or rm reylo\/reylo-lock\.yaml in jj$/);
+  assert.match((await projectMigrations(root)).error ?? "", /^Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock exist\n[\s\S]*\n    rm reylo\/reylo-lock\.yaml$/);
   rmSync(old);
   assert.equal((await projectMigrations(root)).error, undefined);
+});
+
+// The cases engine/migrate/src/commands.rs's and rust/reylo-build's tests read too, so that each refusal reads as `reylo migrate` prints it.
+test("each refusal of the lock and the migrations directory reads as reylo migrate prints it", async () => {
+  type Case = { why: string; dir?: string; files: Record<string, string>; refusal: string[] };
+  const { cases }: { cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/migrate/tests/lock-refusal-cases.json", import.meta.url), "utf8"));
+  // Windows' shells take a quoted word in double quotes: each command's line, four spaces in.
+  const quoted = (text: string) => (process.platform === "win32" ? text.split("\n").map((line) => (line.startsWith("    ") ? line.replace(/'([^'\n]*)'/g, '"$1"') : line)).join("\n") : text);
+  for (const c of cases) {
+    const root = project();
+    if (c.dir !== undefined) writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./dev.sqlite\ndir: ${c.dir}\n`);
+    for (const [path, text] of Object.entries(c.files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    assert.equal((await projectMigrations(root)).error, quoted(c.refusal.join("\n").replace("{reylo}", REYLO_VERSION)), c.why);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a project with no migrations gives the bundle none, and builds as before", async () => {

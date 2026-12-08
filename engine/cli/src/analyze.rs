@@ -227,22 +227,22 @@ impl Target {
     /// database `url` names, else the project's; `command` names the command in a notice.
     pub(crate) fn read(command: &str, sql: Option<String>, paths: &[String], url: Option<String>) -> Result<Target, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        // Read as Node reads it, a variable that is not UTF-8 lossily, rather than refused.
-        let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
-        let project = Project::resolve(&cwd, env)?;
+        let project = project(&cwd)?;
         if let Some(notice) = project.notice() {
             eprintln!("reylo {command}: {notice}");
         }
         let mut inputs: Vec<Input> = sql.map(|sql| Input { file: None, path: None, sql }).into_iter().collect();
-        // The files a directory's search left out because git ignores them, which a message saying
-        // none was found names.
-        let mut ignored = Vec::new();
-        for path in paths {
-            inputs.extend(read_inputs(path, &cwd, &mut ignored)?);
-        }
+        let (found, ignored) = files(paths, &cwd)?;
+        inputs.extend(found);
         if inputs.is_empty() {
             return Err(reylo_build::files::none_found(paths, &ignored, &cwd));
         }
+        Target::of(project, inputs, url, cwd)
+    }
+
+    /// The project `project` and its database, which `url` names, else the project's, with the
+    /// statements `inputs`.
+    pub(crate) fn of(project: Project, inputs: Vec<Input>, url: Option<String>, cwd: PathBuf) -> Result<Target, String> {
         let given = url.is_some();
         let (url, source) = match url.map(|url| Ok(Some((url, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
             Ok(Some((url, source))) if !url.is_empty() => (url, source),
@@ -278,6 +278,13 @@ impl Target {
     }
 }
 
+/// The project around `cwd`, with the environment read as Node reads it: a variable that is not
+/// UTF-8 lossily, rather than refused.
+pub(crate) fn project(cwd: &Path) -> Result<Project, String> {
+    let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
+    Project::resolve(cwd, env)
+}
+
 fn format_of(name: &str) -> Option<Format> {
     match name {
         "json" => Some(Format::Json),
@@ -304,52 +311,23 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     // names each one's file, which tells them apart.
     let several = target.inputs.len() > 1;
     for (at, input) in target.inputs.iter().enumerate() {
+        let (descriptor, analysis) = match check(&mut session, &input.sql, &version, dialect, project).await {
+            Ok(checked) => checked,
+            Err(failure) => return fail(&failed(input, &failure)),
+        };
+        // A table the statement reads whole, where an index could narrow the read, is a warning on
+        // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
+        // nothing, and stops nothing: the next analysis finds a lost connection.
+        if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
+            if let Ok(planned) = session.scans(&input.sql, analysis).await {
+                for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
+                    eprintln!("{line}");
+                }
+            }
+        }
         // The analysis, for the formats that read more than the descriptor; none where the engine
         // could not analyze the statement.
-        let mut analyzed: Option<Value> = None;
-        let descriptor = match session.analyze(&input.sql).await {
-            Ok(analysis) => {
-                let mut descriptor = analysis.descriptor(&input.sql, version.clone());
-                if project.strict_params() && analysis.diagnostics.is_empty() {
-                    descriptor.diagnostics.extend(untyped_params(&input.sql, &analysis, dialect, project));
-                }
-                // A table the statement reads whole, where an index could narrow the read, is a
-                // warning on standard error, which fails nothing (`reylo lint` fails on it).
-                // A plan that fails says nothing, and stops nothing: the next analysis finds a lost
-                // connection.
-                if descriptor.diagnostics.is_empty() {
-                    if let Ok(planned) = session.scans(&input.sql, &analysis).await {
-                        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
-                            eprintln!("{line}");
-                        }
-                    }
-                }
-                if matches!(format, Format::TypeScript | Format::Rust) {
-                    analyzed = serde_json::to_value(&analysis).ok();
-                }
-                descriptor
-            }
-            // The connection is gone, or never was the database's: no later statement can be read.
-            Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => {
-                return fail(&match &input.file {
-                    Some(file) => format!("{file}: {failure}"),
-                    None => failure.to_string(),
-                })
-            }
-            // This statement alone could not be analyzed: its line says why, over the whole
-            // statement, and the run goes on.
-            Err(Failure::Locked(message) | Failure::Error(message)) => StatementDescriptor {
-                schema: reylo_engine_core::types::SCHEMA.to_string(),
-                dialect: version.clone(),
-                sql: input.sql.clone(),
-                kind: None,
-                comment: None,
-                params: Vec::new(),
-                result: ResultRows::new(Cardinality::Many, Vec::new(), Vec::new(), Vec::new()),
-                capabilities: None,
-                diagnostics: vec![Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }],
-            },
-        };
+        let analyzed = analysis.filter(|_| matches!(format, Format::TypeScript | Format::Rust)).and_then(|analysis| serde_json::to_value(&analysis).ok());
         flagged |= !descriptor.diagnostics.is_empty();
         report(input.file.as_deref(), &input.sql, &descriptor.diagnostics);
         // Two statements a person reads are a blank line apart; a pipe takes a line each.
@@ -418,6 +396,56 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     i32::from(flagged)
 }
 
+/// One statement's descriptor, as `reylo analyze` prints it and `reylo lint` checks it, and the
+/// engine's analysis of it, where the engine finished one. A statement the engine alone could not
+/// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
+/// failure no later statement can be read past: the connection is gone, or never was the database's.
+pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+    match session.analyze(sql).await {
+        Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
+        Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => Err(failure),
+        Err(Failure::Locked(message) | Failure::Error(message)) => Ok((
+            StatementDescriptor {
+                schema: reylo_engine_core::types::SCHEMA.to_string(),
+                dialect: version.clone(),
+                sql: sql.to_string(),
+                kind: None,
+                comment: None,
+                params: Vec::new(),
+                result: ResultRows::new(Cardinality::Many, Vec::new(), Vec::new(), Vec::new()),
+                capabilities: None,
+                diagnostics: vec![Diagnostic { message, start: 0, end: utf16_offset(sql, sql.len()), code: None }],
+            },
+            None,
+        )),
+    }
+}
+
+/// The descriptor of a statement the engine analyzed, with every diagnostic the type check
+/// reports: the engine's own, and where it found none, each parameter nothing in the statement
+/// types, unless the project allows them. `reylo analyze`, `reylo lint` and the language server
+/// all read a statement's diagnostics here.
+pub(crate) fn descriptor(sql: &str, analysis: &Analysis, version: DialectVersion, dialect: Dialect, project: Option<&Project>) -> StatementDescriptor {
+    let mut descriptor = analysis.descriptor(sql, version);
+    if let Some(project) = project.filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
+        descriptor.diagnostics.extend(untyped_params(sql, analysis, dialect, project));
+    }
+    descriptor
+}
+
+/// A failure that stops the run, with the file it was met in.
+pub(crate) fn failed(input: &Input, failure: &Failure) -> String {
+    failed_at(input.file.as_deref(), failure)
+}
+
+/// A failure that stops the run, with the file it was met in, where there is one.
+pub(crate) fn failed_at(file: Option<&str>, failure: &Failure) -> String {
+    match file {
+        Some(file) => format!("{file}: {failure}"),
+        None => failure.to_string(),
+    }
+}
+
 /// Each diagnostic on standard error as a compiler writes one, `file:line:column: message`, with its
 /// line below it and a caret under its place, whichever format standard output holds.
 fn report(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) {
@@ -463,7 +491,7 @@ fn byte_offset(text: &str, utf16: usize) -> usize {
 /// A parameter nothing in the statement types is an error at its first use, unless the project
 /// file says `allow_untyped_params: true`, as the type check says it (src/module-types.ts). A statement
 /// the engine refused already was not analyzed to its end, and is not asked.
-pub(crate) fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, project: &Project) -> Vec<Diagnostic> {
+fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, project: &Project) -> Vec<Diagnostic> {
     // A MySQL session reads its strings by its sql_mode, which the lexer alone does not know: the
     // placeholders are the ones the analysis read.
     let placeholders: Vec<(String, usize, usize)> = match dialect {
@@ -484,6 +512,17 @@ pub(crate) fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, p
             Diagnostic { message: format!("Nothing in the statement gives the parameter {written} a type; cast it, as in {written}::text, or set allow_untyped_params: true in {file}."), start, end, code: None }
         })
         .collect()
+}
+
+/// The statements `paths` name, read from the working directory `cwd`, and the files a directory's
+/// search left out because git ignores them, which a message saying none was found names.
+pub(crate) fn files(paths: &[String], cwd: &Path) -> Result<(Vec<Input>, Vec<PathBuf>), String> {
+    let mut inputs = Vec::new();
+    let mut ignored = Vec::new();
+    for path in paths {
+        inputs.extend(read_inputs(path, cwd, &mut ignored)?);
+    }
+    Ok((inputs, ignored))
 }
 
 /// The statements a path names: a file's text, every `.sql` file under a directory, or standard

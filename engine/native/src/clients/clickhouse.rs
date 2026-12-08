@@ -155,6 +155,16 @@ impl Server {
         Ok(Server { agent: ureq::Agent::new_with_config(config), endpoint: format!("{scheme}://{host}{pathname}/"), parameters, headers, tag, answered: Mutex::default() })
     }
 
+    /// Every request after this carries the setting `name` as `value`, in place of any it carried,
+    /// or with no value, none; the value it carried before.
+    pub fn set(&mut self, name: &str, value: Option<&str>) -> Option<String> {
+        let before = self.parameters.iter().position(|(n, _)| n == name).map(|at| self.parameters.remove(at).1);
+        if let Some(value) = value {
+            self.parameters.push((name.to_string(), value.to_string()));
+        }
+        before
+    }
+
     /// The servers that answered since this was last called, by the name each answer carries in
     /// `X-ClickHouse-Server-Display-Name`, `None` for an answer that carries none or an empty one, which
     /// a server of 25.11 or later always names: one server unless the connection reaches several replicas.
@@ -264,6 +274,19 @@ fn plain(message: &str) -> &str {
     text.rfind(" (version ").map_or(text, |at| &text[..at])
 }
 
+/// What a server's error is where it is a table's lock, waited for until `lock_acquire_timeout`
+/// (DEADLOCK_AVOIDED), as behind a `DROP`, `RENAME` or `TRUNCATE` that waits on the queries reading
+/// the table: not an answer to what was asked, whichever request met it, so nothing is kept as the
+/// statement's error, and the next analysis asks again. Every request of an analysis, and a host's
+/// own query, reads a server's error here first, so that each meets a lock the same way.
+pub fn lock(code: Option<&str>) -> Option<HostError> {
+    (code == Some(LOCK_TIMEOUT)).then(|| HostError::new(Kind::Locked, LOCKED).code(LOCK_TIMEOUT))
+}
+
+/// ClickHouse's error for a table's lock waited for until `lock_acquire_timeout`.
+const LOCK_TIMEOUT: &str = "473";
+const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_acquire_timeout. Run it again once the lock is released: system.processes lists the query that holds it";
+
 /// The engine's queries, answered by a server.
 pub struct Answers<'a>(pub &'a Server);
 
@@ -277,6 +300,8 @@ impl Answerer<Describe> for Answers<'_> {
     fn query(&mut self, sql: &str, _params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
         match self.0.ask(sql) {
             Ok(Outcome::Rows(rows) | Outcome::Typed(_, rows)) => Ok(Ok(rows)),
+            // Another session's lock on a table the statement names ([`lock`]).
+            Ok(Outcome::Refused { code, .. }) if lock(code.as_deref()).is_some() => Err(lock(code.as_deref()).expect("matched")),
             // The statement's error, or one a catalog query is refused with, which the engine reads.
             Ok(Outcome::Refused { message, code: Some(code), .. }) if code.parse().is_ok_and(server_errors::clickhouse) => Ok(Err(DbError { message, code: Some(code), position: None })),
             // Any other, as a query cancelled, a timeout, the server's memory or its limit on

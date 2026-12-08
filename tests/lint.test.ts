@@ -1,17 +1,18 @@
-// `reylo lint`, the native binary's own command line: each table a statement reads every row of
-// where an index could narrow the read, from the database's own plan, and an exit of 1 for it.
+// `reylo lint`, the native binary's own command line: each error in a statement, as `reylo analyze`
+// reports it, and each table a statement reads every row of where an index could narrow the read,
+// from the database's own plan, with an exit of 1 for either; and with --watch, again on each save.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
 
-/** The environment a run inherits: the developer's own, but for a connection or project file of theirs. */
-const inherited = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG"));
+/** The environment a run inherits: the developer's own, but for a connection or project file of theirs, and CI's mark, which --watch refuses. */
+const inherited = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG" && name !== "CI"));
 
 /** The sample's queries: one each that an index serves, that filters a table no index serves, that joins one, and that reads a table whole by asking for all of it. */
 const QUERIES = {
@@ -66,7 +67,7 @@ test("lint reports each table a statement reads whole to filter or join, and pas
   db.close();
   const clean = lint(root, ["q"]);
   assert.equal(clean.status, 0, clean.out);
-  assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
+  assert.equal(clean.out, "✓ No errors or missing indexes in 4 statements\n");
 });
 
 test("lint prints a statement it can't plan with its diagnostic, and exits 1 for it", () => {
@@ -74,7 +75,159 @@ test("lint prints a statement it can't plan with its diagnostic, and exits 1 for
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
   const run = lint(root, ["q"]);
   assert.equal(run.status, 1, run.err);
-  assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", "", "✗ Not checked: 1 statement has an error", ""].join("\n"));
+  assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", "", "✗ Errors in 1 of 5 statements", ""].join("\n"));
+});
+
+test("lint prints each error as reylo analyze writes it, the untyped parameters the project refuses included", () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "bad"));
+  writeFileSync(join(root, "bad/broken.sql"), "select id\nfrom calls\nwhere nope = 1\n");
+  writeFileSync(join(root, "bad/untyped.sql"), "select :value as value\n");
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "bad"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 1, analyzed.stderr);
+  assert.match(analyzed.stderr, /^bad\/untyped\.sql:1:8: Nothing in the statement gives the parameter :value a type/m);
+  const run = lint(root, ["bad"]);
+  assert.equal(run.status, 1, run.err);
+  assert.equal(run.out, `${analyzed.stderr}\n✗ Errors in 2 of 2 statements\n`);
+});
+
+test("lint --watch checks every statement again on each save, under the time it ran", async () => {
+  const root = project(undefined, "create table workspaces (id integer primary key, name text not null); create unique index workspaces_name on workspaces (name); create table calls (id integer primary key, workspace_id integer not null, status text not null, at text not null); create index calls_ws on calls (workspace_id, at); create index calls_status on calls (status);");
+  writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
+  const child = spawn(nativeBinary(), ["lint", "--watch", "q"], { cwd: root, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  try {
+    await until(/✗ Errors in 1 of 5 statements\n/);
+    writeFileSync(join(root, "q/broken.sql"), "select id from calls\n");
+    await until(/✓ .*\n$/);
+  } finally {
+    child.kill();
+  }
+  assert.equal(
+    out.replace(/^\d\d:\d\d:\d\d( UTC)?$/gm, "<time>"),
+    [
+      "Watching q (checks on save, Ctrl-C to stop)",
+      "",
+      "<time>",
+      "q/broken.sql:1:8: no such column: nope",
+      "  select nope from calls",
+      "         ^^^^",
+      "",
+      "✗ Errors in 1 of 5 statements",
+      "",
+      "<time>",
+      "✓ No errors or missing indexes in 5 statements",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("lint --watch reads the project again when an env file it reads changes", async () => {
+  const schema = "create table calls (id integer primary key, status text not null) strict";
+  const root = project(undefined, schema);
+  const other = new DatabaseSync(join(root, "other.db"));
+  other.exec(`${schema}; alter table calls add column nope text`);
+  other.close();
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/broken.sql"), "select nope from calls\n");
+  const child = spawn(nativeBinary(), ["lint", "--watch", "w"], { cwd: root, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  try {
+    await until(/✗ Errors in 1 of 1 statement\n/);
+    writeFileSync(join(root, ".env"), "DATABASE_URL=file:./other.db\n");
+    await until(/✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    child.kill();
+  }
+});
+
+/** A `reylo lint --watch` run in `cwd`, and a wait for a pattern in what it has printed so far. */
+function watching(cwd: string, args: string[]) {
+  const child = spawn(nativeBinary(), ["lint", "--watch", ...args], { cwd, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  return { child, until };
+}
+
+test("lint --watch keeps checking the files it names after one of them is deleted", async () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/a.sql"), "select nope from calls\n");
+  writeFileSync(join(root, "w/b.sql"), "select id from calls\n");
+  const run = watching(root, ["w/a.sql", "w/b.sql"]);
+  try {
+    await run.until(/✗ Errors in 1 of 2 statements\n/);
+    rmSync(join(root, "w/a.sql"));
+    await run.until(/✗ w\/a\.sql does not exist\n✓ No errors or missing indexes in 1 statement\n$/);
+    writeFileSync(join(root, "w/b.sql"), "select id, nope from calls\n");
+    await run.until(/✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: no such column: nope\n[^]*✗ Errors in 1 of 1 statement\n$/);
+    // A save of an env file reads the project again, and still checks the file that's left.
+    writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n# saved again\n");
+    await run.until(/✗ Errors in 1 of 1 statement\n\n\d\d:\d\d:\d\d( UTC)?\n✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: [^]*✗ Errors in 1 of 1 statement\n$/);
+  } finally {
+    run.child.kill();
+  }
+});
+
+test("lint --watch follows the env files a changed project file names, before they exist", async () => {
+  const root = project(undefined, "create table calls (id integer primary key) strict");
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/calls.sql"), "select id from calls\n");
+  const run = watching(root, ["w"]);
+  try {
+    await run.until(/✓ No errors or missing indexes in 1 statement\n$/);
+    writeFileSync(join(root, ".reylo.yaml"), "env: [dev.env]\n");
+    await run.until(/✓ No errors or missing indexes in 1 statement\n\n\d\d:\d\d:\d\d( UTC)?\n✗ /);
+    writeFileSync(join(root, "dev.env"), "DATABASE_URL=file:./app.db\n");
+    await run.until(/\n✗ [^]*\n✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    run.child.kill();
+  }
+});
+
+test("lint --watch refuses to run in CI, where nothing stops it", () => {
+  const root = project(undefined, "create table calls (id integer primary key)");
+  const run = spawnSync(nativeBinary(), ["lint", "--watch", "q"], { cwd: root, env: { ...inherited(), CI: "true" }, encoding: "utf8" });
+  assert.equal(run.status, 2);
+  assert.equal(run.stderr, "reylo lint: CI is set, and --watch runs until stopped; run reylo lint without it\n");
+});
+
+test("lint checks ClickHouse's statements for errors only", { skip: clickhouseLive }, async () => {
+  const own = await clickhouseDatabase("reylo_lint", "create table calls (id UInt64, status String) engine = MergeTree order by id");
+  try {
+    const root = mkdtempSync(join(tmpdir(), "reylo-lint-"));
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+    mkdirSync(join(root, "q"));
+    writeFileSync(join(root, "q/by_status.sql"), "select id from calls where status = {status:String}\n");
+    const clean = lint(root, ["q"]);
+    assert.equal(clean.status, 0, clean.err);
+    assert.equal(clean.out, "✓ No errors in 1 statement\n");
+    assert.match(clean.err, /^reylo lint: ClickHouse is checked for errors only/);
+    writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
+    const broken = lint(root, ["q"]);
+    assert.equal(broken.status, 1, broken.err);
+    assert.match(broken.out, /^q\/broken\.sql:1:\d+: .*nope[^]*\n✗ Errors in 1 of 2 statements\n$/);
+  } finally {
+    await own.drop();
+  }
 });
 
 test("lint names what it needs, and refuses a flag it doesn't take", () => {
@@ -87,7 +240,10 @@ test("lint names what it needs, and refuses a flag it doesn't take", () => {
   assert.match(flag.err, /^reylo lint: unknown option --format\n/);
   const help = lint(root, ["--help"]);
   assert.equal(help.status, 0);
-  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--url <url>\]\n/);
+  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--watch\] \[--url <url>\]\n/);
+  const stdin = lint(root, ["-", "--watch"]);
+  assert.equal(stdin.status, 2);
+  assert.match(stdin.err, /^reylo lint: --watch checks files as they're saved, and - reads standard input once\n/);
 });
 
 test("lint reads Postgres's plan for any values of the parameters, and writes each condition with the statement's placeholders", { skip: pgLive }, async () => {
@@ -117,7 +273,7 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     await own.sql.unsafe("create index on calls (status); create unique index on workspaces (name)").simple();
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
-    assert.equal(clean.out, "✓ An index can serve every filter and join in 4 statements\n");
+    assert.equal(clean.out, "✓ No errors or missing indexes in 4 statements\n");
   } finally {
     await own.drop();
   }

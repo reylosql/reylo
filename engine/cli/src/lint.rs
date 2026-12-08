@@ -1,29 +1,39 @@
-//! `reylo lint`: each table a project's statements read every row of where an index could narrow
-//! the read, from the database's own plan of each statement ([`reylo_engine::scans`]), and an exit
-//! of 1 when there is one, for CI.
+//! `reylo lint`: each error in a project's statements, as `reylo analyze` reports it, and each
+//! table they read every row of where an index could narrow the read, from the database's own plan
+//! of each statement ([`reylo_engine::scans`]), with an exit of 1 when there is one, for CI; and
+//! with `--watch`, again on each save.
 
-use crate::analyze::Target;
+use crate::analyze::{check, failed, reported, Session, Target};
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Diagnostic, DialectVersion};
-use reylo_migrate::commands::paint;
+use reylo_migrate::commands::{clock, paint};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--url <url>]
+pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch] [--url <url>]
 
-Checks each statement with EXPLAIN and reports filters or joins that read a whole table
-without an index. Nothing runs and no rows are needed, so a development database works.
+Checks each statement against the database, printing each error as reylo analyze does. On
+Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN and reports filters or
+joins that read a whole table without an index. Nothing executes and no rows are needed, so a
+development database works.
 
-Directories are searched for .sql files, quoted globs are expanded by Reylo, and - reads
-one statement from standard input. Supports Postgres, MySQL and SQLite, not ClickHouse.
+Directories are searched for .sql files, quoted globs are expanded by Reylo, and - reads one
+statement from standard input. ClickHouse and SQL Server are checked for errors only.
+
+Flags:
+  --watch                   Check again each time a file is saved, added, or removed
+  --url <url>               Use this database instead of the project's
 
 Exit codes:
-  0  An index can serve every checked filter and join
-  1  At least one unindexed filter or join, or a statement error
+  0  No errors or missing indexes
+  1  At least one error or unindexed filter or join
   2  Cannot reach the database or read the input";
 
 pub fn run(args: &[String]) -> i32 {
     let mut url: Option<String> = None;
+    let mut watch = false;
     let mut paths: Vec<String> = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -32,6 +42,7 @@ pub fn run(args: &[String]) -> i32 {
                 println!("{USAGE}");
                 return 0;
             }
+            "--watch" => watch = true,
             "--url" => match rest.next() {
                 Some(value) => url = Some(value.clone()),
                 None => return usage("--url takes a value"),
@@ -44,94 +55,248 @@ pub fn run(args: &[String]) -> i32 {
     if paths.is_empty() {
         return usage("name a .sql file, a directory, or - for standard input");
     }
-    let target = match Target::read("lint", None, &paths, url) {
+    if watch && paths.iter().any(|p| p == "-") {
+        return usage("--watch checks files as they're saved, and - reads standard input once");
+    }
+    // A watch runs until it is stopped, which no CI job does.
+    if watch && crate::ci(std::env::var_os("CI").as_deref()) {
+        return fail("CI is set, and --watch runs until stopped; run reylo lint without it");
+    }
+    let target = match Target::read("lint", None, &paths, url.clone()) {
         Ok(target) => target,
         Err(message) => return fail(&message),
     };
+    if let Some(why) = unplanned(target.dialect) {
+        eprintln!("reylo lint: {why}");
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    runtime.block_on(lint_all(&target))
+    // ClickHouse's client waits on each request in the thread the watch runs on, where a handler
+    // couldn't run until it returned, so Ctrl-C ends that watch at once, as usual; its session holds
+    // nothing to remove.
+    if watch && target.dialect == Dialect::Clickhouse {
+        return runtime.block_on(watch_all(target, &paths, url));
+    }
+    if watch {
+        // Ctrl-C ends the watch by dropping it, so that its session closes and removes what it made,
+        // as a SQLite file's copy. Where the handler can't be set, Ctrl-C ends the process as usual.
+        return runtime.block_on(async {
+            tokio::select! {
+                code = watch_all(target, &paths, url) => code,
+                Ok(()) = tokio::signal::ctrl_c() => 130,
+            }
+        });
+    }
+    runtime.block_on(async {
+        let mut session = match target.open().await {
+            Ok(session) => session,
+            Err(message) => return fail(&message),
+        };
+        match lint_all(&target, &mut session, &mut |line: String| println!("{line}")).await {
+            Ok(code) => code,
+            Err(message) => fail(&message),
+        }
+    })
 }
 
-async fn lint_all(target: &Target) -> i32 {
-    match target.dialect {
-        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => {}
-        // ClickHouse's one index is the sort key its parts are stored in, and an analytic query reads
-        // every part of a table as its ordinary plan, so there is nothing to check.
-        Dialect::Clickhouse => {
-            eprintln!("reylo lint: ClickHouse isn't checked: its only index is the sort key, and reading a whole table is normal there");
-            return 0;
-        }
-        Dialect::Sqlserver => {
-            eprintln!("reylo lint: SQL Server isn't checked yet: its query plans aren't read");
-            return 0;
-        }
+/// Why the database's plans aren't read, where they aren't: its statements are checked for errors
+/// only. ClickHouse's one index is the sort key its parts are stored in, and an analytic query
+/// reads every part of a table as its ordinary plan, so there is nothing to check there.
+fn unplanned(dialect: Dialect) -> Option<&'static str> {
+    match dialect {
+        Dialect::Clickhouse => Some("ClickHouse is checked for errors only; its sort key is its index, so full-table reads are normal"),
+        Dialect::Sqlserver => Some("SQL Server is checked for errors only; query plans aren't read yet"),
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => None,
     }
-    let mut session = match target.open().await {
-        Ok(session) => session,
-        Err(message) => return fail(&message),
-    };
+}
+
+/// Checks every statement, writing each line to `out` as it is found, and returns the exit code;
+/// or a failure no later statement can be read past, which exits with 2, after the lines of the
+/// statements before it.
+async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(String)) -> Result<i32, String> {
     let (dialect, total) = (target.dialect, target.inputs.len());
+    let plans = unplanned(dialect).is_none();
     let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-    let (mut scanning, mut unread, mut partial) = (0, 0, 0);
+    let (mut scanning, mut erring, mut partial) = (0, 0, 0);
     for input in &target.inputs {
-        let at = |failure: &Failure| match &input.file {
-            Some(file) => format!("{file}: {failure}"),
-            None => failure.to_string(),
-        };
-        let analysis = match session.analyze(&input.sql).await {
-            Ok(analysis) => analysis,
-            Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => return fail(&at(&failure)),
-            Err(Failure::Locked(message) | Failure::Error(message)) => {
-                unread += 1;
-                print_diagnostics(input.file.as_deref(), &input.sql, &[Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }]);
-                continue;
-            }
-        };
+        let (descriptor, analysis) = check(session, &input.sql, &version, dialect, &target.project).await.map_err(|failure| failed(input, &failure))?;
         // A statement the database refuses has no plan to read.
-        if !analysis.diagnostics.is_empty() {
-            unread += 1;
-            print_diagnostics(input.file.as_deref(), &input.sql, &analysis.descriptor(&input.sql, version.clone()).diagnostics);
+        if !descriptor.diagnostics.is_empty() {
+            erring += 1;
+            reported(input.file.as_deref(), &input.sql, &descriptor.diagnostics).into_iter().for_each(&mut *out);
             continue;
         }
+        let Some(analysis) = analysis.filter(|_| plans) else { continue };
+        // A plan stopped at another session's lock on a table the statement names checked nothing:
+        // its line says so, and the run goes on, as for an analysis that met the lock.
         let planned = match session.scans(&input.sql, &analysis).await {
             Ok(planned) => planned,
-            Err(failure) => return fail(&at(&failure)),
+            Err(Failure::Locked(message) | Failure::Error(message)) => {
+                erring += 1;
+                reported(input.file.as_deref(), &input.sql, &[Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }]).into_iter().for_each(&mut *out);
+                continue;
+            }
+            Err(failure) => return Err(failed(input, &failure)),
         };
         if !planned.scans.is_empty() {
             scanning += 1;
         }
-        for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false) {
-            println!("{line}");
-        }
+        crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false).into_iter().for_each(&mut *out);
         if let Some(why) = planned.unchecked {
             partial += 1;
-            println!("{}", paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
+            out(paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
     let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };
-    if scanning + unread > 0 {
-        println!();
+    if scanning + erring > 0 {
+        out(String::new());
+    }
+    if erring > 0 {
+        out(format!("{} Errors in {erring} of {}", paint("red", "✗"), statements(total)));
     }
     if scanning > 0 {
         let read = if scanning == 1 { "reads" } else { "read" };
-        println!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total));
+        out(format!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total)));
     }
-    if unread > 0 {
-        let has = if unread == 1 { "has" } else { "have" };
-        println!("{} Not checked: {} {has} an error", paint("red", "✗"), statements(unread));
+    if scanning + erring == 0 {
+        if !plans {
+            out(format!("{} No errors in {}", paint("green", "✓"), statements(total)));
+        } else if total > partial {
+            // A statement MySQL planned only in part is no statement every filter of which an index serves.
+            out(format!("{} No errors or missing indexes in {}", paint("green", "✓"), statements(total - partial)));
+        }
     }
-    // A statement MySQL planned only in part is no statement every filter of which an index serves.
-    if scanning + unread == 0 && total > partial {
-        println!("{} An index can serve every filter and join in {}", paint("green", "✓"), statements(total - partial));
-    }
-    i32::from(scanning + unread > 0)
+    Ok(i32::from(scanning + erring > 0))
 }
 
-/// A statement's diagnostics, on standard output with the findings, as `reylo analyze` writes them
-/// on standard error.
-fn print_diagnostics(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) {
-    for line in crate::analyze::reported(file, sql, diagnostics) {
-        println!("{line}");
+/// How often a watch looks at the files it checks, and every how many looks it searches the paths
+/// again for files added or removed.
+const LOOK: Duration = Duration::from_millis(300);
+const SEARCH_EVERY: u32 = 7;
+/// How long a watch waits on the database to connect before it says it can't. ClickHouse's client,
+/// which connects in the thread the watch runs on, gives up after 10 seconds itself.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// `reylo lint --watch`: checks every statement, then again each time a `.sql` file the paths
+/// name is saved, added or removed, or the project file or an env file it reads changes, until
+/// it is stopped. Each pass prints under the time it ran, as `reylo db push --watch` prints each
+/// push. Nothing asks the database anything between passes, so a database that suspends when idle
+/// can. A database that can't be reached is said, and opened again on the next save.
+async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) -> i32 {
+    println!("{}", paint("dim", &format!("Watching {} (checks on save, Ctrl-C to stop)", listed(paths))));
+    let cwd = target.cwd.clone();
+    let mut session: Option<Session> = None;
+    // Why the project can't be read, kept until it reads again; and why a path can't, each.
+    let mut unreadable: Option<String> = None;
+    let mut unread: Vec<String> = Vec::new();
+    // The project file and the env files, from the last project that resolved, even where its
+    // database couldn't be read, so that writing the env file it names is seen.
+    let mut tracked = project_files(&target.project);
+    let mut files = watched(paths, &cwd, &tracked);
+    let (mut before, mut project) = (stamps(&files), stamps(&tracked));
+    loop {
+        println!();
+        println!("{}", paint("dim", &clock()));
+        for message in unreadable.iter().chain(&unread) {
+            println!("{} {message}", paint("red", "✗"));
+        }
+        if unreadable.is_none() && !target.inputs.is_empty() {
+            if session.is_none() {
+                match tokio::time::timeout(PATIENCE, target.open()).await {
+                    Ok(Ok(opened)) => session = Some(opened),
+                    Ok(Err(message)) => println!("{} {message}", paint("red", "✗")),
+                    Err(_) => println!("{} The database took more than {} seconds to connect", paint("red", "✗"), PATIENCE.as_secs()),
+                }
+            }
+            if let Some(open) = session.as_mut() {
+                open.forget();
+                if let Err(message) = lint_all(&target, open, &mut |line: String| println!("{line}")).await {
+                    println!("{} {message}", paint("red", "✗"));
+                    session = None;
+                }
+            }
+        }
+        // Until a file changes, and a moment longer, so an editor's save of several files is one
+        // pass. A save during the pass is checked at once.
+        let mut looks = 0u32;
+        loop {
+            if stamps(&files) != before {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                break;
+            }
+            looks += 1;
+            if looks % SEARCH_EVERY == 0 && watched(paths, &cwd, &tracked) != files {
+                break;
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+        // The project file or an env file may name another database or change a setting: the
+        // project is read again, and the session opened again.
+        let now = stamps(&tracked);
+        if now != project || unreadable.is_some() {
+            session = None;
+            // The statements are read below, path by path, so a path gone doesn't hide the rest.
+            unreadable = match crate::analyze::project(&cwd).and_then(|resolved| {
+                tracked = project_files(&resolved);
+                Target::of(resolved, Vec::new(), url.clone(), cwd.clone())
+            }) {
+                Ok(read) => {
+                    target = read;
+                    None
+                }
+                Err(message) => Some(message),
+            };
+        }
+        // Stamped before they are read, so a save while they are read is checked on the next pass.
+        files = watched(paths, &cwd, &tracked);
+        (before, project) = (stamps(&files), stamps(&tracked));
+        // Each path is searched again, so a new file is checked, a removed one isn't, and a path
+        // that can't be read leaves the others checked.
+        let mut inputs = Vec::new();
+        unread.clear();
+        for path in paths {
+            match crate::analyze::files(std::slice::from_ref(path), &cwd) {
+                Ok((found, ignored)) if found.is_empty() => unread.push(reylo_build::files::none_found(std::slice::from_ref(path), &ignored, &cwd)),
+                Ok((found, _)) => inputs.extend(found),
+                Err(message) => unread.push(message),
+            }
+        }
+        target.inputs = inputs;
+    }
+}
+
+/// The files a watch looks at: the project file and the env files it reads, then each `.sql` file
+/// the paths name, as the search finds them.
+fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = tracked.to_vec();
+    for path in paths {
+        if let Ok(found) = reylo_build::files::sql_files(path, cwd) {
+            files.extend(found.files);
+        }
+    }
+    files
+}
+
+/// The project file, or where one would be made, and the env files the project reads.
+fn project_files(project: &reylo_engine::project::Project) -> Vec<PathBuf> {
+    let file = match &project.file {
+        Some(file) => vec![file.clone()],
+        None => vec![project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")],
+    };
+    file.into_iter().chain(project.env_files().iter().cloned()).collect()
+}
+
+/// When each file was last written, and its length; nothing for a file that isn't there.
+fn stamps(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
+    files.iter().map(|file| std::fs::metadata(file).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
+}
+
+/// The paths a watch names, as a sentence lists them.
+fn listed(paths: &[String]) -> String {
+    match paths {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [] => String::new(),
     }
 }
 

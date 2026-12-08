@@ -7,7 +7,7 @@
 mod declared;
 pub(crate) mod reading;
 
-use crate::analyze::{untyped_params, Session};
+use crate::analyze::Session;
 use reading::{catalog_key, created_tables, for_grammar, items, key, output_column, scopes, select_list, tokens, Class, Created, Lines, Named, Scopes, Source, SourceKind, Tok, RESERVED};
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
@@ -406,10 +406,7 @@ impl Analyzer {
         let lines = Lines::new(&text);
         let (analysis, found) = match result {
             Ok(Ok(analysis)) => {
-                let mut diagnostics = analysis.descriptor(&text, version).diagnostics;
-                if let Some(project) = place.project.as_ref().filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
-                    diagnostics.extend(untyped_params(&text, &analysis, name, project));
-                }
+                let diagnostics = crate::analyze::descriptor(&text, &analysis, version, name, place.project.as_deref()).diagnostics;
                 let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
                 // A table the statement reads whole, where an index could narrow the read, is a
                 // warning on the table's name. A plan that fails or runs out of time says nothing.
