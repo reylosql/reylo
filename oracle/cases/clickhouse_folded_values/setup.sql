@@ -46,3 +46,6 @@ INSERT INTO t0_314 (c0) VALUES (2147483647), (-1), (NULL), (7);
 CREATE TABLE t0_1326 (c0 Nullable(Int32), c1 Decimal(18, 4), c2 Nullable(Float64), c3 Bool, c4 String DEFAULT '12') ENGINE = MergeTree ORDER BY c1;
 INSERT INTO t0_1326 (c0, c1, c2, c3, c4) VALUES (-1, toDecimal64('1.5', 4), 0.0, true, 'b,c');
 CREATE VIEW v0_1326 AS SELECT a1.c1 AS c0, 'a' AS c1 FROM t0_1326 AS a1;
+
+-- exists_branch.sql, exists_branch_limited.sql, aggregate_condition.sql and parameter_branch.sql: an EXISTS that finds no row as the type check reads the table takes the CASE to its aggregate, and one that finds the rows a run's table holds takes it to the constant, a row for each of them; a LIMIT 1 still bounds it, a condition of an aggregate's own keeps the one row, and a parameter takes the choice either way.
+CREATE TABLE t0_exists (c0 Float64) ENGINE = MergeTree ORDER BY tuple();

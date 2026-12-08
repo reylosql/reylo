@@ -91,8 +91,8 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// What two trees of one statement both prove: one with the tables' rows and one with every
-    /// table read as empty, where the server folds a subquery's answer in otherwise.
+    /// What two trees of one statement both prove: the one it runs as, and the one before the
+    /// server's passes put the branch an `if` takes in its place.
     pub fn and(self, other: Rows) -> Rows {
         Rows { at_most_one: self.at_most_one && other.at_most_one, one: self.one && other.one, aggregate: self.aggregate && other.aggregate }
     }
