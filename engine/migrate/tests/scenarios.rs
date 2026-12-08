@@ -1364,6 +1364,9 @@ async fn an_edited_migration_is_refused(mut p: P) {
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ Migration 20261027100000_users\.sql changed after this database applied it\n    --- as applied\n    \+\+\+ on disk\n    - create table users \(id [^\n]+\);\n    \+ create table users \(id [^\n]+, email [^\n]+\);\n  Write the change as a new migration\.\n  Restore the file as this database ran it:\n    reylo migrate history pull\n  On a development database, run it again as edited:\n    reylo migrate dev");
+    // On a database --url named, a fix that runs there names it too, and development's doesn't.
+    assert_eq!(p.run(async |o, log| reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, reylo_migrate::deploy(o, log)).await).await, 1);
+    assert_has!(p.output(), r"  Restore the file as this database ran it:\n    reylo migrate history pull --url <url>\n  On a development database, run it again as edited:\n    reylo migrate dev(\n|$)");
     p.exec(&format!("alter table users add column email {text}")).await;
     assert_eq!(p.migrate().await, 1, "a database that matches the edit records nothing without being told: {}", p.peek());
     assert_has!(p.output(), "changed after this database applied it");
