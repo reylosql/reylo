@@ -905,12 +905,14 @@ fn upheld_by(mut report: seed::Report, reference: &seed::Report, why: &str) -> s
 }
 
 /// A bug of a database engine's own releases that the generator's statements reach: what it does,
-/// its fix upstream, the newest release known to have it, and a change to a schema that takes away
-/// its trigger and keeps every value and type the statements read.
+/// its fix upstream, the newest release known to have it, the problems it shows, and a change to a
+/// schema that takes away its trigger and keeps every value and type the statements read.
 struct KnownBug {
     what: &'static str,
     fix: &'static str,
     through: &'static str,
+    /// Whether a problem is of the kind the bug shows: only such a problem can be the bug's.
+    shows: fn(&str) -> bool,
     /// What the change does, for the note.
     changed: &'static str,
     /// The schema without the trigger; None where it has none.
@@ -926,8 +928,9 @@ const KNOWN_BUGS: &[KnownBug] = &[KnownBug {
     what: "a STRICT table's VIRTUAL generated REAL column comes back as an INTEGER where a sorter or an ephemeral table holds it",
     fix: "https://sqlite.org/src/info/bfff7ff37ae6e01c",
     through: "3.54.1",
-    changed: "its generated columns STORED",
-    without: virtual_stored,
+    shows: |problem| problem.contains(" typed real holds the INTEGER "),
+    changed: "its STRICT tables' VIRTUAL generated REAL columns STORED",
+    without: real_virtual_stored,
 }];
 
 /// `report`, each problem a known bug of the release that ran the case explains made a note.
@@ -938,11 +941,23 @@ fn known_bugs(case: &Path, mut report: seed::Report, analyzed: &[(String, String
     let on_libsql = case.join("libsql").exists();
     let (engine, version) = if on_libsql { ("libSQL", libsql::version()) } else { ("SQLite", rusqlite::version().to_string()) };
     let Ok(setup) = fs::read_to_string(case.join("setup.sql")) else { return report };
-    for bug in KNOWN_BUGS.iter().filter(|bug| at_most(&version, bug.through)) {
+    let bugs: Vec<&KnownBug> = KNOWN_BUGS.iter().filter(|bug| at_most(&version, bug.through) && report.problems.iter().any(|p| (bug.shows)(p))).collect();
+    for bug in bugs {
         let Some(without) = (bug.without)(&setup) else { continue };
         let Ok(reference) = sqlite_reference(case, &without, on_libsql, analyzed, timeout_ms) else { continue };
-        report = upheld_by(report, &reference, &format!("{engine} {version}'s known bug, which the same rows with {} don't show: {} ({})", bug.changed, bug.what, bug.fix));
+        report = the_bugs(bug, report, &reference, &format!("{engine} {version}'s known bug, which the same rows with {} don't show: {} ({})", bug.changed, bug.what, bug.fix));
     }
+    report
+}
+
+/// `report`, each problem of the kind `bug` shows made a note where `reference` upholds its
+/// statement ([`upheld_by`]); a problem of another kind stays one, whatever the reference shows.
+fn the_bugs(bug: &KnownBug, mut report: seed::Report, reference: &seed::Report, why: &str) -> seed::Report {
+    let (shown, others): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| (bug.shows)(p));
+    report.problems = shown;
+    let mut report = upheld_by(report, reference, why);
+    report.problems.extend(others);
+    report.problems.sort();
     report
 }
 
@@ -966,23 +981,109 @@ fn at_most(version: &str, through: &str) -> bool {
     parts(version) <= parts(through)
 }
 
-/// A schema with each VIRTUAL generated column STORED, which holds the same value: the keyword
-/// after the column's expression, where `CREATE VIRTUAL TABLE` stays as it is. None where it has none.
-fn virtual_stored(setup: &str) -> Option<String> {
-    let lower = setup.to_ascii_lowercase();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let (mut out, mut last, mut from) = (String::with_capacity(setup.len()), 0, 0);
-    while let Some(at) = lower[from..].find("virtual").map(|i| i + from) {
-        let end = at + "virtual".len();
-        let bounded = (at == 0 || !word(lower.as_bytes()[at - 1])) && lower.as_bytes().get(end).is_none_or(|b| !word(*b));
-        if bounded && lower[..at].trim_end().ends_with(')') {
-            out.push_str(&setup[last..at]);
-            out.push_str("STORED");
-            last = end;
+/// A schema with each VIRTUAL generated REAL column of a STRICT table STORED, which holds the same
+/// REAL: a REAL carries no subtype, where a VIRTUAL TEXT column keeps its expression's JSON
+/// subtype that a STORED one loses. Read from the text of each `CREATE TABLE`, by its tokens.
+/// None where the schema has no such column.
+fn real_virtual_stored(setup: &str) -> Option<String> {
+    let tokens = sql_tokens(setup);
+    let text = |k: usize| &setup[tokens[k].0..tokens[k].1];
+    let is = |k: usize, word: &str| tokens[k].2 && text(k).eq_ignore_ascii_case(word);
+    let mut stored = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let end = (at..tokens.len()).find(|&k| text(k) == ";").unwrap_or(tokens.len());
+        let created = is(at, "create") && (at..end.min(at + 4)).any(|k| is(k, "table")) && !(at..end.min(at + 4)).any(|k| is(k, "virtual"));
+        // The column list, between the first parenthesis and the one that closes it.
+        let open = (at..end).find(|&k| text(k) == "(");
+        let close = open.and_then(|open| {
+            let mut depth = 0i32;
+            (open..end).find(|&k| {
+                depth += match text(k) { "(" => 1, ")" => -1, _ => 0 };
+                depth == 0
+            })
+        });
+        if let (true, Some(open), Some(close)) = (created, open, close) {
+            if (close + 1..end).any(|k| is(k, "strict")) {
+                let (mut depth, mut from) = (0i32, open + 1);
+                for k in open + 1..=close {
+                    let part_ends = k == close || (depth == 0 && text(k) == ",");
+                    if part_ends {
+                        // A column `name REAL … AS (…) VIRTUAL`.
+                        if from + 1 < k && is(from + 1, "real") {
+                            if let Some(v) = (from..k).rev().find(|&j| is(j, "virtual")).filter(|&v| v > from && text(v - 1) == ")") {
+                                stored.push(v);
+                            }
+                        }
+                        from = k + 1;
+                    }
+                    depth += match text(k) { "(" => 1, ")" => -1, _ => 0 };
+                }
+            }
         }
-        from = end;
+        at = end + 1;
     }
-    (last > 0).then(|| out + &setup[last..])
+    if stored.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(setup.len());
+    let mut last = 0;
+    for k in stored {
+        out.push_str(&setup[last..tokens[k].0]);
+        out.push_str("STORED");
+        last = tokens[k].1;
+    }
+    Some(out + &setup[last..])
+}
+
+/// SQLite's tokens of a text, each its start, its end and whether it is a word (a keyword or a bare
+/// name), with whitespace and comments left out and a quoted name or a string one token.
+fn sql_tokens(sql: &str) -> Vec<(usize, usize, bool)> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            let start = i;
+            let word = c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+            match c {
+                b'\'' | b'"' | b'`' => {
+                    i += 1;
+                    while i < b.len() && !(b[i] == c && b.get(i + 1) != Some(&c)) {
+                        i += if b[i] == c { 2 } else { 1 };
+                    }
+                    i = (i + 1).min(b.len());
+                }
+                b'[' => {
+                    while i < b.len() && b[i] != b']' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(b.len());
+                }
+                _ if word => {
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80) {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+            out.push((start, i, word));
+        }
+    }
+    out
 }
 
 pub(crate) fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
@@ -1304,9 +1405,17 @@ mod tests {
     fn a_known_bug_counts_up_to_its_newest_release_and_takes_only_its_trigger_away() {
         assert!(at_most("3.54.1", "3.54.1") && at_most("3.45.1", "3.54.1") && at_most("3.9.0", "3.54.1"));
         assert!(!at_most("3.54.2", "3.54.1") && !at_most("3.55.0", "3.54.1") && !at_most("4.0", "3.54.1"));
-        let setup = "CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) virtual, c2 REAL AS (c0) VIRTUAL) STRICT;\nCREATE VIRTUAL TABLE f USING fts5(body);\nCREATE TABLE t1 (virtual_note TEXT);";
-        assert_eq!(virtual_stored(setup).as_deref(), Some("CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) STORED, c2 REAL AS (c0) STORED) STRICT;\nCREATE VIRTUAL TABLE f USING fts5(body);\nCREATE TABLE t1 (virtual_note TEXT);"));
-        assert_eq!(virtual_stored("CREATE VIRTUAL TABLE f USING fts5(body);"), None);
+        // Only a STRICT table's REAL columns: a TEXT one keeps its JSON subtype only while VIRTUAL,
+        // and a table that isn't STRICT has no such bug.
+        let setup = "CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) virtual, j TEXT AS (json_object('a', c0)) VIRTUAL, \"c ) virtual\" REAL AS (round(c0, 1)) VIRTUAL, CHECK (c0 <> 0)) STRICT;\n-- a REAL AS (x) VIRTUAL in a comment\nCREATE TABLE t1 (c0 REAL, c1 REAL AS (c0) VIRTUAL);\nCREATE VIRTUAL TABLE f USING fts5(body);";
+        assert_eq!(real_virtual_stored(setup).as_deref(), Some("CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) STORED, j TEXT AS (json_object('a', c0)) VIRTUAL, \"c ) virtual\" REAL AS (round(c0, 1)) STORED, CHECK (c0 <> 0)) STRICT;\n-- a REAL AS (x) VIRTUAL in a comment\nCREATE TABLE t1 (c0 REAL, c1 REAL AS (c0) VIRTUAL);\nCREATE VIRTUAL TABLE f USING fts5(body);"));
+        assert_eq!(real_virtual_stored("CREATE TABLE t (j TEXT AS ('{}') VIRTUAL) STRICT;"), None);
+        // A problem of another kind stays one, whatever the reference run shows.
+        let report = |problems: &[&str], ran_whole: &[&str]| seed::Report { problems: problems.iter().map(|p| p.to_string()).collect(), ran_whole: ran_whole.iter().map(|f| f.to_string()).collect(), ..seed::Report::default() };
+        let found = report(&["a.sql: column c0 typed real holds the INTEGER 0 with ()", "a.sql: column j typed json holds a text, not an object, with ()"], &[]);
+        let out = the_bugs(&KNOWN_BUGS[0], found, &report(&[], &["a.sql"]), "the bug");
+        assert_eq!(out.problems, ["a.sql: column j typed json holds a text, not an object, with ()"]);
+        assert_eq!(out.notes, ["a.sql: column c0 typed real holds the INTEGER 0 with (): the bug"]);
     }
     use serde_json::json;
 
