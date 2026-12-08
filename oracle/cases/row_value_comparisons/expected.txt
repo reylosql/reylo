@@ -1,4 +1,8 @@
+in_one_value.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
+in_values_one_row.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
+in_values_two_rows.sql: many () -> { v: text(¬NUL) }
 join_key.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL), label: text(¬NUL) }
+join_one_row_with.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
 key_derived_row_star.sql: many (at: timestamptz) -> { v: text(¬NUL) }
 key_derived_subquery.sql: at_most_one (label: text(¬NUL), at: timestamptz) -> { v: text(¬NUL) }
 key_equal.sql: at_most_one (id: int8, at: timestamptz) -> { v: text(¬NUL) }
@@ -12,6 +16,12 @@ left_join_reduced.sql: many () -> { v: text(¬NUL), label: text(¬NUL), id: int8
 not_equal.sql: many () -> { parent: int8? }
 not_equal_subquery.sql: many () -> { parent: int8? }
 not_in.sql: many () -> { parent: int8? }
+semijoin_row_any.sql: many (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_any_table.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_correlated.sql: many () -> { v: text(¬NUL) }
+semijoin_row_in.sql: many (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_in_table.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_many.sql: many () -> { label: text(¬NUL) }
 strict_fields.sql: many (parent: int8, v: text(¬NUL)) -> { parent: int8 }
 strict_subquery.sql: many () -> { parent: int8 }
 values.sql: many () -> { same: bool, same_parent: bool?, listed: bool, nested: bool?, before: bool }

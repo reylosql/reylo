@@ -982,6 +982,13 @@ fn at_most_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
             return Ok(());
         }
     }
+    // A VALUES list of one row is that row, where no set-returning call in it makes more.
+    if s.values_lists.len() == 1 && s.larg.is_none() && s.into_clause.is_none() {
+        return match calls_at_this_level(s.values_lists.iter()).set_returning(catalog) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        };
+    }
     let grouped = !s.group_clause.is_empty() && s.larg.is_none() && s.rarg.is_none() && s.values_lists.is_empty() && s.into_clause.is_none();
     if let Some(why) = not_key_shaped(s) {
         // A GROUP BY has its own proof below; every other shape ends here.
@@ -1661,16 +1668,32 @@ impl<'a> From<'a> {
                 && self.keeps_collation(relation, column, value, catalog)
         };
         // `col IN (subquery)` of one row at most compares `col` with that row's value, as
-        // `col = (subquery)` does, under the same operator and collation.
+        // `col = (subquery)` does, under the same operator and collation; a row `(a, b) IN
+        // (subquery)` compares each field with the value at its place in that row.
         if let Some((test, sub)) = one_row_in(node) {
             let proven = self.one_row_ins.get().is_some_and(|ins| ins.contains(&(node as *const protobuf::Node as usize)));
-            return proven && is_part(test) && bounds(&scalar_of(sub));
+            let fields: Vec<&protobuf::Node> = match test.node.as_ref() {
+                Some(NodeEnum::RowExpr(r)) => r.args.iter().collect(),
+                _ => vec![test],
+            };
+            // A `*` among the fields is as many as it expands to, which shifts every place after it.
+            if fields.iter().any(|f| expands(f)) {
+                return false;
+            }
+            let count = fields.len();
+            return proven && fields.iter().enumerate().any(|(at, field)| is_part(field) && bounds(&if count == 1 { scalar_of(sub) } else { field_of(sub, at, count) }));
         }
         let Some(NodeEnum::AExpr(e)) = node.node.as_ref() else { return false };
-        if !is_equality(e) {
-            return false;
-        }
-        let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return false };
+        // `col IN (value)` of one value is `col = value` (`transformAExprIn`), under the operator
+        // `=` resolves to for the two, which `bounds` checks.
+        let one_in = e.kind == protobuf::AExprKind::AexprIn as i32 && e.name.last().and_then(field_name) == Some("=");
+        let r = match (one_in, e.rexpr.as_deref().and_then(|r| r.node.as_ref())) {
+            (true, Some(NodeEnum::List(list))) if list.items.len() == 1 => list.items.first(),
+            (true, _) => None,
+            (false, _) if is_equality(e) => e.rexpr.as_deref(),
+            (false, _) => None,
+        };
+        let (Some(l), Some(r)) = (e.lexpr.as_deref(), r) else { return false };
         [(l, r), (r, l)].into_iter().any(|(side, value)| is_part(side) && bounds(value))
     }
 
@@ -2375,18 +2398,10 @@ fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog
     if alias.colnames.is_empty() {
         return output_type(inner, name, ctes, catalog);
     }
-    // A name the alias lists is the inner target at its place, where each target is one column: a
+    // A name the alias lists is the inner value at its place, where each value is one column: a
     // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
-    let values: Vec<&protobuf::Node> = inner.target_list.iter().map(|t| match t.node.as_ref() {
-        Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref(),
-        _ => None,
-    }).collect::<Option<_>>()?;
-    let star = |nodes: &[protobuf::Node]| nodes.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_))));
-    if values.iter().any(|v| match v.node.as_ref() {
-        Some(NodeEnum::ColumnRef(c)) => star(&c.fields),
-        Some(NodeEnum::AIndirection(i)) => star(&i.indirection),
-        _ => false,
-    }) {
+    let values = row_values(inner)?;
+    if values.iter().any(|v| expands(v)) {
         return None;
     }
     let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
@@ -2440,9 +2455,9 @@ fn scalar_type(l: &protobuf::SubLink, ctes: &[String], catalog: &Catalog) -> Opt
         return None;
     }
     let Some(NodeEnum::SelectStmt(sub)) = l.subselect.as_deref()?.node.as_ref() else { return None };
-    let [target] = sub.target_list.as_slice() else { return None };
-    let Some(NodeEnum::ResTarget(r)) = target.node.as_ref() else { return None };
-    let value = r.val.as_deref()?;
+    let values = row_values(sub)?;
+    let [value] = values.as_slice() else { return None };
+    let value = *value;
     let Some(NodeEnum::ColumnRef(c)) = value.node.as_ref() else {
         // An expression's type where the build names it without the subquery's columns
         // (`(select lower(:e))`).
@@ -4196,6 +4211,41 @@ fn reads_view(s: &SelectStmt, catalog: &Catalog) -> bool {
 fn scalar_of(sub: &SelectStmt) -> protobuf::Node {
     let link = protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExprSublink as i32, subselect: Some(Box::new(protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new(sub.clone()))) })), ..Default::default() };
     protobuf::Node { node: Some(NodeEnum::SubLink(Box::new(link))) }
+}
+
+/// The value at place `at` of the one row of `sub`, a row of `count` values, as a scalar subquery
+/// of its own: `(SELECT r.f2 FROM (<sub>) AS r(f1, f2))`, which [`projected`] types by place.
+fn field_of(sub: &SelectStmt, at: usize, count: usize) -> protobuf::Node {
+    let string = |s: String| protobuf::Node { node: Some(NodeEnum::String(protobuf::String { sval: s })) };
+    let from = protobuf::RangeSubselect {
+        subquery: Some(Box::new(protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new(sub.clone()))) })),
+        alias: Some(protobuf::Alias { aliasname: "reylo_row".into(), colnames: (1..=count).map(|i| string(format!("f{i}"))).collect() }),
+        ..Default::default()
+    };
+    let column = protobuf::ColumnRef { fields: vec![string("reylo_row".into()), string(format!("f{}", at + 1))], location: -1 };
+    let target = protobuf::ResTarget { val: Some(Box::new(protobuf::Node { node: Some(NodeEnum::ColumnRef(column)) })), location: -1, ..Default::default() };
+    let select = SelectStmt {
+        target_list: vec![protobuf::Node { node: Some(NodeEnum::ResTarget(Box::new(target))) }],
+        from_clause: vec![protobuf::Node { node: Some(NodeEnum::RangeSubselect(Box::new(from))) }],
+        ..Default::default()
+    };
+    scalar_of(&select)
+}
+
+/// The values of the one row a query computes per row of its FROM: its select list, or the row of
+/// a VALUES list of one row. `None` where a value is no plain expression.
+fn row_values(s: &SelectStmt) -> Option<Vec<&protobuf::Node>> {
+    match s.values_lists.as_slice() {
+        [] => s.target_list.iter().map(|t| match t.node.as_ref() {
+            Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref(),
+            _ => None,
+        }).collect(),
+        [only] => match only.node.as_ref() {
+            Some(NodeEnum::List(l)) => Some(l.items.iter().collect()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The column name this expression is, when it names a column of `alias` — `alias.col`, or a bare
