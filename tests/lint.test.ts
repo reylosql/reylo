@@ -178,6 +178,9 @@ test("lint --watch keeps checking the files it names after one of them is delete
     await run.until(/✗ w\/a\.sql does not exist\n✓ No errors or missing indexes in 1 statement\n$/);
     writeFileSync(join(root, "w/b.sql"), "select id, nope from calls\n");
     await run.until(/✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: no such column: nope\n[^]*✗ Errors in 1 of 1 statement\n$/);
+    // A save of an env file reads the project again, and still checks the file that's left.
+    writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n# saved again\n");
+    await run.until(/✗ Errors in 1 of 1 statement\n\n\d\d:\d\d:\d\d( UTC)?\n✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: [^]*✗ Errors in 1 of 1 statement\n$/);
   } finally {
     run.child.kill();
   }

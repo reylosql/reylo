@@ -235,6 +235,12 @@ impl Target {
         if inputs.is_empty() {
             return Err(reylo_build::files::none_found(paths, &ignored, &cwd));
         }
+        Target::of(project, inputs, url, cwd)
+    }
+
+    /// The project `project` and its database, which `url` names, else the project's, with the
+    /// statements `inputs`.
+    pub(crate) fn of(project: Project, inputs: Vec<Input>, url: Option<String>, cwd: PathBuf) -> Result<Target, String> {
         let given = url.is_some();
         let (url, source) = match url.map(|url| Ok(Some((url, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
             Ok(Some((url, source))) if !url.is_empty() => (url, source),

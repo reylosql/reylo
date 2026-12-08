@@ -221,10 +221,11 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
         let now = stamps(&tracked);
         if now != project || unreadable.is_some() {
             session = None;
-            if let Ok(resolved) = crate::analyze::project(&cwd) {
+            // The statements are read below, path by path, so a path gone doesn't hide the rest.
+            unreadable = match crate::analyze::project(&cwd).and_then(|resolved| {
                 tracked = project_files(&resolved);
-            }
-            unreadable = match Target::read("lint", None, paths, url.clone()) {
+                Target::of(resolved, Vec::new(), url.clone(), cwd.clone())
+            }) {
                 Ok(read) => {
                     target = read;
                     None
