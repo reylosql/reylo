@@ -1980,6 +1980,16 @@ pub(crate) fn target_name(rt: &ResTarget) -> Option<String> {
     default_name(rt.val.as_deref()?)
 }
 
+/// The name the result column carries, where it is its alias or one the port of `FigureColname`
+/// figures: `None` for `?column?` and for a name the port does not know, either of which a bare
+/// name elsewhere in the statement may be.
+pub(crate) fn figured_name(rt: &ResTarget) -> Option<String> {
+    if !rt.name.is_empty() {
+        return Some(rt.name.clone());
+    }
+    figure(rt.val.as_deref()?).map(|(name, _)| name)
+}
+
 /// The name Postgres gives a target with no alias, as its `FigureColname` does for the
 /// expressions a constructor target is: a function's own name, `coalesce`, a cast's operand's
 /// name before the type's, and a scalar subquery's column's. `?column?` where it finds none.
@@ -2016,6 +2026,8 @@ fn figure(node: &Node) -> Option<(String, u8)> {
         NodeEnum::AArrayExpr(_) => Some(("array".to_string(), 2)),
         NodeEnum::RowExpr(_) => Some(("row".to_string(), 2)),
         NodeEnum::MinMaxExpr(m) => Some((if m.op == protobuf::MinMaxOp::IsGreatest as i32 { "greatest" } else { "least" }.to_string(), 2)),
+        NodeEnum::SqlvalueFunction(v) => Some((crate::infer::sql_value_function_name(v)?.to_string(), 2)),
+        NodeEnum::GroupingFunc(_) => Some(("grouping".to_string(), 2)),
         _ => None,
     }
 }

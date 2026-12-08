@@ -1072,7 +1072,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
         let claim = match &keys {
-            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::target_name(rt).unwrap_or_default().as_str(), starred)), val, trust)),
+            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::figured_name(rt).as_deref(), starred)), val, trust)),
             None => claim,
         };
         if plan.star {
@@ -1113,8 +1113,8 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
                 return None;
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-            let name = crate::jsonshape::target_name(rt).unwrap_or_default();
-            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_str(), false)), &tree))
+            let name = crate::jsonshape::figured_name(rt);
+            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), false)), &tree))
         })
         .collect()
 }
@@ -1223,13 +1223,21 @@ impl GroupingKeys {
         // expression, which another column may hold too (`ARRAY[concat(x)]` beside `concat(x) AS
         // k` under `ROLLUP (k)`). An input column of the name would come first, so this may add an
         // expression the grouping sets leave alone, which costs precision only.
+        // A position past a `*` is one of the columns it expands to, which no target here names: a
+        // key that may be any of them.
+        let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| is_star(v) || expands(v))));
+        keys.constant |= starred && !keys.positions.is_empty();
         for (position, target) in s.target_list.iter().enumerate() {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
             let Some(val) = rt.val.as_deref() else { continue };
             // A bare name in the GROUP BY may be an output column's, its alias or else the name
-            // Postgres gives it (`rollup (coalesce)`).
-            let name = crate::jsonshape::target_name(rt).unwrap_or_default();
-            if (!name.is_empty() && keys.names.contains(&name)) || keys.positions.contains(&(position + 1)) {
+            // Postgres gives it (`rollup (coalesce)`), which a name the port does not figure may
+            // be any of.
+            let named = match crate::jsonshape::figured_name(rt) {
+                Some(name) => keys.names.contains(&name),
+                None => !keys.names.is_empty(),
+            };
+            if named || keys.positions.contains(&(position + 1)) {
                 let val = serde_json::to_value(val).unwrap_or_default();
                 keys.trees.push(key_tree(&val).to_string());
                 let read = column_names(&val);
@@ -1247,7 +1255,7 @@ impl GroupingKeys {
     /// value it is the value's nullable self; where it sits inside, an array of it may hold the
     /// NULL as an element (`ARRAY[a]` under `ROLLUP (a)`), and nothing is known. `column` is the
     /// output column's position, name and whether a `*` stands before it, where `val` is one.
-    fn null(&self, claim: Expr, column: Option<(usize, &str, bool)>, val: &Node, trust: &Trust) -> Expr {
+    fn null(&self, claim: Expr, column: Option<(usize, Option<&str>, bool)>, val: &Node, trust: &Trust) -> Expr {
         let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
         // A key below the value's root may be NULL inside it, whether or not the value is a key too.
         // A key that reads no column may be any value no aggregate gives.
@@ -1261,8 +1269,17 @@ impl GroupingKeys {
     }
 
     /// Whether the value of canonical tree `tree`, of output column `column`, is a key whole.
-    fn is_key(&self, column: Option<(usize, &str, bool)>, tree: &serde_json::Value) -> bool {
-        let named = column.is_some_and(|(position, name, starred)| (!name.is_empty() && self.names.iter().any(|n| n == name)) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
+    fn is_key(&self, column: Option<(usize, Option<&str>, bool)>, tree: &serde_json::Value) -> bool {
+        // A GROUP BY cannot name GROUPING's column.
+        if tree.pointer("/node/GroupingFunc").is_some() {
+            return false;
+        }
+        // A name the port of `FigureColname` does not figure may be any bare name of a key.
+        let by_name = |name: Option<&str>| match name {
+            Some(name) => self.names.iter().any(|n| n == name),
+            None => !self.names.is_empty(),
+        };
+        let named = column.is_some_and(|(position, name, starred)| by_name(name) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
         named || self.trees.contains(&tree.to_string()) || self.reads_key_column(tree)
     }
 
@@ -3345,8 +3362,8 @@ impl Reader<'_> {
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
         // Its one target is output column 1, by the name it carries.
-        let name = single_target(select).and_then(crate::jsonshape::target_name).unwrap_or_default();
-        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_str(), false)), inner, self.trust) } else { value };
+        let name = single_target(select).and_then(crate::jsonshape::figured_name);
+        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_deref(), false)), inner, self.trust) } else { value };
         if array {
             // Its elements are the subquery's values: arrays of arrays where they are arrays
             // ([`Nesting`]), and as the subquery's target says otherwise. A column it collects is
@@ -4186,29 +4203,32 @@ pub fn lateral_columns(sql: &str, trust: &Trust) -> Option<Vec<(String, bool)>> 
 /// function it calls, or the keyword of `CURRENT_DATE` and its kin. Any other expression has none
 /// the proof reads.
 pub(crate) fn function_item_name(f: &protobuf::RangeFunction) -> Option<String> {
-    use protobuf::SqlValueFunctionOp as Op;
     let Some(NodeEnum::List(first)) = f.functions.first()?.node.as_ref() else { return None };
     match first.items.first()?.node.as_ref()? {
         NodeEnum::FuncCall(c) => last_string(&c.funcname),
-        NodeEnum::SqlvalueFunction(v) => {
-            let name = match Op::try_from(v.op).ok()? {
-                Op::SvfopCurrentDate => "current_date",
-                Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
-                Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
-                Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
-                Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
-                Op::SvfopCurrentRole => "current_role",
-                Op::SvfopCurrentUser => "current_user",
-                Op::SvfopUser => "user",
-                Op::SvfopSessionUser => "session_user",
-                Op::SvfopCurrentCatalog => "current_catalog",
-                Op::SvfopCurrentSchema => "current_schema",
-                Op::SqlvalueFunctionOpUndefined => return None,
-            };
-            Some(name.to_string())
-        }
+        NodeEnum::SqlvalueFunction(v) => sql_value_function_name(v).map(String::from),
         _ => None,
     }
+}
+
+/// The name of `current_date`, `current_user` and the other functions SQL spells as keywords, as
+/// a FROM item and a result column take it.
+pub(crate) fn sql_value_function_name(v: &protobuf::SqlValueFunction) -> Option<&'static str> {
+    use protobuf::SqlValueFunctionOp as Op;
+    Some(match Op::try_from(v.op).ok()? {
+        Op::SvfopCurrentDate => "current_date",
+        Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
+        Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
+        Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
+        Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
+        Op::SvfopCurrentRole => "current_role",
+        Op::SvfopCurrentUser => "current_user",
+        Op::SvfopUser => "user",
+        Op::SvfopSessionUser => "session_user",
+        Op::SvfopCurrentCatalog => "current_catalog",
+        Op::SvfopCurrentSchema => "current_schema",
+        Op::SqlvalueFunctionOpUndefined => return None,
+    })
 }
 
 /// Whether an expression reads a column anywhere in it.

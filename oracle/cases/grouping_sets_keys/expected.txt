@@ -16,11 +16,13 @@ key_default_name_beside_its_column.sql: many () -> { upper: text(¬NUL)?, count:
 key_default_name_in_array.sql: one () -> { arr: int4?[] }
 key_default_name_in_cte.sql: many () -> { coalesce: int4?, count: int8 }
 key_default_name_inserted.sql: many () -> { v: int4? }
+key_default_name_keyword_function.sql: many () -> { current_date: date?, count: int8 }
 key_default_name_operator.sql: many () -> { ?column?: int4?, count: int8 } !! reylo23: Column 1 has no name: the database calls it "?column?", which is no identifier and may differ on another driver or server. Give it one with `as`.
 key_function_notation_key.sql: many () -> { x: int4?, count: int8 }
 key_function_notation_renamed.sql: many () -> { aa: int4?, count: int8 }
 key_function_notation_target.sql: many () -> { x: int4?, count: int8 }
 key_in_array_subquery.sql: many () -> { arr: int4?[]? }
+key_position_past_star.sql: many () -> { id: int4?, a: int4?, b: int4?, s: text(¬NUL)?, arr: int4?[]? }
 key_qualified_function.sql: many () -> { l: text(¬NUL)? }
 key_row_field.sql: many () -> { a: int4? } value
 key_spelled_twice.sql: many () -> { x: int8? }
