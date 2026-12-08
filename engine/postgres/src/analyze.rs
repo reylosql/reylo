@@ -175,6 +175,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let tree = serde_json::to_value(&parsed.protobuf).map_err(|e| AnalyzeError::Parse(e.to_string()))?;
     let top_select = tree.pointer("/stmts/0/stmt/node/SelectStmt");
     let has_grouping_sets = top_select.is_some_and(groups_by_sets);
+    let uncorrelated = uncorrelated_bodies(&tree);
+    let every_table = relnames_in(&tree);
 
     let mut kind = top_kind;
     let mut has_locking = false;
@@ -207,11 +209,14 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     visit(&tree, &mut |key, node| match key {
         "SelectStmt" => {
             // A query nested in the statement that groups by grouping sets has NULL in a key in
-            // the rows of a set that leaves it out, so it nulls the tables it reads by name, as an
-            // outer join nulls its side's, and its own columns are settled by its own probe. The
-            // top SELECT's own grouping sets are the statement's to settle.
+            // the rows of a set that leaves it out, so it nulls the tables its keys may read by
+            // name, as an outer join nulls its side's, and its own columns are settled by its own
+            // probe: those of its own FROM where no outer query is there for a key to read, and
+            // every table of the statement elsewhere. The top SELECT's own grouping sets are the
+            // statement's to settle.
             if !top_select.is_some_and(|t| std::ptr::eq(t, node)) && groups_by_sets(node) {
-                for rel in node.get("from_clause").map(relnames_in).unwrap_or_default() {
+                let read = if uncorrelated.iter().any(|b| std::ptr::eq(*b, node)) { node.get("from_clause").map(relnames_in).unwrap_or_default() } else { every_table.clone() };
+                for rel in read {
                     if !nullable_tables.contains(&rel) {
                         nullable_tables.push(rel);
                     }
@@ -698,6 +703,36 @@ fn relations(tree: &protobuf::ParseResult) -> (Vec<String>, Vec<String>) {
     (read, written)
 }
 
+/// The SELECTs, as the parse tree's JSON writes them, that no outer query is around: the body of a
+/// WITH query of the top statement, and of a subquery in the top SELECT's FROM that is not
+/// LATERAL. Each reads only its own FROM and the WITH queries before it.
+fn uncorrelated_bodies(tree: &Value) -> Vec<&Value> {
+    fn from_items<'v>(item: &'v Value, out: &mut Vec<&'v Value>) {
+        if let Some(j) = item.pointer("/node/JoinExpr") {
+            for side in ["larg", "rarg"] {
+                if let Some(side) = j.get(side) {
+                    from_items(side, out);
+                }
+            }
+        } else if let Some(r) = item.pointer("/node/RangeSubselect") {
+            if r.get("lateral").and_then(Value::as_bool) != Some(true) {
+                out.extend(r.pointer("/subquery/node/SelectStmt"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let Some(top) = tree.pointer("/stmts/0/stmt/node").and_then(Value::as_object).and_then(|m| m.values().next()) else { return out };
+    for cte in top.pointer("/with_clause/ctes").and_then(Value::as_array).into_iter().flatten() {
+        out.extend(cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt"));
+    }
+    if tree.pointer("/stmts/0/stmt/node/SelectStmt").is_some() {
+        for item in top.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
+            from_items(item, &mut out);
+        }
+    }
+    out
+}
+
 /// Whether a SELECT, as the parse tree's JSON writes it, groups by grouping sets: `ROLLUP`, `CUBE`
 /// or `GROUPING SETS` in its own GROUP BY.
 fn groups_by_sets(select: &Value) -> bool {
@@ -948,6 +983,9 @@ mod tests {
         let nested = analyze("SELECT x FROM (SELECT a AS x FROM t GROUP BY CUBE (a)) s JOIN u ON true").unwrap();
         assert!(!nested.has_grouping_sets);
         assert_eq!(nested.nullable_tables, vec!["t".to_string()]);
+        // A key that may read an outer query's column nulls every table.
+        let lateral = analyze("SELECT s.x FROM o, LATERAL (SELECT o.a AS x FROM u GROUP BY ROLLUP (o.a)) s").unwrap();
+        assert_eq!(lateral.nullable_tables, vec!["o".to_string(), "u".to_string()]);
         assert!(!analyze("SELECT owner_id, count(*) FROM todos GROUP BY owner_id").unwrap().has_grouping_sets);
         // A write in a WITH query stands below the statement's own, or below a SELECT.
         let nested = |sql: &str| analyze(sql).unwrap().nested_writes;

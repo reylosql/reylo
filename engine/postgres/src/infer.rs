@@ -4536,7 +4536,7 @@ pub fn compares_with_null(sql: &str) -> bool {
 /// test strict in it, or over `IS NULL`; a comparison, `IN`, `BETWEEN`, `LIKE`, `ILIKE` or
 /// `SIMILAR TO`, in the columns its operands answer NULL for ([`nulls_with`]), which reach
 /// through strict functions and operators (`lower(nickname) = $1`); `x op ANY (array)` and
-/// `x op ANY (subquery)` (`x IN (subquery)`), in the columns `x` answers NULL for, each field's
+/// `x op ANY (subquery)` (`x IN (subquery)`) of a strict operator, in the columns `x` answers NULL for, each field's
 /// for a row, since a NULL compared with each element is NULL and with none is false, where
 /// `ALL` and `NOT IN` are true over no element; a bare boolean expression.
 /// The planner's `find_nonnullable_vars` reads the same shapes.
@@ -4582,7 +4582,7 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
         // `x op ANY (subquery)`, `x IN (subquery)` with `=`: each field of `x` against the
         // subquery's column at its place, whose type no check of a shadowed operator reads here.
         Some(NodeEnum::SubLink(l)) if l.sub_link_type == protobuf::SubLinkType::AnySublink as i32 => {
-            let op = if l.oper_name.is_empty() { Some("=".to_string()) } else { builtin_name(&l.oper_name) };
+            let op = if l.oper_name.is_empty() { Some("=".to_string()) } else { builtin_name(&l.oper_name) }.filter(|o| POSTGRES_STRICT_OPERATORS.contains(&o.as_str()));
             let (Some(op), Some(test)) = (op, l.testexpr.as_deref()) else { return Vec::new() };
             let fields: Vec<&Node> = match test.node.as_ref() {
                 Some(NodeEnum::RowExpr(r)) => r.args.iter().collect(),
@@ -4604,10 +4604,10 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
                 pairs.extend(items.iter().map(|i| (l, i)));
                 called(nulls_with(l), &op, &pairs)
             } else if kind == protobuf::AExprKind::AexprOpAny as i32 {
-                // Compared with each element: those `ARRAY[…]` writes, else one of the type a cast
+                // A strict operator, compared with each element: those `ARRAY[…]` writes, else one of the type a cast
                 // to an array names, else the array itself, which no check of a shadowed operator
                 // takes for an element.
-                let Some(r) = e.rexpr.as_deref() else { return Vec::new() };
+                let Some(r) = e.rexpr.as_deref().filter(|_| POSTGRES_STRICT_OPERATORS.contains(&op.as_str())) else { return Vec::new() };
                 let elements: Vec<Node> = match (array_elements(r), r.node.as_ref()) {
                     (Some(elements), _) => elements.into_iter().cloned().collect(),
                     (None, Some(NodeEnum::TypeCast(t))) if t.type_name.as_ref().is_some_and(|n| !n.array_bounds.is_empty()) => {

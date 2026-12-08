@@ -16,10 +16,10 @@ left_join_reduced.sql: many () -> { v: text(¬NUL), label: text(¬NUL), id: int8
 not_equal.sql: many () -> { parent: int8? }
 not_equal_subquery.sql: many () -> { parent: int8? }
 not_in.sql: many () -> { parent: int8? }
-semijoin_row_any.sql: many (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_any.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
 semijoin_row_any_table.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
 semijoin_row_correlated.sql: many () -> { v: text(¬NUL) }
-semijoin_row_in.sql: many (id: int8, at: timestamptz) -> { label: text(¬NUL) }
+semijoin_row_in.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
 semijoin_row_in_table.sql: at_most_one (id: int8, at: timestamptz) -> { label: text(¬NUL) }
 semijoin_row_many.sql: many () -> { label: text(¬NUL) }
 strict_fields.sql: many (parent: int8, v: text(¬NUL)) -> { parent: int8 }

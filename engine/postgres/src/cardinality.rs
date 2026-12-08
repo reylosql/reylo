@@ -106,9 +106,10 @@ pub struct Catalog {
     /// prints it. One bounds a read only where the WHERE restricts the relation to such rows by
     /// conjuncts of its own ([`From`]).
     pub partial_keys: std::collections::HashMap<String, Vec<(Vec<String>, String)>>,
-    /// Per relation, the keys among `unique_keys` and `partial_keys` whose index treats NULLs as
-    /// equal and whose parts `col IS NULL` pins as an equality does ([`UNIQUE_KEYS_QUERY`]).
-    pub nulls_not_distinct: std::collections::HashMap<String, Vec<Vec<String>>>,
+    /// Per relation, the indexes among `unique_keys` and `partial_keys` that treat NULLs as equal
+    /// and whose parts `col IS NULL` pins as an equality does ([`UNIQUE_KEYS_QUERY`]): each by its
+    /// parts and its predicate, if it is partial, since the flag is the one index's.
+    pub nulls_not_distinct: std::collections::HashMap<String, Vec<(Vec<String>, Option<String>)>>,
     /// Per relation and key column, the validated CHECKs on that column alone, as the server
     /// prints them: one that equates a NOT NULL column with a constant holds every row to that
     /// value, so the column is pinned with no conjunct ([`From::key_pinned`]).
@@ -1659,9 +1660,9 @@ impl<'a> From<'a> {
         };
         let full = catalog.unique_keys.get(&relation).into_iter().flatten().map(|key| (key, None));
         let partial = catalog.partial_keys.get(&relation).into_iter().flatten().map(|(key, predicate)| (key, Some(predicate.as_str())));
-        let nulls_equal = |key: &Vec<String>| catalog.nulls_not_distinct.get(&relation).is_some_and(|keys| keys.contains(key));
+        let nulls_equal = |key: &Vec<String>, predicate: Option<&str>| catalog.nulls_not_distinct.get(&relation).is_some_and(|keys| keys.iter().any(|(k, p)| k == key && p.as_deref() == predicate));
         full.chain(partial).any(|(key, predicate)| {
-            let is_null = nulls_equal(key);
+            let is_null = nulls_equal(key, predicate);
             !key.is_empty()
                 && key.iter().all(|part| {
                     checked_constant(catalog, &relation, part) || self.conjuncts.iter().any(|c| usable(c) && (self.equates(c.node, i, &relation, part, done, catalog) || (is_null && self.tests_null(c.node, i, part))))
@@ -1956,7 +1957,11 @@ impl<'a> From<'a> {
     fn node_type(&self, n: &protobuf::Node, catalog: &Catalog) -> Option<u32> {
         match n.node.as_ref() {
             Some(NodeEnum::ColumnRef(c)) => self.type_of(c, catalog),
-            Some(NodeEnum::SubLink(l)) => scalar_type(l, &self.ctes, catalog),
+            // A subquery reads the statement's WITH queries ([`Catalog::inside`]).
+            Some(NodeEnum::SubLink(l)) => {
+                let inside = catalog.inside(self.with, None);
+                scalar_type(l, &inside.enclosing_ctes, &inside)
+            }
             _ => None,
         }
     }
@@ -2418,8 +2423,9 @@ fn only_relation<'s>(sub: &'s SelectStmt, ctes: &[String]) -> Option<(String, &'
 }
 
 /// The type of a column of the one item `sub` reads, named by `c`: bare, or qualified by the
-/// item's name. The item is a relation, or a subquery whose output column it is, renamed by
-/// position where its alias lists names (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
+/// item's name. The item is a relation, a WITH query in scope whose output column it is, or a
+/// subquery whose output column it is, renamed by position where its alias lists names
+/// (`(SELECT r.b FROM (SELECT x, y FROM u) AS r(a, b))`).
 fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog: &Catalog) -> Option<u32> {
     let parts: Vec<&str> = c.fields.iter().filter_map(field_name).collect();
     let column = |alias: &str| match parts.as_slice() {
@@ -2427,6 +2433,16 @@ fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog
         [q, column] if *q == alias => Some(*column),
         _ => None,
     };
+    if sub.with_clause.is_none() && sub.larg.is_none() && sub.values_lists.is_empty() {
+        if let [only] = sub.from_clause.as_slice() {
+            if let Some(NodeEnum::RangeVar(rv)) = only.node.as_ref() {
+                if rv.schemaname.is_empty() && ctes.contains(&rv.relname) && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()) {
+                    let name = column(rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str()))?;
+                    return enclosing_body(catalog, &rv.relname, |body, scope, own| inner_name(name, body, own).and_then(|inner| output_type(body, &inner, &scope.enclosing_ctes, scope))).flatten();
+                }
+            }
+        }
+    }
     if let Some((relation, alias)) = only_relation(sub, ctes) {
         return catalog.column_types.get(&relation)?.get(column(alias)?).copied();
     }

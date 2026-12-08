@@ -4840,7 +4840,7 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
                 catalog.checks.entry(rel.to_string()).or_default().entry(part.clone()).or_insert(checks);
             }
             if row.get(5).and_then(Value::as_bool).unwrap_or(false) {
-                catalog.nulls_not_distinct.entry(rel.to_string()).or_default().push(parts.clone());
+                catalog.nulls_not_distinct.entry(rel.to_string()).or_default().push((parts.clone(), row.get(3).and_then(as_str).map(String::from)));
             }
             match row.get(3).and_then(as_str) {
                 Some(predicate) => catalog.partial_keys.entry(rel.to_string()).or_default().push((parts, predicate.to_string())),
