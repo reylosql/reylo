@@ -3690,7 +3690,7 @@ fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high:
                 execute format('select {edge}(%I)::numeric {past} from %s', c.attname, c.rel) into reach; \
                 if reach {beyond} goal and reach between {low} and {high} then goal := reach; end if; end loop; \
                 execute format('select case when is_called then last_value::numeric + ({increment}) else last_value end from %s', s) into stands; \
-                if goal {beyond} stands then perform setval(s, goal, false); end if; end"
+                if goal {beyond} stands then perform setval(s, goal::bigint, false); end if; end"
             )),
         );
     }
@@ -6316,7 +6316,7 @@ mod tests {
         for refused in ["exception", "set_config", "current_setting", "lock table", "alter sequence"] {
             assert!(!moved.contains(refused), "DSQL refuses {refused}: {moved}");
         }
-        assert!(moved.contains("perform setval(s, goal, false)"), "{moved}");
+        assert!(moved.contains("perform setval(s, goal::bigint, false)"), "{moved}");
         let (read, moved) = moved_to_start("'public.ticket_no'", "100", "5", "10", "100000", false);
         assert!(read.is_some_and(|r| r.contains("lock table")) && moved.contains("restart with"));
     }
