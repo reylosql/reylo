@@ -36,6 +36,7 @@ Commands:
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -143,8 +144,8 @@ Writes the next migration, from your change to `schema.sql`.
 - It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
 - With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
 - Edit the file freely, and add any data changes.
-- On Postgres, new constraints and indexes never block writes, and a table rewrite needs `--blocking`. A statement gives up a busy lock after half a second, and its migration runs again from the start.
-- On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a lock-free row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
+- On Postgres, new constraints and indexes never block writes while they read every row, and a table rewrite needs `--blocking`. A statement gives up a busy lock after half a second, and its migration runs again from the start.
+- On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
 - On Postgres, a changed index or key is built beside the old one, then takes its place.
 - On Postgres, a new enum value the change also uses gets a migration of its own, before its first use. Postgres can't use a value in the transaction that adds it.
 - On MySQL, a change that copies its table while it blocks writes needs `--blocking`. That's most column type changes, a removed enum value and a table partitioned anew.
@@ -447,6 +448,17 @@ $ reylo migrate lock
 ✓ Wrote reylo/reylo.lock: 2 migrations, in the order this database ran them
 ✓ The migrations match reylo/schema.sql
 ```
+
+### `release`
+
+Frees an [Aurora DSQL](/docs/aurora-dsql#migrations) or [Turso Cloud](/docs/turso#migrations) database left held by an interrupted run. Run it only once you're sure nothing else is running:
+
+```terminal
+$ reylo migrate release
+✓ Released this database from the run started at 2026-12-07 10:42:13 UTC on ci-runner-7 (process 4121)
+```
+
+When no run holds the database, it prints `✓ No run is using this database` and changes nothing. It applies to any `libsql://` server too. On other databases it changes nothing, since their hold ends with the run.
 
 ### `history push`
 

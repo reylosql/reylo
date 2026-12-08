@@ -54,6 +54,10 @@ const routes = (command: 'build' | 'serve') => [
   route('docs/:slug', 'routes/page.tsx', { prerender: slugPages }),
   route('docs/reylo/cli', 'routes/page.tsx', { id: 'docs-reylo-cli' }),
   route('docs/migrate/usage', 'routes/page.tsx', { id: 'docs-migrate-usage' }),
+  route('docs/migrate/dialects', 'routes/page.tsx', { id: 'docs-migrate-dialects' }),
+  route('docs/migrate/postgres', 'routes/page.tsx', { id: 'docs-migrate-postgres' }),
+  route('docs/migrate/mysql', 'routes/page.tsx', { id: 'docs-migrate-mysql' }),
+  route('docs/migrate/sqlite', 'routes/page.tsx', { id: 'docs-migrate-sqlite' }),
   route('docs/migrate/cli', 'routes/page.tsx', { id: 'docs-migrate-cli' }),
   route('docs/migrate/compare', 'routes/page.tsx', { id: 'docs-migrate-compare' }),
   // Reylo Migrate's landing page stays at /migrate; its docs live under /docs/migrate.
