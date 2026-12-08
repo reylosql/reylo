@@ -67,6 +67,12 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("reylo lint: {why}");
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    // ClickHouse's client waits on each request in the thread the watch runs on, where a handler
+    // couldn't run until it returned, so Ctrl-C ends that watch at once, as usual; its session holds
+    // nothing to remove.
+    if watch && target.dialect == "clickhouse" {
+        return runtime.block_on(watch_all(target, &paths, url));
+    }
     if watch {
         // Ctrl-C ends the watch by dropping it, so that its session closes and removes what it made,
         // as a SQLite file's copy. Where the handler can't be set, Ctrl-C ends the process as usual.
@@ -153,7 +159,8 @@ async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(St
 /// again for files added or removed.
 const LOOK: Duration = Duration::from_millis(300);
 const SEARCH_EVERY: u32 = 7;
-/// How long a watch waits on the database to connect before it says it can't.
+/// How long a watch waits on the database to connect before it says it can't. ClickHouse's client,
+/// which connects in the thread the watch runs on, gives up after 10 seconds itself.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// `reylo lint --watch`: checks every statement, then again each time a `.sql` file the paths
@@ -163,17 +170,23 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// can. A database that can't be reached is said, and opened again on the next save.
 async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) -> i32 {
     println!("{}", paint("dim", &format!("Watching {} (checks on save, Ctrl-C to stop)", listed(paths))));
+    let cwd = target.cwd.clone();
     let mut session: Option<Session> = None;
-    // Why the project or the statements can't be read: the project's is kept until it reads again.
-    let (mut unreadable, mut unread): (Option<String>, Option<String>) = (None, None);
-    let mut files = watched(paths, &target);
-    let (mut before, mut project) = (stamps(&files), stamps(&project_files(&target)));
+    // Why the project can't be read, kept until it reads again; and why a path can't, each.
+    let mut unreadable: Option<String> = None;
+    let mut unread: Vec<String> = Vec::new();
+    // The project file and the env files, from the last project that resolved, even where its
+    // database couldn't be read, so that writing the env file it names is seen.
+    let mut tracked = project_files(&target.project);
+    let mut files = watched(paths, &cwd, &tracked);
+    let (mut before, mut project) = (stamps(&files), stamps(&tracked));
     loop {
         println!();
         println!("{}", paint("dim", &clock()));
-        if let Some(message) = unreadable.as_ref().or(unread.as_ref()) {
+        for message in unreadable.iter().chain(&unread) {
             println!("{} {message}", paint("red", "✗"));
-        } else {
+        }
+        if unreadable.is_none() && !target.inputs.is_empty() {
             if session.is_none() {
                 match tokio::time::timeout(PATIENCE, target.open()).await {
                     Ok(Ok(opened)) => session = Some(opened),
@@ -198,46 +211,51 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
                 break;
             }
             looks += 1;
-            if looks % SEARCH_EVERY == 0 && watched(paths, &target) != files {
+            if looks % SEARCH_EVERY == 0 && watched(paths, &cwd, &tracked) != files {
                 break;
             }
             tokio::time::sleep(LOOK).await;
         }
-        // Stamped before they are read, so a save while they are read is checked on the next pass.
-        files = watched(paths, &target);
-        before = stamps(&files);
         // The project file or an env file may name another database or change a setting: the
         // project is read again, and the session opened again.
-        let now = stamps(&project_files(&target));
+        let now = stamps(&tracked);
         if now != project || unreadable.is_some() {
-            project = now;
             session = None;
-            match Target::read("lint", None, paths, url.clone()) {
-                Ok(read) => (target, unreadable) = (read, None),
-                Err(message) => {
-                    unreadable = Some(message);
-                    continue;
+            if let Ok(resolved) = crate::analyze::project(&cwd) {
+                tracked = project_files(&resolved);
+            }
+            unreadable = match Target::read("lint", None, paths, url.clone()) {
+                Ok(read) => {
+                    target = read;
+                    None
                 }
+                Err(message) => Some(message),
+            };
+        }
+        // Stamped before they are read, so a save while they are read is checked on the next pass.
+        files = watched(paths, &cwd, &tracked);
+        (before, project) = (stamps(&files), stamps(&tracked));
+        // Each path is searched again, so a new file is checked, a removed one isn't, and a path
+        // that can't be read leaves the others checked.
+        let mut inputs = Vec::new();
+        unread.clear();
+        for path in paths {
+            match crate::analyze::files(std::slice::from_ref(path), &cwd) {
+                Ok((found, ignored)) if found.is_empty() => unread.push(reylo_build::files::none_found(std::slice::from_ref(path), &ignored, &cwd)),
+                Ok((found, _)) => inputs.extend(found),
+                Err(message) => unread.push(message),
             }
         }
-        // The files are searched again, so a new file is checked and a removed one isn't.
-        unread = match crate::analyze::files(paths, &target.cwd) {
-            Ok((inputs, _)) if !inputs.is_empty() => {
-                target.inputs = inputs;
-                None
-            }
-            Ok((_, ignored)) => Some(reylo_build::files::none_found(paths, &ignored, &target.cwd)),
-            Err(message) => Some(message),
-        };
+        target.inputs = inputs;
     }
 }
 
-/// The files a watch looks at: the project file and the env files, which name the database and
-/// the project's settings, then each `.sql` file the paths name, as the search finds them.
-fn watched(paths: &[String], target: &Target) -> Vec<PathBuf> {
-    let mut files = project_files(target);
+/// The files a watch looks at: the project file and the env files it reads, then each `.sql` file
+/// the paths name, as the search finds them.
+fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = tracked.to_vec();
     for path in paths {
-        if let Ok(found) = reylo_build::files::sql_files(path, &target.cwd) {
+        if let Ok(found) = reylo_build::files::sql_files(path, cwd) {
             files.extend(found.files);
         }
     }
@@ -245,8 +263,7 @@ fn watched(paths: &[String], target: &Target) -> Vec<PathBuf> {
 }
 
 /// The project file, or where one would be made, and the env files the project reads.
-fn project_files(target: &Target) -> Vec<PathBuf> {
-    let project = &target.project;
+fn project_files(project: &reylo_engine::project::Project) -> Vec<PathBuf> {
     let file = match &project.file {
         Some(file) => vec![file.clone()],
         None => vec![project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")],

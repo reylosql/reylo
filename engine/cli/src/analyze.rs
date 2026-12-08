@@ -225,9 +225,7 @@ impl Target {
     /// database `url` names, else the project's; `command` names the command in a notice.
     pub(crate) fn read(command: &str, sql: Option<String>, paths: &[String], url: Option<String>) -> Result<Target, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        // Read as Node reads it, a variable that is not UTF-8 lossily, rather than refused.
-        let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
-        let project = Project::resolve(&cwd, env)?;
+        let project = project(&cwd)?;
         if let Some(notice) = project.notice() {
             eprintln!("reylo {command}: {notice}");
         }
@@ -270,6 +268,13 @@ impl Target {
             Err(failure) => Err(failure.to_string()),
         }
     }
+}
+
+/// The project around `cwd`, with the environment read as Node reads it: a variable that is not
+/// UTF-8 lossily, rather than refused.
+pub(crate) fn project(cwd: &Path) -> Result<Project, String> {
+    let env: HashMap<String, String> = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
+    Project::resolve(cwd, env)
 }
 
 fn format_of(name: &str) -> Option<Format> {

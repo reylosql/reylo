@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -150,6 +150,52 @@ test("lint --watch reads the project again when an env file it reads changes", a
     await until(/✓ No errors or missing indexes in 1 statement\n$/);
   } finally {
     child.kill();
+  }
+});
+
+/** A `reylo lint --watch` run in `cwd`, and a wait for a pattern in what it has printed so far. */
+function watching(cwd: string, args: string[]) {
+  const child = spawn(nativeBinary(), ["lint", "--watch", ...args], { cwd, env: inherited() });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+  const until = async (pattern: RegExp) => {
+    for (const end = Date.now() + 30_000; !pattern.test(out); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      if (Date.now() > end) throw new Error(`no ${pattern} in:\n${out}`);
+    }
+  };
+  return { child, until };
+}
+
+test("lint --watch keeps checking the files it names after one of them is deleted", async () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/a.sql"), "select nope from calls\n");
+  writeFileSync(join(root, "w/b.sql"), "select id from calls\n");
+  const run = watching(root, ["w/a.sql", "w/b.sql"]);
+  try {
+    await run.until(/✗ Errors in 1 of 2 statements\n/);
+    rmSync(join(root, "w/a.sql"));
+    await run.until(/✗ w\/a\.sql does not exist\n✓ No errors or missing indexes in 1 statement\n$/);
+    writeFileSync(join(root, "w/b.sql"), "select id, nope from calls\n");
+    await run.until(/✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: no such column: nope\n[^]*✗ Errors in 1 of 1 statement\n$/);
+  } finally {
+    run.child.kill();
+  }
+});
+
+test("lint --watch follows the env files a changed project file names, before they exist", async () => {
+  const root = project(undefined, "create table calls (id integer primary key) strict");
+  mkdirSync(join(root, "w"));
+  writeFileSync(join(root, "w/calls.sql"), "select id from calls\n");
+  const run = watching(root, ["w"]);
+  try {
+    await run.until(/✓ No errors or missing indexes in 1 statement\n$/);
+    writeFileSync(join(root, ".reylo.yaml"), "env: [dev.env]\n");
+    await run.until(/✓ No errors or missing indexes in 1 statement\n\n\d\d:\d\d:\d\d( UTC)?\n✗ /);
+    writeFileSync(join(root, "dev.env"), "DATABASE_URL=file:./app.db\n");
+    await run.until(/\n✗ [^]*\n✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    run.child.kill();
   }
 });
 
