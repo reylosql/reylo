@@ -234,7 +234,7 @@ LEFT JOIN orders o ON o.user_id = u.id
 SETTINGS join_use_nulls = 1
 ```
 
-Settings on a shared user profile apply to both connections too. At runtime, `.run()` verifies the server's column types against the build's types and throws before returning rows if they differ. A mismatch usually means your client sets a different session option, or the table changed after the build.
+Settings on a shared user profile apply to both connections too. At runtime, `.run()` accepts any column type whose values fit the build's type and returns them as the build's type. On any other type, it throws before returning rows. That usually means a different session setting or a schema change.
 
 ## Cardinality
 
@@ -351,7 +351,6 @@ ClickHouse substitutes parameters before planning, so some functions read a para
 | --- | --- |
 | `toDateTime64` | scale |
 | `CAST` | target type name |
-| `toTimeZone` | time zone |
 | `tupleElement` | element index or name |
 
 Passing the scale to `toDateTime64` fails type checking:
@@ -367,6 +366,7 @@ Parameters work in constant positions that never change result types:
 - The right side of an `IN` list
 - The format of `formatDateTime`
 - The unit of `dateDiff`
+- The time zone of `toTimeZone`
 - An aggregate's own parameter
 
 Reylo verifies this by describing the query with multiple probe values:
@@ -535,7 +535,7 @@ These parameter forms are refused or require explicit typing:
 | Parameters that change result types, partition IDs, `Identifier` or `Variant` parameters | Inline the literal or declare a concrete single type |
 | `DateTime64` parameters in the second before 1970 without an explicit UTC zone | Include the zone, as `DateTime64(3, 'UTC')` |
 | Serialized parameter values over 128 KiB (such as huge arrays) | Send smaller batches or raise `http_max_field_value_size` |
-| Expressions using a parameter ClickHouse reads as a constant (like a time zone) | Cast explicitly in SQL, such as `CAST(… AS DateTime64(3))` |
+| Expressions using a parameter ClickHouse reads as a constant (like a `toDateTime64` scale) | Cast explicitly in SQL, such as `CAST(… AS DateTime64(3))` |
 | Parameters passed to parameterized views | Declare the parameter with the view's exact type |
 
 ### Writes [#write-limits]

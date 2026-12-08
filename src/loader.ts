@@ -286,11 +286,9 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
   // time gives each value (src/values.ts); and an array's delimiter where it is not a comma.
   const columns = analysis.columns.map((c) => {
     const kind = columnKind(c.type, dialect);
-    // A ClickHouse column's type as the server names it stands where a delimiter would, which it never
-    // has, and after it whether a scalar subquery's answer made it a `Nullable` (src/engine-core.ts).
+    // A ClickHouse column's type as the server names it stands where a delimiter would, which it never has.
     const beside = c.delimiter ?? c.described;
-    if (beside === undefined) return [c.name, kind];
-    return c.folded ? [c.name, kind, beside, true] : [c.name, kind, beside];
+    return beside === undefined ? [c.name, kind] : [c.name, kind, beside];
   });
   // Where each JSON column holds a 64-bit integer, whose number past 2^53 - 1 the run time
   // refuses, and on Postgres a float or a decimal that may be NaN or an infinity, which the run time

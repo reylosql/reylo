@@ -93,7 +93,6 @@ show.sql: the engine refuses it
 star_expression_name.sql: the engine refuses it
 state_column.sql: the engine refuses it
 syntax.sql: the engine refuses it
-time_zone.sql: the engine refuses it
 tuple_element.sql: the engine refuses it
 tuple_empty.sql: the engine refuses it
 tuple_place.sql: the engine refuses it

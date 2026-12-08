@@ -191,9 +191,10 @@ pub struct Column {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
     /// Whether the column is computed from a scalar subquery the server folded in as it described the
-    /// statement, so its type follows the rows the subquery found: where `described` is a
-    /// `Nullable`, a result where the subquery finds a row carries it without the `Nullable`, and
-    /// the run time takes that type too, for such a column alone.
+    /// statement, so its type follows the rows the subquery found: `described` is the type it has
+    /// where the subquery finds none, a `Nullable` where one holds it, and a result where it finds
+    /// one carries a type `described` keeps (engine/clickhouse/src/types.rs, `kept`), or, where
+    /// the answer changes the type past nullability, one it does not: a documented limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded: bool,
 }
