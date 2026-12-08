@@ -26,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Starts from an empty database: what an earlier run left is dropped.
-"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists tool_state" "drop table if exists stray" "drop table if exists tickets" "drop sequence if exists ticket_no" "drop table if exists __reylo_migrations" "drop table if exists __reylo_migrations_lock" "drop role if exists reylo_lab_reader" >/dev/null
+"$reylo" run "drop table if exists books" "drop table if exists authors" "drop table if exists tool_state" "drop table if exists stray" "drop table if exists tickets" "drop sequence if exists ticket_no" "drop sequence if exists countdown" "drop table if exists __reylo_migrations" "drop table if exists __reylo_migrations_lock" "drop role if exists reylo_lab_reader" >/dev/null
 
 echo "== a refused schema changes nothing"
 printf 'create table tags (id serial primary key, labels text[]);\n' > /tmp/reylo-dsql-refused.sql
@@ -93,7 +93,27 @@ if [ "${1:-}" = "--shadows" ]; then
   [ "$(count "select nextval('ticket_no')")" -ge 100 ] || { echo "the sequence's start didn't move" >&2; exit 1; }
   "$reylo" run "insert into tickets (label) values ('d')" >/dev/null
   [ "$(count "select max(id) from tickets")" -ge 500 ] || { echo "the identity's start didn't move" >&2; exit 1; }
-  "$reylo" run "drop table tickets" "drop sequence ticket_no" >/dev/null
+  echo "== cycle on, an identity's minvalue closing in past where it stands, and a descending sequence"
+  sed -i.bak -e 's/maxvalue 100000;/maxvalue 100000 cycle;/' \
+    -e 's/identity (cache 1 start with 500 increment by 2 maxvalue 1000000)/identity (cache 1 start with 2000 increment by 2 minvalue 2000 maxvalue 1000000)/' reylo/schema.sql && rm -f reylo/schema.sql.bak
+  printf '\ncreate sequence countdown as bigint increment by -1 cache 1;\n' >> reylo/schema.sql
+  "$reylo" migrate new tickets_more
+  cat reylo/migrations/*_tickets_more*.sql
+  "$reylo" migrate dev
+  "$reylo" migrate status | grep -q "Unchanged since its last migration"
+  "$reylo" run "insert into tickets (label) values ('e')" >/dev/null
+  [ "$(count "select max(id) from tickets")" -ge 2000 ] || { echo "the identity's minvalue didn't move it" >&2; exit 1; }
+  [ "$(count "select nextval('countdown')")" = -1 ] || { echo "the descending sequence didn't start at -1" >&2; exit 1; }
+  echo "== a restart from bounds that share no value, cycle off, and a descending sequence altered"
+  sed -i.bak -e 's/create sequence ticket_no cache 65536 start 100 increment 5 minvalue 10 maxvalue 100000 cycle;/create sequence ticket_no cache 65536 start 200000 increment 5 minvalue 200000 maxvalue 300000 no cycle;/' \
+    -e 's/create sequence countdown as bigint increment by -1 cache 1;/create sequence countdown as bigint increment by -3 start with -50 minvalue -1000 maxvalue -10 cache 1;/' reylo/schema.sql && rm -f reylo/schema.sql.bak
+  "$reylo" migrate new tickets_last
+  cat reylo/migrations/*_tickets_last*.sql
+  "$reylo" migrate dev
+  "$reylo" migrate status | grep -q "Unchanged since its last migration"
+  [ "$(count "select nextval('ticket_no')")" -ge 200000 ] || { echo "the sequence didn't restart in its new bounds" >&2; exit 1; }
+  [ "$(count "select nextval('countdown')")" -le -50 ] || { echo "the descending sequence didn't move to its start" >&2; exit 1; }
+  "$reylo" run "drop table tickets" "drop sequence ticket_no" "drop sequence countdown" >/dev/null
   "$reylo" run "drop table reviews" >/dev/null
 fi
 
