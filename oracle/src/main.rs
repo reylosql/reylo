@@ -465,13 +465,17 @@ fn statement_of(line: &str) -> &str {
     line.split_once(": ").map_or(line, |(file, _)| file)
 }
 
-/// `base`'s lines, each statement's replaced by its line in `over` where that has one, and the
-/// lines of `over` whose statements `base` lacks after them.
+/// `base`'s lines, each statement's replaced by its line in `over` where that has one, and each
+/// line of `over` whose statement `base` lacks before the first line whose statement sorts after
+/// it, as a run orders its statements by file name.
 fn overlay(base: &str, over: &str) -> String {
     let over: Vec<&str> = over.lines().collect();
     let base: Vec<&str> = base.lines().collect();
     let mut out: Vec<&str> = base.iter().map(|line| *over.iter().find(|o| statement_of(o) == statement_of(line)).unwrap_or(line)).collect();
-    out.extend(over.iter().filter(|o| !base.iter().any(|line| statement_of(line) == statement_of(o))));
+    for extra in over.iter().filter(|o| !base.iter().any(|line| statement_of(line) == statement_of(o))) {
+        let at = out.iter().position(|line| statement_of(line) > statement_of(extra)).unwrap_or(out.len());
+        out.insert(at, extra);
+    }
     out.iter().map(|line| format!("{line}\n")).collect()
 }
 
@@ -1247,6 +1251,8 @@ mod tests {
         // A line blessed into expected.txt holds on the series where it has no line of its own.
         assert_eq!(overlay("a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text? }\n", "b.sql: many () -> { y: text }\n"), "a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text }\n");
         assert_eq!(overlay("", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\n");
+        // A statement the series alone has a line for, as after a bless on that series, sits where a run puts it.
+        assert_eq!(overlay("b.sql: many () -> { y: text? }\n", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text? }\n");
         let actual = ["a.sql: one () -> { x: int }".to_string(), "b.sql: many () -> { y: text }".to_string()];
         assert_eq!(differing(base, &actual), "b.sql: many () -> { y: text }\n");
         assert_eq!(differing(base, &actual[..1]), "");
