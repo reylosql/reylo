@@ -108,7 +108,8 @@ wait "$first" || true
 wait "$second" || true
 # The later of the two is refused while the first runs, or finds a migration its files don't have once it's done.
 ran="$(count "select count(*) from __reylo_migrations where name in ('20261129000600_one.sql', '20261129000600_two.sql')")"
-[ "$ran" = 1 ] || { echo "both deploys ran their migrations ($ran)" >&2; cat first.log second.log >&2; exit 1; }
+made="$(count "select count(*) from pg_class where relname in ('one', 'two') and relkind = 'r'")"
+[ "$ran" = 1 ] && [ "$made" = 1 ] || { echo "both deploys ran their migrations ($ran recorded, $made tables made)" >&2; cat first.log second.log >&2; exit 1; }
 [ "$(count "select count(*) from __reylo_migrations_lock")" = 0 ] || { echo "a deploy left its hold on the database" >&2; cat first.log second.log >&2; exit 1; }
 "$reylo" run "drop table if exists one" "drop table if exists two" "delete from __reylo_migrations where name in ('20261129000600_one.sql', '20261129000600_two.sql')" >/dev/null
 rm reylo/migrations/20261129000600_one.sql
