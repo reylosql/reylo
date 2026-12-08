@@ -65,7 +65,8 @@ if not re.search(r'^\[workspace\]', s, re.M):
     s += "\n[workspace]\n"
 open(path, "w").write(s)
 PY
-  rm -f "$1/Cargo.lock"
+  # The crate's own Cargo.lock stays: cargo moves only what the pgrx pin changes, so every other
+  # dependency builds at the version upstream locked, not whatever crates.io serves that day.
   (cd "$1" && cargo pgrx package --pg-config "$pg_config" --out-dir "$stage" --no-default-features --features pg19)
 }
 clone https://github.com/supabase/pg_jsonschema.git "$work/pg_jsonschema" d051cb0
