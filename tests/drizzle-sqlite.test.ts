@@ -40,6 +40,17 @@ const ELSEWHERE: Record<string, string> = {
   "effect-sqlite-node": "Effect, whose queries run through reylo/effect",
   "effect-sqlite-wasm": "Effect, whose queries run through reylo/effect",
 };
+/** Every driver Reylo runs a Drizzle database on, by the name the Drizzle guide's SQLite row gives it, in the row's order. */
+const DOCUMENTED: Record<string, string> = {
+  "better-sqlite3": "`better-sqlite3`",
+  "node-sqlite": "`node:sqlite`",
+  "bun-sqlite": "`bun:sqlite`",
+  libsql: "libSQL",
+  "tursodatabase/database": "Turso engine",
+  "sql-js": "sql.js",
+  d1: "D1",
+  "durable-sqlite": "Durable Objects",
+};
 
 const SETUP = "create table t (id integer primary key, name text not null); insert into t values (1, 'ada')";
 const get = defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", "sqlite">({ dialect: "sqlite", ...handWritten("select id, name from t where id = :id", "sqlite", ["id"]), cardinality: "maybeOne" });
@@ -201,4 +212,14 @@ test("SQLite: every SQLite driver drizzle-orm ships is run here, or says why not
   assert.deepEqual(missing, [], "a SQLite driver this file neither runs nor explains");
   const gone = known.filter((dir) => !shipped.includes(dir));
   assert.deepEqual(gone, [], "a driver drizzle-orm no longer ships");
+});
+
+test("SQLite: the Drizzle guide lists every driver a Drizzle database runs on", () => {
+  for (const name of RUN) assert.ok(name in DOCUMENTED, `${name} runs here and is not in the guide's list`);
+  const explained = [...RUN, ...Object.keys(ELSEWHERE)];
+  for (const name of Object.keys(DOCUMENTED)) assert.ok(explained.includes(name), `${name} is in the guide's list and neither runs here nor is explained`);
+  const page = readFileSync(join(ROOT, "site/content/docs/drizzle.mdx"), "utf8");
+  const row = /^\| \[SQLite\]\(\/docs\/sqlite#drizzle\) \| (.+?) \|/m.exec(page);
+  assert.ok(row, "the guide's driver table has no SQLite row");
+  assert.deepEqual(row[1].split(", "), Object.values(DOCUMENTED));
 });

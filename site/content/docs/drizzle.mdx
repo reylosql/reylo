@@ -121,7 +121,7 @@ Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 | --- | --- | --- |
 | [Postgres](/docs/postgres#drizzle) | `pg`, postgres.js, Neon, PGlite, `Bun.sql`, Drizzle Postgres | `tx` and nested savepoints (no transactions over Neon HTTP) |
 | [MySQL](/docs/mysql#drizzle) | `mysql2`, PlanetScale | `tx` and nested savepoints |
-| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `bun:sqlite`, libSQL, D1, Durable Objects | `tx` (no transactions over D1) |
+| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso engine, sql.js, D1, Durable Objects | `tx` (no transactions over D1) |
 
 On synchronous SQLite drivers such as `better-sqlite3`, `.runSync()` works inside `db.transaction()` too:
 
