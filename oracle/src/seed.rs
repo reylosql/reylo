@@ -612,12 +612,11 @@ fn first_values<T: Clone + PartialEq>(pools: &[Vec<T>], null: &T) -> Vec<T> {
 pub(crate) enum Fill {
     /// It wrote a row: the NULLs were what was refused.
     Wrote,
-    /// It was refused a NULL at another column or constraint, the one refused before having
-    /// passed: the NULLs were what was refused.
-    Past,
     /// It wrote no row, or failed otherwise, or the timeout stopped it: it says nothing. A key the
     /// other values repeat refuses a run whatever the NULLs, and on a row of a write of many that
-    /// may come before the one refused, so it says nothing either.
+    /// may come before the one refused, so it says nothing either; and so does a refusal at
+    /// another column or constraint, which the database may check before the one refused before,
+    /// as a value of a row written before it.
     Nothing,
     /// It was refused at the same column or constraint all the same: the NULLs were not what was
     /// refused, as where they only chose which rows to write.
@@ -625,16 +624,18 @@ pub(crate) enum Fill {
 }
 
 /// Which try's values blame the NULLs: none once one is refused as before, else the first that
-/// wrote a row, else the first refused a NULL at another column or constraint.
+/// wrote a row.
 pub(crate) fn blamed_values(fills: &[Fill]) -> Option<usize> {
     if fills.contains(&Fill::Refused) {
         return None;
     }
-    fills.iter().position(|f| *f == Fill::Wrote).or_else(|| fills.iter().position(|f| *f == Fill::Past))
+    fills.iter().position(|f| *f == Fill::Wrote)
 }
 
 /// Whether the tries say nothing yet: then one more, every parameter given its pool's last value,
-/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all.
+/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all. It
+/// changes the other parameters too, so it counts only where those values with the NULLs kept are
+/// refused as before: otherwise the other values, not the NULLs, made the difference.
 pub(crate) fn try_fresh(fills: &[Fill]) -> bool {
     fills.iter().all(|f| *f == Fill::Nothing)
 }
@@ -775,10 +776,11 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             // with a NOT NULL or a CHECK violation, is a parameter typed nullable
                             // that may not be null. The NULLs are given each value of their pools
                             // in turn ([`Fill`]): they are to blame where none of those runs is
-                            // refused as before and one writes a row or is refused a NULL at another
-                            // column ([`blamed_values`]), and where all say nothing, by the run with
-                            // every parameter at a value no row holds ([`try_fresh`]). Then each
-                            // NULL that is refused alone, the others given those values, is named.
+                            // refused as before and one writes a row ([`blamed_values`]), and where
+                            // all say nothing, by the run with every parameter at a value no row
+                            // holds, where those values with the NULLs kept are refused as before
+                            // ([`try_fresh`]). Then each NULL that is refused alone, the others given
+                            // those values, is named.
                             if refuses_null(&e) {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).map(String::as_str) == Some("NULL") && params[i]["nullable"].as_bool().unwrap_or(false) && bound.pools.get(i).is_some_and(|pool| pool.iter().any(|v| v != "NULL"))).collect();
                                 let given = |i: usize| -> Vec<&String> { bound.pools[i].iter().filter(|v| *v != "NULL").collect() };
@@ -805,13 +807,24 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                     if nulls.is_empty() || k == widest && !try_fresh(&fills) {
                                         break;
                                     }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        let outcome = client.simple_query(&text_of(&control)).await;
+                                        client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        if !matches!(&outcome, Err(f) if refuses_null(f) && refusal_of(f) == before) {
+                                            break;
+                                        }
+                                    }
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
                                     let outcome = client.simple_query(&text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                     let fill = match outcome {
                                         Ok(messages) if messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::CommandComplete(n) if *n > 0)) => Fill::Wrote,
                                         Err(f) if refuses_null(&f) && refusal_of(&f) == before => Fill::Refused,
-                                        Err(f) if refuses_null(&f) => Fill::Past,
                                         _ => Fill::Nothing,
                                     };
                                     fills.push(fill);
@@ -1810,8 +1823,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
     for (file, sql, analysis) in statements {
         if let Some(named) = db.column_names(analysis["rewritten"]["sql"].as_str().unwrap_or(sql)) {
             let declared: Vec<&str> = analysis["columns"].as_array().into_iter().flatten().map(|c| c["name"].as_str().unwrap_or("?")).collect();
-            // A statement the analysis refused declares none.
-            if !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
+            // A statement the analysis refused is no module's, whatever columns it lists.
+            let refused = analysis["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
+            if !refused && !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
                 problems.push(format!("{file}: columns are declared {declared:?} and run as {named:?}"));
             }
         }
@@ -2010,7 +2024,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         }
                                         Ok(()) if wrote => (Fill::Wrote, None),
                                         Err(f) if sqlite_refuses_null(&f) && f.to_string() == before => (Fill::Refused, Some(f.to_string())),
-                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Past, Some(f.to_string())),
+                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Nothing, Some(f.to_string())),
                                         _ => (Fill::Nothing, None),
                                     })
                                 };
@@ -2018,6 +2032,15 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 for k in 0..=widest {
                                     if nulls.is_empty() || k == widest && !try_fresh(&fills) {
                                         break;
+                                    }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        if probe(control)?.0 != Fill::Refused {
+                                            break;
+                                        }
                                     }
                                     let (fill, _) = probe(filled(None, k))?;
                                     fills.push(fill);

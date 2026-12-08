@@ -1176,9 +1176,9 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             // A NULL the engine let a parameter take, which the server refuses
                             // as a NOT NULL column's or a CHECK's, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given values of its pool writes a row, or fails
-                            // otherwise, as on Postgres ([`crate::seed::blamed_values`]); then each
-                            // that is refused alone, the others given those values, is named.
+                            // each of them given values of its pool writes a row, as on Postgres
+                            // ([`crate::seed::blamed_values`]); then each that is refused alone, the
+                            // others given those values, is named.
                             if refused {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).is_some_and(|b| b.value == My::NULL) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|b| b.value != My::NULL))).collect();
                                 let widest = nulls.iter().map(|&i| pools[i].iter().filter(|b| b.value != My::NULL).count()).max().unwrap_or(0);
@@ -1208,13 +1208,23 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                 // The next NULL to try alone, by its place in `nulls`.
                                 let mut alone = 0;
                                 let mut k = 0;
+                                // Whether the try with every parameter at a fresh value has had its
+                                // control ([`crate::seed::try_fresh`]): those values with the NULLs kept.
+                                let mut controlled = false;
                                 while !nulls.is_empty() {
                                     // The tries with values, then, once they say which values, each NULL alone.
+                                    let control = ran.is_none() && k == widest && !controlled;
                                     let other = if ran.is_none() {
                                         if k > widest || (k == widest && !crate::seed::try_fresh(&fills)) {
                                             break;
                                         }
-                                        filled(None, k)
+                                        let mut other = filled(None, k);
+                                        if control {
+                                            for &i in &nulls {
+                                                other[i] = values[i].clone();
+                                            }
+                                        }
+                                        other
                                     } else {
                                         let Some(&i) = nulls.get(alone) else { break };
                                         alone += 1;
@@ -1250,11 +1260,17 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                         answers.push(if killed { None } else { Some(refusal) });
                                         continue;
                                     }
+                                    if control {
+                                        controlled = true;
+                                        if killed || refusal.as_deref() != Some(before.as_str()) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let fill = match &again {
                                         _ if killed => Fill::Nothing,
                                         Ok(_) if wrote => Fill::Wrote,
                                         Err(_) if refusal.as_deref() == Some(before.as_str()) => Fill::Refused,
-                                        Err(_) if refusal.is_some() => Fill::Past,
                                         _ => Fill::Nothing,
                                     };
                                     fills.push(fill);
