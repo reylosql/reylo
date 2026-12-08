@@ -799,7 +799,7 @@ test("MySQL: a geometry is GeoJSON with its SRID, typed by the shape and SRID it
     assert.deepEqual(await own.rows("select ST_AsText(g) as g, ST_SRID(g) as s, ST_AsText(l) as l from shapes where id = 2"), [{ g: "POINT(40.75 -73.98)", s: 4326, l: "POLYGON((0 0,1 0,1 1,0 0))" }]);
     // A parameter with no srid takes the SRID its column declares, which MySQL refuses any other for.
     const add = "insert into shapes (id, g, p) values (:id, :g, :p)";
-    assert.match((await transform(dir, { "add.sql": add }))["add.sql"]!.text, /p: import\("geojson"\)\.Point & \{ srid\?: number \}/);
+    assert.match((await transform(dir, { "add.sql": add }))["add.sql"]!.text, /p\?: import\("geojson"\)\.Point & \{ srid\?: number \} \| null/);
     await (await codecModule(dir, "add", add)).query.run(own.db, { id: 3, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
     assert.deepEqual(await own.rows("select ST_SRID(p) as s, ST_X(p) as lat, ST_Y(p) as lng from shapes where id = 3"), [{ s: 4326, lat: 37.8024, lng: -122.4058 }]);
     // Without @types/geojson the file says what to install.

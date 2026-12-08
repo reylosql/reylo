@@ -1709,7 +1709,7 @@ mod tests {
     use serde_json::json;
 
     fn column(data_type: &str, column_type: &str) -> Column {
-        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0 }
+        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0, srid: None }
     }
 
     #[test]

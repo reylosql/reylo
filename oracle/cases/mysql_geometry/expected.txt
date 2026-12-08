@@ -1,0 +1,6 @@
+by_key.sql: at_most_one (id: int32) -> { loc: point }
+columns.sql: many () -> { id: int, loc: point, route: linestring?, area: polygon?, shape: geometry?, anything: geometry?, stops: multipoint?, collected: geomcollection? }
+compared.sql: many (loc: point) -> { id: int }
+derived.sql: many () -> { loc: geometry }
+expression.sql: many () -> { srid: bigint, made: geometry? }
+insert.sql: none (id: int, loc: point, route: linestring?) -> {  }
