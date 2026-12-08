@@ -239,7 +239,7 @@ fn start(request: &str) -> Run {
         // its transaction did. MySQL says so only in its protocol's status, which the host reads.
         let open = match (dialect, command) {
             (Dialect::Postgres, Command::Deploy | Command::Status) => db.rows("select statement_timestamp() <> transaction_timestamp() as open").await?.first().is_some_and(|r| r.flag("open")),
-            _ => false,
+            (Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite | Dialect::Sqlserver, _) => false,
         };
         if open {
             return Err(Error::new("the client's session is inside a transaction it opened, which the deploy would end: run the migrations outside it, before the transaction begins".into()));

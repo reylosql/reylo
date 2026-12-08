@@ -67,7 +67,7 @@ pub fn statements(dialect: Dialect, tree: &Tree<'_>) -> Vec<(u32, u32)> {
             // Where its last token before any statement end stops.
             let is_end = |kind: u16| match dialect {
                 Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql => false,
-                _ => kind == tolerant::SEMI,
+                Dialect::ClickHouse | Dialect::SqlServer => kind == tolerant::SEMI,
             };
             let last = tree.leaves_of(id).map(|l| tree.node(l)).filter(|l| l.end > l.start && !is_end(l.kind)).last();
             if let Some(last) = last {
@@ -155,7 +155,7 @@ pub fn expected(dialect: Dialect, error: &SyntaxError) -> Vec<String> {
             (Dialect::Postgres, n) if n.chars().all(|c| c.is_ascii_uppercase() || c == '_') => Some(n.trim_end_matches("_P").trim_end_matches("_LA").to_string()),
             (Dialect::Sqlite, n) => sqlite::spelled(n),
             (Dialect::Mysql, _) => mysql::spelled(*kind),
-            _ => None,
+            (Dialect::Postgres | Dialect::ClickHouse | Dialect::SqlServer, _) => None,
         };
         if let Some(s) = spelled.filter(|s| !out.contains(s)) {
             out.push(s);

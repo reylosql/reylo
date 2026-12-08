@@ -6,6 +6,7 @@ use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostEr
 use ::tiberius::{Client, ColumnData, ToSql};
 use futures_io::{AsyncRead, AsyncWrite};
 use reylo_engine_core::api::NoDescribe;
+use reylo_engine_sqlserver::sqlserver::FIRST_RESULT_SET;
 use reylo_engine_sqlserver::Sqlserver;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -70,22 +71,43 @@ pub async fn rows<S: AsyncRead + AsyncWrite + Unpin + Send>(client: &mut Client<
         Ok(stream) => stream,
         Err(e) => return failed(e, sql),
     };
-    match stream.into_first_result().await {
-        Ok(rows) => Ok(Ok(rows.into_iter().map(|row| row.into_iter().map(|v| value(&v)).collect()).collect())),
-        Err(e) => failed(e, sql),
+    let rows: Vec<Vec<Value>> = match stream.into_first_result().await {
+        Ok(rows) => rows.into_iter().map(|row| row.into_iter().map(|v| value(&v)).collect()).collect(),
+        Err(e) => return failed(e, sql),
+    };
+    // `sys.dm_exec_describe_first_result_set` answers a statement it cannot describe with a row
+    // whose `error_number` and `error_message` say why, rather than raising the error: one that is
+    // not the statement's, as another session's lock, is read as if it had been raised.
+    if sql == FIRST_RESULT_SET {
+        let error = rows.iter().find_map(|row| Some((u32::try_from(row.get(ERROR_NUMBER)?.as_u64()?).ok()?, row.get(ERROR_NUMBER + 1).and_then(Value::as_str).unwrap_or_default())));
+        if let Some((code, message)) = error.filter(|(code, _)| !server_errors::sqlserver(*code)) {
+            return raised(code, message).map(Err);
+        }
     }
+    Ok(Ok(rows))
 }
+
+/// The column of [`FIRST_RESULT_SET`]'s row that holds the number of the error it describes, with
+/// its message after it.
+const ERROR_NUMBER: usize = 13;
 
 fn failed<T>(e: ::tiberius::error::Error, sql: &str) -> Result<Result<T, DbError>, HostError> {
     match e {
+        ::tiberius::error::Error::Server(e) => raised(e.code(), e.message()).map(Err),
+        other => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {other}\n    {sql}"))),
+    }
+}
+
+/// An error the server raised, by its number, or answered as a describe's row: the statement's, which
+/// the engine names in its message, or the host's.
+fn raised(code: u32, message: &str) -> Result<DbError, HostError> {
+    match code {
         // Another session's lock, waited for until the session's `lock_timeout` (1222): not the
         // statement's answer, so nothing is kept as its error, and the next analysis asks again.
-        ::tiberius::error::Error::Server(e) if e.code() == LOCK_TIMEOUT => Err(HostError::new(Kind::Locked, LOCKED).code(e.code().to_string())),
-        // The server's error number, which the engine names in its message.
-        ::tiberius::error::Error::Server(e) if server_errors::sqlserver(e.code()) => Ok(Err(DbError { message: e.message().to_string(), code: Some(e.code().to_string()), position: None })),
+        LOCK_TIMEOUT => Err(HostError::new(Kind::Locked, LOCKED).code(code.to_string())),
+        code if server_errors::sqlserver(code) => Ok(DbError { message: message.to_string(), code: Some(code.to_string()), position: None }),
         // Any other error that is not the statement's, as a deadlock or the server's memory: the next analysis asks again.
-        ::tiberius::error::Error::Server(e) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message(), e.code())).code(e.code().to_string())),
-        other => Err(HostError::new(Kind::Lost, format!("the query did not reach the server: {other}\n    {sql}"))),
+        _ => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {message} ({code})")).code(code.to_string())),
     }
 }
 

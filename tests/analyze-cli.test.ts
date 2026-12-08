@@ -147,6 +147,17 @@ test("analyze prints each statement's Rust module for sqlx with --format rust", 
   assert.match(run.stderr, /^q\/positional\.sql: name each parameter/m);
 });
 
+test("analyze --format rust refuses a database sqlx has no driver for, before it connects", () => {
+  const root = project({});
+  // Nothing answers on port 1: the refusal comes before any connection.
+  for (const [url, title] of [["sqlserver://sa:x@127.0.0.1:1/app", "SQL Server"], ["clickhouse+http://127.0.0.1:1/app", "ClickHouse"]] as const) {
+    const run = spawnSync(nativeBinary(), ["analyze", "--format", "rust", "--sql", "select 1", "--url", url], { cwd: root, env: inherited(), encoding: "utf8" });
+    assert.equal(run.status, 2, run.stderr);
+    assert.equal(run.stdout, "");
+    assert.equal(run.stderr, `reylo analyze: Cannot print a Rust module for ${title}: the Rust crate runs its queries on sqlx, which has no ${title} driver. Its types print with --format typescript.\n`);
+  }
+});
+
 test("analyze reads a statement from --sql or standard input, and a file from a subdirectory finds the package's project", () => {
   const root = project({ "q/get_user.sql": "select name from users where id = :id\n" });
   const sql = analyzeIn(root, ["--sql", "select count(*) as n from users"]);

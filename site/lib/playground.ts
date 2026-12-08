@@ -17,7 +17,6 @@ import postgres from 'postgres';
 import { Session } from '../../src/analyze.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
 import { ident, orNull, renderParamType, renderType } from '../../src/render.ts';
-import { schemaType } from '../scripts/schema-type.ts';
 import { mdxOptions } from './mdx-options.ts';
 import { pageFiles } from './page-files.ts';
 import { collectFiles, DIALECT_NAME, INFERENCE_CARD_LAYOUT, SCHEMA_FILE, type Dialect as PageDialect } from './remark-mapper.ts';
@@ -136,33 +135,18 @@ function session(dialect: Dialect, schema: string): Promise<Session> {
   return found;
 }
 
-// ---- The syntax the engine does not build yet, as scripts/capture-types.ts compiles it ----
-
-const NAME = String.raw`:[A-Za-z_]\w*`;
-const SCHEMA_STRING = String.raw`'((?:[^']|'')*)'`;
-
-function jsonParams(sql: string): { name: string; schema: unknown }[] {
-  return [...sql.matchAll(new RegExp(String.raw`\(?(${NAME})\)?::jsonb?\(${SCHEMA_STRING}\)`, 'g'))].map((m) => ({ name: m[1]!.slice(1), schema: JSON.parse(m[2]!.replace(/''/g, "'")) }));
-}
-
-function compileSql(sql: string, dialect: Dialect): string {
-  if (dialect === 'postgres') return sql.replace(new RegExp(String.raw`::(jsonb?)\(${SCHEMA_STRING}\)`, 'g'), '::$1');
-  const json = new RegExp(String.raw`\(?(${NAME})\)?::json\(${SCHEMA_STRING}\)`, 'g');
-  return sql.replace(json, dialect === 'mysql' ? 'cast($1 as json)' : '$1');
-}
-
 /** The statement's parameters, row and cardinality, as scripts/capture-types.ts renders a module, or the error the mapper would show. */
 async function typesOf(dialect: Dialect, schema: string, written: string): Promise<{ params?: string; row: string; cardinality: string } | { error: string }> {
   const s = await session(dialect, schema);
-  const json = new Map(jsonParams(written).map((p) => [p.name, schemaType(p.schema as never, dialect, `:${p.name}`)]));
-  const outcome = await s.analyze(`${compileSql(written, dialect)}\n`);
+  // The statement as written, as the type check reads it: the engine types a typed JSON parameter itself.
+  const outcome = await s.analyze(`${written}\n`);
   if (!outcome.ok) return { error: outcome.message };
   const analysis = analysisWithBases(outcome.analysis);
   if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('\n') };
-  const untyped = analysis.params.filter((q) => q.type.kind === 'unknown' && !json.has(q.name));
+  const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
   if (untyped.length && s.project.strictParams) return { error: `Nothing in the statement types ${untyped.map((q) => `:${q.name}`).join(', ')}; give it a cast.` };
   const params = analysis.params.map((q) => {
-    const rendered = json.get(q.name) ?? (q.type.kind === 'unknown' ? 'unknown' : (q.nullable ? orNull(renderParamType(q.type, dialect, false, q.members)) : renderParamType(q.type, dialect, false, q.members)));
+    const rendered = (q.type.kind === 'unknown' ? 'unknown' : (q.nullable ? orNull(renderParamType(q.type, dialect, false, q.members)) : renderParamType(q.type, dialect, false, q.members)));
     return `${ident(q.name)}: ${rendered}`;
   });
   const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, false, dialect)) : renderType(c.type, false, dialect)}`);

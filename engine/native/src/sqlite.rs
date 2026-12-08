@@ -193,12 +193,12 @@ impl Program for Sqlite {
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
-        let op = request["op"].as_str()?;
+        let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
             // The host passes the file's path, resolved as the project names it (`sqlitePath` in src/project.ts).
-            "open" => {
+            crate::Op::Open => {
                 let file = File::new(request["url"].as_str().unwrap_or_default());
                 match file.open() {
                     Ok(_) => {
@@ -212,7 +212,7 @@ impl Program for Sqlite {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
                 }
             }
-            "run" => match self.connections.get_mut(&id) {
+            crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
@@ -229,7 +229,7 @@ impl Program for Sqlite {
                     },
                 },
             },
-            "query" => match self.connections.get(&id) {
+            crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
@@ -244,7 +244,7 @@ impl Program for Sqlite {
                 },
             },
             // The schema's fingerprint and its stamp, as every host reads them ([`schema`]).
-            "schema" => match self.connections.get(&id) {
+            crate::Op::Schema => match self.connections.get(&id) {
                 None => closed(id),
                 Some(c) => match c.file.open() {
                     Err(e) => json!({ "status": "unreachable", "message": e.to_string() }),
@@ -257,18 +257,19 @@ impl Program for Sqlite {
                 },
             },
             // The schema changed: what the engine was told about the old one is stale.
-            "forget" => match self.connections.get_mut(&id) {
+            crate::Op::Forget => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     c.answers.clear();
                     json!({ "status": "ok" })
                 }
             },
-            "close" => {
+            crate::Op::Close => {
                 self.connections.remove(&id);
                 json!({ "status": "ok" })
             }
-            _ => return None,
+            // Postgres's alone.
+            crate::Op::Describe => return None,
         })
     }
 }

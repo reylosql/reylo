@@ -49,7 +49,7 @@ mod time;
 pub mod turso;
 
 #[cfg(feature = "cli")]
-pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, release_database, run_sql, status, Choices, Push};
+pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, named_url, release_database, run_sql, status, Choices, NamedUrl, Push};
 pub use commands::{deploy_on_host, release_on_host, status_on_host, Declared, Embedded, Options};
 
 /// What went wrong, as a sentence for the person running the command, with the database's own code
@@ -118,21 +118,24 @@ pub enum Dialect {
 impl Dialect {
     /// The database a URL's scheme names.
     pub fn of_url(url: &str) -> Result<Dialect, Error> {
+        use reylo_engine_core::dialect::Dialect as Core;
         let lower = url.to_ascii_lowercase();
         let scheme = lower.split_once(':').map(|(s, _)| s).unwrap_or_default();
-        match scheme {
-            "postgres" | "postgresql" => Ok(Dialect::Postgres),
-            "mysql" | "mariadb" => Ok(Dialect::Mysql),
-            "sqlite" | "file" => Ok(Dialect::Sqlite),
-            "sqlserver" | "mssql" => Ok(Dialect::Sqlserver),
-            // A libSQL server's database, Turso Cloud's among them, named as `@libsql/client` names it.
-            "libsql" | "https" | "http" | "wss" | "ws" => Ok(Dialect::Sqlite),
+        // The schemes the type check reads, from the engine's one table of them, then those only
+        // the migrations read.
+        match Core::of_scheme(scheme) {
+            Some(Core::Postgres) => Ok(Dialect::Postgres),
+            Some(Core::Mysql) => Ok(Dialect::Mysql),
+            Some(Core::Sqlite) => Ok(Dialect::Sqlite),
+            Some(Core::Sqlserver) => Ok(Dialect::Sqlserver),
             // ClickHouse, whose statements Reylo types and whose schema it does not migrate.
             // Its URL carries secrets in its query too, a token or a header's value, so the message names the server alone.
-            "clickhouse+http" | "clickhouse+https" => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            Some(Core::Clickhouse) => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            // A libSQL server's database, Turso Cloud's among them, named as `@libsql/client` names it.
+            None if matches!(scheme, "libsql" | "https" | "http" | "wss" | "ws") => Ok(Dialect::Sqlite),
             // A bare path, or one on a Windows drive (`C:\app.db`): any other scheme names a database Reylo doesn't read.
-            _ if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
-            _ => Err(Error::new(format!("unsupported database URL scheme: {}", redact(url)))),
+            None if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
+            None => Err(Error::new(format!("unsupported database URL scheme: {}", redact(url)))),
         }
     }
 

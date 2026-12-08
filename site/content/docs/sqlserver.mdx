@@ -376,5 +376,5 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | `rows(…)` and `row(…)` parameters | A parameter per value |
 | An interactive, device-code, or password sign-in with Microsoft Entra ID | `az login`, then `authentication=ActiveDirectoryAzureCli` |
 | A statement that ends in `for json`, which SQL Server sends as text split over several rows | Select it as a subquery: `select (select … for json path) as rows` |
-| `migrate.exclude` in `.reylo.yaml`, `reylo lint`, and `migrate(pool)` in code | Not yet supported in preview; run migrations with `reylo migrate` or `migrate({ url })` |
+| `migrate.exclude` in `.reylo.yaml` and `migrate(pool)` in code | Not yet supported in preview; run migrations with `reylo migrate` or `migrate({ url })` |
 | Lock warnings for blocking rewrites (in `reylo migrate new` and `--dry-run`) and dry-run counts of rows that break a new check, foreign key, or unique constraint | Not yet reported in preview; check a large table's lock cost before deploying (such as `alter column` to a narrower type) and verify rows with a `select` first, or the deploy fails and rolls the file back |

@@ -4256,7 +4256,7 @@ fn one_select(sql: &str, dialect: Dialect) -> Result<Box<SelectStmt>, String> {
     };
     let parsed = crate::stack::parse(&text).map_err(|_| match dialect {
         Dialect::Postgres => "the statement does not parse".to_string(),
-        _ => format!("the engine reads a {} statement's shape in the SQL it shares with Postgres, and this one uses syntax outside it", dialect.name()),
+        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => format!("the engine reads a {} statement's shape in the SQL it shares with Postgres, and this one uses syntax outside it", dialect.name()),
     })?;
     let mut stmts = parsed.protobuf.stmts;
     if stmts.len() != 1 {

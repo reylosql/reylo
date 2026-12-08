@@ -71,7 +71,7 @@ Generate the next migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio
+  + added column users.bio
 ```
 
 Edit the generated SQL directly whenever you need data backfills:
@@ -276,7 +276,7 @@ Generate the migration:
 ```terminal
 $ reylo migrate new index_order_email
 ✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + index orders_email on orders
+  + added index orders_email on orders
 ```
 
 Reylo writes the concurrent build into its own migration file:
@@ -306,10 +306,10 @@ Write the migrations:
 $ reylo migrate new check_order_total
 ✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
 ✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + constraint orders_total_check on orders
+  + added constraint orders_total_check on orders
 ```
 
-The first migration runs a lock-free row check before adding the constraint `not valid`. The second validates it without blocking writes:
+The first migration runs a non-blocking row check before adding the constraint `not valid`. The second validates it without blocking writes:
 
 ```sql title="20261201003839_check_order_total.sql" tab="Add"
 do $$
@@ -369,9 +369,9 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ column payments.amount
+  ~ changed column payments.amount
 
-  ! It rewrites payments, copying every row while it blocks reads and writes to it
+  ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
 Lossy type changes, such as `numeric(10, 2)` to `numeric(10, 0)` or `timestamptz` to `date`, also require `--drop`:
@@ -461,9 +461,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! It checks every row of users while it blocks reads and writes to it
-      ! It drops users.bio, which holds a value in 1403 rows on this database
-      ✗ It fails on this database: 8 rows break users_plan_check
+      ! checks every row of users while it blocks reads and writes to it
+      ! drops users.bio, which holds a value in 1403 rows on this database
+      ✗ fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 
@@ -519,7 +519,7 @@ migrate:
     tables: [public.sync_state, public.etl_*]
     triggers: [public.orders.audit_*]
 
-  # skip the lock-free pre-check on split CHECK and SET NOT NULL migrations
+  # skip the non-blocking pre-check on split CHECK and SET NOT NULL migrations
   strict_checks: false
 ```
 

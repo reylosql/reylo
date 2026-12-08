@@ -216,7 +216,7 @@ pub(crate) fn reaches(statement: &str, d: Dialect) -> Option<&'static str> {
         Dialect::Sqlite if word(0) == "VACUUM" && words.iter().any(|w| w == "INTO") => Some("It writes a database file, in a shadow as in the migration."),
         // A user mapping is named by who it is `for`, and a role may be called `mapping`.
         Dialect::Postgres if matches!(word(0), "CREATE" | "ALTER" | "DROP") && word(1) == "USER" && word(2) == "MAPPING" && !matches!(word(3), "FOR" | "IF") => Some("It changes a role, which belongs to the server."),
-        _ => None,
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite | Dialect::Sqlserver => None,
     }
 }
 

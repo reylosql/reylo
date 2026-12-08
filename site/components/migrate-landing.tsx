@@ -73,7 +73,7 @@ export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
     {
       title: 'Use the full power of your database',
       visual: <SchemaKinds />,
-      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, computed columns, and more.</p>,
+      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, generated columns, and more.</p>,
     },
     {
       title: 'Fast iteration loops',
@@ -397,7 +397,7 @@ const RENAMES: Script = [
   'Nothing was changed.',
   '$ reylo migrate new rename_title --rename posts.title=heading',
   '✓ Wrote reylo/migrations/20261104150000_rename_title.sql',
-  '  ~ column posts.title → heading',
+  '  ~ renamed column posts.title → heading',
 ];
 
 /** With no schema.sql: DDL run on the database, the migration written from what it changed (`#edit` fills the editor above), and the migration recorded as run. */
@@ -453,7 +453,7 @@ const PUSH: Script = [
   '✓ This database matches reylo/schema.sql',
   '$ reylo migrate new add_nick',
   '✓ Wrote reylo/migrations/20261104150000_add_nick.sql',
-  '  + column users.nick',
+  '  + added column users.nick',
 ];
 
 const HAND_CHANGE: Script = [
@@ -651,7 +651,7 @@ const KINDS: { name: string; sql: ReactNode }[] = [
     ),
   },
   {
-    name: 'Computed',
+    name: 'Generated',
     sql: (
       <>
         {kw('create table')} line_items ({'\n'}
