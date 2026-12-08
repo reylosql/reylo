@@ -165,11 +165,11 @@ test("the lock reads as the command line reads it: keys in either order, quoted 
 
 test("the lock refuses what the command line refuses: a key it doesn't know, a key twice, an entry without its name or checksum", () => {
   for (const [text, why] of [
-    ["migrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n", "its line 4 has `transaction`, which an entry doesn't have"],
-    ["migrations:\n  - name: a.sql\n    checksum: 00000000\n    checksum: c86e9de4\n", "its line 4 gives `checksum` a second time"],
+    ["migrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n", "its line 2 has `transaction`, which an entry doesn't have"],
+    ["migrations:\n  - name: a.sql\n    checksum: 00000000\n    checksum: c86e9de4\n", "its line 2 gives `checksum` a second time"],
     ["migrations:\n  - name: a.sql\n", "the entry at its line 2 has no checksum"],
     ["migrations:\n  - checksum: c86e9de4\n", "the entry at its line 2 has no name"],
-    ["migrations:\n  - a.sql\n", '"a.sql" is a migration\'s name and its checksum'],
+    ["migrations:\n  - a.sql\n", 'its line 2 doesn\'t parse: "a.sql" is a migration\'s name and its checksum'],
     ["schema: c7bf681b\nschema:\nmigrations:\n", "its line 2 gives `schema` a second time"],
     ...["0", "01", "+1", "0x2", "1.0", "one"].map((v) => [`version: ${v}\nmigrations:\n`, `\`version: ${v}\` isn't a lock's version`] as const),
     ["version: 'null'\nmigrations:\n", "`version: null` isn't a lock's version"],

@@ -123,7 +123,8 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
       // An entry as written up to 0.8.2: its name and its checksum, split by a space.
       const line = scalar(first);
       const space = line.indexOf(" ");
-      if (space < 0 || more.length) return { error: `"${line}" is a migration's name and its checksum` };
+      // The command line reads the entry from its first line, where it says it doesn't parse.
+      if (space < 0 || more.length) return { error: `its line ${at} doesn't parse: "${line}" is a migration's name and its checksum` };
       entries.push({ name: line.slice(0, space).trim(), sum: line.slice(space + 1).trim() });
       continue;
     }
@@ -132,8 +133,9 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
       const kv = pair(field);
       if (!kv) return { error: `its line ${line} doesn't parse` };
       const key = kv[0] === "name" ? "name" : kv[0] === "checksum" ? "sum" : undefined;
-      if (!key) return { error: `its line ${line} has \`${kv[0]}\`, which an entry doesn't have` };
-      if (entry[key] !== undefined) return { error: `its line ${line} gives \`${kv[0]}\` a second time` };
+      // An entry's key is placed, as the command line places it, at the entry's first line.
+      if (!key) return { error: `its line ${at} has \`${kv[0]}\`, which an entry doesn't have` };
+      if (entry[key] !== undefined) return { error: `its line ${at} gives \`${kv[0]}\` a second time` };
       entry[key] = scalar(kv[1]);
     }
     if (!entry.name) return { error: `the entry at its line ${at} has no name` };

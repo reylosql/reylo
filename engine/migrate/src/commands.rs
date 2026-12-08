@@ -316,32 +316,49 @@ struct HostState {
 
 tokio::task_local! {
     static HOST_RUN: std::cell::RefCell<HostState>;
-    static NAMED_URL: ();
+    static NAMED_URL: NamedUrl;
 }
 
-/// Runs `f` as a command whose database `--url` named, so that each command it suggests that reads
-/// or changes that database names it too, as `--url <url>`: run as printed, it reaches the database
-/// the refusal was about, not the project's.
-pub async fn named_url<F: std::future::Future>(f: F) -> F::Output {
-    NAMED_URL.scope((), f).await
+/// Which database `--url` named, for the commands a run suggests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NamedUrl {
+    /// A development command's (`migrate dev`, `db push`, `db reset`, `db wipe`): the development
+    /// database itself, which every command it suggests runs on.
+    Development,
+    /// Any other command's: the database it read or changed, which a development command never runs on.
+    Other,
 }
 
-/// The commands that read or change the database a command runs on, which [`named_url`] has carry
-/// `--url <url>`. The development commands never take it: they change the project's own database.
+/// Runs `f` as a command whose database `--url` named, so that each command it suggests that runs on
+/// that database names it too, as `--url <url>`: run as printed, it reaches the database the refusal
+/// was about, not the project's.
+pub async fn named_url<F: std::future::Future>(named: NamedUrl, f: F) -> F::Output {
+    NAMED_URL.scope(named, f).await
+}
+
+/// The commands that read or change the database the command suggesting them ran on.
 const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo run"];
 
-/// `command` as a fix prints it: with `--url <url>` where it runs on the command's own database and
-/// `--url` named that database, after the command's name for `reylo run`, whose SQL comes last.
-fn on_its_database(command: &str) -> String {
-    let Some(name) = ON_ITS_DATABASE.iter().find(|n| command == **n || command.strip_prefix(**n).is_some_and(|rest| rest.starts_with(' '))) else {
-        return command.to_string();
+/// The commands that change a development database, which a database `--url` named runs only where a
+/// development command named it.
+const IN_DEVELOPMENT: [&str; 4] = ["reylo migrate dev", "reylo db push", "reylo db reset", "reylo db wipe"];
+
+/// `command` as a fix prints it: with `--url <url>` where `--url` named the database it runs on,
+/// after the command's name for `reylo run`, whose SQL comes last. After a development command, that
+/// is every command; after any other, each of [`ON_ITS_DATABASE`] but where the fix is for a
+/// development database (`development`), and never one of [`IN_DEVELOPMENT`].
+fn on_its_database(command: &str, development: bool) -> String {
+    let named = |names: &[&'static str]| -> Option<&'static str> { names.iter().copied().find(|n| command == *n || command.strip_prefix(*n).is_some_and(|rest| rest.starts_with(' '))) };
+    let carries = match NAMED_URL.try_with(|n| *n) {
+        Ok(NamedUrl::Development) => named(&ON_ITS_DATABASE).or_else(|| named(&IN_DEVELOPMENT)),
+        Ok(NamedUrl::Other) if !development => named(&ON_ITS_DATABASE),
+        _ => None,
     };
-    if NAMED_URL.try_with(|_| ()).is_err() || command.split_whitespace().any(|w| w == "--url" || w.starts_with("--url=")) {
-        return command.to_string();
-    }
-    match *name {
-        "reylo run" => format!("reylo run --url <url>{}", &command[name.len()..]),
-        _ => format!("{command} --url <url>"),
+    match carries {
+        None => command.to_string(),
+        Some(_) if command.split_whitespace().any(|w| w == "--url" || w.starts_with("--url=")) => command.to_string(),
+        Some("reylo run") => format!("reylo run --url <url>{}", &command["reylo run".len()..]),
+        Some(_) => format!("{command} --url <url>"),
     }
 }
 
@@ -463,21 +480,21 @@ fn note(text: impl AsRef<str>) -> String {
 /// What to do, as a refusal's fixes are shown: each lead, indented by `indent`, names the act, and
 /// the commands that do it follow on lines of their own, two spaces further in, cyan.
 fn steps(indent: usize, steps: &[(&str, &[&str])]) -> String {
-    steps_on(indent, steps, on_its_database)
+    steps_on(indent, steps, false)
 }
 
-/// [`steps`] whose commands run on the project's development database, whatever database the
-/// command that suggests them ran on, so `--url` never reaches them.
+/// [`steps`] whose commands run on a development database: `--url` reaches them only where a
+/// development command named it.
 fn steps_in_development(indent: usize, steps: &[(&str, &[&str])]) -> String {
-    steps_on(indent, steps, str::to_string)
+    steps_on(indent, steps, true)
 }
 
-fn steps_on(indent: usize, steps: &[(&str, &[&str])], command: fn(&str) -> String) -> String {
+fn steps_on(indent: usize, steps: &[(&str, &[&str])], development: bool) -> String {
     let pad = " ".repeat(indent);
     let mut out: Vec<String> = Vec::new();
     for (lead, commands) in steps {
         out.push(paint("dim", &format!("{pad}{lead}:")));
-        out.extend(commands.iter().map(|c| format!("{pad}  {}", paint("cyan", &command(c)))));
+        out.extend(commands.iter().map(|c| format!("{pad}  {}", paint("cyan", &on_its_database(c, development)))));
     }
     out.join("\n")
 }
@@ -2404,14 +2421,13 @@ impl Problem {
 
     /// What to do, then each command that does it on a line of its own.
     fn fix(self, what: impl AsRef<str>, commands: &[&str]) -> Problem {
-        let commands: Vec<String> = commands.iter().map(|c| on_its_database(c)).collect();
-        self.fixed(what, commands)
+        self.fixed(what, commands.iter().map(|c| on_its_database(c, false)).collect())
     }
 
-    /// [`Problem::fix`] whose commands run on the project's development database, whatever database
-    /// the refused command ran on, so `--url` never reaches them.
+    /// [`Problem::fix`] whose commands run on a development database: `--url` reaches them only where
+    /// a development command named it.
     fn fix_in_development(self, what: impl AsRef<str>, commands: &[&str]) -> Problem {
-        self.fixed(what, commands.iter().map(|c| c.to_string()).collect())
+        self.fixed(what, commands.iter().map(|c| on_its_database(c, true)).collect())
     }
 
     fn fixed(mut self, what: impl AsRef<str>, commands: Vec<String>) -> Problem {
@@ -14518,38 +14534,66 @@ mod tests {
     fn the_lock_refusals_read_as_the_shared_cases_say() {
         let cases: serde_json::Value = serde_json::from_str(include_str!("../tests/lock-refusal-cases.json")).expect("valid cases");
         for (k, case) in cases["cases"].as_array().expect("its cases").iter().enumerate() {
-            let root = std::env::temp_dir().join(format!("reylo-lock-refusal-{}-{k}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            for (path, text) in case["files"].as_object().expect("its files") {
-                let path = root.join(path);
-                std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
-                std::fs::write(path, text.as_str().expect("a file's text")).unwrap();
-            }
-            let home = root.join("reylo");
-            let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true };
-            let printed: Vec<String> = file_refusals(&opts).iter().map(|p| format!("{}\n{}", p.title, p.lines.join("\n")).replace(&format!("{}{}", root.display(), std::path::MAIN_SEPARATOR), "")).collect();
+            let files: Vec<(&str, &str)> = case["files"].as_object().expect("its files").iter().map(|(path, text)| (path.as_str(), text.as_str().expect("a file's text"))).collect();
+            let (opts, root) = temporary_project(&files);
+            let printed: Vec<String> = file_refusals(&opts).iter().map(|p| format!("{}\n{}", p.title, p.lines.join("\n")).replace(&format!("{}{}", root.0.display(), std::path::MAIN_SEPARATOR), "")).collect();
             let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
-            assert_eq!(printed, vec![refusal.join("\n").replace("{reylo}", env!("CARGO_PKG_VERSION"))], "{}", case["why"]);
-            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(printed, vec![refusal.join("\n").replace("{reylo}", env!("CARGO_PKG_VERSION"))], "{} ({k})", case["why"]);
         }
+    }
+
+    /// A directory removed when it is dropped.
+    struct Temporary(PathBuf);
+
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A project of `files`, each by its path from the project's root, in a directory of its own.
+    fn temporary_project(files: &[(&str, &str)]) -> (Options, Temporary) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("reylo-project-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let home = root.join("reylo");
+        let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true };
+        (opts, Temporary(root))
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fix_commands_name_the_database_url_named() {
-        assert_eq!(on_its_database("reylo migrate deploy --dry-run"), "reylo migrate deploy --dry-run", "no --url, no name");
-        named_url(async {
-            assert_eq!(on_its_database("reylo migrate deploy --dry-run"), "reylo migrate deploy --dry-run --url <url>");
-            assert_eq!(on_its_database("reylo migrate history pull"), "reylo migrate history pull --url <url>");
-            assert_eq!(on_its_database("reylo run 'drop table t'"), "reylo run --url <url> 'drop table t'");
-            assert_eq!(on_its_database("reylo migrate history push --url <url>"), "reylo migrate history push --url <url>", "named once");
-            for command in ["reylo migrate dev", "reylo migrate new <name>", "reylo db reset", "reylo db push", "mv reylo reylo-old", "reylo migrate deployed"] {
-                assert_eq!(on_its_database(command), command, "it doesn't run on the named database");
+        assert_eq!(on_its_database("reylo migrate deploy --dry-run", false), "reylo migrate deploy --dry-run", "no --url, no name");
+        named_url(NamedUrl::Other, async {
+            assert_eq!(on_its_database("reylo migrate deploy --dry-run", false), "reylo migrate deploy --dry-run --url <url>");
+            assert_eq!(on_its_database("reylo migrate history pull", false), "reylo migrate history pull --url <url>");
+            assert_eq!(on_its_database("reylo run 'drop table t'", false), "reylo run --url <url> 'drop table t'");
+            assert_eq!(on_its_database("reylo migrate history push --url <url>", false), "reylo migrate history push --url <url>", "named once");
+            assert_eq!(on_its_database("reylo migrate history push", true), "reylo migrate history push", "a fix for a development database");
+            for command in ["reylo migrate dev", "reylo migrate new <name>", "reylo db reset", "reylo db push", "reylo db wipe", "mv reylo reylo-old", "reylo migrate deployed"] {
+                assert_eq!(on_its_database(command, false), command, "it never runs on a database another command named");
             }
             let problem = Problem::new("x", "x").fix("Check", &["reylo migrate status"]).fix_in_development("Record it there", &["reylo migrate history push"]);
             assert_eq!(problem.json()["fixes"], serde_json::json!([{ "what": "Check", "commands": ["reylo migrate status --url <url>"] }, { "what": "Record it there", "commands": ["reylo migrate history push"] }]));
             assert!(problem.lines.iter().any(|l| l.ends_with("reylo migrate status --url <url>")) && problem.lines.iter().any(|l| l.ends_with("reylo migrate history push")), "{:?}", problem.lines);
             assert!(steps(2, &[("Check", &["reylo migrate lock"])]).contains("reylo migrate lock --url <url>"));
             assert!(!steps_in_development(2, &[("Record it", &["reylo migrate history push"])]).contains("--url"));
+            // No lock's draft sends `reylo migrate dev` to the database a deploy named.
+            let (opts, _root) = temporary_project(&[("reylo/reylo.lock", "version: 1\nmigrations:\n"), ("reylo/migrations/20260101000000_a.sql", "create table a (id int);\n")]);
+            let (files, _) = opts.migrations().expect("the migrations");
+            assert!(lock_problems(&opts, &files).iter().all(|p| !p.lines.iter().any(|l| l.contains("--url"))), "{:?}", lock_problems(&opts, &files));
+        })
+        .await;
+        named_url(NamedUrl::Development, async {
+            for command in ["reylo migrate dev", "reylo db reset", "reylo migrate deploy --dry-run"] {
+                assert_eq!(on_its_database(command, true), format!("{command} --url <url>"), "the development database is the one named");
+            }
+            assert_eq!(on_its_database("reylo migrate new <name>", false), "reylo migrate new <name>");
         })
         .await;
     }
