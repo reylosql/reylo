@@ -4200,9 +4200,10 @@ fn mentions(node: &protobuf::Node, kind: &str) -> bool {
 /// Whether this is the equality operator itself, rather than `= ANY (…)`, `IS NOT DISTINCT FROM`,
 /// or an operator merely spelled with an equals sign.
 /// Whether a validated CHECK holds every row of `relation` to one value of `column`: it equates
-/// the column, NOT NULL, with an expression that reads no column and calls nothing volatile,
-/// under the column's own equality, as a WHERE's conjunct would pin it (`CHECK (id = 1)`,
-/// `CHECK (name = 'default')`). A CHECK passes NULL, which the NOT NULL rules out.
+/// the column, NOT NULL, with a literal that is no NULL, under the column's own equality, as a
+/// WHERE's conjunct would pin it (`CHECK (id = 1)`, `CHECK (name = 'default')`). A CHECK passes
+/// where it is NULL, so the column must be NOT NULL and the literal a value: `CHECK (id =
+/// NULL::int)` passes every row.
 fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
     if !catalog.not_null.get(relation).is_some_and(|n| n.contains(column)) {
         return false;
@@ -4215,12 +4216,21 @@ fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
         conjuncts_of(condition).into_iter().any(|conjunct| {
             equated_sides(conjunct).into_iter().any(|(side, value)| {
                 matches!(side.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if matches!(c.fields.as_slice(), [f] if field_name(f) == Some(column)))
-                    && !mentions(value, "ColumnRef")
-                    && !mentions(value, "SubLink")
+                    && is_value_literal(value)
                     && equality_bounds(catalog, relation, column, value, &|_| None)
             })
         })
     })
+}
+
+/// Whether `node` is a literal that is no NULL, under casts to built-in types as the server prints
+/// one (`'default'::text`).
+fn is_value_literal(node: &protobuf::Node) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::AConst(c)) => !c.isnull && c.val.is_some(),
+        Some(NodeEnum::TypeCast(t)) => t.type_name.as_ref().is_some_and(|n| n.names.len() == 1 || n.names.first().and_then(field_name) == Some("pg_catalog")) && t.arg.as_deref().is_some_and(is_value_literal),
+        _ => false,
+    }
 }
 
 /// The two sides of a conjunct that keeps only the rows where they are equal, each way round:

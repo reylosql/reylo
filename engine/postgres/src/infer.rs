@@ -1144,7 +1144,9 @@ impl GroupingKeys {
                     Vec::new()
                 };
             }
-            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()) {
+            // A parenthesized list groups by each member; `ROW(a, b)` is one value, the row.
+            let explicit = v.pointer("/node/RowExpr/row_format").and_then(|f| f.as_i64()) == Some(protobuf::CoercionForm::CoerceExplicitCall as i64);
+            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()).filter(|_| !explicit) {
                 return args.iter().flat_map(always).collect();
             }
             vec![v.to_string()]
@@ -4584,8 +4586,11 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
         Some(NodeEnum::SubLink(l)) if l.sub_link_type == protobuf::SubLinkType::AnySublink as i32 => {
             let op = if l.oper_name.is_empty() { Some("=".to_string()) } else { builtin_name(&l.oper_name) }.filter(|o| POSTGRES_STRICT_OPERATORS.contains(&o.as_str()));
             let (Some(op), Some(test)) = (op, l.testexpr.as_deref()) else { return Vec::new() };
+            // A row compared by `=` is each field compared so; by another operator, the first
+            // field that differs decides (`(1, NULL) < (2, 0)`), and none is null-rejecting.
             let fields: Vec<&Node> = match test.node.as_ref() {
-                Some(NodeEnum::RowExpr(r)) => r.args.iter().collect(),
+                Some(NodeEnum::RowExpr(r)) if op == "=" => r.args.iter().collect(),
+                Some(NodeEnum::RowExpr(_)) => Vec::new(),
                 _ => vec![test],
             };
             fields.into_iter().flat_map(|field| called(nulls_with(field), &op, &[(field, field), (field, node)])).collect()

@@ -6,3 +6,6 @@ create table o (a int not null);
 create table u (id int);
 insert into o values (1);
 insert into u values (1);
+-- `ROW(a, b)` is one grouping key, the row, where `(a, b)` lists two.
+create table rt (a int not null, b int not null);
+insert into rt values (1, 1);
