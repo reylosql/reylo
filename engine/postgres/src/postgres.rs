@@ -2698,6 +2698,9 @@ impl<'a> Engine<'a> {
         let count = names.len();
         // The subqueries that read the items before them, of which only the columns shown non-null are settled.
         let mut partly: HashSet<usize> = HashSet::new();
+        // The items whose every column is settled, by the SQL or a describe of their own: what a
+        // `*` over them expands to, where the others hold only the columns read by name.
+        let mut whole: HashSet<usize> = HashSet::new();
         let Some((reads, queries)) = infer::item_reads(sql) else { return Some(Vec::new()) };
         // One `*` at most: its width is what the other targets leave of the result's columns.
         let stars = reads.iter().filter(|r| r.is_star()).count();
@@ -2710,6 +2713,7 @@ impl<'a> Engine<'a> {
             // user's function of the name may stand in for, or `JSON_TABLE`.
             if let Some(known) = query.known.as_ref().filter(|k| k.builtin.is_none_or(|name| !trust.checked(name))) {
                 settled.insert(i, known.columns.iter().map(|c| ItemColumn { name: c.name.clone(), nullable: c.nullable, document: None, values: None }).collect());
+                whole.insert(i);
                 continue;
             }
             if query.sql.is_empty() {
@@ -2793,6 +2797,7 @@ impl<'a> Engine<'a> {
                 let refuted: Vec<String> = columns.iter().filter(|c| c.nullable && !assumed.contains(&c.name)).map(|c| c.name.clone()).collect();
                 if !read_itself || refuted.is_empty() {
                     settled.insert(i, columns);
+                    whole.insert(i);
                     break;
                 }
                 assumed.extend(refuted);
@@ -2846,7 +2851,7 @@ impl<'a> Engine<'a> {
                 // Each item's columns in turn, where each was described whole and they fill the
                 // star's width; else what their provenance says.
                 ItemRead::Stars { items } => {
-                    let each: Option<Vec<(usize, &Vec<ItemColumn>)>> = items.iter().map(|item| Some((*item, settled.get(item).filter(|_| !partly.contains(item))?))).collect();
+                    let each: Option<Vec<(usize, &Vec<ItemColumn>)>> = items.iter().map(|item| Some((*item, settled.get(item).filter(|_| whole.contains(item))?))).collect();
                     match each.filter(|each| each.iter().map(|(item, columns)| columns.len() + queries[*item].extra).sum::<usize>() == width) {
                         Some(each) => {
                             for (item, columns) in each {
@@ -2854,11 +2859,20 @@ impl<'a> Engine<'a> {
                                 out.extend(std::iter::repeat_n(None, queries[item].extra));
                             }
                         }
-                        None => out.extend(std::iter::repeat_n(None, width)),
+                        // Where an outer join nulls one of the items, any column may be one of its,
+                        // which provenance may trace to a table the join does not null (a LATERAL
+                        // item's column of the table before it).
+                        None => match items.iter().any(|item| nulled(*item)) {
+                            true => {
+                                let at = out.len();
+                                out.extend(names[at..].iter().take(width).map(|name| Some((None, ItemColumn { name: name.to_string(), nullable: true, document: None, values: None }))));
+                            }
+                            false => out.extend(std::iter::repeat_n(None, width)),
+                        },
                     }
                 }
                 // A WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
-                ItemRead::Star { item } => match item.and_then(|item| Some((item, settled.get(&item).filter(|columns| columns.len() + queries[item].extra == width)?))) {
+                ItemRead::Star { item } => match item.and_then(|item| Some((item, settled.get(&item).filter(|columns| whole.contains(&item) && columns.len() + queries[item].extra == width)?))) {
                     Some((item, columns)) => {
                         out.extend(columns.iter().map(|c| Some(answer(item, c))));
                         out.extend(std::iter::repeat_n(None, queries[item].extra));

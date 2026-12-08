@@ -2,7 +2,7 @@ date_parts.sql: many () -> { year: numeric, epoch: numeric, century: numeric, de
 enum_labels.sql: many () -> { moods: public.mood('sad' | 'ok' | 'happy')[], each: public.mood('sad' | 'ok' | 'happy') }
 enum_labels_from.sql: many () -> { label: public.mood('sad' | 'ok' | 'happy') }
 grouped.sql: many () -> { kind: text(¬NUL), some_n: int4, some_note: text(¬NUL)?, median: float8, middle: timestamptz, usual: public.mood('sad' | 'ok' | 'happy'), filtered: float8? } key (kind)
-grouping_key_by_name.sql: many () -> { one: int4(1)?, label: text(¬NUL, 'x'), n: int8 }
+grouping_key_by_name.sql: many () -> { one: int4(1)?, label: text(¬NUL, 'x')?, n: int8 }
 grouping_key_by_position.sql: many () -> { kind: text(¬NUL)?, n: int8, tagged: text(¬NUL) }
 grouping_key_set_returning.sql: many () -> { g: int4?, n: int8 }
 grouping_sets.sql: many () -> { kind: text(¬NUL)?, rolled: int4, n: int8 }

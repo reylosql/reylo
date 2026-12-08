@@ -9,11 +9,20 @@ every_set.sql: many () -> { initiator_id: int4, n: int8 }
 exists_rollup.sql: many () -> { a: int4 }
 explicit_row.sql: many () -> { a: int4?, count: int8 }
 explicit_row_in_rollup.sql: many () -> { r: record?, count: int8 }
+key_between.sql: many () -> { w: bool? }
+key_cast_to_own_type.sql: many () -> { a: int4? }
+key_in_array_subquery.sql: many () -> { arr: int4?[]? }
+key_qualified_function.sql: many () -> { l: text(¬NUL)? }
+key_row_field.sql: many () -> { a: int4? } value
+key_spelled_twice.sql: many () -> { x: int8? }
 lateral_outer_key.sql: many () -> { x: int4? }
 lateral_outer_sets.sql: many () -> { x: int4? }
 plain_beside_rollup.sql: many () -> { initiator_id: int4, n: int8 }
+qualified_key_beside.sql: many () -> { id: int4, n: int8 }
 rollup.sql: many () -> { initiator_id: int4? }
 row_spelled_twice.sql: many () -> { r: record?, count: int8 }
 set_and_rollup.sql: many () -> { initiator_id: int4? }
+star_narrowed_key.sql: many () -> { id: int4?, a: int4?, b: int4?, s: text(¬NUL)? }
+star_narrowed_key_cte.sql: many () -> { b: int4? }
 two_tables.sql: many () -> { initiator_id: int4? }
 with_empty.sql: many () -> { initiator_id: int4? }
