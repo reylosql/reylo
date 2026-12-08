@@ -685,11 +685,7 @@ fn mysql_row(row: &mysql_async::Row) -> Row {
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
     let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))?;
-    // What the running command leaves out, for the catalog's queries on this session to read.
     let exclude = crate::exclude::current();
-    if let Some(set) = crate::exclude::pg_settings(&exclude, false) {
-        client.batch_execute(&set).await.map_err(pg_error)?;
-    }
     if crate::exclude::may_leave_out_partitions(&exclude) {
         let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
         let named: Vec<(String, String)> = rows.iter().map(|r| (r.get::<_, String>("part"), r.get::<_, String>("root"))).collect();
@@ -786,6 +782,15 @@ impl Db {
     pub fn is_libsql(&self) -> bool {
         #[cfg(feature = "cli")]
         if matches!(self, Db::Libsql(_) | Db::LibsqlLocal(_)) {
+            return true;
+        }
+        false
+    }
+
+    /// Whether the database is a libSQL server's (Turso Cloud's), reached over HTTP.
+    pub fn is_libsql_server(&self) -> bool {
+        #[cfg(feature = "cli")]
+        if matches!(self, Db::Libsql(_)) {
             return true;
         }
         false
@@ -1732,7 +1737,8 @@ impl Owned {
 /// server, often the target's own, is given one only by whoever runs it.
 #[cfg(feature = "cli")]
 async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, version: i64) -> Result<Owned, Error> {
-    use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, PG_USER_NS, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
+    use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, user_ns, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
+    let user_ns = user_ns();
     let named = PLATFORM_ROLES.iter().map(|r| literal(r)).collect::<Vec<_>>().join(", ");
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
@@ -1743,7 +1749,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
             select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0 from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
             union all
             select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where p.prokind in ('f', 'p') and {PG_USER_NS} and {} and {} and {}
+              where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
             theirs("n.nspowner"),
             not_extension("pg_namespace", "n"),
@@ -2033,8 +2039,11 @@ pub enum Server {
     Sqlite { libsql: bool, turso: Option<(std::path::PathBuf, Vec<String>)> },
     /// Shadows of an Aurora DSQL database: each a cluster of its own, made for the run in the
     /// target's region and deleted once it ends, since a DSQL cluster holds one database and makes
-    /// no other. `user` is the role each connects as, signed for as the target's is.
-    Dsql { plane: crate::dsql::ControlPlane, user: String },
+    /// no other. `user` is the role each connects as, signed for as the target's is. `roles` are the
+    /// target's, each with whether it may log in: a role is its server's, and each shadow is a server
+    /// of its own, so it is given the target's, which the project's grants name, as a shadow database
+    /// on the target's own server has them.
+    Dsql { plane: crate::dsql::ControlPlane, user: String, roles: Vec<(String, bool)> },
     Sqlserver {
         /// A connection to `master`, which creates and drops the shadows and holds each one's lock.
         admin: Box<reylo_engine::sqlserver::Conn>,
@@ -2102,7 +2111,9 @@ impl Server {
         }
         if let Some(region) = target.is_dsql().then(|| reylo_engine::postgres::dsql_region_of(url)).flatten() {
             let user = target.rows("select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_else(|| "admin".into());
-            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(&region), user });
+            let roles = target.rows(r"select rolname as name, rolcanlogin::text as login from pg_roles where rolname not like 'pg\_%' order by 1").await?;
+            let roles = roles.iter().map(|r| (r.text("name").to_string(), r.text("login") == "true")).collect();
+            return Ok(Server::Dsql { plane: crate::dsql::ControlPlane::new(&region), user, roles });
         }
         match target.dialect() {
             Dialect::Postgres => {
@@ -2367,10 +2378,19 @@ impl Server {
                     }
                 }
             }
-            Server::Dsql { plane, user } => {
+            Server::Dsql { plane, user, roles } => {
                 let (id, endpoint) = plane.create().await?;
-                match crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await {
-                    Ok(client) => Ok(Shadow { db: Db::Postgres(client, true), name: id }),
+                let made = async {
+                    let mut db = Db::Postgres(crate::db::open_postgres(&format!("postgres://{}@{endpoint}/postgres", literal_user(user))).await?, true);
+                    // The target's roles a new cluster lacks, made before any migration grants to one.
+                    let has = db.rows("select rolname as name from pg_roles").await?;
+                    for (role, login) in roles.iter().filter(|(role, _)| !has.iter().any(|r| r.text("name") == role)) {
+                        db.exec(&format!("create role {}{}", ident(role), if *login { " with login" } else { "" })).await?;
+                    }
+                    Ok::<Db, Error>(db)
+                };
+                match made.await {
+                    Ok(db) => Ok(Shadow { db, name: id }),
                     Err(e) => {
                         plane.delete(&id).await;
                         Err(e)

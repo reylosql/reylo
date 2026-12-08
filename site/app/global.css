@@ -836,6 +836,31 @@
   padding-inline-start: 1.75rem;
 }
 
+/* A light vertical rail along nested sidebar subpages (`.dk-pages-sub`), aligned under the parent
+   entry's left edge. When a subpage is active, its 2px yellow indicator rides directly on the rail
+   so the two never sit as competing parallel bars. */
+.dk-pages-sub {
+  position: relative;
+  padding-inline-start: 0.875rem;
+}
+
+.dk-pages-sub::before {
+  content: '';
+  position: absolute;
+  left: 0.5px;
+  top: 0.375rem;
+  bottom: 0.375rem;
+  width: 1px;
+  border-radius: 1px;
+  background: var(--color-fd-border);
+  pointer-events: none;
+}
+
+.dk-pages-sub .dk-pages-item[aria-current='page']::before {
+  left: -0.875rem;
+  z-index: 1;
+}
+
 /* ── The comparison, /compare (components/compare-table.tsx) ──
    The label, then Reylo's column between two gutters that hold the frame's light, then the other
    tools. The table fills the page's one column (`CENTERED` in app/routes/page.tsx). */

@@ -11,62 +11,15 @@ use crate::sql::{tokenize, Token, TokenKind};
 use crate::{Dialect, Error};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const HISTORY_TABLE: &str = "__reylo_migrations";
-
-/// The history tables other migration tools keep, each left out as Reylo's own is: no catalog, diff,
-/// dump or wipe reads them. A project that moves to Reylo Migrate starts from its own schema, and a
-/// database that still holds its old tool's table, which that tool may go on reading until the move
-/// is done, matches the files. Each is known by a name no table of an application's takes, in any
-/// case, since a tool may write it in capitals (Liquibase's `DATABASECHANGELOG`) and MySQL keeps a
-/// name's case where its files do; a generic one (TypeORM's `migrations`) is not listed.
-pub const OTHER_HISTORY_TABLES: &[&str] = &[
-    // Prisma Migrate.
-    "_prisma_migrations",
-    // Drizzle Kit, on Postgres in a schema of its own, `drizzle`.
-    "__drizzle_migrations",
-    // Knex.
-    "knex_migrations",
-    "knex_migrations_lock",
-    // Kysely.
-    "kysely_migration",
-    "kysely_migration_lock",
-    // node-pg-migrate.
-    "pgmigrations",
-    // Sequelize.
-    "SequelizeMeta",
-    // MikroORM.
-    "mikro_orm_migrations",
-    // Rails, Ecto, golang-migrate and dbmate; `ar_internal_metadata` is Rails' own.
-    "schema_migrations",
-    "ar_internal_metadata",
-    // Flyway.
-    "flyway_schema_history",
-    // Liquibase.
-    "databasechangelog",
-    "databasechangeloglock",
-    // goose.
-    "goose_db_version",
-    // SQLx.
-    "_sqlx_migrations",
-    // Diesel.
-    "__diesel_schema_migrations",
-    // Alembic.
-    "alembic_version",
-    // Django.
-    "django_migrations",
-    // Entity Framework Core.
-    "__EFMigrationsHistory",
-    // Atlas, on Postgres in a schema of its own of the same name.
-    "atlas_schema_revisions",
-];
+pub use reylo_engine_core::history::{HISTORY_TABLE, OTHER_HISTORY_TABLES, RUN_TABLE};
 
 /// Every history table's name in lowercase as a SQL list: Reylo's own and other tools'.
 fn history_names() -> String {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
+    reylo_engine_core::history::tables().map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
 }
 
-/// A condition on a column of table names that holds for every name but a history table's,
-/// [`HISTORY_TABLE`] or one of [`OTHER_HISTORY_TABLES`], in any case. It reads alike in every
+/// A condition on a column of table names that holds for every name but a migration tool's
+/// ([`reylo_engine_core::history::tables`]), in any case. It reads alike in every
 /// dialect.
 pub(crate) fn not_history(column: &str) -> String {
     format!("lower({column}) not in ({})", history_names())
@@ -174,7 +127,7 @@ pub(crate) fn mysql_project_event() -> String {
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
 pub(crate) fn is_history(name: &str) -> bool {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
+    reylo_engine_core::history::is_history(name)
 }
 
 /// The tables a tool other than a migration tool makes in a Postgres database it works on, in any
@@ -246,7 +199,7 @@ fn pg_tool_table(c: &str) -> String {
 }
 
 /// The schemas another tool keeps for itself in a Postgres database, as a condition on the schema's
-/// name, `n.nspname`, which [`PG_USER_NS`] leaves out with all they hold: Hasura's `hdb_catalog` (and
+/// name, `n.nspname`, which [`user_ns`] leaves out with all they hold: Hasura's `hdb_catalog` (and
 /// `hdb_views`, which Hasura 1 kept), Neon's `neon_migration` and the `neon` schema of its extension,
 /// Bucardo's `bucardo`, a Slony cluster's `_<cluster>`, and Zero's: its app's schema, each shard's
 /// `<app>_<n>`, and the shard's `/cdc` and `/cvr`. Each but Hasura's is told by what it holds, since
@@ -263,14 +216,15 @@ macro_rules! pg_tool_schema {
           or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'replicas')
           or exists (select 1 from pg_namespace tz where tsch.nspname in (tz.nspname || '/cdc', tz.nspname || '/cvr')
             and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'replicas'))
-          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))
-          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n')))"
+          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))"
     };
 }
 
 /// Whether the schema named by `nspname`, an expression, is another tool's ([`pg_tool_schema`]).
 pub(crate) fn pg_tool_schema(nspname: &str) -> String {
-    pg_tool_schema!().replace("n.nspname", nspname)
+    // The text leaves its parenthesis open, for the project's own schemas to come after.
+    let tools = pg_tool_schema!().replace("n.nspname", nspname);
+    format!("{tools} or {})", crate::exclude::pg_named("schemas", nspname))
 }
 
 /// Whether the `pg_class` row `c`, in the schema `n` (its `pg_namespace` row), is a relation every
@@ -386,9 +340,10 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
     if db.dialect() != Dialect::Postgres {
         return Ok(Vec::new());
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
-            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {} and {}
+            "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
               and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
@@ -795,20 +750,23 @@ fn json(text: &str) -> String {
 
 /// The schemas of a Postgres database that no platform owns and no history table keeps, by name.
 pub async fn user_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let rows = db.rows(&format!("select n.nspname as name from pg_namespace n where {ns} and {} and {} order by 1", not_platform_schema("n"), pg_not_history_schema("n"))).await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
-pub(crate) const PG_USER_NS: &str = concat!(
-    r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ",
-    pg_tool_schema!()
-);
+/// The condition for a schema `n` that is no system's and no other tool's, by name.
+pub(crate) fn user_ns() -> String {
+    pg_user_ns("n.nspname")
+}
 
-/// [`PG_USER_NS`] of the schema `nspname` names, an expression: a temporary schema's objects are its
+/// [`user_ns`] of the schema `nspname` names, an expression: a temporary schema's objects are its
 /// session's, and gone when it ends, so no fingerprint a run stores may hold them.
 pub(crate) fn pg_user_ns(nspname: &str) -> String {
-    PG_USER_NS.replace("n.nspname", nspname)
+    format!(
+        r"({nspname} not in ('pg_catalog', 'information_schema') and {nspname} not like 'pg\_toast%' and {nspname} not like 'pg\_temp%' and not {})",
+        pg_tool_schema(nspname)
+    )
 }
 
 /// Whether the statistics object `x` (a `pg_statistic_ext` row) is on a table every read keeps: on no
@@ -996,6 +954,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
             "select pg_get_userbyid(c.relowner)::text as owner,
@@ -1003,7 +962,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
               case when n.nspname = 'public' then quote_ident(c.relname) else format('%I.%I', n.nspname, c.relname) end as name,
               format('%I.%I', n.nspname, c.relname) as qualified
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {PG_USER_NS} and {} and {} and {} and {}
+            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {user_ns} and {} and {} and {} and {}
               and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
             order by 1, n.nspname <> 'public', 3",
             pg_not_history("c"),
@@ -1461,7 +1420,7 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
 
 fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
@@ -1627,7 +1586,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
             where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {}
               and not exists (select 1 from pg_depend e where e.classid = 'pg_type'::regclass and e.objid = c.reltype and e.deptype = 'e')",
-            identity_options("a"),
+            identity_options("a", false),
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
@@ -2132,14 +2091,17 @@ pub(crate) fn statistics_def(def: &str) -> String {
     format!("{head} ON {} FROM {tail}", items.join(", "))
 }
 
-pub(crate) fn identity_options(att: &str) -> String {
+/// An identity column's sequence options, each one that differs from its default: SQL that gives
+/// them as one string for the column `att`. Where `cache_always`, the cache is written even at its
+/// default of 1, since Aurora DSQL makes an identity only with an explicit cache.
+pub(crate) fn identity_options(att: &str, cache_always: bool) -> String {
     format!(
         "(select nullif(concat_ws(' ',
             case when s.seqstart <> case when s.seqincrement > 0 then s.seqmin else s.seqmax end then 'start with ' || s.seqstart end,
             case when s.seqincrement <> 1 then 'increment by ' || s.seqincrement end,
             case when s.seqmin <> case when s.seqincrement > 0 then 1 else case s.seqtypid when 'int2'::regtype then -32768 when 'int4'::regtype then -2147483648 else -9223372036854775808 end end then 'minvalue ' || s.seqmin end,
             case when s.seqmax <> case when s.seqincrement < 0 then -1 else case s.seqtypid when 'int2'::regtype then 32767 when 'int4'::regtype then 2147483647 else 9223372036854775807 end end then 'maxvalue ' || s.seqmax end,
-            case when s.seqcache <> 1 then 'cache ' || s.seqcache end,
+            case when s.seqcache <> 1 or {cache_always} then 'cache ' || s.seqcache end,
             case when s.seqcycle then 'cycle' end), '')
           from pg_depend d join pg_sequence s on s.seqrelid = d.objid
           where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = {att}.attrelid and d.refobjsubid = {att}.attnum and d.deptype = 'i')"
@@ -2189,7 +2151,7 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let user_casts = user_cast(db.is_dsql(), "x");
     let made_with = |table: &str| format!("not exists (select 1 from pg_depend dep where dep.classid = '{table}'::regclass and dep.objid = x.oid and dep.deptype = 'i')");
     let in_ns = |table: &str, nsp: &str, owner: &str| format!("select '{table}'::regclass as classid, x.oid as objid from {table} x join pg_namespace n on n.oid = x.{nsp} where {ns} and {} and {}", not_extension(table, "x"), not_platform(&format!("x.{owner}")));
@@ -2267,7 +2229,7 @@ pub(crate) fn runner() -> String {
 /// relation's own row type), schemas, collations, publications and foreign servers; none an
 /// extension or a platform owns, and no history table's or another tool's.
 pub(crate) fn owned_objects() -> String {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let kept_x = on_a_kept_table("x");
     [
         // A sequence a column owns (`serial`) has its table's owner, and moves with it; a partition

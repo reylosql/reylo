@@ -121,7 +121,7 @@ Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 | --- | --- | --- |
 | [Postgres](/docs/postgres#drizzle) | `pg`, postgres.js, Neon, PGlite, `Bun.sql`, Drizzle Postgres | `tx` and nested savepoints (no transactions over Neon HTTP) |
 | [MySQL](/docs/mysql#drizzle) | `mysql2`, PlanetScale | `tx` and nested savepoints |
-| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `bun:sqlite`, libSQL, D1, Durable Objects | `tx` (no transactions over D1) |
+| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso engine, sql.js, D1, Durable Objects | `tx` (no transactions over D1) |
 
 On synchronous SQLite drivers such as `better-sqlite3`, `.runSync()` works inside `db.transaction()` too:
 
@@ -392,10 +392,10 @@ Reylo Migrate splits new constraints into two migrations so neither blocks write
 $ reylo migrate new database_rules
 ✓ Wrote reylo/migrations/20261201003223_database_rules.sql
 ✓ Wrote reylo/migrations/20261201003224_database_rules_2.sql
-  ~ column users.id
-  + constraint comments_postId_posts_id_fk on comments
-  + constraint users_settings_check on users
-  + constraint users_status_check on users
+  ~ changed column users.id
+  + added constraint comments_postId_posts_id_fk on comments
+  + added constraint users_settings_check on users
+  + added constraint users_status_check on users
 ```
 
 ### Timestamps
@@ -498,6 +498,23 @@ migrate:
   schema: $(npx drizzle-kit export)
 ```
 
+Reylo treats the output of `migrate.schema` as your whole desired schema, so anything missing is planned as a drop.
+
+<Details summary="Keeping triggers, functions, or other --custom SQL">
+
+Running `drizzle-kit export` prints only what `schema.ts` declares. Triggers, functions, and FTS5 tables from Drizzle Kit `--custom` migrations aren't in its output. Because they're missing, `reylo migrate new` plans to drop them. Keep their definitions in a SQL file and add it as a second substitution:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    $(npx drizzle-kit export)
+    $(cat reylo/custom.sql)
+```
+
+Keep them as separate `$(…)` commands so a failed export stops the run.
+
+</Details>
+
 Before deploying new constraints, dry-run the deploy against production to catch rows that break them:
 
 ```terminal
@@ -507,10 +524,10 @@ $ reylo migrate deploy --dry-run --url $PROD_URL -- tsc --noEmit --runExternalCo
 ✓ Tested 2 pending migrations:
     · 20261201003223_database_rules.sql
     · 20261201003224_database_rules_2.sql
-      ✗ It fails on this database: 1 row breaks comments_postId_posts_id_fk
+      ✗ fails on this database: 1 row breaks comments_postId_posts_id_fk
         List the rows:
           select c.* from comments as c where c."postId" is not null and not exists (select 1 from posts as p where p.id = c."postId");
-      ✗ It fails on this database: 1 row breaks users_status_check
+      ✗ fails on this database: 1 row breaks users_status_check
         List the rows:
           select * from users where not (status = ANY (ARRAY['active'::text, 'banned'::text]));
 

@@ -1127,7 +1127,7 @@ async fn new_without_schema_sql_writes_what_the_database_has(mut p: P) {
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tags", &Default::default(), log).await).await, 0, "{}", p.peek());
     // It says what the migration changes.
-    assert_has!(p.output(), r"✓ Wrote \S*_tags\.sql\n(?:  \+ [^\n]+\n)*  \+ table tags(\n|$)");
+    assert_has!(p.output(), r"✓ Wrote \S*_tags\.sql\n(?:  \+ [^\n]+\n)*  \+ added table tags(\n|$)");
     let written = p.files().into_iter().find(|f| f.ends_with("_tags.sql")).unwrap();
     let sql = std::fs::read_to_string(p.dir.join("migrations").join(&written)).unwrap();
     assert_has!(&sql, r"(?i)create table [^\n]*tags");
@@ -1364,6 +1364,9 @@ async fn an_edited_migration_is_refused(mut p: P) {
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ Migration 20261027100000_users\.sql changed after this database applied it\n    --- as applied\n    \+\+\+ on disk\n    - create table users \(id [^\n]+\);\n    \+ create table users \(id [^\n]+, email [^\n]+\);\n  Write the change as a new migration\.\n  Restore the file as this database ran it:\n    reylo migrate history pull\n  On a development database, run it again as edited:\n    reylo migrate dev");
+    // On a database --url named, a fix that runs there names it too, and development's doesn't.
+    assert_eq!(p.run(async |o, log| reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, reylo_migrate::deploy(o, log)).await).await, 1);
+    assert_has!(p.output(), r"  Restore the file as this database ran it:\n    reylo migrate history pull --url <url>\n  On a development database, run it again as edited:\n    reylo migrate dev(\n|$)");
     p.exec(&format!("alter table users add column email {text}")).await;
     assert_eq!(p.migrate().await, 1, "a database that matches the edit records nothing without being told: {}", p.peek());
     assert_has!(p.output(), "changed after this database applied it");
@@ -3440,8 +3443,8 @@ async fn create_shows_an_object_changed_in_place_on_one_line(mut p: P) {
     let choices = reylo_migrate::Choices { blocking: true, ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tighten", &choices, log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\n  ~ (?:constraint products_price_check on products|check products products_price_check)(?:\n|$)");
-    assert_has!(&out, r"\n  ~ column products\.label(?:\n|$)");
+    assert_has!(&out, r"\n  ~ changed constraint products_price_check on products(?:\n|$)");
+    assert_has!(&out, r"\n  ~ changed column products\.label(?:\n|$)");
     assert!(!has(&out, r"\n  [-+] (?:constraint|check|column) "), "{out}");
 }
 
@@ -3454,9 +3457,9 @@ async fn create_lists_every_rename_it_assumes(mut p: P) {
     p.schema(&format!("create table users (id {id}, about {text}); create table posts (id {id}, heading {text});"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "names", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"\n  ~ column posts\.title → heading(?:\n|$)");
-    assert_has!(&out, r"\n  ~ column users\.bio → about(?:\n|$)");
-    assert_has!(&out, r"  ! Written as renames, keeping their rows\n    Where any aren't renames, delete the file and run:\n      reylo migrate new [a-z_]+ --drop posts\.title,users\.bio");
+    assert_has!(&out, r"\n  ~ renamed column posts\.title → heading(?:\n|$)");
+    assert_has!(&out, r"\n  ~ renamed column users\.bio → about(?:\n|$)");
+    assert_has!(&out, r"  ! assumes column posts\.title was renamed heading, keeping its rows\n  ! assumes column users\.bio was renamed about, keeping its rows\n    Where any aren't renames, delete the file and run:\n      reylo migrate new [a-z_]+ --drop posts\.title,users\.bio");
 }
 
 /// What a suggested `reylo migrate new` line states.
@@ -3561,7 +3564,7 @@ async fn create_asks_about_a_column_replaced_by_one_of_another_type(mut p: P) {
     // Taken as a rename, its values are converted, keeping its rows, as the command says.
     let choices = choices_of(&command(&out, "To rename the column"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "label", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"\n  ~ column users\.score → label(?:\n|$)");
+    assert_has!(p.output(), r"\n  ~ renamed column users\.score → label(?:\n|$)");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select label from users").await[0].text("label"), "7");
     p.output();
@@ -3818,7 +3821,7 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     p.schema(&format!("create table accounts (id {id}, email {text}); create table posts (id {int}, user_id {int}, foreign key (user_id) references accounts (id));"));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! Written as a rename, keeping its rows\n    If they're different tables, delete the file and run:");
+    assert_has!(&out, r"✓ Wrote [^\n]+\n  ~ renamed table users → accounts[^\n]*\n(?:  [-+~] [^\n]+\n)*\n  ! assumes table users was renamed accounts, keeping its rows\n    If they're different tables, delete the file and run:");
     assert!(!out.contains("column users.email") && !out.contains("column accounts.email"), "a column that only moves with its table isn't listed: {out}");
     let sql = sql_of(&p, "accounts");
     assert!((sql.contains("rename to accounts") || sql.contains("exec sp_rename N'users', N'accounts'")) && !sql.contains("drop table"), "{sql}");
@@ -3839,8 +3842,8 @@ async fn create_renames_a_table_keeping_its_rows(mut p: P) {
     // Both renames read as renames, the column's under the table's new name, named as --rename names
     // it through the table's old name.
     let out = p.output();
-    assert_has!(&out, r"  ~ table accounts → members(?:\n|$)");
-    assert_has!(&out, r"  ~ column members\.email → address(?:\n|$)");
+    assert_has!(&out, r"  ~ renamed table accounts → members(?:\n|$)");
+    assert_has!(&out, r"  ~ renamed column members\.email → address(?:\n|$)");
     assert!(!has(&out, r"\n  [-+] column (?:members\.address|accounts\.email|members\.email)"), "{out}");
     p.output();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -3869,7 +3872,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
     // the new table's name with it.
     let choices = reylo_migrate::Choices { rename: vec![("accounts".into(), "members".into())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "members", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"  ~ column members\.email → address(?:\n|$)");
+    assert_has!(p.output(), r"  ~ renamed column members\.email → address(?:\n|$)");
     take_back(&p);
     // The column's rename stated through either table name reaches schema.sql.
     for old in ["members.email", "accounts.email"] {
@@ -3893,7 +3896,7 @@ async fn create_renames_a_not_null_column_with_its_table(mut p: P) {
     p.schema(&format!("create table {long} (id {id}, contact {text} not null, joined {int}, since {int});"));
     let choices = reylo_migrate::Choices { rename: vec![("members".into(), long.clone())], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "long", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), &format!(r"  ~ column {long}\.address → contact(?:\n|$)"));
+    assert_has!(p.output(), &format!(r"  ~ renamed column {long}\.address → contact(?:\n|$)"));
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows(&format!("select contact from {long}")).await[0].text("contact"), "a");
     p.output();
@@ -3938,7 +3941,7 @@ async fn create_offers_no_rename_to_a_column_another_table_renames_onto(mut p: P
     assert!(!out.contains("renamed instead") && !out.contains("posts.heading") && !out.contains("posts.title"), "{out}");
     let choices = reylo_migrate::Choices { drop: vec!["users.profile".into()], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "step3", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"\n  ~ column posts\.title → heading(?:\n|$)");
+    assert_has!(p.output(), r"\n  ~ renamed column posts\.title → heading(?:\n|$)");
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select heading from published_posts").await[0].text("heading"), "Hello");
 }
@@ -4583,7 +4586,7 @@ async fn create_states_what_it_drops_and_renames(mut p: P) {
     // Dropping one leaves the other alone with its definition: renamed, keeping its rows.
     let choices = create(&["users.legacy"], &[]);
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &choices, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"  ~ column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! Written as a rename, keeping its rows\n    If they're different columns, delete the file and run:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
+    assert_has!(p.output(), r"  ~ renamed column users\.middle_name → nickname[^\n]*\n(?:  [-+~] [^\n]+\n)*\n(?:  ! [^\n]+\n)*  ! assumes column users\.middle_name was renamed nickname, keeping its rows\n    If they're different columns, delete the file and run:\n      reylo migrate new tidy --drop users\.legacy,users\.middle_name");
     let sql = made(&p).iter().map(|f| std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()).collect::<String>();
     assert!((sql.contains("rename column middle_name to nickname") || sql.contains("exec sp_rename N'users.[middle_name]', N'nickname', N'COLUMN'")) && sql.contains("drop column legacy"), "{sql}");
     take_back(&p);
@@ -5220,7 +5223,7 @@ async fn a_view_mysqldump_wrote_in_executable_comments_runs() {
     p.exec("drop view v").await;
     assert_eq!(p.status().await, 1);
     let out = p.output();
-    assert_has!(&out, r"✗ This database was changed outside its migrations\n[\s\S]*\n  - view v as select `t`\.`id` AS `id` from `t`");
+    assert_has!(&out, r"✗ This database was changed outside its migrations\n(?:[\s\S]*\n)?  - view v as select `t`\.`id` AS `id` from `t`");
     // A change that only takes something away is no other tool's.
     assert!(!has(&out, "migrate.exclude"), "{out}");
 }
@@ -5381,7 +5384,7 @@ async fn a_dry_run_says_what_blocks_a_table_renamed_before() {
     p.schema("create table accounts (id int primary key, n int);");
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"_narrow\.sql\n      ! It rewrites accounts, copying every row while it blocks writes to it");
+    assert_has!(p.output(), r"_narrow\.sql\n      ! rewrites accounts, copying every row while it blocks writes to it");
 }
 
 /// A dry run says what each pending migration drops, one written by hand too, with what this
@@ -5402,9 +5405,9 @@ async fn a_dry_run_says_what_pending_migrations_drop() {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_drop_bio\.sql\n      ! It drops users\.bio, which holds a value in 2 rows on this database\n");
-        assert_has!(&out, r"_drop_nick\.sql\n      ! It drops users\.nick, which holds no value on this database\n");
-        assert_has!(&out, r"_drop_tags\.sql\n      ! It drops the table tags and its 1 row on this database\n");
+        assert_has!(&out, r"_drop_bio\.sql\n      ! drops users\.bio, which holds a value in 2 rows on this database\n");
+        assert_has!(&out, r"_drop_nick\.sql\n      ! drops users\.nick, which holds no value on this database\n");
+        assert_has!(&out, r"_drop_tags\.sql\n      ! drops the table tags and its 1 row on this database\n");
         assert!(out.trim_end().ends_with("_rename_n.sql"), "{d:?}: a rename keeps its rows: {out}");
     }
 }
@@ -5435,13 +5438,13 @@ async fn a_dry_run_says_what_it_cant_try_on_this_databases_rows() {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, &format!(r"_narrow\.sql\n(      ! [^\n]*\n)*      ! It converts t\.code from {code}, which can't be tried here: 1 row holds a value in it on this database, and a value the new type can't hold fails the deploy\n"));
+        assert_has!(&out, &format!(r"_narrow\.sql\n(      ! [^\n]*\n)*      ! converts t\.code from {code}, which can't be tried here: 1 row holds a value in it on this database, and a value the new type can't hold fails the deploy\n"));
         for column in ["t.wide", "t.n ", "t.blank"] {
             assert!(!out.contains(&format!("converts {column}")), "{d:?}: {column} keeps every value, or holds none: {out}");
         }
         // SQLite changes a type by copying the table whole, which keeps its rows.
         assert!(!out.contains("drops the table t"), "{d:?}: {out}");
-        assert_has!(&out, r"_bump\.sql\n(      ! [^\n]*\n)*      ! It writes to t, which can't be tried on the 1 row it holds on this database(\n|$)");
+        assert_has!(&out, r"_bump\.sql\n(      ! [^\n]*\n)*      ! writes to t, which can't be tried on the 1 row it holds on this database(\n|$)");
         assert!(!out.contains("writes to logs"), "{d:?}: logs is empty: {out}");
     }
 }
@@ -5466,10 +5469,10 @@ async fn a_dry_run_says_what_a_types_change_converts_and_what_it_cant_follow() {
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! It converts u\.plan as the type plan changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
-    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! It converts v\.nick as the type nick changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
-    assert_has!(&out, r"_touch\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows\n");
-    assert_has!(&out, r"_rename\.sql\n(      ! [^\n]*\n)*      ! It writes to w, which can't be tried on the 1 row it holds on this database(\n|$)");
+    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! converts u\.plan as the type plan changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
+    assert_has!(&out, r"_labels\.sql\n(      ! [^\n]*\n)*      ! converts v\.nick as the type nick changes, which can't be tried here: a value the new type can't hold fails the deploy\n");
+    assert_has!(&out, r"_touch\.sql\n(      ! [^\n]*\n)*      ! changes data it can't follow table by table, which can't be tried on this database's rows\n");
+    assert_has!(&out, r"_rename\.sql\n(      ! [^\n]*\n)*      ! writes to w, which can't be tried on the 1 row it holds on this database(\n|$)");
 }
 
 /// On SQLite, a write to a table with a trigger may reach any table, so the dry run says it can't
@@ -5485,7 +5488,7 @@ async fn a_dry_run_says_a_sqlite_write_through_a_trigger_cant_be_followed() {
     p.schema(&format!("{schema}\n"));
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"_enqueue\.sql\n(      ! [^\n]*\n)*      ! It changes data it can't follow table by table, which can't be tried on this database's rows(\n|$)");
+    assert_has!(p.output(), r"_enqueue\.sql\n(      ! [^\n]*\n)*      ! changes data it can't follow table by table, which can't be tried on this database's rows(\n|$)");
 }
 
 /// A table copied whole into another that takes its name keeps its rows, as SQLite changes one, and
@@ -5512,7 +5515,7 @@ async fn a_dry_run_keeps_the_rows_of_a_table_copied_whole() {
         p.file("20991231000000_tags.sql", &rebuild(copy));
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"_tags\.sql\n(      ! [^\n]*\n)*      ! It drops the table tags and its 2 rows on this database\n");
+        assert_has!(p.output(), r"_tags\.sql\n(      ! [^\n]*\n)*      ! drops the table tags and its 2 rows on this database\n");
     }
 }
 
@@ -5537,10 +5540,10 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         p.output();
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan\n        List the rows:\n          select \* from [^\n]+\n");
-        assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 value repeats in users_email\n");
-        assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_team\n");
-        assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row has nulls in users\.email\n");
+        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan\n        List the rows:\n          select \* from [^\n]+\n");
+        assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in users_email\n");
+        assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_team\n");
+        assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row has nulls in users\.email\n");
         assert_has!(&out, r"✗ The deploy would fail on rows in this database\n");
 
         // A backfill before them: the constraints meet the rows it leaves, which no read of this
@@ -5550,10 +5553,10 @@ async fn a_dry_run_checks_new_constraints_against_this_databases_rows() {
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert!(!out.contains("✗"), "{d:?}: the backfill changes the rows first: {out}");
-        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n        List the rows:\n          select \* from [^\n]+\n");
-        assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 value repeats as they stand\n");
-        assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_team, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n");
-        assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on users\.email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row has a null as they stand\n");
+        assert_has!(&out, r"_plan\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n        List the rows:\n          select \* from [^\n]+\n");
+        assert_has!(&out, r"_email\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 value repeats as they stand\n");
+        assert_has!(&out, r"_team\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_team, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row breaks it as they stand\n");
+        assert_has!(&out, r"_email_not_null\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on users\.email, which can't be checked here: \d+_backfill\.sql changes those rows first; 1 row has a null as they stand\n");
     }
 }
 
@@ -5580,7 +5583,7 @@ async fn a_dry_run_checks_constraints_a_data_change_before_them_cant_reach() {
         p.output();
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks t_plan\n");
+        assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks t_plan\n");
         assert_has!(&out, r"✗ The deploy would fail on rows in this database\n");
 
         // A change whose words don't say what it writes may reach the rows the check reads.
@@ -5589,7 +5592,7 @@ async fn a_dry_run_checks_constraints_a_data_change_before_them_cant_reach() {
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
         let out = p.output();
         assert!(!out.contains("✗"), "{d:?}: {out}");
-        assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ! It holds rows to t_plan, which can't be checked here: \d+_fill_n\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
+        assert_has!(&out, r"_plan_validate\.sql\n(      ! [^\n]*\n)*      ! holds rows to t_plan, which can't be checked here: \d+_fill_n\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
     }
 }
 
@@ -5607,7 +5610,7 @@ async fn a_dry_run_says_a_table_made_again_loses_its_rows() {
         p.schema(logs);
         p.output();
         assert_eq!(p.dry_run().await, 0, "{d:?}: {}", p.peek());
-        assert_has!(p.output(), r"_reset_logs\.sql\n(      ! [^\n]*\n)*      ! It drops the table logs and its 2 rows on this database");
+        assert_has!(p.output(), r"_reset_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table logs and its 2 rows on this database");
     }
 }
 
@@ -5642,11 +5645,11 @@ async fn a_dry_run_checks_composite_keys_and_waits_on_a_parent_filled_first() {
         p.output();
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_pairs_ab\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 value repeats in pairs_ab\n");
+        assert_has!(&out, r"_pairs_ab\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in pairs_ab\n");
         assert!(!out.contains("nulls in tags.status"), "{d:?}: the column added again holds none of the old values: {out}");
-        assert_has!(&out, r"_code_key\.sql\n(      ! [^\n]*\n)*      ! It holds rows to codes_code, which can't be checked here: a pending migration adds a column it reads\n");
-        assert_has!(&out, r"_holders_code\.sql\n(      ! [^\n]*\n)*      ! It holds rows to holders_code, which can't be checked here: a pending migration adds a column it references\n");
-        assert_has!(&out, r"_members_team\.sql\n(      ! [^\n]*\n)*      ! It holds rows to members_team, which can't be checked here: \d+_team_9\.sql changes those rows first; 1 row breaks it as they stand\n");
+        assert_has!(&out, r"_code_key\.sql\n(      ! [^\n]*\n)*      ! holds rows to codes_code, which can't be checked here: a pending migration adds a column it reads\n");
+        assert_has!(&out, r"_holders_code\.sql\n(      ! [^\n]*\n)*      ! holds rows to holders_code, which can't be checked here: a pending migration adds a column it references\n");
+        assert_has!(&out, r"_members_team\.sql\n(      ! [^\n]*\n)*      ! holds rows to members_team, which can't be checked here: \d+_team_9\.sql changes those rows first; 1 row breaks it as they stand\n");
     }
 }
 
@@ -5678,11 +5681,11 @@ async fn a_dry_run_reads_a_mysql_key_under_its_columns_new_collation() {
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"_bin_4\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks c_code under its columns' new collation\n");
-    assert_has!(&out, r"_tags_ci\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 value repeats in tags_name under its columns' new collation\n");
+    assert_has!(&out, r"_bin_4\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks c_code under its columns' new collation\n");
+    assert_has!(&out, r"_tags_ci\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 value repeats in tags_name under its columns' new collation\n");
     assert_eq!(out.matches("breaks c_code").count(), 1, "the key is read where it is added back alone: {out}");
-    assert_has!(&out, r"_names_latin1\.sql\n(      ! [^\n]*\n)*      ! It holds rows to names_n, which can't be checked here: it converts their values\n");
-    assert_has!(&out, r"_gens_ci\.sql\n(      ! [^\n]*\n)*      ! It holds rows to gens_g, which can't be checked here: it converts their values\n");
+    assert_has!(&out, r"_names_latin1\.sql\n(      ! [^\n]*\n)*      ! holds rows to names_n, which can't be checked here: it converts their values\n");
+    assert_has!(&out, r"_gens_ci\.sql\n(      ! [^\n]*\n)*      ! holds rows to gens_g, which can't be checked here: it converts their values\n");
     p.exec("update c set code = 'a' where id = 10; delete from tags where name = 'A'").await;
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let out = p.output();
@@ -5702,7 +5705,7 @@ async fn a_dry_run_reads_a_mysql_key_added_back_under_a_lock() {
     p.schema("create table p (code varchar(10) collate utf8mb4_bin not null, primary key (code));\ncreate table c (id int primary key, code varchar(10) collate utf8mb4_bin, constraint c_code foreign key (code) references p (code));\n");
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
-    assert_has!(&p.output(), r"_bin\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks c_code under its columns' new collation\n");
+    assert_has!(&p.output(), r"_bin\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks c_code under its columns' new collation\n");
 }
 
 /// On Postgres: a check whose function writes is read in a read-only transaction, which refuses the
@@ -5730,11 +5733,11 @@ async fn a_dry_run_reads_postgres_rows_only_as_the_deploy_meets_them() {
     let code = p.dry_run().await;
     let out = p.output();
     assert_eq!(p.rows("select count(*) as n from audit").await[0].text("n"), "0", "the target is left as it was: {out}");
-    assert_has!(&out, r"_plan_ok\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan_ok, which can't be checked here: reading the rows would write to this database\n");
-    assert_has!(&out, r"_lower_plan\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan_lower, which can't be checked here: it converts their values; 1 row breaks it as they stand\n");
+    assert_has!(&out, r"_plan_ok\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan_ok, which can't be checked here: reading the rows would write to this database\n");
+    assert_has!(&out, r"_lower_plan\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan_lower, which can't be checked here: it converts their values; 1 row breaks it as they stand\n");
     if version >= 180000 {
         assert_eq!(code, 1, "{out}");
-        assert_has!(&out, r"_email_not_valid\.sql\n    · \d+_email_validate\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row has nulls in users\.email\n");
+        assert_has!(&out, r"_email_not_valid\.sql\n    · \d+_email_validate\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row has nulls in users\.email\n");
     } else {
         assert_eq!(code, 0, "{out}");
     }
@@ -5769,11 +5772,11 @@ async fn a_dry_run_says_which_constraints_it_cant_check() {
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("✗"), "{out}");
-    assert_has!(&out, r"_full_name_not_null\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on users\.full_name, which can't be checked here: \d+_fill_full_name\.sql changes those rows first\n");
-    assert_has!(&out, r"_nick_not_null\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on users\.nick, which can't be checked here: a pending migration renames a column it reads\n");
-    assert_has!(&out, r"_plan_fk\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan_fk, which can't be checked here: a pending migration makes the table it references\n");
-    assert_has!(&out, r"_kind_not_null\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on events\.kind, which can't be checked here: \d+_fill_kind\.sql changes those rows first; 1 row has a null as they stand\n");
-    assert_has!(&out, r"_tier_required\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on users\.tier, which can't be checked here: a pending migration adds a column it reads\n");
+    assert_has!(&out, r"_full_name_not_null\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on users\.full_name, which can't be checked here: \d+_fill_full_name\.sql changes those rows first\n");
+    assert_has!(&out, r"_nick_not_null\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on users\.nick, which can't be checked here: a pending migration renames a column it reads\n");
+    assert_has!(&out, r"_plan_fk\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan_fk, which can't be checked here: a pending migration makes the table it references\n");
+    assert_has!(&out, r"_kind_not_null\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on events\.kind, which can't be checked here: \d+_fill_kind\.sql changes those rows first; 1 row has a null as they stand\n");
+    assert_has!(&out, r"_tier_required\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on users\.tier, which can't be checked here: a pending migration adds a column it reads\n");
     assert!(!out.contains("logs_pkey") && !out.contains("journal"), "{out}");
 }
 
@@ -5801,9 +5804,9 @@ async fn a_dry_run_leaves_unchecked_what_moved_rows_and_defaults_reach() {
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let out = p.output();
     assert!(!out.contains("✗"), "{out}");
-    assert_has!(&out, r"_users_plan\.sql\n(      ! [^\n]*\n)*      ! It holds rows to users_plan, which can't be checked here: \d+_audit_row\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
-    assert_has!(&out, r"_payload\.sql\n(      ! [^\n]*\n)*      ! It holds rows to events_old_payload, which can't be checked here: \d+_move\.sql changes those rows first; 1 row breaks it as they stand\n");
-    assert_has!(&out, r"_plan_required\.sql\n(      ! [^\n]*\n)*      ! It holds rows to the NOT NULL on members\.plan, which can't be checked here: a pending migration adds a column it reads\n");
+    assert_has!(&out, r"_users_plan\.sql\n(      ! [^\n]*\n)*      ! holds rows to users_plan, which can't be checked here: \d+_audit_row\.sql changes data first, which may reach them; 1 row breaks it as they stand\n");
+    assert_has!(&out, r"_payload\.sql\n(      ! [^\n]*\n)*      ! holds rows to events_old_payload, which can't be checked here: \d+_move\.sql changes those rows first; 1 row breaks it as they stand\n");
+    assert_has!(&out, r"_plan_required\.sql\n(      ! [^\n]*\n)*      ! holds rows to the NOT NULL on members\.plan, which can't be checked here: a pending migration adds a column it reads\n");
 
     // An insert that gives the column a value runs no default, and the partitioned table the update
     // writes holds every row it moves: their checks are read on this database's rows.
@@ -5813,9 +5816,9 @@ async fn a_dry_run_leaves_unchecked_what_moved_rows_and_defaults_reach() {
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"_users_plan\.sql\n(      [^\n]*\n)*?      ✗ It fails on this database: 1 row breaks users_plan\n");
-    assert_has!(&out, r"_events_id\.sql\n(      [^\n]*\n)*?      ✗ It fails on this database: 1 row breaks events_id\n");
-    assert_has!(&out, r"_payload\.sql\n(      ! [^\n]*\n)*      ! It holds rows to events_old_payload, which can't be checked here: \d+_move\.sql changes those rows first; 1 row breaks it as they stand\n");
+    assert_has!(&out, r"_users_plan\.sql\n(      [^\n]*\n)*?      ✗ fails on this database: 1 row breaks users_plan\n");
+    assert_has!(&out, r"_events_id\.sql\n(      [^\n]*\n)*?      ✗ fails on this database: 1 row breaks events_id\n");
+    assert_has!(&out, r"_payload\.sql\n(      ! [^\n]*\n)*      ! holds rows to events_old_payload, which can't be checked here: \d+_move\.sql changes those rows first; 1 row breaks it as they stand\n");
 }
 
 /// A check beside a drop of another column of its table, in one migration on Postgres and in two
@@ -5838,7 +5841,7 @@ async fn a_dry_run_checks_a_constraint_beside_a_drop() {
         p.schema("create table users (id int primary key, plan varchar(10), constraint users_plan_check check (plan in ('free', 'pro', '`code`')));\n");
         p.output();
         assert_eq!(p.dry_run().await, 1, "{d:?}: {}", p.peek());
-        assert_has!(p.output(), r"_plan_check\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan_check\n");
+        assert_has!(p.output(), r"_plan_check\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan_check\n");
     }
 }
 
@@ -5880,9 +5883,9 @@ async fn a_dry_run_reads_postgres_tables_by_schema_and_partition() {
     p.output();
     assert_eq!(p.dry_run().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"_reset_billing_logs\.sql\n(      ! [^\n]*\n)*      ! It drops the table billing\.logs and its 2 rows on this database\n");
+    assert_has!(&out, r"_reset_billing_logs\.sql\n(      ! [^\n]*\n)*      ! drops the table billing\.logs and its 2 rows on this database\n");
     assert!(!out.contains("analytics.logs"), "{out}");
-    assert_has!(&out, r"_plan_free\.sql\n(      ! [^\n]*\n)*      ✗ It fails on this database: 1 row breaks users_plan_free\n        List the rows:\n          select \* from only users ");
+    assert_has!(&out, r"_plan_free\.sql\n(      ! [^\n]*\n)*      ✗ fails on this database: 1 row breaks users_plan_free\n        List the rows:\n          select \* from only users ");
     assert!(!out.contains("nulls in m.v"), "the detached partition's rows aren't m's: {out}");
 }
 
@@ -5910,7 +5913,7 @@ async fn a_trigger_swapped_with_a_change_to_its_table() {
     let sql = read(&p);
     assert!(sql.contains("lock tables users write;\nalter table users") && sql.contains("rename column touches to hits") && sql.ends_with("drop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.hits = old.hits + 1;\nunlock tables;\n"), "{sql}");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"_rename_hits\.sql\n      ! It rewrites users, copying every row while it blocks reads and writes to it");
+    assert_has!(p.output(), r"_rename_hits\.sql\n      ! rewrites users, copying every row while it blocks reads and writes to it");
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.rows("select id from __reylo_lock_probe_0").await.len(), 1, "the table named as the check's copy would be stays");
 
@@ -5972,7 +5975,7 @@ async fn a_partition_taken_out_is_dropped_once_drop_names_it() {
     assert_eq!(p.files().len(), 2, "nothing was written");
     let drop = reylo_migrate::Choices { drop: vec!["measurements.p2026".into()], ..Default::default() };
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "drop_p2026", &drop, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"! Drops the partition measurements\.p2026 and its rows");
+    assert_has!(p.output(), r"! drops partition measurements\.p2026 and its rows");
     assert_eq!(read(&p), "-- loses data: measurements.p2026\nalter table measurements drop partition p2026;\n");
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     let ids: Vec<String> = p.rows("select id from measurements order by id").await.iter().map(|r| r.text("id").to_string()).collect();
@@ -6026,10 +6029,10 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         assert_has!(p.output(), &format!(r"✗ This migration {what}\n[^✗]*Allow blocking writes if the table is small:\n    reylo migrate new {name} --blocking"));
         assert!(p.files().iter().all(|f| !f.contains(name)), "{name}: nothing is written");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{name}: {}", p.peek());
-        assert_has!(p.output(), &format!("! It {what}"));
+        assert_has!(p.output(), &format!("! {what}"));
         // The dry run says so of the pending migration, and passes.
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! It {what}"));
+        assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! {what}"));
         assert_eq!(p.dev().await, 0, "{}", p.peek());
     }
     assert_eq!(p.rows("select mood, n from users").await.iter().map(|r| format!("{} {}", r.text("mood"), r.text("n"))).collect::<Vec<_>>(), ["ok 2"]);
@@ -6040,7 +6043,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         p.relock();
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! It {what}"));
+        assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! {what}"));
         std::fs::remove_file(p.dir.join("migrations").join(format!("20991231000000_{name}.sql"))).unwrap();
     }
     // A change MySQL makes only under the exclusive lock of a rename or of keys enabled: an InnoDB
@@ -6085,7 +6088,7 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         let said = p.output();
         assert!(said.contains(&file), "{name}: {said}");
         match warns {
-            Some(table) => assert!(said.contains(&format!("{file}\n      ! It blocks reads and writes to {table} while it reads every row")), "{name}: {said}"),
+            Some(table) => assert!(said.contains(&format!("{file}\n      ! blocks reads and writes to {table} while it reads every row")), "{name}: {said}"),
             None => assert!(!said.contains(&format!("{file}\n      !")), "{name}: {said}"),
         }
         std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
@@ -6114,7 +6117,7 @@ async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{table}: {}", p.peek());
         let said = p.output();
-        assert!(said.contains(&format!("! It blocks reads and writes to {table} while it reads every row")), "{table}: {said}");
+        assert!(said.contains(&format!("! blocks reads and writes to {table} while it reads every row")), "{table}: {said}");
         std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
     }
 }
@@ -6179,8 +6182,8 @@ async fn lock_tables_tries(base: &[String], tries: Vec<(String, String, String, 
                         p.output();
                         let code = p.dry_run().await;
                         let said = p.output();
-                        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! It ")).collect();
-                        let next = said.contains("_next.sql\n      ! It rewrites posts, copying every row while it blocks writes to it");
+                        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! ")).collect();
+                        let next = said.contains("_next.sql\n      ! rewrites posts, copying every row while it blocks writes to it");
                         if code != 0 || !next || locked != says.iter().flat_map(|s| s.split(" / ")).collect::<Vec<_>>() {
                             wrong.push(format!("{table} {change}: exit {code}, {locked:?} where {says:?}, and the next file {next}"));
                         }
@@ -6435,7 +6438,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let said = p.output();
-    assert!(said.contains("_next.sql") && !said.contains("! It "), "{said}");
+    assert!(said.contains("_next.sql") && !said.contains("\n      ! "), "{said}");
     // A name it makes that a table with rows then takes is that table's.
     let taken = plain("people", "v int");
     p.schema(&format!("{}{}", plain("people", "v bigint"), base[1..].concat()));
@@ -6446,7 +6449,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         let said = p.output();
-        assert!(said.contains(&format!("! It {says}")), "{change}: {said}");
+        assert!(said.contains(&format!("! {says}")), "{change}: {said}");
     }
     for f in ["20991231000000_locked.sql", "20991231000001_next.sql"] {
         std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
@@ -6525,7 +6528,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
                 assert!(said.contains("✗ This migration blocks reads and writes to kept while it reads every row"), "{name}: {said}");
                 assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{}", p.peek());
             }
-            false => assert!(!said.contains("! It "), "{name}: {said}"),
+            false => assert!(!said.contains("\n  ! "), "{name}: {said}"),
         }
         assert_eq!(p.dev().await, 0, "{}", p.peek());
     }
@@ -7371,7 +7374,7 @@ mod adversarial {
         p.output();
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tablefunc", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"✓ Wrote \S*_tablefunc\.sql\n  \+ extension tablefunc(\n|$)");
+        assert_has!(&out, r"✓ Wrote \S*_tablefunc\.sql\n  \+ added extension tablefunc(\n|$)");
         assert!(!out.contains("crosstab"), "{out}");
     }
 
@@ -9109,7 +9112,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "keys", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
         assert!(!out.contains("deferred deferrable"), "a deferral is shown once:\n{out}");
-        assert_has!(&out, r"\+ constraint users_team_id_fkey on users(\n|$)");
+        assert_has!(&out, r"\+ added constraint users_team_id_fkey on users(\n|$)");
         let all = written(&p, "keys").join("-- next\n");
         for statement in [
             "create unique index concurrently teams_pkey on teams (id);",
@@ -9135,7 +9138,7 @@ mod adversarial {
         let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "deferrable", &blocking, log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"\+ constraint teams_name_key on teams(\n|$)");
+        assert_has!(&out, r"\+ added constraint teams_name_key on teams(\n|$)");
         assert!(written(&p, "deferrable").concat().contains("alter table teams add constraint teams_name_key unique (name) deferrable;"), "{}", written(&p, "deferrable").concat());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.output();
@@ -9256,7 +9259,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "rename_pid", &choices, log).await).await, 0, "{}", p.peek());
         // The summary is the rename alone.
         let out = p.output();
-        assert_has!(&out, r"~ column posts\.pid → post_id");
+        assert_has!(&out, r"~ renamed column posts\.pid → post_id");
         for line in ["constraint", "index", "view"] {
             assert!(!out.contains(&format!("+ {line}")) && !out.contains(&format!("- {line}")), "{out}");
         }
@@ -9505,14 +9508,14 @@ mod adversarial {
         p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         let out = p.output();
-        assert_has!(&out, r"_key\.sql\n      ! It checks every row of t for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_r_key\.sql\n      ! It checks every row of r for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_q_key\.sql\n      ! It checks every row of q for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_z_key\.sql\n      ! It checks every row of z for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_b_key\.sql\n      ! It checks every row of b\.t for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_p_key\.sql\n      ! It checks every row of p for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_q_key\.sql\n      ! It checks every row of a\.q for a null in id while it blocks reads and writes to it");
-        assert_has!(&out, r"_w_key\.sql\n      ! It checks every row of a\.w for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_key\.sql\n      ! checks every row of t for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_r_key\.sql\n      ! checks every row of r for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_q_key\.sql\n      ! checks every row of q for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_z_key\.sql\n      ! checks every row of z for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_b_key\.sql\n      ! checks every row of b\.t for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_p_key\.sql\n      ! checks every row of p for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_q_key\.sql\n      ! checks every row of a\.q for a null in id while it blocks reads and writes to it");
+        assert_has!(&out, r"_w_key\.sql\n      ! checks every row of a\.w for a null in id while it blocks reads and writes to it");
         assert!(!out.contains("a null in n ") && !out.contains("every row of s for a null"), "{out}");
     }
 
@@ -9528,10 +9531,10 @@ mod adversarial {
         assert!(p.files().iter().all(|f| !f.contains("_widen")), "nothing is written");
         let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &blocking, log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"! It rewrites users");
+        assert_has!(p.output(), r"! rewrites users");
         // The dry run says so of the pending migration, and passes.
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"_widen\.sql\n      ! It rewrites users, copying every row");
+        assert_has!(p.output(), r"_widen\.sql\n      ! rewrites users, copying every row");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.output();
     }
@@ -9576,7 +9579,7 @@ mod adversarial {
         // One that turns the option off builds the index again under a lock that blocks writes.
         p.file("20261027130000_reindex_off.sql", "reindex (concurrently false) index users_n;");
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"_reindex_off\.sql\n      ! It builds users_n again");
+        assert_has!(p.output(), r"_reindex_off\.sql\n      ! builds users_n again");
     }
 
     pub async fn deploy_waits_out_a_lock_another_session_holds(mut p: P) {
@@ -12227,6 +12230,37 @@ fn reylo_run_refuses_a_file_that_is_not_there() {
         assert_has!(p.output(), r"✗ There's no SQLite database at [^\n]*\n\nNothing was changed\.");
         assert!(!p.dir.join("prod.sqlitee").exists(), "a file was made");
     })
+}
+
+/// A libSQL server holds no lock a session can take, so a run holds it with a row of
+/// `__reylo_migrations_lock`, which it deletes as it ends. A run cut off leaves the row, and every
+/// run after it, on any machine, is refused with when and where it started, changing nothing, until
+/// `reylo migrate release` deletes it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_turso_run_holds_the_database_with_a_row_until_it_ends() {
+    let Some(mut p) = P::turso().await else { return };
+    p.file("20261027100000_t.sql", "create table t (id integer primary key);");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select count(*) as n from __reylo_migrations_lock").await[0].text("n"), "0", "the run deleted its row");
+    // A run cut off on another machine.
+    p.exec("insert into __reylo_migrations_lock (id, holder, host, pid) values (1, 'gone', 'a-crashed-runner', 1)").await;
+    p.file("20261027110000_u.sql", "create table u (id integer primary key);");
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    let out = p.output();
+    assert_has!(&out, r"✗ Another reylo migrate run is using this database\n +It started at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC on a-crashed-runner \(process 1\) and hasn't finished\.");
+    assert_has!(&out, r"reylo migrate release --url <url>");
+    assert!(p.try_rows("select 1 from u").await.is_err(), "the refused run changed nothing");
+    assert_eq!(p.dry_run().await, 1);
+    assert_has!(p.output(), r"Another reylo migrate run is using this database");
+    p.status().await;
+    assert_has!(p.output(), r"Another reylo migrate run has used this database since [^\n]+ on a-crashed-runner");
+    assert_eq!(p.run(async |o, log| reylo_migrate::release_database(o, log).await).await, 0);
+    assert_has!(p.output(), r"✓ Released this database from the run started at [^\n]+ on a-crashed-runner \(process 1\)");
+    assert_eq!(p.run(async |o, log| reylo_migrate::release_database(o, log).await).await, 0);
+    assert_has!(p.output(), r"✓ No run is using this database");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql", "20261027110000_u.sql"]);
 }
 
 /// A libSQL server ends a stream left idle: one outside a transaction is opened again, with the

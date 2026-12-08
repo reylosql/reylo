@@ -19,11 +19,14 @@ pub mod dialect;
 pub mod errors;
 pub mod fingerprint;
 pub mod fresh;
+pub mod history;
 pub mod host;
 pub mod lex;
 pub mod lexical;
 pub mod literal;
 pub mod pattern;
+#[cfg(feature = "reading")]
+pub mod reading;
 pub mod replay;
 pub mod schema;
 pub mod schema_type;

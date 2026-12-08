@@ -1,3 +1,4 @@
+import type { PageList } from 'darjeeling/shell';
 import { SHOW_RUST } from './languages.ts';
 
 export const githubUrl = 'https://github.com/reylosql/reylo';
@@ -46,7 +47,7 @@ export const docsTitle = (title: string, brand = 'Reylo') =>
  * first what holds for every language, then each language's own pages, then the reference. The Rust
  * page only while the docs show Rust (lib/languages.ts).
  */
-export const pageGroups = [
+export const pageGroups: PageList['groups'] = [
   {
     label: 'Reylo',
     items: [
@@ -65,6 +66,15 @@ export const pageGroups = [
     items: [
       { title: 'Intro', href: migrateDocsUrl },
       { title: 'Usage', href: '/docs/migrate/usage' },
+      {
+        title: 'Dialects',
+        href: '/docs/migrate/dialects',
+        items: [
+          { title: 'Postgres', href: '/docs/migrate/postgres' },
+          { title: 'MySQL', href: '/docs/migrate/mysql' },
+          { title: 'SQLite', href: '/docs/migrate/sqlite' },
+        ],
+      },
       { title: 'CLI', href: '/docs/migrate/cli' },
       { title: 'Comparison', href: migrateCompareUrl },
     ],
@@ -110,3 +120,21 @@ export const pageLinks = [
   { title: 'Blog', href: '/blog' },
   { title: 'npm', href: 'https://www.npmjs.com/package/reylo' },
 ];
+
+/**
+ * The sidebar groups shown for `current`: nested subpages (`items`) expand only when viewing
+ * their parent page or one of those subpages.
+ */
+export function visiblePageGroups(current: string): PageList['groups'] {
+  return pageGroups.map((group) => ({
+    ...group,
+    items: group.items.map((item) => {
+      if (!item.items?.length) return item;
+      const open = item.href === current || item.items.some((child) => child.href === current);
+      return open ? item : { ...item, items: undefined };
+    }),
+  }));
+}
+
+/** Every sidebar entry in reading order, flattening each parent's nested subpages after it. */
+export const allPageItems = () => pageGroups.flatMap((group) => group.items.flatMap((item) => [item, ...(item.items ?? [])]));

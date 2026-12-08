@@ -81,7 +81,7 @@ $ reylo migrate deploy
 $ reylo migrate status
 ```
 
-Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
+Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs, and after one that fails. So drop a column only once no running code reads it.
 
@@ -160,102 +160,15 @@ drop schema if exists drizzle;
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
-Declare your schema in plain SQL, as you would on the database. Reylo Migrate compares and migrates:
+Declare your schema in plain SQL, using every feature your database supports:
 
-- Tables, columns, constraints, and indexes
-- Generated or computed columns, and identity columns (Postgres and SQL Server)
-- Enums (Postgres and MySQL), domains, composite, and range types (Postgres)
-- Views, and materialized views (Postgres)
-- Triggers, functions, and procedures (Postgres, MySQL, and SQL Server), and events (MySQL)
-- Partitions (Postgres and MySQL)
-- Row level security policies, sequences, extensions, and schemas (Postgres; schemas and sequences on SQL Server)
-- Grants and comments (Postgres and MySQL), and default privileges (Postgres)
-- `STRICT` and `WITHOUT ROWID` tables (SQLite), and system-versioned tables (SQL Server)
+| Database | Tracked objects |
+| --- | --- |
+| [Postgres](/docs/migrate/postgres#schema-schemasql) | Tables, constraints, exclusion constraints, partial and expression indexes, generated and identity columns, views, materialized views, triggers, event triggers, routines, enums, domains, composite and range types, partitions, RLS policies, grants, comments, extensions, and publications |
+| [MySQL](/docs/migrate/mysql#schema-schemasql) | Tables, `CHECK` constraints, table options, generated columns, indexes, views, triggers, functions, procedures, events, `ENUM` and `SET`, partitions, grants, and comments |
+| [SQLite](/docs/migrate/sqlite#schema-schemasql) | Tables, `STRICT` and `WITHOUT ROWID` options, constraints, generated columns, partial and expression indexes, views, triggers, and virtual tables |
 
-#### Enums and domains
-
-```sql
-create type mood as enum ('sad', 'ok', 'happy');
-create domain email as text check (value like '%@%');
-```
-
-#### Generated columns
-
-```sql
-create table line_items (
-  price numeric not null,
-  qty integer not null,
-  total numeric generated always as (price * qty) stored
-);
-```
-
-#### Exclusion constraints
-
-```sql
-create extension btree_gist;
-
-create table bookings (
-  room integer not null,
-  during tstzrange not null,
-  exclude using gist (room with =, during with &&)
-);
-```
-
-#### Partial indexes
-
-```sql
-create index users_unverified on users (created_at) where verified_at is null;
-```
-
-#### Materialized views
-
-```sql
-create materialized view room_totals as
-  select room, sum(total) as total from bookings group by room;
-create unique index room_totals_room on room_totals (room);
-```
-
-#### Functions and triggers
-
-```sql
-create function touch() returns trigger language plpgsql as $$
-begin new.updated_at := now(); return new; end $$;
-
-create trigger users_touch before update on users
-  for each row execute function touch();
-```
-
-#### Row level security
-
-```sql
-alter table documents enable row level security;
-create policy documents_own on documents
-  using (owner_id = current_setting('app.user_id')::integer);
-```
-
-#### Grants and comments
-
-```sql
-grant select on room_totals to reporting;
-alter default privileges in schema public grant select on tables to reporting;
-comment on column users.verified_at is 'When they confirmed their email';
-```
-
-Roles belong to the server, so neither a migration nor `schema.sql` can create one. Create each role your grants name on a new server before you deploy to it:
-
-```sql
-create role reporting nologin;
-```
-
-On MySQL, an account sees only its own grants unless it may read the privilege tables. An account that isn't an administrator needs them granted:
-
-```sql
-grant select on mysql.tables_priv to 'app'@'%';
-grant select on mysql.columns_priv to 'app'@'%';
-grant select on mysql.procs_priv to 'app'@'%';
-```
-
-A change to any of them is a migration:
+Editing any tracked object in `schema.sql` generates its migration:
 
 ```sql title="schema.sql"
 create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
@@ -269,7 +182,7 @@ drop policy docs_read on docs;
 create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null);
 ```
 
-Text search configurations, security labels and a few other kinds are compared by name only, or not at all. Write their changes by hand. On MySQL, so is a routine, trigger or event made under another `sql_mode` than the server's.
+Roles and server accounts belong to the server, so create them outside `schema.sql`.
 
 ## Schema from a command
 
@@ -288,7 +201,7 @@ migrate:
   schema: $(cat schema/tables.sql schema/melange.generated.sql)
 ```
 
-Reylo reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
+Reylo treats the output as your whole desired schema, so anything missing is planned as a drop. It reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
 
 ## Disambiguation
 
@@ -319,9 +232,9 @@ Nothing was changed.
 
 $ reylo migrate new drop_bio --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_drop_bio.sql
-  - column users.bio
+  - dropped column users.bio
 
-  ! Drops the column users.bio and its data
+  ! drops column users.bio and its data
 ```
 
 A table is named alone:
@@ -329,9 +242,9 @@ A table is named alone:
 ```terminal
 $ reylo migrate new drop_tags --drop tags
 ✓ Wrote reylo/migrations/20261104150000_drop_tags.sql
-  - table tags
+  - dropped table tags
 
-  ! Drops the table tags and its rows
+  ! drops table tags and its rows
 ```
 
 ### Column renames
@@ -352,9 +265,9 @@ It's written as a rename, and says so:
 ```terminal
 $ reylo migrate new rename_bio
 ✓ Wrote reylo/migrations/20261104150000_rename_bio.sql
-  ~ column users.bio → about
+  ~ renamed column users.bio → about
 
-  ! Written as a rename, keeping its rows
+  ! assumes column users.bio was renamed about, keeping its rows
     If they're different columns, delete the file and run:
       reylo migrate new rename_bio --drop users.bio
 ```
@@ -394,7 +307,7 @@ Nothing was changed.
 
 $ reylo migrate new rename_title --rename posts.title=heading
 ✓ Wrote reylo/migrations/20261104150000_rename_title.sql
-  ~ column posts.title → heading
+  ~ renamed column posts.title → heading
 ```
 
 Several at once are asked together:
@@ -432,11 +345,11 @@ Nothing was changed.
 
 $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_tidy_columns.sql
-  ~ column posts.title → heading
-  + column users.about
-  - column users.bio
+  ~ renamed column posts.title → heading
+  + added column users.about
+  - dropped column users.bio
 
-  ! Drops the column users.bio and its data
+  ! drops column users.bio and its data
 ```
 
 ### Table renames
@@ -462,9 +375,9 @@ It's written as a rename, including objects named after the table:
 ```terminal
 $ reylo migrate new rename_users
 ✓ Wrote reylo/migrations/20261104150000_rename_users.sql
-  ~ table users → accounts
+  ~ renamed table users → accounts
 
-  ! Written as a rename, keeping its rows
+  ! assumes table users was renamed accounts, keeping its rows
     If they're different tables, delete the file and run:
       reylo migrate new rename_users --drop users
 ```
@@ -502,11 +415,11 @@ Nothing was changed.
 
 $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
 ✓ Wrote reylo/migrations/20261104150000_invoices.sql
-  ~ table orders → invoices
-  + column invoices.paid_at
-  - column orders.note
+  ~ renamed table orders → invoices
+  + added column invoices.paid_at
+  - dropped column invoices.note
 
-  ! Drops the column invoices.note and its data
+  ! drops column invoices.note and its data
 ```
 
 ### Indexes and constraints
@@ -530,7 +443,7 @@ Write its migration:
 ```terminal
 $ reylo migrate new index_order_email
 ✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + index orders_email on orders
+  + added index orders_email on orders
 ```
 
 The migration builds it with `concurrently`:
@@ -556,7 +469,7 @@ Write its migrations:
 $ reylo migrate new check_order_total
 ✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
 ✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + constraint orders_total_check on orders
+  + added constraint orders_total_check on orders
 ```
 
 The first checks existing rows without blocking writes before adding the check, and the second validates it:
@@ -578,7 +491,9 @@ alter table orders validate constraint orders_total_check;
 
 The pre-check runs first under a read lock, rolling back bad rows before a `NOT VALID` check blocks unrelated updates. Reylo skips it when the same file adds, renames or retypes the column, or under `--no-strict-checks` and `migrate.strict_checks: false`. For live JSON Schema or union changes, widen the check first and deploy readers accepting both shapes. Switch writers to the new shape, backfill old rows and tighten the check in a later migration.
 
-On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row.
+On Postgres, a few constraints need `--blocking` on an existing table, such as an exclusion constraint. Postgres blocks writes while it reads every row to add one.
+
+On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)). On SQLite, constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
 
 ### Table rewrites
 
@@ -606,9 +521,9 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ column payments.amount
+  ~ changed column payments.amount
 
-  ! It rewrites payments, copying every row while it blocks reads and writes to it
+  ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
 ### Type changes
@@ -650,12 +565,12 @@ Run it:
 ```terminal
 $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 ✓ Wrote reylo/migrations/20261104150000_dates_only.sql
-  ~ column events.price
-  ~ column events.starts_at
+  ~ changed column events.price
+  ~ changed column events.starts_at
 
-  ! It rewrites events, copying every row while it blocks reads and writes to it
-  ! Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
-  ! Column events.starts_at changes from timestamp with time zone to date, which keeps only the date
+  ! rewrites events, copying every row while it blocks reads and writes to it
+  ! changes column events.price from numeric(10,2) to numeric(10,0), which rounds to whole numbers
+  ! changes column events.starts_at from timestamp with time zone to date, which keeps only the date
 ```
 
 A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
@@ -743,7 +658,7 @@ $ reylo run 'alter table users add column bio text'
 
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio
+  + added column users.bio
 
 $ reylo migrate dev
 Applying to postgres://localhost:5432/app
@@ -875,7 +790,7 @@ const db = await connect("app.db");
 await migrate(db);
 ```
 
-It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting Postgres, MySQL, and SQLite clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
+It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting [Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api) clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
 
 Reylo's Vite, Rollup, Rolldown, and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL, SQLite, and SQL Server (in preview) alike.
 

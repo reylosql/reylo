@@ -16,14 +16,18 @@ import { playResult, type PlayResult } from "./play-result.ts";
 
 export const PLAY_USAGE = `Usage: reylo play [--port <n>] [--no-open]
 
-Serves the playground on http://127.0.0.1: a query editor that shows the Params, Returns and
-errors Reylo infers from the project's database as you type. Nothing is run. It opens the page
-in the browser; --no-open leaves it closed, for a script or an agent.
+Serves the playground on http://127.0.0.1: a query editor that shows the Params,
+Returns and errors Reylo infers from the project's database as you type. Nothing
+is run. It opens the page in the browser; --no-open leaves it closed, for a
+script or an agent.
 
-  http://127.0.0.1:<port>/?q=<sql>              The page, with a query in it
-  GET  /api/analyze?q=<sql>                       A query's Params, Returns and diagnostics, as JSON
-  POST /api/analyze  {"sql": "<sql>"}             The same
-  GET  /api/schema                                The tables, their columns, functions and types`;
+  http://127.0.0.1:<port>/?q=<sql>   The page, with a query in it
+  GET  /api/analyze?q=<sql>          A query's Params, Returns and diagnostics,
+                                     as JSON
+  POST /api/analyze  {"sql": "<sql>"}
+                                     The same
+  GET  /api/schema                   The tables, their columns, functions and
+                                     types`;
 
 /** What answers the page: the dialect, a line saying which database, the schema it shows, and each statement's analysis. */
 type Backend = {

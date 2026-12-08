@@ -344,15 +344,22 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   padding: 0 8px 0 12px;
 }
 
-/* Each label's cap band centred in its pill or chip, by a translate, since Chrome lays flex text on
-   whole pixels: centred by its line box, IBM Plex Sans sat 0.69px high in a 30px pill at 13px and
-   0.56px low in a 28px chip at 12.5px (measured from the pixels, 2026-12-04). */
+/* Each label centred by eye in its pill, chip or switch, by a translate, since Chrome lays flex
+   text on whole pixels. The labels are mostly lowercase, so the eye centres them between the cap
+   band and the x-height band, not on the cap band, whose lowercase sits 1.3px below it in IBM Plex
+   Sans. Centred so, the pills' labels also share a baseline with the strip's all-caps EXAMPLES. Centred by its line box, the label sat 0.69px high in a 30px pill at
+   13px, 0.56px low in a 28px chip at 12.5px and 0.19px low in a 26px switch at 12px; each translate
+   moves it from there (measured from the pixels, 2026-12-08). */
 #nd-page.play .play-pill .play-ink {
-  translate: 0 0.69px;
+  translate: 0 0;
 }
 
 #nd-page.play .play-chip :is(.play-ink, svg) {
-  translate: 0 -0.56px;
+  translate: 0 -1px;
+}
+
+#nd-page.play .play-tab .play-ink {
+  translate: 0 -0.6px;
 }
 
 #nd-page.play .play-picker-label {
@@ -597,7 +604,7 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   gap: 8px;
 }
 
-/* The edits under the query: a label and the chips, wrapping. */
+/* The edits under the query: a row of chips, wrapping. */
 #nd-page.play .play-edits {
   display: flex;
   flex-wrap: wrap;
@@ -606,10 +613,6 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   flex: none;
   padding: 12px var(--play-pad) 16px;
   border-top: 1px solid var(--color-fd-border);
-}
-
-#nd-page.play .play-edits .play-label {
-  margin-right: 4px;
 }
 
 #nd-page.play .play-chip {

@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { gather, generate } from "../src/generate.ts";
+import { gather, generate, GENERATE_TYPESCRIPT_USAGE } from "../src/generate.ts";
+import { PLAY_USAGE } from "../src/play.ts";
 import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
@@ -241,4 +242,8 @@ test("Postgres: a codec's library is found where the module imports it, not only
     await closeSessions();
     await drop();
   }
+});
+
+test("the help reylo generate typescript and reylo play print fits 80 columns, as the native commands' does", () => {
+  for (const help of [GENERATE_TYPESCRIPT_USAGE, PLAY_USAGE]) for (const line of help.split("\n")) assert.ok([...line].length <= 80, `${JSON.stringify(line)} is wider than 80 columns`);
 });

@@ -97,7 +97,12 @@ export type Analysis = {
   errors?: Record<string, Record<string, string[]>>;
   /** Whether the statement is certain to write nothing. */
   readOnly?: boolean;
+  /** By output column, where the statement writes its name, for an editor (src/intellisense.ts; engine/core/src/reading.rs, `places`). */
+  places?: Places;
 };
+
+/** By output column, where the statement writes its name as UTF-8 byte offsets of it: its alias, or the column it reads as it is (`u.email`); null where no name written there is the column's. */
+export type Places = ({ at: [start: number, end: number] } | null)[];
 
 /** How a MySQL session reads text, by its `sql_mode` (engine/core/src/lex.rs, `MysqlText`): a backslash in a string escapes the character after it unless the mode has NO_BACKSLASH_ESCAPES, and a double-quoted word is a string unless it has ANSI_QUOTES. */
 export type SqlMode = { readonly backslashEscapes: boolean; readonly ansiQuotes: boolean };

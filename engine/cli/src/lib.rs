@@ -50,9 +50,11 @@ Commands:
     --url <url>            Use this database instead of the project's
     --format <format>      json (the default), yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
-  lint <paths>             Find filters and joins without an index
+  lint <paths>             Check statements for errors and missing indexes
+    --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, or a built-in generator
+  generate [generator]     Run generators from .reylo.yaml, or a built-in
+                           generator
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
@@ -71,49 +73,63 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...] [--url <url>]
-       reylo generate <typescript | rust-sqlx> [<file.sql | directory | 'glob'> ...] --out <file>
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...]
+                      [--url <url>]
+       reylo generate <typescript | rust-sqlx>
+                      [<file.sql | directory | 'glob'> ...] --out <file>
 
-Runs generators configured under `generators:` in .reylo.yaml, or a built-in generator.
+Runs generators configured under `generators:` in .reylo.yaml, or a built-in
+generator.
 
 Generators:
-  typescript                Each query as an export, with .run() and its types; runs from the
-                            reylo npm package, which the file imports
-  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query] writes them, for
-                            the crate's reylo dependency
+  typescript                Each query as an export, with .run() and its types;
+                            runs from the reylo npm package, which the file
+                            imports
+  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
+                            writes them, for the crate's reylo dependency
 
 Third-party generators (configured in .reylo.yaml):
   generators:
     zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
 
-With no generator name, `reylo generate` runs every generator declared under `generators:`.
-Passing paths or globs scopes the `queries` array to matching .sql files and sets `scoped: true`.
-Each generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying the
-database `schema` and analyzed `queries`, writes its own files, and replies with one JSON-RPC
-response line on stdout. Exits with 1 when any statement or generator fails.";
+With no generator name, `reylo generate` runs every generator declared under
+`generators:`. Passing paths or globs scopes the `queries` array to matching
+.sql files and sets `scoped: true`. Each generator receives a one-shot NDJSON
+JSON-RPC 2.0 `generate` request on stdin carrying the database `schema` and
+analyzed `queries`, writes its own files, and replies with one JSON-RPC response
+line on stdout. Exits with 1 when any statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
-Runs SQL as written, inline and from each --file (-f), in order, without recording it in the
-migrations' history. A statement that returns rows prints the first 50 as a table, and how many
-more. It runs on the project's database; --url names another.";
+Runs SQL as written, inline and from each --file (-f), in order, without
+recording it in the migrations' history. A statement that returns rows prints
+the first 50 as a table, and how many more. It runs on the project's database;
+--url names another.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
 Commands:
   init                     Start migrations from this database
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
-  new <name>               Write the next migration, from schema.sql or this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
-    --blocking             Allow a statement that blocks writes while it reads every row
-    --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, without running it here
-      -- <command>         Then run the command, such as your build, typed against that shadow
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -133,7 +149,8 @@ Commands:
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
   --url <url>              Use this database instead of direct_url
@@ -150,7 +167,7 @@ fn usage(group: &str) -> &'static str {
 }
 
 /// Every command of those groups, as it's typed.
-const COMMANDS: [&str; 12] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
+const COMMANDS: [&str; 13] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate release", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
 
 /// Names another tool gives these commands, and the one each is here.
 const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate", "migrate new"), ("pull", "db introspect")];
@@ -524,7 +541,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")));
     }
     // These start from the database; the rest need a project to work on.
-    if !matches!(command, "migrate init" | "migrate history pull" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
+    if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
         let home = opts.schema.parent().unwrap_or(&opts.root);
         return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()));
     }
@@ -538,7 +555,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), async {
+    let result = rt.block_on(in_scope(&parsed, &opts, matches!(command, "migrate dev" | "migrate new" | "db push" | "db reset" | "db wipe"), async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
@@ -556,6 +573,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             "migrate history pull" => reylo_migrate::history_pull(&opts, &mut log).await,
             "migrate status" => reylo_migrate::status(&opts, &mut log).await,
             "migrate lock" => reylo_migrate::lock_from_history(&opts, &mut log).await,
+            "migrate release" => reylo_migrate::release_database(&opts, &mut log).await,
             "migrate dev" => reylo_migrate::dev(&opts, in_ci, &mut log).await,
             "migrate deploy" if has("dry-run") => reylo_migrate::dry_run_then(&opts, then, &mut log).await,
             "migrate deploy" => reylo_migrate::deploy(&opts, &mut log).await,
@@ -672,7 +690,19 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     let mut log = print;
-    runtime().block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+    runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+}
+
+/// Runs a command in its project's scope: what `migrate.exclude` leaves out of every read, and, where
+/// `--url` named the database, that name for each command it suggests that runs there: every one
+/// after a development command (`development`), whose database is the development database.
+async fn in_scope<F: std::future::Future>(args: &Args, opts: &Options, development: bool, f: F) -> F::Output {
+    let f = reylo_migrate::exclude::scope(opts.exclude.clone(), f);
+    match (args.values.contains_key("url"), development) {
+        (true, true) => reylo_migrate::named_url(reylo_migrate::NamedUrl::Development, f).await,
+        (true, false) => reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, f).await,
+        (false, _) => f.await,
+    }
 }
 
 fn engine_command(args: &[String]) -> i32 {
@@ -743,7 +773,16 @@ pub fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, USAGE};
+
+    #[test]
+    fn every_help_fits_80_columns() {
+        for help in [USAGE, GENERATE_USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE] {
+            for line in help.lines() {
+                assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
+            }
+        }
+    }
 
     #[test]
     fn a_drop_list_splits_at_commas_outside_quoted_names() {

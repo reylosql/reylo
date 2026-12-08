@@ -1,6 +1,6 @@
 import { posts } from '@/lib/blog';
 import { apiMarkdown, REYLO_API } from '@/lib/live/api-docs';
-import { markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
+import { allPageItems, markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
 import { markdownOf } from '@/lib/markdown';
 
 // Every page as Markdown, for a coding agent or a language model (https://llmstxt.org): a concise
@@ -22,7 +22,7 @@ const EXTRA_GUIDES: readonly { title: string; slug: string }[] = [
 ];
 
 const PAGES: readonly string[] = [
-  ...pageGroups.flatMap((group) => group.items.map((item) => slugOf(item.href))),
+  ...allPageItems().map((item) => slugOf(item.href)),
   ...EXTRA_GUIDES.map((g) => g.slug),
 ];
 
@@ -50,6 +50,11 @@ export async function loader() {
       const slug = slugOf(item.href);
       const summary = summaryOf(bySlug.get(slug) ?? '');
       indexLines.push(`- [${item.title}](${siteUrl}${markdownPath(slug)})${summary ? `: ${summary}` : ''}`);
+      for (const child of item.items ?? []) {
+        const childSlug = slugOf(child.href);
+        const childSummary = summaryOf(bySlug.get(childSlug) ?? '');
+        indexLines.push(`  - [${child.title}](${siteUrl}${markdownPath(childSlug)})${childSummary ? `: ${childSummary}` : ''}`);
+      }
     }
     indexLines.push('');
   }
