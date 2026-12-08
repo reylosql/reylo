@@ -14537,9 +14537,18 @@ mod tests {
             let files: Vec<(&str, &str)> = case["files"].as_object().expect("its files").iter().map(|(path, text)| (path.as_str(), text.as_str().expect("a file's text"))).collect();
             let (opts, root) = temporary_project_in(case["dir"].as_str().unwrap_or("reylo"), &files);
             let printed: Vec<String> = file_refusals(&opts).iter().map(|p| format!("{}\n{}", p.title, p.lines.join("\n")).replace(&format!("{}{}", root.0.display(), std::path::MAIN_SEPARATOR), "")).collect();
-            let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
+            let refusal: Vec<String> = case["refusal"].as_array().expect("its refusal").iter().map(|l| on_this_platform(l.as_str().expect("a line"))).collect();
             assert_eq!(printed, vec![refusal.join("\n").replace("{reylo}", env!("CARGO_PKG_VERSION"))], "{} ({k})", case["why"]);
         }
+    }
+
+    /// A shared case's line as this platform prints it: a command's line, four spaces in, quotes a
+    /// word in double quotes on Windows, as `shell_word` does.
+    fn on_this_platform(line: &str) -> String {
+        if !cfg!(windows) || !line.starts_with("    ") {
+            return line.to_string();
+        }
+        line.replace('\'', "\"")
     }
 
     /// A directory removed when it is dropped.

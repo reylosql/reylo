@@ -238,8 +238,8 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
 test("each refusal of the lock and the migrations directory reads as reylo migrate prints it", async () => {
   type Case = { why: string; dir?: string; files: Record<string, string>; refusal: string[] };
   const { cases }: { cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/migrate/tests/lock-refusal-cases.json", import.meta.url), "utf8"));
-  // Windows' shells take a quoted word in double quotes.
-  const quoted = (text: string) => (process.platform === "win32" ? text.replace(/'([^']*)'/g, '"$1"') : text);
+  // Windows' shells take a quoted word in double quotes: each command's line, four spaces in.
+  const quoted = (text: string) => (process.platform === "win32" ? text.split("\n").map((line) => (line.startsWith("    ") ? line.replace(/'([^'\n]*)'/g, '"$1"') : line)).join("\n") : text);
   for (const c of cases) {
     const root = project();
     if (c.dir !== undefined) writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./dev.sqlite\ndir: ${c.dir}\n`);

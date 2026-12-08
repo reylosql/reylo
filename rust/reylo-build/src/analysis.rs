@@ -1000,7 +1000,9 @@ mod tests {
                 std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
                 std::fs::write(path, text.as_str().expect("a file's text")).unwrap();
             }
-            let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
+            // On Windows a command's line, four spaces in, quotes a word in double quotes, as `shell_word` does.
+            let line = |l: &str| if cfg!(windows) && l.starts_with("    ") { l.replace('\'', "\"") } else { l.to_string() };
+            let refusal: Vec<String> = case["refusal"].as_array().expect("its refusal").iter().map(|l| line(l.as_str().expect("a line"))).collect();
             assert_eq!(old_lock(&root.join(dir(case)), &dir(case)), Some(refusal.join("\n")), "{}", case["why"]);
             std::fs::remove_dir_all(&root).unwrap();
         }
