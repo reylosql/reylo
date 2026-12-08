@@ -841,10 +841,11 @@ impl Alterer for SqliteAlterer {
 
     fn rename(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let (table, old, new) = (from.extra.first()?, from.extra.get(1)?, to.extra.get(1)?);
-        // The table's rebuild makes the column under its new name and fills it from the old one.
+        // The table's rebuild makes the column under its new name and fills it from the old one,
+        // so what would keep the two apart is there.
         let rowid_named = |written: &str| tokenize(written, Dialect::Sqlite).first().is_some_and(|t| ROWID_NAMES.contains(&fold(&unquote(t)).as_str()));
         if rowid_named(old) || rowid_named(new) {
-            return Some(vec![]);
+            return Some(vec![format!("-- the rebuild above fills {new} from {old}: to keep them two columns, copy null into {new} there instead")]);
         }
         Some(vec![format!("alter table {table} rename column {old} to {new}")])
     }
@@ -928,7 +929,7 @@ impl Shape {
 
     /// What a rebuild says of each column it adds that no row can fill.
     fn warnings(&self) -> Vec<String> {
-        let new = self.new_parts.iter().filter(|p| p.column.as_deref().is_some_and(|c| !Self::has(&self.old_parts, c) && self.flag(c, 'n')));
+        let new = self.new_parts.iter().filter(|p| p.column.as_deref().is_some_and(|c| !Self::has(&self.old_parts, c) && !self.filled_from.contains_key(c) && self.flag(c, 'n')));
         new.map(|p| format!("-- {} is not null with no default, so the copy fails on a table that has rows: give it a default, or add it nullable, fill it, then make it not null", p.tokens[0].text)).collect()
     }
 
@@ -1249,8 +1250,26 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         })
         .filter(|table| family.iter().any(|(x, _)| fold(&x.name) == *table))
         .collect();
-    // The columns each rebuilt table has while it is rebuilt: the new table's, by their old names.
+    // The columns each rebuilt table has while it is rebuilt: the new table's, by their old names,
+    // but one the rebuild fills from another, which has its new name then.
     let columns_then: BTreeMap<String, BTreeSet<String>> = family.iter().zip(&texts).map(|((x, _), text)| (fold(&x.name), parts(text).iter().filter_map(|p| p.column.clone()).collect())).collect();
+    // So an index of the old table is read, while the table is rebuilt, with each column it names
+    // that the rebuild fills under its new name.
+    let shapes = std::iter::once(Some(&s)).chain(carried.iter().map(|(.., own)| own.as_ref()));
+    let filled: BTreeMap<String, BTreeMap<String, String>> = family
+        .iter()
+        .zip(shapes)
+        .filter_map(|((x, _), shape)| {
+            let renames = shape?.filled_from.iter().filter_map(|(new, old)| Some((name_of(tokenize(old, Dialect::Sqlite).first()?)?, quote(new)))).collect();
+            Some((fold(&x.name), renames))
+        })
+        .collect();
+    let then = |create: &str| -> String {
+        let tokens = tokenize(create, Dialect::Sqlite);
+        let Some((_, table)) = unique_index(&tokens) else { return create.to_string() };
+        let Some(renames) = name_of(&tokens[table]).and_then(|t| filled.get(&t)) else { return create.to_string() };
+        rewrite(create, &tokens, |k, t| if k > table { name_of(t).and_then(|n| renames.get(&n).cloned()) } else { None })
+    };
     // Whether a text is a key a foreign key can name: a unique index of a referenced table, on
     // whole columns it has then, over every row.
     let is_key = |create: &str| {
@@ -1269,9 +1288,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             }
             continue;
         }
-        for item in x.goes.iter().filter(|i| !kept(i, y) && is_key(&i.3)) {
-            if !replaced.iter().any(|(_, create)| *create == item.3) {
-                replaced.push((item.4, item.3.clone()));
+        for item in x.goes.iter().filter(|i| !kept(i, y) && is_key(&then(&i.3))) {
+            if !replaced.iter().any(|(_, create)| *create == then(&item.3)) {
+                replaced.push((item.4, then(&item.3)));
             }
         }
         // And one the plan makes that a copied row looks up, which stands for the copy as well,
