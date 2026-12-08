@@ -2140,9 +2140,9 @@ fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(Str
     // What only took a renamed column's new name (a key, an index or a view over it), as the renames
     // that ran first left it and as it still is after, is left out: the server renamed it with the
     // column. A line is matched by its text with the column's new name in it, a view by its name.
-    let names: Vec<(String, String)> = columns.iter().map(|(old, new)| (crate::sql::last_written(old), crate::sql::last_written(new))).collect();
-    let swapped = |line: &str| names.iter().fold(line.to_string(), |text, (old, new)| swap_word(&text, old, new));
     if let Some(renamed_columns) = steps.columns {
+        let names: Vec<(String, String)> = columns.iter().map(|(old, new)| (crate::sql::last_written(old), crate::sql::last_written(new))).collect();
+        let swapped = |line: &str| names.iter().fold(line.to_string(), |text, (old, new)| swap_word(&text, old, new));
         let (r_gone, r_came) = difference(steps.renamed.or(steps.moved).unwrap_or(steps.before), renamed_columns);
         // A line as the table renames left it.
         let at = |g: &String| moved_with.iter().find(|(m, _)| m == g).map_or(g.clone(), |(_, c)| c.clone());
@@ -2157,12 +2157,6 @@ fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(Str
                 }
             }
         }
-        gone.retain(|g| !pairs.iter().any(|(p, _)| p == g));
-        came.retain(|c| !pairs.iter().any(|(_, t)| t == c));
-    } else if !names.is_empty() {
-        // Where the renames ran in the migration's own statements (MySQL and SQLite), a line that
-        // reads as one after it once the columns take their new names changed by the rename alone.
-        let pairs: Vec<(String, String)> = gone.iter().filter_map(|g| Some(swapped(g)).filter(|r| r != g).and_then(|r| came.iter().find(|c| **c == r)).map(|c| (g.clone(), c.clone()))).collect();
         gone.retain(|g| !pairs.iter().any(|(p, _)| p == g));
         came.retain(|c| !pairs.iter().any(|(_, t)| t == c));
     }
@@ -15553,15 +15547,16 @@ mod tests {
     #[cfg(feature = "cli")]
     fn migrate_news_summary_leaves_out_what_another_object_carries() {
         let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // MySQL: a foreign key's own index, a changed view's columns, and an index only a column
-        // rename touched; a check and a foreign key read as constraints on their tables.
+        // MySQL: a foreign key's own index and a changed view's columns are left out; what a column
+        // rename touched is listed, since its text alone can't tell it from a change besides; a check
+        // and a foreign key read as constraints on their tables.
         let before = lines(&["table posts engine=InnoDB collate=utf8mb4_0900_ai_ci", "column posts.title varchar(200) not null", "column posts.user_id int null", "index posts.posts_title BTREE (title)", "check posts posts_title_check (`title` <> '')", "view recent as select `posts`.`title` AS `title` from `posts`", "column recent.title varchar(200) not null"]);
         let after = lines(&["table posts engine=InnoDB collate=utf8mb4_0900_ai_ci", "column posts.heading varchar(200) not null", "column posts.user_id int null", "index posts.posts_title BTREE (heading)", "check posts posts_title_check (`heading` like '%')", "foreign key posts posts_user_fk (user_id) references users (id) on update NO ACTION on delete NO ACTION", "index posts.posts_user_fk BTREE (user_id)", "view recent as select `posts`.`heading` AS `heading`,`posts`.`user_id` AS `user_id` from `posts`", "column recent.heading varchar(200) not null", "column recent.user_id int null"]);
         let steps = Steps { dialect: Dialect::Mysql, before: &before, moved: None, renamed: None, columns: None, after: &after };
         let columns = vec![("column posts.title".to_string(), "column posts.heading".to_string())];
         assert_eq!(
             summary_lines(&steps, &[], &columns, &[]),
-            ["  ~ renamed column posts.title → heading", "  ~ changed constraint posts_title_check on posts", "  ~ changed view recent", "  + added constraint posts_user_fk on posts"]
+            ["  ~ renamed column posts.title → heading", "  ~ changed index posts_title on posts", "  ~ changed constraint posts_title_check on posts", "  ~ changed view recent", "  + added constraint posts_user_fk on posts"]
         );
         // A change beside the rename stays listed: a string holding the column's old name, and a
         // unique index that shares a foreign key's name, which the key didn't make.
@@ -15570,7 +15565,7 @@ mod tests {
         let steps = Steps { dialect: Dialect::Mysql, before: &before, moved: None, renamed: None, columns: None, after: &after };
         assert_eq!(
             summary_lines(&steps, &[], &columns, &[]),
-            ["  ~ renamed column posts.title → heading", "  ~ changed column posts.kind", "  + added constraint posts_user_fk on posts", "  + added index posts_user_fk on posts"]
+            ["  ~ renamed column posts.title → heading", "  ~ changed column posts.kind", "  + added constraint posts_user_fk on posts", "  + added unique index posts_user_fk on posts"]
         );
     }
 
