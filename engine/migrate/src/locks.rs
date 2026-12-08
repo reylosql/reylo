@@ -2945,6 +2945,10 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     // expression: (table, column).
     let mut retyped: Vec<(String, String)> = Vec::new();
     let mut expressed: Vec<(String, String)> = Vec::new();
+    // The named not nulls the file adds unproven, and the columns it gives an identity: one an
+    // identity needs is read as `set not null`'s is, and refused alike; another is said.
+    let mut named_unproven: Vec<(String, String)> = Vec::new();
+    let mut identified: BTreeSet<(String, String)> = BTreeSet::new();
     let mut add = |table: &str, what: String| {
         let hazard = Hazard { table: table.to_string(), what };
         if !hazards.contains(&hazard) {
@@ -3008,7 +3012,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                     let proven = nulled.contains(&(table.clone(), column.clone())) || proofs.get(&(table.clone(), column.clone())).is_some_and(|(name, valid)| !dropped.contains(&(table.clone(), name.clone())) && (*valid || validated.contains(&(table.clone(), name.clone()))));
                                     nulled.insert((table.clone(), column.clone()));
                                     if !proven {
-                                        warn(&table, format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&column)));
+                                        named_unproven.push((table.clone(), column));
                                     }
                                 } else if (is(c.contype, ConstrType::ConstrUnique) || is(c.contype, ConstrType::ConstrPrimary) || is(c.contype, ConstrType::ConstrExclusion)) && c.indexname.is_empty() {
                                     add(&table, format!("builds an index on {table} while it blocks reads and writes to it"));
@@ -3024,6 +3028,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                             }
                             At::AtDropConstraint => {
                                 dropped.insert((table.clone(), cmd.name.clone()));
+                            }
+                            At::AtAddIdentity => {
+                                identified.insert((table.clone(), cmd.name.clone()));
                             }
                             At::AtDropNotNull => {
                                 nulled.remove(&(table.clone(), cmd.name.clone()));
@@ -3115,7 +3122,6 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                             | At::AtGenericOptions
                             | At::AtDetachPartition
                             | At::AtDetachPartitionFinalize
-                            | At::AtAddIdentity
                             | At::AtSetIdentity
                             | At::AtDropIdentity => {}
                             // A column's new type rewrites the table or builds its indexes again,
@@ -3189,6 +3195,14 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         }
         }
     });
+    for (table, column) in named_unproven {
+        let what = format!("checks every row of {table} for a null in {} while it blocks reads and writes to it", quote_ident(&column));
+        if identified.contains(&(table.clone(), column)) {
+            add(&table, what);
+        } else {
+            warn(&table, what);
+        }
+    }
     // The default partition a table there before became earlier in the file, by its parent as written.
     let mut attached_defaults: BTreeMap<String, String> = BTreeMap::new();
     for (parent, attached, made, is_default) in &partitioned {

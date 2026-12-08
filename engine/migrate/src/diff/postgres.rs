@@ -5454,13 +5454,20 @@ impl Alterer for PostgresAlterer {
                         let named = identity_sequence(to).map(|n| named_identity(kind, &n)).unwrap_or_else(|| kind.clone());
                         out.push(format!("{at} add {named}"));
                         // A new identity starts past the rows the table holds, or its first insert
-                        // collides; one that counts down is left where it starts.
+                        // collides: moved as a sequence's new start is, so that a file that reads
+                        // every row to do it is named. Its start, step and least value are the
+                        // identity's own, 1 where it names none; its greatest is read from the
+                        // sequence it made, which its type bounds. One that counts down is left
+                        // where it starts.
                         let (_, options) = identity_parts(kind);
-                        let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
-                        match (options.get("increment by").map(|i| i.starts_with('-')), options.get("start with").or(options.get("minvalue"))) {
-                            (Some(true), _) => {}
-                            (_, None) => out.push(format!("select setval({sequence}, coalesce(max({name}), 0) + 1, false) from {table}")),
-                            (_, Some(start)) => out.push(format!("select setval({sequence}, greatest(coalesce(max({name}) + 1, {start}), {start}), false) from {table}")),
+                        if options.get("increment by").is_none_or(|i| !i.starts_with('-')) {
+                            let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
+                            let low = options.get("minvalue").map_or("1", |v| v.as_str());
+                            let start = options.get("start with").map_or(low, |v| v.as_str());
+                            let increment = options.get("increment by").map_or("1", |v| v.as_str());
+                            let (read, moved) = moved_to_start(&sequence, start, increment, low, "(select seqmax from pg_sequence where seqrelid = s)", self.dsql);
+                            out.extend(read);
+                            out.push(moved);
                         }
                     }
                     (Some(x), Some(y)) if x != y => {
