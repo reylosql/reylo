@@ -884,15 +884,16 @@ async fn unheld(db: &mut Db, held: Held, result: Result<i32, Error>) -> Result<i
 /// Releases what [`lock`] took that the run's end doesn't: the run's row, deleted only where it is
 /// still this run's, which a `reylo migrate release` meanwhile may have made another's.
 async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
-    let (table, holder) = match held {
+    // A file held beside the row is released after the row is deleted, as this function returns, so that
+    // a run on this machine waiting for the file finds the row gone.
+    let (table, holder, _file) = match held {
         Held::Session => return Ok(()),
         #[cfg(not(target_family = "wasm"))]
         Held::File(file) => {
             drop(file);
             return Ok(());
         }
-        // A file it holds beside the row is released after it, as this function returns.
-        Held::Row { table, holder, file: _file } => (table, holder),
+        Held::Row { table, holder, file } => (table, holder, file),
     };
     let delete = format!("delete from {table} where id = 1 and holder = {}", crate::db::literal(&holder));
     retried(db, &delete).await.map(|_| ()).map_err(|e| Error::new(format!("couldn't mark this run finished on the database ({}), so the next run will refuse it: once nothing else is running, free it with reylo migrate release", e.message)))
