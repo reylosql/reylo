@@ -1001,10 +1001,14 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     if target_named_by_with(top, with.as_ref()) {
         return Plan::default();
     }
-    // A grouping set nulls a grouping column in its super-aggregate rows, which a probe over the
-    // `FROM` alone would never show: a leaf there proves nothing.
+    // A grouping set nulls a grouping key in the rows of a set that leaves it out, which a probe
+    // over the `FROM` alone never shows: every target that is or holds a key outside an aggregate
+    // is nulled after it is read ([`GroupingKeys::null`]), and a leaf proves the rest, which the
+    // sets leave as they are: an aggregate's arguments, and a column no set nulls.
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if s.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))));
-    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !grouped && !s.group_clause.is_empty());
+    // Every group holds a row where no set the GROUP BY expands to is empty: `()`, a ROLLUP's or a
+    // CUBE's last, is one group over every row, none at all included.
+    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set));
     let windows: &[Node] = match top {
         NodeEnum::SelectStmt(s) => &s.window_clause,
         _ => &[],
@@ -1014,9 +1018,9 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
     let fields = row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: (!grouped).then(Vec::new), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
     let scope = match top {
-        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && !grouped => Some(Scope::of(s, &mut reader)),
+        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => Some(Scope::of(s, &mut reader)),
         _ => None,
     };
     // A column the WHERE narrows only by a call of a name a user also defined is narrowed in the
@@ -1111,6 +1115,18 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
             Some(keys.holds(&tree, trust, true) || keys.is_key(Some((position, rt.name.as_str(), false)), &tree))
         })
         .collect()
+}
+
+/// Whether an item of a GROUP BY may expand to the empty set: `()`, a ROLLUP or a CUBE, GROUPING SETS
+/// that hold one, a parenthesized list of such; never an expression.
+fn may_be_empty_set(node: &Node) -> bool {
+    use protobuf::GroupingSetKind as K;
+    let Some(NodeEnum::GroupingSet(set)) = node.node.as_ref() else { return false };
+    match set.kind {
+        k if k == K::GroupingSetEmpty as i32 || k == K::GroupingSetRollup as i32 || k == K::GroupingSetCube as i32 => true,
+        k if k == K::GroupingSetSets as i32 => set.content.iter().any(may_be_empty_set),
+        _ => set.content.iter().all(may_be_empty_set),
+    }
 }
 
 /// The expressions a statement's grouping sets group by, which each is NULL in the rows of a set
@@ -2493,7 +2509,8 @@ struct Reader<'a> {
     /// Each of `leaves` as the statement writes it, before a RETURNING's old or new row is read as
     /// the target relation's.
     sources: Vec<Node>,
-    /// Whether the expressions belong to a SELECT with a plain `GROUP BY`, where no group is empty.
+    /// Whether the expressions belong to a SELECT whose `GROUP BY` expands to no empty set, where
+    /// no group is empty.
     grouped: bool,
     /// The columns, as written, that cannot be NULL where the reader stands: inside a CASE arm
     /// whose WHEN is strict in them, or after a WHEN that tested them `IS NULL` and failed, and
@@ -3364,6 +3381,9 @@ pub enum ItemRead {
     /// `*` or `item.*` over tables alone: every column a table of the statement's own FROM
     /// shows, whose provenance is that column, as [`ItemRead::Table`]'s is.
     TableStar,
+    /// A bare `*` over several items, each a WITH query or a subquery: every column of each in
+    /// turn, as Postgres expands it.
+    Stars { items: Vec<usize> },
     /// One result column: a bare name of a column of one of the items `items` among several items,
     /// which is the one item whose columns, as its probe describes them, hold the name, where none
     /// of the tables `tables` (by the names the catalog gives them) has a column of the name, and
@@ -3373,12 +3393,17 @@ pub enum ItemRead {
 }
 
 impl ItemRead {
+    /// Whether this target is a `*`, as many columns as it expands to.
+    pub fn is_star(&self) -> bool {
+        matches!(self, ItemRead::Star { .. } | ItemRead::TableStar | ItemRead::Stars { .. })
+    }
+
     /// Whether this target reads item `i`'s columns, or may: a bare name reads each item that may
     /// hold it.
     pub fn reads(&self, i: usize) -> bool {
         match self {
             ItemRead::Column { item, .. } | ItemRead::Defaulted { item, .. } | ItemRead::Star { item: Some(item) } => *item == i,
-            ItemRead::Bare { items, .. } => items.contains(&i),
+            ItemRead::Bare { items, .. } | ItemRead::Stars { items } => items.contains(&i),
             _ => false,
         }
     }
@@ -3555,7 +3580,10 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
             Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
                 Some((last, qualifier)) if matches!(last.node, Some(NodeEnum::AStar(_))) => match strings(qualifier)?.as_slice() {
                     [] if items.tables() => ItemRead::TableStar,
-                    [] => ItemRead::Star { item: items.only() },
+                    [] => match (items.only(), items.described()) {
+                        (None, Some(each)) => ItemRead::Stars { items: each },
+                        (only, _) => ItemRead::Star { item: only },
+                    },
                     [name] if matches!(items.find(|n| n == Some(name.as_str())), Some(Item::Table)) => ItemRead::TableStar,
                     [name] => ItemRead::Star { item: items.named(name) },
                     _ => ItemRead::Star { item: None },
@@ -3671,6 +3699,18 @@ impl Items<'_> {
             }
         }
         (!items.is_empty()).then(|| ItemRead::Bare { items, column: column.to_string(), tables, builtins })
+    }
+
+    /// The items of a FROM of several, in order, where each is a WITH query or a subquery whose
+    /// probe describes its columns and no join merges columns: what a bare `*` expands.
+    fn described(&self) -> Option<Vec<usize>> {
+        if self.merged || self.shows.len() < 2 {
+            return None;
+        }
+        self.shows.iter().map(|s| match s {
+            Shows::Described { query } => Some(*query),
+            _ => None,
+        }).collect()
     }
 
     /// `None` for a FROM whose names the reader does not follow: a join with an alias of its own.
@@ -6662,10 +6702,11 @@ mod tests {
     }
 
     #[test]
-    fn a_grouping_set_takes_the_leaves_away() {
+    fn a_grouping_set_nulls_its_keys_over_the_leaves() {
+        // The leaves prove what the sets leave alone; a target that holds a key is nulled after.
         let p = pg("SELECT owner_id || '' AS o, count(*) AS n FROM todos GROUP BY ROLLUP (owner_id)");
-        assert_eq!(p.leaves, None);
-        assert!(!resolve(p.head[0].as_ref().unwrap(), None).non_null);
+        assert!(p.leaves.is_some());
+        assert!(!resolve(p.head[0].as_ref().unwrap(), Some(&[col(false, oid::TEXT)])).non_null);
         assert!(resolve(p.head[1].as_ref().unwrap(), None).non_null, "a count is still a count");
     }
 
@@ -6784,7 +6825,7 @@ mod tests {
         // A user's own `=` may be true of NULL, and a grouping set nulls the column again.
         let shadowed = Trust { shadowed: ["=".to_string()].into_iter().collect(), ..Default::default() };
         assert_eq!(plan("SELECT email FROM users WHERE email = $1", Dialect::Postgres, &shadowed).head[0], None);
-        assert_eq!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0], None);
+        assert!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0].as_ref().is_none_or(|e| !resolve(e, Some(&[col(false, oid::TEXT)])).non_null));
     }
 
     #[test]

@@ -2590,8 +2590,9 @@ impl<'a> Engine<'a> {
         // read from a WITH query is settled from that query's own probe, whose arms are combined.
         let own = own_provenance(sql, parsed, raw.columns.len());
         // A table read twice: a top-level `alias.column` names its reading, though, the table the
-        // alias is a reading of and whether an outer join of the top FROM nulls it, where no set
-        // operation leaves the provenance unsure.
+        // alias is a reading of and whether an outer join of the top FROM nulls it. A column whose
+        // provenance a set operation leaves unsure is no column `own` vouches for, and is read
+        // here for none.
         // A table's width is its columns the catalog read, where one relation goes by the name.
         let width = |name: &str| {
             let mut tables = known.values().filter(|(n, _)| n == name);
@@ -2600,7 +2601,7 @@ impl<'a> Engine<'a> {
                 _ => None,
             }
         };
-        let aliased = if repeated && !grouping && !parsed.is_some_and(|p| p.has_set_op) { aliased_columns(sql, raw.columns.len(), &width) } else { Vec::new() };
+        let aliased = if repeated && !grouping { aliased_columns(sql, raw.columns.len(), &width) } else { Vec::new() };
         // A column read straight from a WITH query, a derived table or a function in FROM is as
         // nullable as that item's own result says, whatever the catalog says of the table column
         // behind it. Each item answers by its place in the FROM, so a table read twice changes
@@ -2699,7 +2700,7 @@ impl<'a> Engine<'a> {
         let mut partly: HashSet<usize> = HashSet::new();
         let Some((reads, queries)) = infer::item_reads(sql) else { return Some(Vec::new()) };
         // One `*` at most: its width is what the other targets leave of the result's columns.
-        let stars = reads.iter().filter(|r| matches!(r, ItemRead::Star { .. } | ItemRead::TableStar)).count();
+        let stars = reads.iter().filter(|r| r.is_star()).count();
         let Some(width) = (count + stars).checked_sub(reads.len()).filter(|w| stars == 1 || (stars == 0 && *w == 0)) else { return Some(Vec::new()) };
         let read = |i: usize| reads.iter().any(|r| !matches!(r, ItemRead::Defaulted { .. }) && r.reads(i));
         let mut settled: HashMap<usize, Vec<ItemColumn>> = HashMap::new();
@@ -2842,6 +2843,20 @@ impl<'a> Engine<'a> {
                         _ => items.iter().find_map(|item| unsettled(*item, column.as_str())),
                     });
                 }
+                // Each item's columns in turn, where each was described whole and they fill the
+                // star's width; else what their provenance says.
+                ItemRead::Stars { items } => {
+                    let each: Option<Vec<(usize, &Vec<ItemColumn>)>> = items.iter().map(|item| Some((*item, settled.get(item).filter(|_| !partly.contains(item))?))).collect();
+                    match each.filter(|each| each.iter().map(|(item, columns)| columns.len() + queries[*item].extra).sum::<usize>() == width) {
+                        Some(each) => {
+                            for (item, columns) in each {
+                                out.extend(columns.iter().map(|c| Some(answer(item, c))));
+                                out.extend(std::iter::repeat_n(None, queries[item].extra));
+                            }
+                        }
+                        None => out.extend(std::iter::repeat_n(None, width)),
+                    }
+                }
                 // A WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
                 ItemRead::Star { item } => match item.and_then(|item| Some((item, settled.get(&item).filter(|columns| columns.len() + queries[item].extra == width)?))) {
                     Some((item, columns)) => {
@@ -2914,7 +2929,7 @@ impl<'a> Engine<'a> {
             (names.len() == queries[item].extra).then_some((cte, names))
         };
         // One `*` at most, as [`Engine::item_columns`] reads it.
-        let stars = reads.iter().filter(|r| matches!(r, ItemRead::Star { .. } | ItemRead::TableStar)).count();
+        let stars = reads.iter().filter(|r| r.is_star()).count();
         let Some(width) = (count + stars).checked_sub(reads.len()).filter(|w| stars == 1 || (stars == 0 && *w == 0)) else { return Some(none) };
         let mut at: Vec<Option<(usize, String)>> = Vec::with_capacity(count);
         for read in &reads {
@@ -2927,7 +2942,7 @@ impl<'a> Engine<'a> {
                     }
                     None => at.extend(std::iter::repeat_n(None, width)),
                 },
-                ItemRead::Star { .. } | ItemRead::TableStar => at.extend(std::iter::repeat_n(None, width)),
+                ItemRead::Star { .. } | ItemRead::TableStar | ItemRead::Stars { .. } => at.extend(std::iter::repeat_n(None, width)),
                 _ => at.push(None),
             }
         }
@@ -3529,7 +3544,7 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
     // The reads line up with the columns where every target but one `*` is one column: the `*`
     // is the columns the others leave. Two of them may be two columns and none (a WITH query
     // `(select)` has no columns), as [`Engine::item_columns`] refuses too.
-    let star = |r: &infer::ItemRead| matches!(r, infer::ItemRead::Star { .. } | infer::ItemRead::TableStar);
+    let star = |r: &infer::ItemRead| r.is_star();
     let Some(reads) = infer::target_reads(sql) else { return vec![false; count] };
     let stars = reads.iter().filter(|r| star(r)).count();
     let width = match stars {

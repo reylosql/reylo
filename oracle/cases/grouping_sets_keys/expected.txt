@@ -1,3 +1,6 @@
+aggregates_no_empty_set.sql: many () -> { user_id: int4, cost: int8, unpriced: bool }
+aggregates_plain_beside_rollup.sql: many () -> { unpriced: bool }
+aggregates_rollup.sql: many () -> { cost: int8, unpriced: bool? }
 cte_rollup.sql: many () -> { n: int8, user_id: int4?, t: text(¬NUL)? }
 cube.sql: many () -> { initiator_id: int4?, model: text(¬NUL)? }
 derived_count.sql: many () -> { n: int8 }
