@@ -429,8 +429,32 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
+    drawn_names(sql, &mut analysis);
     let unique_keys = t.tables.iter().map(|(name, info)| (name.clone(), info.unique_keys.clone())).collect();
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
+}
+
+/// SQLite names a view's columns of one name apart, `c0`, `c0:1` up to `c0:4`, and past the fourth
+/// with a number it draws at random each time a connection reads the schema
+/// (`sqlite3ColumnsFromExprList`): such a column's name is no name a run gives it, and a row keyed
+/// by it changes from run to run. A name of a number past 4 beside a column of its own name, or of
+/// another number of it, is refused.
+fn drawn_names(sql: &str, analysis: &mut Analysis) {
+    let numbered = |name: &str| name.rsplit_once(':').and_then(|(base, n)| (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (base.to_string(), n.parse::<u64>().unwrap_or(u64::MAX))));
+    let mut found = Vec::new();
+    for (i, column) in analysis.columns.iter().enumerate() {
+        let Some((base, _)) = numbered(&column.name).filter(|&(_, n)| n > 4) else { continue };
+        let beside = analysis.columns.iter().enumerate().any(|(k, other)| k != i && (other.name == base || numbered(&other.name).is_some_and(|(b, _)| b == base)));
+        if beside {
+            let message = format!("Column {} is one of a view's columns named {base}, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema, so its name differs from run to run. Give the view's columns names of their own with `as`.", i + 1);
+            found.push(crate::analysis::diag(message, 0, sql.trim_end().len(), crate::analysis::UNNAMED_COLUMN));
+        }
+    }
+    // A name drawn so is no name to type a row by: the statement gives no columns.
+    if !found.is_empty() {
+        analysis.columns.clear();
+    }
+    analysis.diagnostics.extend(found);
 }
 
 /// The host's functions as the walker takes them.
@@ -5558,6 +5582,25 @@ mod tests {
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_name_sqlite_draws_for_a_view_s_column_is_refused() {
+        // A view of six columns named c0: SQLite names them c0, c0:1 to c0:4, and the sixth with a
+        // number it draws each time it reads the schema.
+        let ddl = [
+            "create table t0 (c0 text not null)",
+            "create view v0 as select * from t0 a1 join t0 a2 on a1.c0 = a2.c0 join t0 a3 on a1.c0 = a3.c0",
+            "create view v1 as select * from v0 a4 join v0 a6 on a4.c0 = a6.c0",
+        ];
+        let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+        let host = Host::new(&answers);
+        let sql = "select * from v1";
+        let a = analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered");
+        assert!(a.columns.is_empty(), "{:?}", a.columns);
+        assert_eq!(a.diagnostics.len(), 1, "{:?}", a.diagnostics);
+        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of a view's columns named c0, "), "{}", a.diagnostics[0].message);
     }
 
     /// The whole path, schema query included, as the host drives it.
