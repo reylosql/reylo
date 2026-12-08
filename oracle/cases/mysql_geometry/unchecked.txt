@@ -1,1 +1,0 @@
-insert.sql: Cannot get geometry object from data you send to the GEOMETRY field (1416)
