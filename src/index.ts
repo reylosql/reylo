@@ -99,8 +99,15 @@ export type ReyloTypes<Params, Row, C extends Cardinality> = {
  */
 export type TryResult<Value, E> = { readonly value: Value; readonly error?: undefined } | { readonly error: E; readonly value?: undefined };
 
-/** A query: its statement, its parameters and result types (`Params`, `Row`), and the error its database may raise (`E`). */
-export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>>
+/**
+ * A query: its statement, its parameters and result types (`Params`, `Row`), and the error its
+ * database may raise (`E`), with each column of its rows as `$` and the column's name, for a filter
+ * or a sort: `where\`${posts.$title} ilike ${pattern}\``.
+ */
+export type Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>> = QueryBase<Params, Row, C, D, E> & QueryColumns<Row>;
+
+/** A query's own properties and methods, each a plain name, so that no column's (`$` and its name) is one of them. */
+interface QueryBase<Params, Row, C extends Cardinality, D extends Dialect, E>
   extends StandardTypedV1<Params, Materialize<Row, C>>, StandardQueryV1<Params, Materialize<Row, C>, D> {
   readonly dialect: D;
   // `sql` and `raw` carry no doc comment: each module declares `raw` as its own text, which a
@@ -147,13 +154,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /**
-   * Each column of the query's rows, by name, for the `sql` tag: `sql\`${query.columns.title} ilike ${pattern}\``.
-   *
-   * @preview A new release may change it.
-   */
-  readonly columns: QueryColumns<Row>;
-  /**
-   * The query with clauses, a new query that leaves this one as it is: `posts = posts.with(where(sql\`${columns.points} > ${7}\`))`.
+   * The query with clauses, a new query that leaves this one as it is: `posts = posts.with(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
    * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
    * takes a query that returns any number of rows, and refuses one that sorts, pages or locks its
@@ -169,8 +170,12 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
 /** What a query with clauses returns, by its last clause: one number after a count, each where it may be either. */
 type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
 
-/** A query's columns, by name, for the `sql` tag. */
-export type QueryColumns<Row> = Row extends object ? { readonly [K in keyof Row & string]: Column<K, Row[K]> } : {};
+/**
+ * A query's columns, each as `$` and its name, for a filter or a sort.
+ *
+ * @preview A new release may change it.
+ */
+export type QueryColumns<Row> = [Row] extends [never] ? {} : [Row] extends [object] ? { readonly [K in keyof Row & string as `$${K}`]: Column<K, Row[K]> } : {};
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
@@ -355,8 +360,7 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
   // Reylo's own errors about the query start with its file.
   const where = module.source ? `${module.source}: ` : "";
   const def = { sql: module.sql, params: module.params, source: module.source, readOnly, value: module.value };
-  let columns: QueryColumns<Row> | undefined;
-  const query: Query<Params, Row, C, D> = {
+  const query: QueryBase<Params, Row, C, D, QueryError<D>> = {
     dialect,
     sql: compile(module).text,
     raw: def.sql,
@@ -405,10 +409,9 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     // A clause is a query with it; any other argument is a client to run on. The clauses assemble the
     // query themselves (src/clauses.ts), so a query holds nothing of them.
     with: ((first: unknown, ...rest: Clause[]) => (isClause(first) ? queryOf(first[CLAUSE].assemble(module, [first, ...rest]), readOnly) : (params?: Params) => run(first as ClientFor<D>, params ?? ({} as Params)))) as unknown as Query<Params, Row, C, D>["with"],
-    get columns() {
-      return (columns ??= columnsOf(module) as QueryColumns<Row>);
-    },
   };
+  // Each column, as `$` and its name, which no property of the query's own can be.
+  Object.assign(query, columnsOf(module));
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
   function run(client: ClientFor<D>, params: Params): Promise<Materialize<Row, C>> {
@@ -461,5 +464,5 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }
   }
   Object.defineProperty(query, MODULE, { value: module });
-  return query;
+  return query as Query<Params, Row, C, D>;
 }

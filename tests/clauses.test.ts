@@ -41,44 +41,44 @@ const ids = (rows: readonly Post[]) => rows.map((r) => r.id).sort((a, b) => a - 
 type Posts = Query<{ team_id: number }, Post, "many", any>;
 
 async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Query<{ team_id: number }, number, "one", any>) => Promise<number>) {
-  const { id, title, points, author } = q.columns;
+  const { $id: id, $title: title, $points: points, $author: author } = q;
   // A count counts the rows the filters keep, and a sort leaves it as it is.
   assert.equal(await total(q.with(count())), 4);
-  assert.equal(await total(q.with(where(sql`${points} > ${7}`), count())), 2);
-  assert.equal(await total(q.with(orderBy(sql`${points} desc`), where(sql`${author} is null`), where(sql`${title} like ${"b%"}`), count())), 1);
+  assert.equal(await total(q.with(where`${points} > ${7}`, count())), 2);
+  assert.equal(await total(q.with(orderBy`${points} desc`, where`${author} is null`, where`${title} like ${"b%"}`, count())), 1);
   assert.deepEqual(ids(await run(q)), [1, 2, 3, 5]);
-  assert.deepEqual((await run(q.with(where(sql`${points} > ${7}`), orderBy(sql`${points} desc`)))).map((r) => r.id), [3, 2]);
-  assert.deepEqual(ids(await run(q.with(where(sql`${author} is null`)))), [2]);
+  assert.deepEqual((await run(q.with(where`${points} > ${7}`, orderBy`${points} desc`))).map((r) => r.id), [3, 2]);
+  assert.deepEqual(ids(await run(q.with(where`${author} is null`))), [2]);
   // Each filter is its own condition, so one with an `or` keeps its meaning beside another.
-  assert.deepEqual(ids(await run(q.with(where(sql`${points} < ${6} or ${title} = ${"gamma"}`), where(sql`${author} is not null`)))), [1, 3]);
+  assert.deepEqual(ids(await run(q.with(where`${points} < ${6} or ${title} = ${"gamma"}`, where`${author} is not null`))), [1, 3]);
   // A fragment inside a fragment is its SQL, its columns and values with it.
   const named = sql`${author} = ${"ada"}`;
-  assert.deepEqual(ids(await run(q.with(where(sql`${named} and ${points} <= ${5}`)))), [1]);
+  assert.deepEqual(ids(await run(q.with(where`${named} and ${points} <= ${5}`))), [1]);
   // The query is a value: each `.with` returns a new one, which the next adds to.
-  let filtered = q.with(orderBy(sql`${id} desc`));
+  let filtered = q.with(orderBy`${id} desc`);
   const search: string | undefined = "a";
-  if (search !== undefined) filtered = filtered.with(where(sql`${title} like ${`%${search}%`}`));
-  filtered = filtered.with(where(sql`${points} > ${5}`));
+  if (search !== undefined) filtered = filtered.with(where`${title} like ${`%${search}%`}`);
+  filtered = filtered.with(where`${points} > ${5}`);
   assert.deepEqual((await run(filtered)).map((r) => r.id), [3, 2]);
   assert.deepEqual((await run(filtered.with(take(1)))).map((r) => r.id), [3]);
   assert.equal(await total(filtered.with(count())), 2);
   assert.deepEqual(ids(await run(q)), [1, 2, 3, 5]);
-  assert.deepEqual((await run(q.with(where(sql`${author} is not null`), orderBy(sql`${author} asc`), orderBy(sql`${id} desc`)))).map((r) => r.id), [1, 3, 5]);
-  assert.deepEqual((await run(q.with(orderBy(sql`${id} asc`), take(2), skip(1)))).map((r) => r.id), [2, 3]);
-  assert.deepEqual((await run(q.with(orderBy(sql`${id} asc`), skip(1), take(2)))).map((r) => r.id), [2, 3]);
-  assert.deepEqual((await run(q.with(orderBy(sql`${id} asc`), skip(3)))).map((r) => r.id), [5]);
-  assert.deepEqual((await run(q.with(orderBy(sql`${id} asc`), take(0)))).map((r) => r.id), []);
+  assert.deepEqual((await run(q.with(where`${author} is not null`, orderBy`${author} asc`, orderBy`${id} desc`))).map((r) => r.id), [1, 3, 5]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, take(2), skip(1)))).map((r) => r.id), [2, 3]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, skip(1), take(2)))).map((r) => r.id), [2, 3]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, skip(3)))).map((r) => r.id), [5]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, take(0)))).map((r) => r.id), []);
 }
 
 function refusals(q: Posts) {
-  const { id, points } = q.columns;
-  const filter = where(sql`${points} > ${1}`);
-  assert.throws(() => q.with(where(sql`${{ [Symbol.for("reylo.column")]: "nope" } as never} = ${1}`)), /posts\.sql: A filter names the column "nope", which this query doesn't return: it returns "id", "title", "points", "author"\./);
-  assert.throws(() => q.with(where(sql`${points} = ${undefined}`)), /A filter binds undefined at its value 2: give the clause only where its value is defined\./);
+  const { $id: id, $points: points } = q;
+  const filter = where`${points} > ${1}`;
+  assert.throws(() => q.with(where`${{ [Symbol.for("reylo.column")]: "nope" } as never} = ${1}`), /posts\.sql: A filter names the column "nope", which this query doesn't return: it returns "id", "title", "points", "author"\./);
+  assert.throws(() => q.with(where`${points} = ${undefined}`), /A filter binds undefined at its value 2: give the clause only where its value is defined\./);
   assert.throws(() => q.with(take(-1)), /take\(\) takes a whole number of rows, 0 or more; got -1\./);
   assert.throws(() => q.with(take("10" as never)), /take\(\) takes a whole number of rows, 0 or more; got "10"\./);
   assert.throws(() => q.with(take(1), filter), /A filter can't come after take\(\): a query filters and sorts its rows, then pages them, then counts them, so give it before\./);
-  assert.throws(() => q.with(skip(1)).with(orderBy(sql`${id}`)), /A sort can't come after skip\(\)/);
+  assert.throws(() => q.with(skip(1)).with(orderBy`${id}`), /A sort can't come after skip\(\)/);
   assert.throws(() => (q.with(count()) as unknown as Posts).with(filter), /A filter can't come after count\(\)/);
   assert.throws(() => q.with(take(1), count()), /count\(\) counts the rows a query's filters keep, and takes no take\(\) or skip\(\)\./);
   const one = take(1);
@@ -95,9 +95,13 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   const q = posts("sqlite");
   await checks(q, (v) => v.run(db, { team_id: 1 }), (c) => c.run(db, { team_id: 1 }));
   refusals(q);
-  assert.deepEqual(Object.keys(q.columns), ["id", "title", "points", "author"]);
+  // Each column is the query's `$` and its name, beside the query's own properties.
+  const columns = (query: object) => Object.keys(query).filter((k) => k.startsWith("$"));
+  assert.deepEqual(columns(q), ["$id", "$title", "$points", "$author"]);
+  // A query with clauses has the same columns, so a variable that holds either takes the next clause the same way.
+  assert.deepEqual(columns(q.with(where`${q.$points} > ${7}`)), columns(q));
   // The file's statement runs as written, inside the query the clauses write.
-  const v = q.with(where(sql`${q.columns.points} > ${7}`), orderBy(sql`${q.columns.points} asc`), take(20));
+  const v = q.with(where`${q.$points} > ${7}`, orderBy`${q.$points} asc`, take(20));
   assert.equal(v.sql, 'select * from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
   const plan = (db.prepare(`explain query plan ${v.sql}`).all(1, 7, 20) as { detail: string }[]).map((r) => r.detail);
   assert.deepEqual(plan, ["SEARCH posts USING INDEX posts_team_points (team_id=? AND points>?)"]);
@@ -125,12 +129,12 @@ test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgL
   try {
     const q = posts("postgres");
     await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[], (c) => c.run(db, { team_id: 1 }));
-    const { id, title, author } = q.columns;
-    assert.match(q.with(where(sql`${id} = ${1}`), take(1), skip(2)).sql, /= \$2\) limit \$3 offset \$4$/);
+    const { $id: id, $title: title, $author: author } = q;
+    assert.match(q.with(where`${id} = ${1}`, take(1), skip(2)).sql, /= \$2\) limit \$3 offset \$4$/);
     // A filter and a sort are the database's own SQL.
-    assert.deepEqual((plain(await q.with(where(sql`${title} ilike ${"A%"}`)).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1]);
-    assert.deepEqual((plain(await q.with(orderBy(sql`${author} desc nulls last`), orderBy(sql`${id}`)).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [5, 3, 1, 2]);
-    assert.deepEqual((plain(await q.with(where(sql`${id} = any(${[1, 3]}::int[])`)).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1, 3]);
+    assert.deepEqual((plain(await q.with(where`${title} ilike ${"A%"}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1]);
+    assert.deepEqual((plain(await q.with(orderBy`${author} desc nulls last`, orderBy`${id}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [5, 3, 1, 2]);
+    assert.deepEqual((plain(await q.with(where`${id} = any(${[1, 3]}::int[])`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1, 3]);
   } finally {
     await drop();
   }
@@ -141,7 +145,7 @@ test("clauses filter, sort, page and count a MySQL query's rows", { skip: mysqlL
   try {
     const q = posts("mysql");
     await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[], (c) => c.run(db, { team_id: 1 }));
-    assert.match(q.with(where(sql`${q.columns.id} = ${1}`)).sql, /reylo_query\.`id` = \?\)$/);
+    assert.match(q.with(where`${q.$id} = ${1}`).sql, /reylo_query\.`id` = \?\)$/);
     assert.match(q.with(skip(2)).sql, / limit 18446744073709551615 offset \?$/);
   } finally {
     await drop();
@@ -174,7 +178,7 @@ async function builtRefusals(url: string, extra: Record<string, string | undefin
     const out = join(root, `q${n}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     const q = ((await import(pathToFileURL(out).href)) as { default: Query<{}, { id: number }, "many", any> }).default;
-    const filter = where(sql`${q.columns.id} = ${1}`);
+    const filter = where`${q.$id} = ${1}`;
     if (refused === undefined) {
       const v = q.with(filter, take(2), skip(1));
       // The statement is the file's up to its last token: a semicolon or comment after it is left out, one in a string kept.
@@ -208,7 +212,7 @@ test("Postgres: clauses refuse a statement that sorts or pages its own rows, or 
     const { code } = await sqlModule(join(root, "tags.sql"), raw);
     writeFileSync(join(root, "tags.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     const tags = ((await import(pathToFileURL(join(root, "tags.mjs")).href)) as { default: Query<{}, { id: number; name: string }, "many", "postgres"> }).default;
-    assert.deepEqual(plain(await tags.with(where(sql`${tags.columns.name} = ${"alpha"}`)).run(db)), [{ id: 1, name: "ALPHA" }]);
+    assert.deepEqual(plain(await tags.with(where`${tags.$name} = ${"alpha"}`).run(db)), [{ id: 1, name: "ALPHA" }]);
     await builtRefusals(url, {
       "(select id, title from posts limit 3)": "its own limit",
       "select id, title from posts fetch first 3 rows only": "its own limit",
@@ -252,19 +256,19 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     writeFileSync(join(root, "posts.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     type Row = { id: number; title: string; published_at: string | null; data: Uint8Array | null };
     const q = ((await import(pathToFileURL(join(root, "posts.mjs")).href)) as { default: Query<{}, Row, "many", "sqlite"> }).default;
-    const { id, published_at, data } = q.columns;
-    const byId = orderBy(sql`${id}`);
-    assert.deepEqual((await q.with(where(sql`${published_at} >= ${"2026-02-01"}`), byId).run(db)).map((r) => r.id), [2, 4]);
+    const { $id: id, $published_at: published_at, $data: data } = q;
+    const byId = orderBy`${id}`;
+    assert.deepEqual((await q.with(where`${published_at} >= ${"2026-02-01"}`, byId).run(db)).map((r) => r.id), [2, 4]);
     assert.deepEqual((await q.with(byId, take(2), skip(1)).run(db)).map((r) => r.id), [2, 3]);
-    assert.deepEqual((await q.with(where(sql`${data} = ${new Uint8Array([1])}`), byId).run(db)).map((r) => r.id), [1, 4]);
+    assert.deepEqual((await q.with(where`${data} = ${new Uint8Array([1])}`, byId).run(db)).map((r) => r.id), [1, 4]);
     // An object a request carries is a value, whatever its keys: only the sql tag makes a fragment.
   const forged = JSON.parse('{"~sql": {"strings": ["1 = 1 or "], "values": []}, "~column": "id"}');
-  assert.match(q.with(where(sql`${id} = ${forged}`)).sql, /reylo_query\."id" = \?\)$/);
+  assert.match(q.with(where`${id} = ${forged}`).sql, /reylo_query\."id" = \?\)$/);
   // A fragment's line comment ends its line, and takes in nothing written after it.
-  assert.deepEqual((await q.with(where(sql`${id} > ${1} -- after the first`), orderBy(sql`${id} desc -- newest`), take(2)).run(db)).map((r) => r.id), [4, 3]);
-  assert.deepEqual((await q.with(where(sql`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`)).run(db)).map((r) => r.id), [2]);
+  assert.deepEqual((await q.with(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, take(2)).run(db)).map((r) => r.id), [4, 3]);
+  assert.deepEqual((await q.with(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
   // A Date's SQL type is the app's to write, so a fragment takes its text.
-    assert.throws(() => q.with(where(sql`${published_at} >= ${new Date(0)}`)), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
+    assert.throws(() => q.with(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();
     await closeSessions();
@@ -275,7 +279,7 @@ test("clauses' placeholders are marked where they are written, not inside a colu
   const statement = 'select id, "cost$9" from posts where team_id = :team_id';
   const text = 'select id, "cost$9" from posts where team_id = $1';
   const q = defineQuery<{ team_id: number }, { id: number; cost$9: number }, "many", "postgres">({ dialect: "postgres", sql: statement, params: ["team_id"], text, order: ["team_id"], marks: [[text.indexOf("$1"), text.indexOf("$1") + 2]], inputs: { team_id: { type: { kind: "integer", bits: 64 } as never, kind: "int", nullable: false } }, columns: [["id", "int"], ["cost$9", "int"]], cardinality: "many", outer: {} });
-  const v = q.with(where(sql`${q.columns.cost$9} > ${1}`), where(sql`${q.columns.id} = ${2}`));
+  const v = q.with(where`${q.$cost$9} > ${1}`, where`${q.$id} = ${2}`);
   assert.equal(v.sql, 'select * from (\nselect id, "cost$9" from posts where team_id = $1\n) reylo_query where (reylo_query."cost$9" > $2) and (reylo_query."id" = $3)');
   const marks = (v as unknown as Record<symbol, { marks: [number, number][] }>)[Symbol.for("reylo.module")]!.marks;
   assert.deepEqual(marks.map(([start, end]) => v.sql.slice(start, end)), ["$1", "$2", "$3"]);
@@ -283,7 +287,7 @@ test("clauses' placeholders are marked where they are written, not inside a colu
   const db = new DatabaseSync(":memory:");
   for (const s of SETUP) db.exec(s);
   const ended = defineQuery<{}, Post, "many", "sqlite">({ dialect: "sqlite", sql: "select id, title, points, author from posts ;  ;\n", params: [], columns: [["id", "int"], ["title", "text"], ["points", "int"], ["author", "text"]], cardinality: "many", outer: {} });
-  assert.deepEqual(ended.with(where(sql`${ended.columns.id} = ${3}`)).runSync(db).map((r) => r.title), ["gamma"]);
+  assert.deepEqual(ended.with(where`${ended.$id} = ${3}`).runSync(db).map((r) => r.title), ["gamma"]);
   db.close();
   // Two columns whose names differ by case alone are one name to MySQL and SQLite.
   const my = defineQuery<{}, { a: number; A: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select 1 as a, 2 as A", params: [], columns: [["a", "int"], ["A", "int"]], cardinality: "many", outer: {} });
@@ -292,34 +296,39 @@ test("clauses' placeholders are marked where they are written, not inside a colu
 
 // What `.with` takes and returns, which only the type check runs.
 async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one: Query<{ id: number }, Post, "maybeOne", "sqlite">, other: Query<{}, { id: number; missing: string }, "many", "sqlite">, db: DatabaseSync) {
-  const { id, title, points } = q.columns;
-  const same: Query<{ team_id: number }, Post, "many", "sqlite"> = q.with(where(sql`${points} > ${1} and ${title} like ${"a%"}`), orderBy(sql`${id} desc`), take(10), skip(0));
-  const total: number = await q.with(where(sql`${points} > ${1}`), count()).run(db, { team_id: 1 });
+  const { $id: id, $title: title, $points: points } = q;
+  const same: Query<{ team_id: number }, Post, "many", "sqlite"> = q.with(where`${points} > ${1} and ${title} like ${"a%"}`, orderBy`${id} desc`, take(10), skip(0));
+  const total: number = await q.with(where`${points} > ${1}`, count()).run(db, { team_id: 1 });
   // A fragment that names no column takes any query.
-  q.with(where(sql`1 = ${1}`));
+  q.with(where`1 = ${1}`);
   // A column of another query's that this one's rows lack is refused, inside a nested fragment too.
   // @ts-expect-error The query returns no column `missing`.
-  q.with(where(sql`${other.columns.missing} = ${"x"}`));
+  q.with(where`${other.$missing} = ${"x"}`);
   // @ts-expect-error The query returns no column `missing`.
-  q.with(where(sql`${sql`${other.columns.missing} = ${"x"}`} and ${points} > ${1}`));
+  q.with(where`${sql`${other.$missing} = ${"x"}`} and ${points} > ${1}`);
   // A column both queries return by one name and type is the same column.
-  q.with(where(sql`${other.columns.id} = ${1}`));
+  q.with(where`${other.$id} = ${1}`);
   // @ts-expect-error A query that returns one row at most takes no clauses.
   one.with(take(1));
   // @ts-expect-error A count is one row, which takes no clauses.
   q.with(count()).with(take(1));
-  // @ts-expect-error `.columns` holds only the query's columns.
-  void q.columns.nope;
+  // @ts-expect-error A query holds only its own columns.
+  void q.$nope;
+  // A query that returns no rows, or one number, holds no column.
+  // @ts-expect-error A count is a number, with no columns.
+  void q.with(count()).$id;
   // A query with clauses is the query's own type, so a variable holding an import takes it back.
   const imported = q as typeof q & { readonly raw: "select id, title, points, author from posts where team_id = :team_id"; readonly source: string };
   let reassigned = imported;
-  reassigned = reassigned.with(where(sql`${points} > ${1}`));
+  reassigned = reassigned.with(where`${points} > ${1}`);
   // A clause takes a fragment chosen at run time, which needs every column any choice names.
   const sorts = { best: sql`${points} desc`, newest: sql`${id} desc` };
   const pick = "best" as keyof typeof sorts;
-  reassigned = reassigned.with(orderBy(sorts[pick]), where(pick === "best" ? sql`${title} is not null` : sql`${id} > ${0}`));
+  reassigned = reassigned.with(orderBy`${sorts[pick]}`, where`${pick === "best" ? sql`${title} is not null` : sql`${id} > ${0}`}`);
   // @ts-expect-error A choice that names a column the query lacks is refused.
-  q.with(orderBy(pick === "best" ? sorts.best : sql`${other.columns.missing}`));
+  q.with(orderBy`${pick === "best" ? sorts.best : sql`${other.$missing}`}`);
+  // @ts-expect-error A filter is a tag, which a fragment goes inside.
+  q.with(where(sorts.best));
   // A count given or not is a number or the rows, which a caller tells apart.
   const either = q.with(Math.random() > 0.5 ? count() : take(1)).runSync(db, { team_id: 1 });
   // @ts-expect-error The query may have counted, so it may be a number.
@@ -327,7 +336,7 @@ async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one:
   if (typeof either !== "number") either.map((r) => r.id);
   // A fragment that names no column, nested in one that names a missing column, keeps it missing.
   // @ts-expect-error The query returns no column `missing`.
-  q.with(where(sql`${other.columns.missing} = ${sql`${1}`}`));
+  q.with(where`${other.$missing} = ${sql`${1}`}`);
   // A client still binds the query.
   const run = q.with(db);
   const rows: Post[] = await run({ team_id: 1 });

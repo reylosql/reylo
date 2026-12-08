@@ -1,9 +1,9 @@
 // Clauses a query takes with `.with(...)`: the file's statement as written, inside a query of
 // Reylo's that filters, sorts, pages or counts the rows it returns. The statement itself is never
 // rewritten. A filter or a sort is a fragment of the app's own SQL, in the database's own dialect,
-// written with the `sql` tag: a column taken from a query's `.columns` is written as its name in the
-// query around the statement, and every other value is bound as a parameter, so no value is ever
-// written into the text. A filter only removes rows, so the file's types hold for every row the
+// written with the `where` or `orderBy` tag: a column taken from a query (`posts.$title`) is written
+// as its name in the query around the statement, and every other value is bound as a parameter, so
+// no value is ever written into the text. A filter only removes rows, so the file's types hold for every row the
 // query around it returns.
 //
 // A query's `.with` knows nothing of any clause: it hands the clauses to the `assemble` each one
@@ -23,7 +23,7 @@ export const FRAGMENT: unique symbol = Symbol.for("reylo.fragment");
 /** The key of a clause's body. */
 export const CLAUSE: unique symbol = Symbol.for("reylo.clause");
 
-/** A column of a query's rows, from its `.columns`, which `sql` writes as the column's name. */
+/** A column of a query's rows, the query's `$` and the column's name, which a fragment writes as the column's name. */
 export interface Column<K extends string = string, V = unknown> {
   readonly [COLUMN]: K;
   /** The column's type, for the type check alone. */
@@ -59,44 +59,42 @@ export interface Clause<Need = unknown, Out extends "rows" | "count" = "rows"> {
 
 type Intersection<U> = (U extends unknown ? (u: U) => void : never) extends (i: infer I) => void ? I : never;
 
-/** The columns a fragment names, or each of a union of fragments, any of which a clause may be given. */
-type FragmentNeed<F> = Intersection<F extends Fragment<infer N> ? Named<N> : never>;
-
 // A fragment that names no column needs nothing, which a union would take for everything.
 type Named<N> = unknown extends N ? never : N;
 
-/** The columns a fragment's values name: each column's `{ name: type }`, and a nested fragment's own. */
+/** The columns a fragment's values name: each column's `{ name: type }`, and a nested fragment's own, or each of a union of fragments chosen at run time. */
 type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T } : V extends Fragment<infer N> ? Named<N> : never>;
 
 /**
- * A fragment of the app's own SQL: `sql\`${columns.title} ilike ${pattern}\``. A column from a
- * query's `.columns` is written as its name, a fragment as its own SQL, and any other value is bound
- * as a parameter.
+ * A fragment of the app's own SQL, to keep or choose at run time and write inside a filter or a
+ * sort: `const published = sql\`${posts.$published_at} is not null\``. A query's column (`$` and its
+ * name) is written as its name, a fragment as its own SQL, and any other value is bound as a parameter.
  *
  * @preview A new release may change it.
  */
 export function sql<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Fragment<NeedOf<Vs[number]>> {
+  if (!Array.isArray(strings)) throw new TypeError("sql, where and orderBy are tags: write where`${posts.$points} > ${7}`, and a fragment from sql inside one, as where`${fragment}`.");
   return { [FRAGMENT]: { strings: [...strings], values } };
 }
 
 /**
- * Keeps the rows the fragment holds true for: `.with(where(sql\`${columns.points} > ${7}\`))`.
- * Several are joined with `and`.
+ * Keeps the rows the filter holds true for: `.with(where\`${posts.$points} > ${7}\`)`, written as
+ * `sql` writes a fragment. Several are joined with `and`.
  *
  * @preview A new release may change it.
  */
-export function where<F extends Fragment<any>>(fragment: F): Clause<FragmentNeed<F>> {
-  return { [CLAUSE]: { stage: "where", fragment: fragment as Fragment, assemble } };
+export function where<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs[number]>> {
+  return { [CLAUSE]: { stage: "where", fragment: sql(strings, ...values) as Fragment, assemble } };
 }
 
 /**
- * Sorts the rows by the fragment: `.with(orderBy(sql\`${columns.published_at} desc nulls last\`))`.
- * Several sort in the order they are given.
+ * Sorts the rows: `.with(orderBy\`${posts.$published_at} desc nulls last\`)`, written as `sql`
+ * writes a fragment. Several sort in the order they are given.
  *
  * @preview A new release may change it.
  */
-export function orderBy<F extends Fragment<any>>(fragment: F): Clause<FragmentNeed<F>> {
-  return { [CLAUSE]: { stage: "order", fragment: fragment as Fragment, assemble } };
+export function orderBy<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs[number]>> {
+  return { [CLAUSE]: { stage: "order", fragment: sql(strings, ...values) as Fragment, assemble } };
 }
 
 /**
@@ -132,11 +130,11 @@ export const isClause = (v: unknown): v is Clause => v !== null && typeof v === 
 const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && COLUMN in v;
 const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "object" && FRAGMENT in v;
 
-/** A query's `.columns`: each column of its rows, by name, for the `sql` tag. */
-export function columnsOf(module: QueryModule): Record<string, Column> {
-  const columns: Record<string, Column> = Object.create(null);
-  for (const [name] of module.columns ?? []) columns[name] = { [COLUMN]: name };
-  return Object.freeze(columns);
+/** A query's columns, each as `$` and its name, which a query object takes as its own properties. */
+export function columnsOf(module: QueryModule): Record<`$${string}`, Column> {
+  const columns: Record<`$${string}`, Column> = {};
+  for (const [name] of module.columns ?? []) columns[`$${name}`] = Object.freeze({ [COLUMN]: name });
+  return columns;
 }
 
 // What comes in order: a filter and a sort read the same rows whichever comes first, a page takes
