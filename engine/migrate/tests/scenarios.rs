@@ -3341,11 +3341,9 @@ async fn a_locked_project_runs_its_lock(mut p: P) {
     p.file("20261027100000_users.sql", &format!("create table users (id {id}, email {text}, nick {text});"));
     assert_eq!(p.status().await, 1);
     assert_has!(p.output(), r"Migration 20261027100000_users\.sql changed after it was locked");
-    // Deploy refuses it once, as the migration this database ran, not again as the lock's.
+    // Deploy refuses it as status does, as the lock's, then as the migration this database ran.
     assert_eq!(p.migrate().await, 1);
-    let out = p.output();
-    assert_has!(&out, "changed after this database applied it");
-    assert!(!out.contains("changed after it was locked"), "{out}");
+    assert_has!(p.output(), r"Migration 20261027100000_users\.sql changed after it was locked[\s\S]*Migration 20261027100000_users\.sql changed after this database applied it");
     p.file("20261027100000_users.sql", &locked_text);
     // A draft beside the lock is refused by apply, and run by development.
     p.file("20261027110000_nick.sql", &format!("alter table users add column nick {text};"));
@@ -5392,6 +5390,76 @@ async fn a_dry_run_says_what_blocks_a_table_renamed_before() {
     p.output();
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"_narrow\.sql\n      ! rewrites accounts, copying every row while it blocks writes to it");
+}
+
+/// Deploy and status read the files against the lock alike, whatever the database ran. Each state of
+/// the files (agreeing with the lock, a locked migration edited, the lock's two lines swapped by hand,
+/// a draft), with schema.sql as the lock's checksum holds it or changed since, on a database that ran
+/// nothing and on one that ran the lock, gets the same problems of the files from both, and deploy
+/// lists them ahead of what its database ran.
+#[tokio::test(flavor = "current_thread")]
+async fn deploy_and_status_read_the_files_alike_whatever_the_database_ran() {
+    const OF_THE_FILES: [&str; 8] = ["lock-conflict", "lock-unreadable", "lock-newer", "lock-lists-missing-file", "locked-migration-edited", "lock-out-of-order", "migration-draft", "schema-sql-changed"];
+    let codes = |problems: &[serde_json::Value]| problems.iter().map(|p| p["code"].as_str().unwrap().to_string()).collect::<Vec<String>>();
+    let of_the_files = |codes: &[String]| codes.iter().filter(|c| OF_THE_FILES.contains(&c.as_str())).cloned().collect::<Vec<String>>();
+    for d in [Dialect::Postgres, Dialect::Sqlite] {
+        for files in ["agree", "edited", "swapped", "draft"] {
+            for schema_changed in [false, true] {
+                for ran in [false, true] {
+                    let case = format!("{d:?}, files {files}, schema.sql changed {schema_changed}, database ran the lock {ran}");
+                    let Some(mut p) = P::new(d).await else { continue };
+                    let (id, int) = (p.t.id, p.t.int);
+                    p.linear();
+                    p.file("20261027100000_a.sql", &format!("create table a (id {id});"));
+                    p.file("20261027110000_b.sql", &format!("create table b (id {id});"));
+                    p.schema(&format!("create table a (id {id});\ncreate table b (id {id});\n"));
+                    assert_eq!(p.dev().await, 0, "{case}: {}", p.peek());
+                    // Development ran the lock on this database; one that ran nothing is another.
+                    let _fresh = if ran {
+                        None
+                    } else {
+                        let q = P::new(d).await.unwrap();
+                        p.url = q.url.clone();
+                        Some(q)
+                    };
+                    match files {
+                        "edited" => p.file("20261027110000_b.sql", &format!("create table b (id {id}, n {int});")),
+                        "swapped" => {
+                            let path = p.dir.join(reylo_migrate::lock::LOCK);
+                            let reylo_migrate::lock::State::Lock(mut l) = reylo_migrate::lock::read(&path) else { panic!("{case}: the lock") };
+                            l.entries.reverse();
+                            reylo_migrate::lock::write(&path, &l).unwrap();
+                        }
+                        "draft" => p.file("20261027120000_c.sql", &format!("create table c (id {id});")),
+                        _ => {}
+                    }
+                    if schema_changed {
+                        p.schema(&format!("create table a (id {id});\ncreate table b (id {id}, s {int});\n"));
+                    }
+                    let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+                    let status = codes(&reylo_migrate::status_on_host(&mut db, &p.opts()).await.unwrap().problems);
+                    let deploy = codes(&reylo_migrate::deploy_on_host(&mut db, &p.opts()).await.unwrap().problems);
+                    db.close().await;
+                    assert_eq!(of_the_files(&deploy), of_the_files(&status), "{case}: deploy {deploy:?}, status {status:?}");
+                    let files_problems = of_the_files(&deploy).len();
+                    assert_eq!(of_the_files(&deploy[..files_problems]), deploy[..files_problems], "{case}: the files' problems come first: {deploy:?}");
+                    let expected: &[&str] = match (files, schema_changed) {
+                        ("agree", false) => &[],
+                        ("agree", true) => &["schema-sql-changed"],
+                        // A lock that disagrees with the files leaves schema.sql nothing to be held to.
+                        ("edited", _) => &["locked-migration-edited"],
+                        ("swapped", _) => &["locked-migration-edited", "lock-out-of-order"],
+                        ("draft", _) => &["migration-draft"],
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(of_the_files(&deploy), expected, "{case}");
+                    if files == "edited" && ran {
+                        assert_eq!(deploy, ["locked-migration-edited", "applied-migration-edited"], "{case}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A dry run says what each pending migration drops, one written by hand too, with what this

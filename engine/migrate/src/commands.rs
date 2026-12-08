@@ -3839,6 +3839,31 @@ fn lock_problems(opts: &Options, files: &[Migration]) -> Vec<Problem> {
     problems
 }
 
+/// The files against the lock, as every command that reads them says it: the lock's own problems,
+/// and how schema.sql stands against the lock's checksum. Status, deploy and its dry run all take
+/// them from here, so that no two say different things of the same files.
+struct LockCheck {
+    problems: Vec<Problem>,
+    /// schema.sql against the lock's checksum: held to it only where the lock agrees with the files
+    /// but for drafts, since any other disagreement leaves the checksum nothing to be held to.
+    stamp: Stamp,
+}
+
+impl LockCheck {
+    fn of(opts: &Options, files: &[Migration], schema_sql: Option<&str>) -> LockCheck {
+        let problems = lock_problems(opts, files);
+        let stamp = if problems.iter().all(Problem::is_drafts) { stamp(opts, schema_sql) } else { Stamp::Unreadable };
+        LockCheck { problems, stamp }
+    }
+
+    /// The refusal of a schema.sql the lock's checksum isn't of, once the lock agrees with the files:
+    /// a draft written from schema.sql makes the change the checksum doesn't hold yet, until
+    /// development locks it.
+    fn stamp_problem(&self, opts: &Options) -> Option<Problem> {
+        (self.stamp == Stamp::Changed && self.problems.is_empty()).then(|| stamp_problem(opts))
+    }
+}
+
 /// The lock under its name before 0.8.0, beside the lock or in its place: never read, and refused by
 /// every command that reads or writes the lock, the files a build holds included.
 fn old_lock(opts: &Options) -> Option<Problem> {
@@ -4068,9 +4093,12 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     if let Some(problem) = missing_dir(opts, &history) {
         return Ok(Plan { problems: vec![problem], ..Plan::default() });
     }
-    // A migration this database ran, edited since, is refused as what this database ran, not twice.
-    let ran_edited: Vec<String> = history.iter().filter(|r| r.applied && files.iter().any(|f| f.name == r.name && !same_statements(&f.sql, &r.sql, d))).map(|r| r.name.clone()).collect();
-    problems.extend(lock_problems(opts, &files).into_iter().filter(|p| !(p.code == "locked-migration-edited" && ran_edited.iter().any(|n| p.title.starts_with(&format!("Migration {n} "))))));
+    // The files against the lock come first, as status says them, then what this database ran: a
+    // migration edited since a database ran it is both, and what to do depends on whether its lock
+    // was written again too.
+    let lock_check = LockCheck::of(opts, &files, opts.schema_text_unrun().as_deref());
+    let schema_stamp = lock_check.stamp_problem(opts);
+    problems.extend(lock_check.problems);
     let files = run_order(opts, &files);
     // A row marked started (a lone statement cut off before its row was finished) counts as pending:
     // whether it landed is read from the live database below, as for any pending migration.
@@ -4105,7 +4133,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     let server = if ahead.is_empty() { server } else { None };
     // At deploy, and in a dry run of a database ahead of the files, with no shadow, schema.sql is held to the lock's checksum alone (status refuses
     // the same), after whatever else deploy refuses.
-    let stamped = (server.is_none() && stamp(opts, opts.schema_text_unrun().as_deref()) == Stamp::Changed).then(|| stamp_problem(opts));
+    let stamped = if server.is_none() { schema_stamp } else { None };
     let with_stamp = |mut problems: Vec<Problem>| {
         problems.extend(stamped.clone());
         problems
@@ -6691,8 +6719,8 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     let mut plan = plan;
     // A deploy refuses a schema.sql that changed since the lock was written, which a dry run holds
     // to the migrations instead: the command after it would build for a deploy that never runs.
-    if command.is_some() && stamp(opts, opts.schema_text()?.as_deref()) == Stamp::Changed {
-        plan.problems.push(stamp_problem(opts));
+    if command.is_some() {
+        plan.problems.extend(LockCheck::of(opts, &opts.migrations()?.0, opts.schema_text()?.as_deref()).stamp_problem(opts));
     }
     if !plan.ok() {
         server.close().await;
@@ -9848,7 +9876,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         }
     }
     // The lock against the files, and schema.sql against the lock's checksum, once the lock agrees.
-    let lock_problems = lock_problems(opts, &files);
+    let LockCheck { problems: lock_problems, stamp: stamped } = LockCheck::of(opts, &files, schema_sql.as_deref());
     let lock_state: serde_json::Value = match opts.lock_state() {
         lock::State::Missing => {
             said.push(no_lock_line());
@@ -9860,8 +9888,6 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
         }
         _ => lock_problems.iter().map(|p| p.json()).collect(),
     };
-    // A draft leaves the checksum as it was; any other disagreement leaves it nothing to be held to.
-    let stamped = if lock_problems.iter().all(Problem::is_drafts) { stamp(opts, schema_sql.as_deref()) } else { Stamp::Unreadable };
     let drafts = !lock_problems.is_empty();
     // Once the lock and the files agree, the order this database ran them in, as deploy holds it to.
     let misordered = if out_of_step || drafts {
@@ -15444,10 +15470,10 @@ mod tests {
         }
         let (files, strays) = opts.migrations().expect("the migrations");
         let mut out: Vec<Problem> = stray_problem(opts, &files, &strays).into_iter().collect();
-        out.extend(lock_problems(opts, &files));
-        if stamp(opts, opts.schema_text().expect("the schema").as_deref()) == Stamp::Changed {
-            out.push(stamp_problem(opts));
-        }
+        let lock = LockCheck::of(opts, &files, opts.schema_text().expect("the schema").as_deref());
+        let stamped = lock.stamp_problem(opts);
+        out.extend(lock.problems);
+        out.extend(stamped);
         out
     }
 
