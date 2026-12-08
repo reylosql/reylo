@@ -4,7 +4,9 @@ Generated 2026-11-27T02:15:38.192Z by `./run.sh` against the working tree at fd4
 
 The `postgres@4.2.0` rows are from a later filtered run, `DM_PG_URL=<Postgres 18.6> node runner.ts --only postgres@`, on 2026-11-29 at 566e683f8 with the change that added the job. The filter matched the three postgres.js jobs and `@vercel/postgres`, which had no Neon proxy and did not run. `--only` rewrites no results, so the 4.2.0 rows were copied here from its output, and the counts below add them; every other row is the full run's. `--only postgres@4.2.0` runs that job alone. Their Target is the job's label; the server was Postgres 18.6.
 
-6700 rows: 6563 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 11 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
+The `@electric-sql/pglite@0.6.3` rows are from the job run by itself on 2026-12-08 at 152ec4e, `node drivers/pglite.ts --pkg <0.6.3> --version 0.6.3` on Node 26.13.1, with the change that added the job; every scenario's result and detail matched 0.5.8's, and the counts below add them.
+
+6767 rows: 6630 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 11 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
 
 ## Per job
 
