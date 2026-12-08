@@ -121,7 +121,7 @@ Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 | --- | --- | --- |
 | [Postgres](/docs/postgres#drizzle) | `pg`, postgres.js, Neon, PGlite, `Bun.sql`, Drizzle Postgres | `tx` and nested savepoints (no transactions over Neon HTTP) |
 | [MySQL](/docs/mysql#drizzle) | `mysql2`, PlanetScale | `tx` and nested savepoints |
-| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `bun:sqlite`, libSQL, D1, Durable Objects | `tx` (no transactions over D1) |
+| [SQLite](/docs/sqlite#drizzle) | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso engine, sql.js, D1, Durable Objects | `tx` (no transactions over D1) |
 
 On synchronous SQLite drivers such as `better-sqlite3`, `.runSync()` works inside `db.transaction()` too:
 
@@ -497,6 +497,23 @@ To keep `schema.ts` as your schema source, point [`migrate.schema`](/docs/config
 migrate:
   schema: $(npx drizzle-kit export)
 ```
+
+Reylo treats the output of `migrate.schema` as your whole desired schema, so anything missing is planned as a drop.
+
+<Details summary="Keeping triggers, functions, or other --custom SQL">
+
+Running `drizzle-kit export` prints only what `schema.ts` declares. Triggers, functions, and FTS5 tables from Drizzle Kit `--custom` migrations aren't in its output. Because they're missing, `reylo migrate new` plans to drop them. Keep their definitions in a SQL file and add it as a second substitution:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    $(npx drizzle-kit export)
+    $(cat reylo/custom.sql)
+```
+
+Keep them as separate `$(…)` commands so a failed export stops the run.
+
+</Details>
 
 Before deploying new constraints, dry-run the deploy against production to catch rows that break them:
 

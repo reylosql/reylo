@@ -20,38 +20,11 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// History tables kept by Reylo Migrate and other migration tools, excluded from `SchemaDescriptor`
-/// so generators see only application tables.
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
-const HISTORY_TABLES: &[&str] = &[
-    "__reylo_migrations",
-    "_prisma_migrations",
-    "__drizzle_migrations",
-    "knex_migrations",
-    "knex_migrations_lock",
-    "kysely_migration",
-    "kysely_migration_lock",
-    "pgmigrations",
-    "sequelizemeta",
-    "mikro_orm_migrations",
-    "schema_migrations",
-    "ar_internal_metadata",
-    "flyway_schema_history",
-    "databasechangelog",
-    "databasechangeloglock",
-    "goose_db_version",
-    "_sqlx_migrations",
-    "__diesel_schema_migrations",
-    "alembic_version",
-    "django_migrations",
-    "__efmigrationshistory",
-    "atlas_schema_revisions",
-];
-
+/// The tables Reylo Migrate and other migration tools keep, left out of `SchemaDescriptor` so that
+/// generators see only the application's.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
 fn is_history_table(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    HISTORY_TABLES.contains(&lower.as_str())
+    reylo_engine_core::history::is_history(name)
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]

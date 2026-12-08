@@ -73,7 +73,7 @@ export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
     {
       title: 'Use the full power of your database',
       visual: <SchemaKinds />,
-      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, computed columns, and more.</p>,
+      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, generated columns, and more.</p>,
     },
     {
       title: 'Fast iteration loops',
@@ -651,7 +651,7 @@ const KINDS: { name: string; sql: ReactNode }[] = [
     ),
   },
   {
-    name: 'Computed',
+    name: 'Generated',
     sql: (
       <>
         {kw('create table')} line_items ({'\n'}
