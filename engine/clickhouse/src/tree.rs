@@ -669,18 +669,19 @@ pub fn choices(lines: &[&str]) -> Vec<Option<Vec<Pick>>> {
     tree.listed(0, "PROJECTION").unwrap_or_default().into_iter().map(chosen).collect()
 }
 
-/// The names of the tables a statement reads, as it writes them, from the tree the server builds
-/// before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`): each a FROM or a JOIN names, in
-/// every subquery and WITH query too, a view among them, and a WITH query's own name, which names
-/// no table. `system.one`, the table of one row a query with no FROM reads, is left out: every
-/// query reads its row. A table function reads no table of a name.
+/// The names of what a statement reads rows from, as it writes them, from the tree the server
+/// builds before it reads any name (`EXPLAIN QUERY TREE run_passes = 0`): each table a FROM or a
+/// JOIN names, in every subquery and WITH query too, a view among them, and the name of each table
+/// function, a parameterized view's among them; a WITH query's own name and another table
+/// function's name name no table. `system.one`, the table of one row a query with no FROM reads,
+/// is left out: every query reads its row.
 pub fn tables(lines: &[&str]) -> Vec<String> {
     let Some(tree) = Tree::read(lines, &[]) else { return Vec::new() };
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
     let mut out: Vec<String> = Vec::new();
     for j in 0..tree.nodes.len() {
-        let read = tree.kind(j) == "IDENTIFIER" && parent(j).is_some_and(|p| matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION"));
-        let name = fields(tree.nodes[j].1).into_iter().find(|&(key, _)| key == "identifier").map(|(_, name)| name);
+        let read = matches!(tree.kind(j), "IDENTIFIER" | "TABLE_FUNCTION") && parent(j).is_some_and(|p| matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION"));
+        let name = fields(tree.nodes[j].1).into_iter().find(|&(key, _)| matches!(key, "identifier" | "table_function_name")).map(|(_, name)| name);
         if let Some(name) = name.filter(|&name| read && name != "system.one" && !out.iter().any(|seen| seen == name)) {
             out.push(name.to_string());
         }
@@ -1161,7 +1162,7 @@ mod tests {
       JOIN EXPRESSION
         IDENTIFIER id: 11, identifier: users.id";
         let lines: Vec<&str> = tree.lines().collect();
-        assert_eq!(super::tables(&lines), ["shop.orders", "users"]);
+        assert_eq!(super::tables(&lines), ["shop.orders", "users", "numbers"]);
         // A query with no FROM reads the one row of system.one.
         assert!(super::tables(&["QUERY id: 0", "  PROJECTION", "    LIST id: 1, nodes: 1", "      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8", "  JOIN TREE", "    IDENTIFIER id: 3, identifier: system.one"]).is_empty());
     }

@@ -598,7 +598,7 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     // ClickHouse folds a value it knows as the statement runs into what it computes,
                     // which comes back as a type the analysis's keeps, and the run time takes it. A
                     // column the analysis types `unknown` names no type to hold it against.
-                    let matched = described.is_empty() || matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
+                    let matched = column["type"]["kind"] == "unknown" || matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
                     match &came {
                         _ if matched => {
                             held.insert((state, format!("type of {name}")));

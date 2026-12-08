@@ -821,8 +821,15 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // reaches every subquery, WITH query and view) answers the other way, and a column takes the
     // type of the two that keeps the other's values ([`types::kept`]); where neither does, its
     // values may be of either, and it is `unknown`. A statement that fails with no row keeps its
-    // types, as it fails so when it runs. A table function's rows stay as they are.
-    let tables = parsed.as_ref().ok().map(|rows| crate::tree::tables(&node_lines(rows))).unwrap_or_default();
+    // types: where every table is empty it fails so as it runs, and where some are, a result of
+    // another type is one the run time refuses. A table function's own rows, as `merge()` and
+    // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
+    // stand in for these, and is refused.
+    let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
+    if crate::tree::setting(&parsed_lines, "additional_table_filters") == Some(true) {
+        return refuse(vec![whole(sql, "The statement sets additional_table_filters, which the type check reads every table as empty with, since a scalar subquery's type follows the rows a table holds: set it in the user's profile instead.", 10, None)]);
+    }
+    let tables = crate::tree::tables(&parsed_lines);
     let mut unknown = vec![false; rows.len()];
     let rows = if tables.is_empty() {
         rows
@@ -838,10 +845,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
                 .enumerate()
                 .map(|(c, (mut row, empty))| {
                     let ty = |row: &Vec<Value>| row.get(1).and_then(as_str).and_then(types::parse);
+                    // A type Reylo cannot read is refused as it is below.
                     match (ty(&row), ty(&empty)) {
                         (Some(held), Some(none)) if types::kept(&held, &none) => row[1] = empty[1].clone(),
-                        (Some(held), Some(none)) if types::kept(&none, &held) => {}
-                        _ => unknown[c] = true,
+                        (Some(held), Some(none)) if !types::kept(&none, &held) => unknown[c] = true,
+                        _ => {}
                     }
                     row
                 })
@@ -3090,6 +3098,18 @@ mod tests {
         let d = run(sql, &answering(held, Err(("Code: 164. DB::Exception: Cannot modify 'additional_table_filters' setting in readonly mode. (READONLY) (version 26.9)", "164"))));
         assert_eq!(d.diagnostics.len(), 1, "{:?}", d.diagnostics);
         assert!(d.diagnostics[0].message.starts_with("The type check describes the statement with every table read as empty"), "{}", d.diagnostics[0].message);
+        // A statement's own filters would stand in for the type check's, inside it: refused.
+        let own = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                let mut tree = parsed(&items);
+                tree.push(vec![json!("  SETTINGS additional_table_filters=[('t', '1')]")]);
+                return Ok(tree);
+            }
+            server(held, "QUERY id: 0")(sent)
+        };
+        let e = run(&format!("{sql} SETTINGS additional_table_filters = {{'t': '1'}}"), &own);
+        assert_eq!(e.diagnostics.len(), 1, "{:?}", e.diagnostics);
+        assert!(e.diagnostics[0].message.starts_with("The statement sets additional_table_filters"), "{}", e.diagnostics[0].message);
     }
 
     #[test]

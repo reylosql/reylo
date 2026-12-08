@@ -71,7 +71,7 @@ Drop the `clickhouse+` prefix when passing the URL to `@clickhouse/client`. Add 
 | `http_header_<name>=` | Sends a custom HTTP header on every request |
 | `pathname=` | Prepends a base path when ClickHouse sits behind a proxy |
 
-A read-only user with `readonly = 2` can type-check `SELECT`, `DELETE`, and `UPDATE` statements. Users with `readonly = 1` are refused, because type checking changes query settings. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
+A read-only user with `readonly = 2` can type-check `SELECT`, `DELETE`, and `UPDATE` statements. Users with `readonly = 1` are refused on queries that read tables, because type checking changes query settings. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
 
 Behind a load balancer, the type check keeps an analysis only once every replica that answered it has shown the schema it was made for. It tells replicas apart by their `display_name`, the host's name by default, so give each replica its own. It types faster where a connection stays on one replica, as with ClickHouse Cloud's [replica-aware routing](https://clickhouse.com/docs/products/cloud/features/infrastructure/replica-aware-routing), which its requests ask for.
 
@@ -521,8 +521,9 @@ These column types and statement forms require an explicit projection or your ra
 | Non-UTF-8 bytes in `String` or `FixedString` columns, such as hashes | Encode as text with `hex(x)` or `base64Encode(x)` |
 | Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
 | Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
-| Columns computed from a scalar subquery over a table function or dictionary (`s3()`, `url()`, `dictGet`) whose rows change the result type | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
+| Columns whose type changes from a scalar subquery over a table function (`merge()`, `remote()`, `cluster()`, `s3()`, or `url()`), or a type argument set by a scalar subquery (such as a `toDecimal64` scale) | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
 | `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
+| Statements setting `additional_table_filters` in a `SETTINGS` clause | Set `additional_table_filters` on the user's profile instead |
 | Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
 
 ### Parameters [#parameter-limits]
