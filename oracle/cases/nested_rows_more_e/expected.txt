@@ -16,7 +16,7 @@ e15_union_rs.sql: many () -> { rs: (public.replies{ id: int8?, comment_id: int8?
 e16_nested_union_rs.sql: one () -> { arr: (record{ rs: record?[]? })[] }
 e17_rollup_rs.sql: many () -> { rs: record?[]? }
 e18_lateral_rollup_expr.sql: many () -> { k: int8? }
-e19_nested_rollup_expr.sql: many () -> { id: int8?, arr: (record{ k: int8?, raw: int8? })[] }
+e19_nested_rollup_expr.sql: many () -> { id: int8, arr: (record{ k: int8?, raw: int8? })[] } key (id)
 e20_lateral_grouping_sets.sql: many () -> { k: int8?, b: int8? }
 e21_lateral_right_join_inside.sql: many () -> { k: int8? }
 e22_nested_right_join_inside.sql: many () -> { id: int8, arr: (record{ k: int8? }?)[] } key (id)

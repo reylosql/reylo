@@ -1976,7 +1976,9 @@ impl<'a> From<'a> {
                     _ => None,
                 },
                 Source::Subquery(sub, _) => output_type(sub, &column, &self.ctes, catalog),
-                Source::Enclosing(_) => self.through(i, catalog, |body, scope, columns| inner_name(&column, body, columns).and_then(|inner| output_type(body, &inner, &scope.enclosing_ctes, scope))).flatten(),
+                // As for a WITH query of the statement's own, a column list may rename a body with
+                // two columns of a name, which the body's names cannot tell apart.
+                Source::Enclosing(name) if self.items[i].columns.is_empty() => enclosing_body(catalog, name, |body, scope, own| if own.is_empty() { output_type(body, &column, &scope.enclosing_ctes, scope) } else { None }).flatten(),
                 _ => None,
             };
         }
@@ -2438,7 +2440,9 @@ fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog
             if let Some(NodeEnum::RangeVar(rv)) = only.node.as_ref() {
                 if rv.schemaname.is_empty() && ctes.contains(&rv.relname) && rv.alias.as_ref().is_none_or(|a| a.colnames.is_empty()) {
                     let name = column(rv.alias.as_ref().map_or(rv.relname.as_str(), |a| a.aliasname.as_str()))?;
-                    return enclosing_body(catalog, &rv.relname, |body, scope, own| inner_name(name, body, own).and_then(|inner| output_type(body, &inner, &scope.enclosing_ctes, scope))).flatten();
+                    // A column list may rename a body with two columns of a name, which the body's
+                    // names cannot tell apart.
+                    return enclosing_body(catalog, &rv.relname, |body, scope, own| if own.is_empty() { output_type(body, name, &scope.enclosing_ctes, scope) } else { None }).flatten();
                 }
             }
         }

@@ -175,7 +175,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let tree = serde_json::to_value(&parsed.protobuf).map_err(|e| AnalyzeError::Parse(e.to_string()))?;
     let top_select = tree.pointer("/stmts/0/stmt/node/SelectStmt");
     let has_grouping_sets = top_select.is_some_and(groups_by_sets);
-    let uncorrelated = uncorrelated_bodies(&tree);
+    let (surfacing, uncorrelated) = grouped_scopes(&tree);
     let every_table = relnames_in(&tree);
 
     let mut kind = top_kind;
@@ -209,13 +209,16 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     visit(&tree, &mut |key, node| match key {
         "SelectStmt" => {
             // A query nested in the statement that groups by grouping sets has NULL in a key in
-            // the rows of a set that leaves it out, so it nulls the tables its keys may read by
-            // name, as an outer join nulls its side's, and its own columns are settled by its own
-            // probe: those of its own FROM where no outer query is there for a key to read, and
-            // every table of the statement elsewhere. The top SELECT's own grouping sets are the
-            // statement's to settle.
-            if !top_select.is_some_and(|t| std::ptr::eq(t, node)) && groups_by_sets(node) {
-                let read = if uncorrelated.iter().any(|b| std::ptr::eq(*b, node)) { node.get("from_clause").map(relnames_in).unwrap_or_default() } else { every_table.clone() };
+            // the rows of a set that leaves it out. Where its rows reach the result, through FROM
+            // items and WITH queries, it nulls the tables its keys may read by name, as an outer
+            // join nulls its side's, and its own columns are settled by its own probe: those of
+            // its own FROM where no outer query is there for a key to read, and every table of
+            // the statement elsewhere. One in a subquery expression reaches the result as that
+            // expression's value, which the rules read. The top SELECT's own grouping sets are
+            // the statement's to settle.
+            let reaches = |selects: &[&Value]| selects.iter().any(|b| std::ptr::eq(*b, node));
+            if !top_select.is_some_and(|t| std::ptr::eq(t, node)) && reaches(&surfacing) && groups_by_sets(node) {
+                let read = if reaches(&uncorrelated) { node.get("from_clause").map(relnames_in).unwrap_or_default() } else { every_table.clone() };
                 for rel in read {
                     if !nullable_tables.contains(&rel) {
                         nullable_tables.push(rel);
@@ -703,34 +706,66 @@ fn relations(tree: &protobuf::ParseResult) -> (Vec<String>, Vec<String>) {
     (read, written)
 }
 
-/// The SELECTs, as the parse tree's JSON writes them, that no outer query is around: the body of a
-/// WITH query of the top statement, and of a subquery in the top SELECT's FROM that is not
-/// LATERAL. Each reads only its own FROM and the WITH queries before it.
-fn uncorrelated_bodies(tree: &Value) -> Vec<&Value> {
-    fn from_items<'v>(item: &'v Value, out: &mut Vec<&'v Value>) {
+/// The SELECTs, as the parse tree's JSON writes them, whose rows reach the result through FROM
+/// items and WITH queries, at any depth; and among them those no outer query is around: the body
+/// of a WITH query of the top statement, and of a subquery in its FROM (or a write's FROM, USING
+/// or MERGE source) that is not LATERAL, which read only their own FROM and the WITH queries
+/// before them.
+fn grouped_scopes(tree: &Value) -> (Vec<&Value>, Vec<&Value>) {
+    fn select<'v>(s: &'v Value, out: &mut Vec<&'v Value>) {
+        out.push(s);
+        for cte in s.pointer("/with_clause/ctes").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(body) = cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt") {
+                select(body, out);
+            }
+        }
+        for item in s.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
+            from(item, out, &mut Vec::new());
+        }
+        for arm in ["larg", "rarg"] {
+            if let Some(arm) = s.get(arm).filter(|a| !a.is_null()) {
+                select(arm, out);
+            }
+        }
+    }
+    // `direct` gets the bodies of the non-LATERAL subqueries among the items.
+    fn from<'v>(item: &'v Value, out: &mut Vec<&'v Value>, direct: &mut Vec<&'v Value>) {
         if let Some(j) = item.pointer("/node/JoinExpr") {
             for side in ["larg", "rarg"] {
                 if let Some(side) = j.get(side) {
-                    from_items(side, out);
+                    from(side, out, direct);
                 }
             }
         } else if let Some(r) = item.pointer("/node/RangeSubselect") {
-            if r.get("lateral").and_then(Value::as_bool) != Some(true) {
-                out.extend(r.pointer("/subquery/node/SelectStmt"));
+            if let Some(body) = r.pointer("/subquery/node/SelectStmt") {
+                if r.get("lateral").and_then(Value::as_bool) != Some(true) {
+                    direct.push(body);
+                }
+                select(body, out);
             }
         }
     }
-    let mut out = Vec::new();
-    let Some(top) = tree.pointer("/stmts/0/stmt/node").and_then(Value::as_object).and_then(|m| m.values().next()) else { return out };
+    let (mut surfacing, mut uncorrelated) = (Vec::new(), Vec::new());
+    let Some(top) = tree.pointer("/stmts/0/stmt/node").and_then(Value::as_object).and_then(|m| m.values().next()) else { return (surfacing, uncorrelated) };
     for cte in top.pointer("/with_clause/ctes").and_then(Value::as_array).into_iter().flatten() {
-        out.extend(cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt"));
-    }
-    if tree.pointer("/stmts/0/stmt/node/SelectStmt").is_some() {
-        for item in top.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
-            from_items(item, &mut out);
+        if let Some(body) = cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt") {
+            uncorrelated.push(body);
+            select(body, &mut surfacing);
         }
     }
-    out
+    if tree.pointer("/stmts/0/stmt/node/SelectStmt").is_some() {
+        surfacing.push(top);
+        for arm in ["larg", "rarg"] {
+            if let Some(arm) = top.get(arm).filter(|a| !a.is_null()) {
+                select(arm, &mut surfacing);
+            }
+        }
+    }
+    let items = ["from_clause", "using_clause"].into_iter().flat_map(|key| top.get(key).and_then(Value::as_array).into_iter().flatten()).chain(top.get("source_relation"));
+    for item in items {
+        from(item, &mut surfacing, &mut uncorrelated);
+    }
+    (surfacing, uncorrelated)
 }
 
 /// Whether a SELECT, as the parse tree's JSON writes it, groups by grouping sets: `ROLLUP`, `CUBE`
@@ -986,6 +1021,8 @@ mod tests {
         // A key that may read an outer query's column nulls every table.
         let lateral = analyze("SELECT s.x FROM o, LATERAL (SELECT o.a AS x FROM u GROUP BY ROLLUP (o.a)) s").unwrap();
         assert_eq!(lateral.nullable_tables, vec!["o".to_string(), "u".to_string()]);
+        // One in a subquery expression reaches the result as the expression's value alone.
+        assert!(analyze("SELECT o.a FROM o WHERE EXISTS (SELECT 1 FROM u GROUP BY ROLLUP (o.a))").unwrap().nullable_tables.is_empty());
         assert!(!analyze("SELECT owner_id, count(*) FROM todos GROUP BY owner_id").unwrap().has_grouping_sets);
         // A write in a WITH query stands below the statement's own, or below a SELECT.
         let nested = |sql: &str| analyze(sql).unwrap().nested_writes;
