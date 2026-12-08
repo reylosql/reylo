@@ -714,8 +714,10 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
   // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a
   // query not yet sent is never sent, and one running gets Postgres's cancel request once it is the
-  // connection's own, with no other caller's statement pipelined behind it. An earlier one has the
-  // signal checked before the statement is sent alone.
+  // connection's head. That request stops whatever the connection runs when it lands, so a statement
+  // another caller already pipelined behind this one can be stopped instead, and on 4.2 so can the
+  // next one sent after it (4.3 holds the connection until the request lands). An earlier version
+  // has the signal checked before the statement is sent alone.
   // A Postgres statement is atomic, so one that may write takes it too.
   const signal = typeof pending.signal === "function" && takesOwnParsers(pending) ? take?.(false) : undefined;
   if (signal !== undefined) pending.signal(signal);
