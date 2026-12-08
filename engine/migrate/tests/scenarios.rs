@@ -12891,7 +12891,7 @@ async fn history_push_records_squashed_migrations_over_the_projects_own_history(
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.url = target.url.clone();
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
-    target.exec("insert into app.a values (1); create schema acme; create table acme.__reylo_migrations (name text primary key, sql text not null, applied_at timestamptz, fingerprint text, catalog text); insert into acme.__reylo_migrations values ('init.sql', 'create table acme.orders (id integer);', now(), null, null);").await;
+    target.exec("insert into app.a values (1); create schema acme; create table acme.orders (id integer); create table acme.__reylo_migrations (name text primary key, sql text not null, applied_at timestamptz, fingerprint text, catalog text); insert into acme.__reylo_migrations values ('init.sql', 'create table acme.orders (id integer);', now(), null, null);").await;
     for name in [a, b] {
         std::fs::remove_file(p.dir.join("migrations").join(name)).unwrap();
     }
