@@ -9,3 +9,10 @@ create table lowered (name text primary key check (lower(name) = 'default'));
 -- A CHECK passes where it is NULL: `id = NULL` holds every row to no value.
 create table cnull (id int primary key check (id = null::int));
 insert into cnull values (1), (2);
+-- A CHECK runs in each writer's session: a timestamp literal against a timestamptz key is converted in that session's time zone.
+create table tzk (id timestamptz primary key check (id = timestamp '2026-01-01'));
+set time zone 'UTC';
+insert into tzk values ('2026-01-01 00:00:00+00');
+set time zone 'America/New_York';
+insert into tzk values ('2026-01-01 05:00:00+00');
+reset time zone;

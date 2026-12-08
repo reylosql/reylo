@@ -1161,8 +1161,10 @@ impl GroupingKeys {
             if !inside || always.contains(&v.to_string()) {
                 return;
             }
-            // `ROLLUP ((a, b))` groups by each of the row's members together.
-            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()) {
+            // `ROLLUP ((a, b))` groups by each of the row's members together; `ROLLUP (ROW(a, b))` by
+            // the row, one value, which is the key.
+            let explicit = v.pointer("/node/RowExpr/row_format").and_then(|f| f.as_i64()) == Some(protobuf::CoercionForm::CoerceExplicitCall as i64);
+            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()).filter(|_| !explicit) {
                 for arg in args {
                     collect(arg, true, always, keys);
                 }

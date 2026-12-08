@@ -4200,10 +4200,12 @@ fn mentions(node: &protobuf::Node, kind: &str) -> bool {
 /// Whether this is the equality operator itself, rather than `= ANY (…)`, `IS NOT DISTINCT FROM`,
 /// or an operator merely spelled with an equals sign.
 /// Whether a validated CHECK holds every row of `relation` to one value of `column`: it equates
-/// the column, NOT NULL, with a literal that is no NULL, under the column's own equality, as a
-/// WHERE's conjunct would pin it (`CHECK (id = 1)`, `CHECK (name = 'default')`). A CHECK passes
-/// where it is NULL, so the column must be NOT NULL and the literal a value: `CHECK (id =
-/// NULL::int)` passes every row.
+/// the column, NOT NULL, with a literal of the column's own type that is no NULL, under the
+/// column's own equality, as a WHERE's conjunct would pin it (`CHECK (id = 1)`, `CHECK (name =
+/// 'default')`). A CHECK passes where it is NULL, so the column must be NOT NULL and the literal a
+/// value: `CHECK (id = NULL::int)` passes every row. And it runs in the session of each write, so
+/// no conversion between types may stand between them, which may read a setting: a `timestamp`
+/// literal against a `timestamptz` column is converted in each writer's time zone.
 fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
     if !catalog.not_null.get(relation).is_some_and(|n| n.contains(column)) {
         return false;
@@ -4217,6 +4219,7 @@ fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
             equated_sides(conjunct).into_iter().any(|(side, value)| {
                 matches!(side.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if matches!(c.fields.as_slice(), [f] if field_name(f) == Some(column)))
                     && is_value_literal(value)
+                    && catalog.column_types.get(relation).and_then(|types| types.get(column)).is_some_and(|t| matches!(value_type(value, catalog, &|_| None), ValueType::Is(v) if v == *t))
                     && equality_bounds(catalog, relation, column, value, &|_| None)
             })
         })
