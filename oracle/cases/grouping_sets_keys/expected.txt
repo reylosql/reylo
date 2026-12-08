@@ -10,6 +10,7 @@ lateral_outer_key.sql: many () -> { x: int4? }
 lateral_outer_sets.sql: many () -> { x: int4? }
 plain_beside_rollup.sql: many () -> { initiator_id: int4, n: int8 }
 rollup.sql: many () -> { initiator_id: int4? }
+row_spelled_twice.sql: many () -> { r: record?, count: int8 }
 set_and_rollup.sql: many () -> { initiator_id: int4? }
 two_tables.sql: many () -> { initiator_id: int4? }
 with_empty.sql: many () -> { initiator_id: int4? }

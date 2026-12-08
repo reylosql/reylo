@@ -4226,12 +4226,18 @@ fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
     })
 }
 
-/// Whether `node` is a literal that is no NULL, under casts to built-in types as the server prints
-/// one (`'default'::text`).
+/// Whether `node` is a literal that is no NULL, as a CHECK stores one: a constant, or a string read
+/// by its type's input function when the CHECK was made (`'default'::text`), as the server prints
+/// one. A cast over another value (`(timestamp '…')::timestamptz`) is a conversion run at each
+/// write, which may read the session's settings.
 fn is_value_literal(node: &protobuf::Node) -> bool {
+    let value = |c: &protobuf::AConst| !c.isnull && c.val.is_some();
     match node.node.as_ref() {
-        Some(NodeEnum::AConst(c)) => !c.isnull && c.val.is_some(),
-        Some(NodeEnum::TypeCast(t)) => t.type_name.as_ref().is_some_and(|n| n.names.len() == 1 || n.names.first().and_then(field_name) == Some("pg_catalog")) && t.arg.as_deref().is_some_and(is_value_literal),
+        Some(NodeEnum::AConst(c)) => value(c),
+        Some(NodeEnum::TypeCast(t)) => {
+            t.type_name.as_ref().is_some_and(|n| n.names.len() == 1 || n.names.first().and_then(field_name) == Some("pg_catalog"))
+                && matches!(t.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::AConst(c)) if value(c) && matches!(c.val, Some(protobuf::a_const::Val::Sval(_))))
+        }
         _ => false,
     }
 }

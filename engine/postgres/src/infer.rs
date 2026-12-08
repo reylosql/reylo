@@ -1270,7 +1270,8 @@ fn key_tree(v: &serde_json::Value) -> serde_json::Value {
                         fields.drain(..fields.len() - 1);
                     }
                 }
-                map.into_iter().map(|(k, v)| (k, unqualified(v))).collect()
+                // `ROW(a, b)` and `(a, b)` are one value spelled two ways.
+                map.into_iter().filter(|(k, _)| k != "row_format").map(|(k, v)| (k, unqualified(v))).collect()
             }
             serde_json::Value::Array(items) => items.into_iter().map(unqualified).collect(),
             other => other,

@@ -16,3 +16,10 @@ insert into tzk values ('2026-01-01 00:00:00+00');
 set time zone 'America/New_York';
 insert into tzk values ('2026-01-01 05:00:00+00');
 reset time zone;
+-- A cast over another value is a conversion run at each write, in the writer's time zone.
+create table tzc (id timestamptz primary key check (id = (timestamp '2026-01-01')::timestamptz));
+set time zone 'UTC';
+insert into tzc values ('2026-01-01 00:00:00+00');
+set time zone 'America/New_York';
+insert into tzc values ('2026-01-01 05:00:00+00');
+reset time zone;
