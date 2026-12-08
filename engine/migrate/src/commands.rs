@@ -322,7 +322,7 @@ tokio::task_local! {
 /// Which database `--url` named, for the commands a run suggests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NamedUrl {
-    /// A development command's (`migrate dev`, `db push`, `db reset`, `db wipe`): the development
+    /// A development command's (`migrate dev`, `migrate new`, `db push`, `db reset`, `db wipe`): the development
     /// database itself, which every command it suggests runs on.
     Development,
     /// Any other command's: the database it read or changed, which a development command never runs on.
@@ -341,7 +341,7 @@ const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate statu
 
 /// The commands that change a development database, which a database `--url` named runs only where a
 /// development command named it.
-const IN_DEVELOPMENT: [&str; 4] = ["reylo migrate dev", "reylo db push", "reylo db reset", "reylo db wipe"];
+const IN_DEVELOPMENT: [&str; 5] = ["reylo migrate dev", "reylo migrate new", "reylo db push", "reylo db reset", "reylo db wipe"];
 
 /// `command` as a fix prints it: with `--url <url>` where `--url` named the database it runs on,
 /// after the command's name for `reylo run`, whose SQL comes last. After a development command, that
@@ -14535,7 +14535,7 @@ mod tests {
         let cases: serde_json::Value = serde_json::from_str(include_str!("../tests/lock-refusal-cases.json")).expect("valid cases");
         for (k, case) in cases["cases"].as_array().expect("its cases").iter().enumerate() {
             let files: Vec<(&str, &str)> = case["files"].as_object().expect("its files").iter().map(|(path, text)| (path.as_str(), text.as_str().expect("a file's text"))).collect();
-            let (opts, root) = temporary_project(&files);
+            let (opts, root) = temporary_project_in(case["dir"].as_str().unwrap_or("reylo"), &files);
             let printed: Vec<String> = file_refusals(&opts).iter().map(|p| format!("{}\n{}", p.title, p.lines.join("\n")).replace(&format!("{}{}", root.0.display(), std::path::MAIN_SEPARATOR), "")).collect();
             let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
             assert_eq!(printed, vec![refusal.join("\n").replace("{reylo}", env!("CARGO_PKG_VERSION"))], "{} ({k})", case["why"]);
@@ -14553,6 +14553,11 @@ mod tests {
 
     /// A project of `files`, each by its path from the project's root, in a directory of its own.
     fn temporary_project(files: &[(&str, &str)]) -> (Options, Temporary) {
+        temporary_project_in("reylo", files)
+    }
+
+    /// [`temporary_project`] whose files are in `dir`, as the project file's `dir` names it.
+    fn temporary_project_in(dir: &str, files: &[(&str, &str)]) -> (Options, Temporary) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("reylo-project-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
@@ -14561,7 +14566,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        let home = root.join("reylo");
+        let home = root.join(dir);
         let opts = Options { url: String::new(), shadow_url: None, dir: home.join("migrations"), schema: home.join("schema.sql"), declared: None, lock: home.join(lock::LOCK), cache: home.join(".cache"), root: root.clone(), embedded: None, exclude: Default::default(), strict_checks: true };
         (opts, Temporary(root))
     }
@@ -14593,7 +14598,7 @@ mod tests {
             for command in ["reylo migrate dev", "reylo db reset", "reylo migrate deploy --dry-run"] {
                 assert_eq!(on_its_database(command, true), format!("{command} --url <url>"), "the development database is the one named");
             }
-            assert_eq!(on_its_database("reylo migrate new <name>", false), "reylo migrate new <name>");
+            assert_eq!(on_its_database("reylo migrate new <name>", false), "reylo migrate new <name> --url <url>", "new reads the development database too");
         })
         .await;
     }

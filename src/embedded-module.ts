@@ -178,6 +178,13 @@ function declaredBeside(project: { root: string; file: string | undefined; schem
   return `${file} sets migrate.schema, and ${shown(schemaPath)} is here too: the schema is declared in one place, so delete ${shown(schemaPath)}, or take migrate.schema out of ${file}`;
 }
 
+/** A path as one word of a shell command, quoted where a shell would split or read it, as `reylo migrate` writes one (`shell_word` in engine/migrate/src/commands.rs). */
+function shellWord(path: string): string {
+  if (/^[A-Za-z0-9_.$\/-]*$/.test(path)) return path;
+  if (process.platform === "win32") return `"${path.replace(/"/g, '\\"')}"`;
+  return `'${path.replace(/'/g, "'\\''")}'`;
+}
+
 /** A refusal as `reylo migrate` prints it, uncoloured: its title, then each line under it. */
 function refusal(title: string, ...lines: string[]): string {
   return [title, ...lines].join("\n");
@@ -208,8 +215,8 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const is = `${shown}/reylo.lock`;
   if (existsSync(oldPath)) {
     const error = existsSync(lockPath)
-      ? refusal(`Both ${was} and ${is} exist`, `  Reylo reads ${is}, and ignores ${was}, the lock's name before 0.8.0.`, `  Delete ${was} in git:`, `    git rm ${was}`, `  Delete ${was} in jj:`, `    rm ${was}`)
-      : refusal(`The lock still has its old name, ${was}`, "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.", "  Rename it in git:", `    git mv ${was} ${is}`, "  Rename it in jj:", `    mv ${was} ${is}`);
+      ? refusal(`Both ${was} and ${is} exist`, `  Reylo reads ${is}, and ignores ${was}, the lock's name before 0.8.0.`, `  Delete ${was} in git:`, `    git rm ${shellWord(was)}`, `  Delete ${was} in jj:`, `    rm ${shellWord(was)}`)
+      : refusal(`The lock still has its old name, ${was}`, "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.", "  Rename it in git:", `    git mv ${shellWord(was)} ${shellWord(is)}`, "  Rename it in jj:", `    mv ${shellWord(was)} ${shellWord(is)}`);
     return { error, watched };
   }
   // Every other entry but a hidden one is refused, lock or not (`stray_problem`); a `.sql` file's rename is left to `reylo migrate`, which names the time to give it.
@@ -226,7 +233,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     const dev = "    reylo migrate dev";
     // Two branches that each added a migration leave a merge's conflict markers in the lock.
     if (CONFLICT.test(lock)) {
-      const keep = (lead: string, command: string) => [`  Keep main's lines ${lead}:`, `    ${command} ${is}`];
+      const keep = (lead: string, command: string) => [`  Keep main's lines ${lead}:`, `    ${command} ${shellWord(is)}`];
       return { error: refusal("The lock has a merge conflict", "  Another branch added migrations too.", ...keep("when merging main in with git", "git checkout --theirs"), ...keep("when rebasing onto main with git", "git checkout --ours"), ...keep("after jj rebase onto main", "jj resolve --tool :ours"), "  Then run this branch's migrations after main's, locking them again:", dev), watched };
     }
     const read = readLock(lock);

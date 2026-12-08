@@ -285,11 +285,24 @@ pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
         return None;
     }
     let (was, is) = (format!("{shown}/reylo-lock.yaml"), format!("{shown}/reylo.lock"));
+    let (was_word, is_word) = (shell_word(&was), shell_word(&is));
     Some(if home.join("reylo.lock").is_file() {
-        format!("Both {was} and {is} exist\n  Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0.\n  Delete {was} in git:\n    git rm {was}\n  Delete {was} in jj:\n    rm {was}")
+        format!("Both {was} and {is} exist\n  Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0.\n  Delete {was} in git:\n    git rm {was_word}\n  Delete {was} in jj:\n    rm {was_word}")
     } else {
-        format!("The lock still has its old name, {was}\n  Reylo ignores it under that name, and without a lock it would run the migrations in name order.\n  Rename it in git:\n    git mv {was} {is}\n  Rename it in jj:\n    mv {was} {is}")
+        format!("The lock still has its old name, {was}\n  Reylo ignores it under that name, and without a lock it would run the migrations in name order.\n  Rename it in git:\n    git mv {was_word} {is_word}\n  Rename it in jj:\n    mv {was_word} {is_word}")
     })
+}
+
+/// A path as one word of a shell command, quoted where a shell would split or read it, as `reylo
+/// migrate` writes one (`shell_word` in engine/migrate/src/commands.rs).
+fn shell_word(path: &str) -> String {
+    if path.chars().all(|c| c.is_ascii_alphanumeric() || "_.$-/".contains(c)) {
+        return path.to_string();
+    }
+    if cfg!(windows) {
+        return format!("\"{}\"", path.replace('"', "\\\""));
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 /// The files a statement's analysis depends on beside the statement, which a build script names
@@ -976,8 +989,9 @@ mod tests {
     fn the_lock_under_its_old_name_is_refused_as_reylo_migrate_refuses_it() {
         let cases = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/migrate/tests/lock-refusal-cases.json")).expect("the shared cases");
         let cases: serde_json::Value = serde_json::from_str(&cases).expect("valid cases");
-        let old: Vec<&serde_json::Value> = cases["cases"].as_array().expect("its cases").iter().filter(|c| c["files"].get("reylo/reylo-lock.yaml").is_some()).collect();
-        assert_eq!(old.len(), 2, "the old name alone, and beside the lock");
+        let dir = |c: &serde_json::Value| c["dir"].as_str().unwrap_or("reylo").to_string();
+        let old: Vec<&serde_json::Value> = cases["cases"].as_array().expect("its cases").iter().filter(|c| c["files"].get(format!("{}/reylo-lock.yaml", dir(c))).is_some()).collect();
+        assert_eq!(old.len(), 3, "the old name alone, beside the lock, and in a directory a shell splits");
         for (k, case) in old.into_iter().enumerate() {
             let root = std::env::temp_dir().join(format!("reylo-build-old-lock-{}-{k}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -987,7 +1001,7 @@ mod tests {
                 std::fs::write(path, text.as_str().expect("a file's text")).unwrap();
             }
             let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
-            assert_eq!(old_lock(&root.join("reylo"), "reylo"), Some(refusal.join("\n")), "{}", case["why"]);
+            assert_eq!(old_lock(&root.join(dir(case)), &dir(case)), Some(refusal.join("\n")), "{}", case["why"]);
             std::fs::remove_dir_all(&root).unwrap();
         }
         let home = std::env::temp_dir().join(format!("reylo-build-no-old-lock-{}", std::process::id()));

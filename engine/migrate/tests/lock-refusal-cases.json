@@ -1,5 +1,5 @@
 {
-  "about": "What every migration command refuses in a project's lock and migrations directory, as the command line prints it: each case's files, relative to the project's root, and the refusal's lines, its title first, `{reylo}` standing for the reader's own version. The bundler plugin's check (src/embedded-module.ts) and the Rust build's (rust/reylo-build/src/analysis.rs) print the same text, and the tests of all three read every case here, so none can drift from the others.",
+  "about": "What every migration command refuses in a project's lock and migrations directory, as the command line prints it: each case's files, relative to the project's root, in the directory its `dir` names (`reylo` where it names none), and the refusal's lines, its title first, `{reylo}` standing for the reader's own version. The bundler plugin's check (src/embedded-module.ts) and the Rust build's (rust/reylo-build/src/analysis.rs) print the same text, and the tests of all three read every case here, so none can drift from the others.",
   "cases": [
     {
       "why": "The lock under its name before 0.8.0, alone.",
@@ -200,6 +200,43 @@
         "    reylo migrate dev",
         "  If only formatting or comments changed, update the lock:",
         "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "A merge's conflict markers in the lock of a directory whose name a shell splits.",
+      "dir": "my reylo",
+      "files": {
+        "my reylo/reylo.lock": "version: 1\nmigrations:\n<<<<<<< HEAD\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n=======\n  - name: 20260102000000_b.sql\n    checksum: 00000000\n>>>>>>> branch\n",
+        "my reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "my reylo/migrations/20260102000000_b.sql": "create table b (id int);\n"
+      },
+      "refusal": [
+        "The lock has a merge conflict",
+        "  Another branch added migrations too.",
+        "  Keep main's lines when merging main in with git:",
+        "    git checkout --theirs 'my reylo/reylo.lock'",
+        "  Keep main's lines when rebasing onto main with git:",
+        "    git checkout --ours 'my reylo/reylo.lock'",
+        "  Keep main's lines after jj rebase onto main:",
+        "    jj resolve --tool :ours 'my reylo/reylo.lock'",
+        "  Then run this branch's migrations after main's, locking them again:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "The lock under its name before 0.8.0, in a directory whose name a shell splits.",
+      "dir": "my reylo",
+      "files": {
+        "my reylo/reylo-lock.yaml": "version: 1\nmigrations:\n",
+        "my reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "The lock still has its old name, my reylo/reylo-lock.yaml",
+        "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.",
+        "  Rename it in git:",
+        "    git mv 'my reylo/reylo-lock.yaml' 'my reylo/reylo.lock'",
+        "  Rename it in jj:",
+        "    mv 'my reylo/reylo-lock.yaml' 'my reylo/reylo.lock'"
       ]
     }
   ]

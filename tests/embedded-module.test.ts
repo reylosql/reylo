@@ -236,15 +236,18 @@ test("the lock under its old name, alone or beside the lock, gives migrate the e
 
 // The cases engine/migrate/src/commands.rs's and rust/reylo-build's tests read too, so that each refusal reads as `reylo migrate` prints it.
 test("each refusal of the lock and the migrations directory reads as reylo migrate prints it", async () => {
-  type Case = { why: string; files: Record<string, string>; refusal: string[] };
+  type Case = { why: string; dir?: string; files: Record<string, string>; refusal: string[] };
   const { cases }: { cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/migrate/tests/lock-refusal-cases.json", import.meta.url), "utf8"));
+  // Windows' shells take a quoted word in double quotes.
+  const quoted = (text: string) => (process.platform === "win32" ? text.replace(/'([^']*)'/g, '"$1"') : text);
   for (const c of cases) {
     const root = project();
+    if (c.dir !== undefined) writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./dev.sqlite\ndir: ${c.dir}\n`);
     for (const [path, text] of Object.entries(c.files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), text);
     }
-    assert.equal((await projectMigrations(root)).error, c.refusal.join("\n").replace("{reylo}", REYLO_VERSION), c.why);
+    assert.equal((await projectMigrations(root)).error, quoted(c.refusal.join("\n").replace("{reylo}", REYLO_VERSION)), c.why);
     rmSync(root, { recursive: true, force: true });
   }
 });

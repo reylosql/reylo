@@ -535,7 +535,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(in_scope(&parsed, &opts, matches!(command, "migrate dev" | "db push" | "db reset" | "db wipe"), async {
+    let result = rt.block_on(in_scope(&parsed, &opts, matches!(command, "migrate dev" | "migrate new" | "db push" | "db reset" | "db wipe"), async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
