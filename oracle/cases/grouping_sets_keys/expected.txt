@@ -11,6 +11,15 @@ explicit_row.sql: many () -> { a: int4?, count: int8 }
 explicit_row_in_rollup.sql: many () -> { r: record?, count: int8 }
 key_between.sql: many () -> { w: bool? }
 key_cast_to_own_type.sql: many () -> { a: int4? }
+key_default_name.sql: many () -> { coalesce: int4?, count: int8 }
+key_default_name_beside_its_column.sql: many () -> { upper: text(¬NUL)?, count: int8 }
+key_default_name_in_array.sql: one () -> { arr: int4?[] }
+key_default_name_in_cte.sql: many () -> { coalesce: int4?, count: int8 }
+key_default_name_inserted.sql: many () -> { v: int4? }
+key_default_name_operator.sql: many () -> { ?column?: int4?, count: int8 } !! reylo23: Column 1 has no name: the database calls it "?column?", which is no identifier and may differ on another driver or server. Give it one with `as`.
+key_function_notation_key.sql: many () -> { x: int4?, count: int8 }
+key_function_notation_renamed.sql: many () -> { aa: int4?, count: int8 }
+key_function_notation_target.sql: many () -> { x: int4?, count: int8 }
 key_in_array_subquery.sql: many () -> { arr: int4?[]? }
 key_qualified_function.sql: many () -> { l: text(¬NUL)? }
 key_row_field.sql: many () -> { a: int4? } value

@@ -1072,7 +1072,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
         let claim = match &keys {
-            Some(keys) => claim.map(|c| keys.null(c, Some((position, rt.name.as_str(), starred)), val, trust)),
+            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::target_name(rt).unwrap_or_default().as_str(), starred)), val, trust)),
             None => claim,
         };
         if plan.star {
@@ -1113,7 +1113,8 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
                 return None;
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-            Some(keys.holds(&tree, trust, true) || keys.is_key(Some((position, rt.name.as_str(), false)), &tree))
+            let name = crate::jsonshape::target_name(rt).unwrap_or_default();
+            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_str(), false)), &tree))
         })
         .collect()
 }
@@ -1225,7 +1226,10 @@ impl GroupingKeys {
         for (position, target) in s.target_list.iter().enumerate() {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
             let Some(val) = rt.val.as_deref() else { continue };
-            if (!rt.name.is_empty() && keys.names.contains(&rt.name)) || keys.positions.contains(&(position + 1)) {
+            // A bare name in the GROUP BY may be an output column's, its alias or else the name
+            // Postgres gives it (`rollup (coalesce)`).
+            let name = crate::jsonshape::target_name(rt).unwrap_or_default();
+            if (!name.is_empty() && keys.names.contains(&name)) || keys.positions.contains(&(position + 1)) {
                 let val = serde_json::to_value(val).unwrap_or_default();
                 keys.trees.push(key_tree(&val).to_string());
                 let read = column_names(&val);
@@ -1300,11 +1304,15 @@ fn aggregated(v: &serde_json::Value, trust: &Trust) -> bool {
 }
 
 /// The names one node reads: a column reference's column (a whole row's, for its alias alone),
-/// and the fields a selection from a row picks; `*` is none.
+/// the fields a selection from a row picks, and the name of a call of one argument, which may be
+/// a column of the row it is given (`a(t)` is `t.a`); `*` is none.
 fn read_names(v: &serde_json::Value) -> Vec<String> {
     let names = |list: Option<&serde_json::Value>| -> Vec<String> { list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(|s| s.as_str()).map(String::from)).collect() };
     let mut out: Vec<String> = names(v.pointer("/node/ColumnRef/fields")).into_iter().last().into_iter().collect();
     out.extend(names(v.pointer("/node/AIndirection/indirection")));
+    if v.pointer("/node/FuncCall/args").and_then(|a| a.as_array()).is_some_and(|a| a.len() == 1) {
+        out.extend(names(v.pointer("/node/FuncCall/funcname")).into_iter().last());
+    }
     out
 }
 
@@ -3336,7 +3344,9 @@ impl Reader<'_> {
         let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
-        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, None, inner, self.trust) } else { value };
+        // Its one target is output column 1, by the name it carries.
+        let name = single_target(select).and_then(crate::jsonshape::target_name).unwrap_or_default();
+        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_str(), false)), inner, self.trust) } else { value };
         if array {
             // Its elements are the subquery's values: arrays of arrays where they are arrays
             // ([`Nesting`]), and as the subquery's target says otherwise. A column it collects is

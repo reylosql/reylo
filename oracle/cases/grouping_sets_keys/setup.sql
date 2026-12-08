@@ -14,3 +14,4 @@ create table usage_rows (user_id int not null, model text, cost bigint);
 -- Postgres matches a grouping key by meaning, not by how it is spelled.
 create table g (id int primary key, a int not null, b int, s text not null);
 insert into g values (1, 1, null, 'x'), (2, 2, 5, 'y'), (3, 3, 6, 'z');
+create table t2 (v int);
