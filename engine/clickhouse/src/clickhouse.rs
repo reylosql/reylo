@@ -831,28 +831,28 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     }
     let tables = crate::tree::tables(&parsed_lines);
     let text = parameters.text(body, &lexed, &typed_with).sql;
-    let emptied = |names: &[&String]| {
-        let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
-        own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
-    };
+    let filters = |names: &[&String]| names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
+    // Each on a line of its own, past a comment the statement ends with.
+    let emptied = |names: &[&String]| own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{}}}", filters(names)), Vec::new(), Scope::Statement));
+    let emptied_tree = |names: &[&String]| host.query(&format!("{TREE}{tree_text}\nSETTINGS additional_table_filters = {{{}}}", filters(names)), Vec::new(), Scope::Statement);
     let mut states: Vec<Rows> = Vec::new();
-    // The tree with every table read as empty too, which may fold away the aggregate a CASE holds
-    // where a subquery finds no row: a row count both trees prove holds ([`crate::tree::Rows::and`]).
-    let mut empty_tree: Option<Rows> = None;
+    // The trees with tables read as empty too, which may fold away the aggregate a CASE holds where
+    // a subquery finds no row: a row count every tree proves holds ([`crate::tree::Rows::and`]).
+    let mut empty_trees: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         let all: Vec<&String> = tables.iter().collect();
-        let filters = all.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
-        let (described, tree) = (emptied(&all), host.query(&format!("{TREE}{tree_text} SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement));
+        let (described, tree) = (emptied(&all), emptied_tree(&all));
         let (described, tree) = (described?, tree?);
-        empty_tree = tree.ok();
+        empty_trees.extend(tree.ok());
         match described {
             Ok(empty) => states.push(empty),
             // A read-only session takes no setting, and one a profile's constraint fixes no other.
             Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
             Err(_) if tables.len() > 1 => {
-                let alone: Vec<_> = tables.iter().map(|table| emptied(&[table])).collect();
-                for state in alone {
+                let alone: Vec<_> = tables.iter().map(|table| (emptied(&[table]), emptied_tree(&[table]))).collect();
+                for (state, tree) in alone {
                     states.extend(state?.ok());
+                    empty_trees.extend(tree?.ok());
                 }
             }
             Err(_) => {}
@@ -917,10 +917,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
-    let proven = match &empty_tree {
-        Some(empty) => crate::tree::rows(&lines).and(crate::tree::rows(&node_lines(empty))),
-        None => crate::tree::rows(&lines),
-    };
+    let proven = empty_trees.iter().fold(crate::tree::rows(&lines), |proven, empty| proven.and(crate::tree::rows(&node_lines(empty))));
     // The session's settings, each by its name: one the server does not list is not at its default.
     let session = settings.ok().unwrap_or_default();
     let value = |name: &str| session.iter().find(|row| row.first().and_then(as_str) == Some(name)).and_then(|row| row.get(1).and_then(as_str));

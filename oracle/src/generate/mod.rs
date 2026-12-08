@@ -184,10 +184,24 @@ impl Servers {
         }
     }
 
-    /// Whether the dialect's server answers a connection made anew, which then stands in for the
-    /// one a run lost. A server that crashed on a statement, or was stopped, answers none, and
-    /// every case after it would fail before its checks. SQLite runs in the oracle itself.
-    async fn answers(&mut self, target: Target) -> bool {
+    /// Whether the dialect's server answers a connection made anew within some ten seconds, which
+    /// then stands in for the one a run lost: one that restarts, as after a crash a server in
+    /// recovery or under a restart policy does, answers again. A server that crashed on a
+    /// statement, or was stopped, answers none, and every case after it would fail before its
+    /// checks. SQLite runs in the oracle itself.
+    pub(super) async fn answers(&mut self, target: Target) -> bool {
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            if self.answers_now(target).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn answers_now(&mut self, target: Target) -> bool {
         match target.dialect {
             Dialect::Postgres => match self.url.clone() {
                 Some(url) => crate::connect_admin(&url).await.map(|connected| self.postgres = Some(connected)).is_ok(),

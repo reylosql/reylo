@@ -429,24 +429,27 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
-    drawn_names(sql, &mut analysis);
+    drawn_names(sql, ddl, &mut analysis);
     let unique_keys = t.tables.iter().map(|(name, info)| (name.clone(), info.unique_keys.clone())).collect();
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
 }
 
-/// SQLite names a view's columns of one name apart, `c0`, `c0:1` up to `c0:4`, and past the fourth
-/// with a number it draws at random each time a connection reads the schema
-/// (`sqlite3ColumnsFromExprList`): such a column's name is no name a run gives it, and a row keyed
-/// by it changes from run to run. A name of a number past 4 beside a column of its own name, or of
-/// another number of it, is refused.
-fn drawn_names(sql: &str, analysis: &mut Analysis) {
+/// SQLite names the columns of one name a view, a subquery or a WITH query gives apart, `c0`, `c0:1`
+/// up to `c0:4`, and past the fourth with a number it draws at random each time it reads the schema
+/// or prepares the statement (`sqlite3ColumnsFromExprList`): such a column's name is no name a run
+/// gives it, and a row keyed by it changes from run to run. A name of a number past 4 beside a
+/// column of its own name, or of another number of it, is refused, where neither the statement nor
+/// the schema writes it: a name either writes, as an alias `"09:30"` beside `"09:00"` or a column
+/// a `create table … as` stored, is the same each time.
+fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
     let numbered = |name: &str| name.rsplit_once(':').and_then(|(base, n)| (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (base.to_string(), n.parse::<u64>().unwrap_or(u64::MAX))));
     let mut found = Vec::new();
     for (i, column) in analysis.columns.iter().enumerate() {
         let Some((base, _)) = numbered(&column.name).filter(|&(_, n)| n > 4) else { continue };
         let beside = analysis.columns.iter().enumerate().any(|(k, other)| k != i && (other.name == base || numbered(&other.name).is_some_and(|(b, _)| b == base)));
-        if beside {
-            let message = format!("Column {} is one of a view's columns named {base}, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema, so its name differs from run to run. Give the view's columns names of their own with `as`.", i + 1);
+        let written = sql.contains(column.name.as_str()) || ddl.iter().any(|d| d.contains(column.name.as_str()));
+        if beside && !written {
+            let message = format!("Column {} is one of several columns named {base}, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema or prepares the statement, so its name differs from run to run. Give the columns names of their own with `as` where the view, subquery or WITH query makes them.", i + 1);
             found.push(crate::analysis::diag(message, 0, sql.trim_end().len(), crate::analysis::UNNAMED_COLUMN));
         }
     }
@@ -5600,7 +5603,15 @@ mod tests {
         let a = analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered");
         assert!(a.columns.is_empty(), "{:?}", a.columns);
         assert_eq!(a.diagnostics.len(), 1, "{:?}", a.diagnostics);
-        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of a view's columns named c0, "), "{}", a.diagnostics[0].message);
+        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of several columns named c0, "), "{}", a.diagnostics[0].message);
+    }
+
+    #[test]
+    fn a_name_a_statement_writes_is_no_draw() {
+        // Aliases by time slot keep the names written, whatever they look like.
+        let a = analyzed("select 1 as \"09:00\", 2 as \"09:30\", 3 as \"09:45\"");
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["09:00", "09:30", "09:45"]);
     }
 
     /// The whole path, schema query included, as the host drives it.
