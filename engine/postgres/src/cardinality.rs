@@ -3001,7 +3001,7 @@ fn target_positions(s: &SelectStmt) -> Vec<Option<usize>> {
     s.target_list
         .iter()
         .map(|t| {
-            let star = matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(r)) if r.val.as_deref().is_some_and(expands));
+            let star = matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(r)) if r.val.as_deref().is_some_and(crate::infer::spreads));
             if star {
                 at = None;
             }

@@ -5134,7 +5134,7 @@ fn insert_target(sql: &str, insert: &syntax::postgres::protobuf::InsertStmt) -> 
                 let Some(NodeEnum::List(items)) = row.node.as_ref() else { return None };
                 width = Some(width.map_or(items.items.len(), |w: usize| w.min(items.items.len())));
                 // The items after a `(composite).*` are not at their own positions.
-                let star = items.items.iter().position(expands);
+                let star = items.items.iter().position(crate::infer::spreads);
                 starred |= star.is_some();
                 for (i, item) in items.items.iter().enumerate().take(star.unwrap_or(usize::MAX)) {
                     if matches!(item.node.as_ref(), Some(NodeEnum::SetToDefault(_))) && !defaults.contains(&i) {
@@ -5147,7 +5147,7 @@ fn insert_target(sql: &str, insert: &syntax::postgres::protobuf::InsertStmt) -> 
             }
         }
         Some(NodeEnum::SelectStmt(select)) if select.op == syntax::postgres::protobuf::SetOperation::SetopNone as i32 => {
-            let star = select.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(expands)));
+            let star = select.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(crate::infer::spreads)));
             width = (!star).then_some(select.target_list.len());
         }
         _ => width = None,
@@ -5243,7 +5243,7 @@ fn column_spans(sql: &str, rewritten: &Rewritten) -> Vec<(usize, usize)> {
     let starts: Vec<usize> = targets.iter().map(|rt| rewritten.to_original(rt.location.max(0) as usize).min(sql.len())).collect();
     let mut spans = Vec::new();
     for (k, rt) in targets.iter().enumerate() {
-        if rt.val.as_deref().is_some_and(expands) {
+        if rt.val.as_deref().is_some_and(crate::infer::spreads) {
             break;
         }
         let start = starts[k];
