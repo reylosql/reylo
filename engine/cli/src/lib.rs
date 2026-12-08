@@ -111,7 +111,7 @@ Commands:
       -- <command>         Then run the command, such as your build, typed against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
-  release                  Free this database from an interrupted run (Aurora DSQL)
+  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
