@@ -21,7 +21,7 @@ import { listening, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 import { CLAUSE, columnsOf, isClause, type Clause, type Column } from "./clauses.ts";
 
-export { count, orderBy, skip, sql, take, where } from "./clauses.ts";
+export { count, limit, offset, orderBy, sql, where } from "./clauses.ts";
 export type { Clause, Column, Fragment } from "./clauses.ts";
 
 export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, SqliteClient, SyncClientFor } from "./execute.ts";

@@ -47,7 +47,7 @@ export type ClauseBody = { readonly stage: Stage; readonly fragment?: Fragment; 
 export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]) => QueryModule<D>;
 
 /**
- * A clause a query takes with `.with(...)`: `where`, `orderBy`, `take`, `skip`, `count`. `Need` is
+ * A clause a query takes with `.with(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
  * the columns it names, which the query's rows must hold; `Out` is `count` for a clause whose query
  * returns one number.
  */
@@ -102,7 +102,7 @@ export function orderBy<const Vs extends readonly unknown[]>(strings: TemplateSt
  *
  * @preview A new release may change it.
  */
-export function take(n: number): Clause {
+export function limit(n: number): Clause {
   return { [CLAUSE]: { stage: "limit", n, assemble } };
 }
 
@@ -111,7 +111,7 @@ export function take(n: number): Clause {
  *
  * @preview A new release may change it.
  */
-export function skip(n: number): Clause {
+export function offset(n: number): Clause {
   return { [CLAUSE]: { stage: "offset", n, assemble } };
 }
 
@@ -140,7 +140,7 @@ export function columnsOf(module: QueryModule): Record<`$${string}`, Column> {
 // What comes in order: a filter and a sort read the same rows whichever comes first, a page takes
 // them sorted and filtered, and a count counts them.
 const RANK: Record<Stage, number> = { where: 0, order: 0, limit: 1, offset: 1, count: 2 };
-const NAME: Record<Stage, string> = { where: "A filter", order: "A sort", limit: "take()", offset: "skip()", count: "count()" };
+const NAME: Record<Stage, string> = { where: "A filter", order: "A sort", limit: "limit()", offset: "offset()", count: "count()" };
 
 // The query module of `module` with `clauses`: the clauses `module` already holds, from an earlier
 // `.with`, and these after them, all in one query around the statement of the module they were
@@ -164,7 +164,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   // query; a module without it holds another statement, or was built before reylo said.
   const outer = query.outer;
   if (outer === undefined) refuse("A query takes clauses where Reylo read its statement as a query, and this one is not, or its module was built by an earlier reylo: build it again with this version of reylo (reylo generate typescript writes the files it wrote). A query defined by hand passes outer: {} with defineQuery to say it is a query that ends with no order by or limit.");
-  if (outer!.limit) refuse("A query takes take and skip where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.");
+  if (outer!.limit) refuse("A query takes limit() and offset() where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.");
   if (outer!.order) refuse("A query takes clauses where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: leave the order by out of the file.");
   if (outer!.lock) refuse("A query takes clauses where its statement locks no rows, and this one locks the rows it reads, every one before the clauses filter them.");
   if (outer!.writes) refuse("A query takes clauses where its statement only reads, and this one writes in its with, which a database takes only at the top of a statement.");
@@ -196,7 +196,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     if (RANK[stage] > RANK[last]) last = stage;
   }
   const counting = once.has("count");
-  if (counting && (once.has("limit") || once.has("offset"))) reject("count() counts the rows a query's filters keep, and takes no take() or skip().");
+  if (counting && (once.has("limit") || once.has("offset"))) reject("count() counts the rows a query's filters keep, and takes no limit() or offset().");
   const base = compile(query);
   const quote = dialect === "mysql" ? (n: string) => `\`${n.replaceAll("`", "``")}\`` : (n: string) => `"${n.replaceAll('"', '""')}"`;
   // The statement up to its last token, where the engine found one followed by semicolons or
@@ -262,11 +262,11 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   };
   // The page is bound, as a statement's own `limit :n` is, so that every page is one statement,
   // which a driver prepares once.
-  const limit = clauses.find((c) => c[CLAUSE].stage === "limit");
-  const offset = clauses.find((c) => c[CLAUSE].stage === "offset");
-  if (limit) text += ` limit ${bind(rows(limit[CLAUSE].n, "take()"), "int", "take")}`;
-  else if (offset && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
-  if (offset) text += ` offset ${bind(rows(offset[CLAUSE].n, "skip()"), "int", "skip")}`;
+  const limited = clauses.find((c) => c[CLAUSE].stage === "limit");
+  const offsetted = clauses.find((c) => c[CLAUSE].stage === "offset");
+  if (limited) text += ` limit ${bind(rows(limited[CLAUSE].n, "limit()"), "int", "limit")}`;
+  else if (offsetted && dialect !== "postgres") text += dialect === "mysql" ? " limit 18446744073709551615" : " limit -1";
+  if (offsetted) text += ` offset ${bind(rows(offsetted[CLAUSE].n, "offset()"), "int", "offset")}`;
   // Each stand-in as the dialect's placeholder, its mark at its place in the text, which a driver
   // that takes the statement in pieces or writes values into it reads.
   const head = opening.length + inner.length;

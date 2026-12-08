@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { count, defineQuery, orderBy, skip, sql, take, where, type Query } from "../src/index.ts";
+import { count, defineQuery, limit, offset, orderBy, sql, where, type Query } from "../src/index.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
@@ -60,14 +60,14 @@ async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Q
   if (search !== undefined) filtered = filtered.with(where`${title} like ${`%${search}%`}`);
   filtered = filtered.with(where`${points} > ${5}`);
   assert.deepEqual((await run(filtered)).map((r) => r.id), [3, 2]);
-  assert.deepEqual((await run(filtered.with(take(1)))).map((r) => r.id), [3]);
+  assert.deepEqual((await run(filtered.with(limit(1)))).map((r) => r.id), [3]);
   assert.equal(await total(filtered.with(count())), 2);
   assert.deepEqual(ids(await run(q)), [1, 2, 3, 5]);
   assert.deepEqual((await run(q.with(where`${author} is not null`, orderBy`${author} asc`, orderBy`${id} desc`))).map((r) => r.id), [1, 3, 5]);
-  assert.deepEqual((await run(q.with(orderBy`${id} asc`, take(2), skip(1)))).map((r) => r.id), [2, 3]);
-  assert.deepEqual((await run(q.with(orderBy`${id} asc`, skip(1), take(2)))).map((r) => r.id), [2, 3]);
-  assert.deepEqual((await run(q.with(orderBy`${id} asc`, skip(3)))).map((r) => r.id), [5]);
-  assert.deepEqual((await run(q.with(orderBy`${id} asc`, take(0)))).map((r) => r.id), []);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, limit(2), offset(1)))).map((r) => r.id), [2, 3]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, offset(1), limit(2)))).map((r) => r.id), [2, 3]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, offset(3)))).map((r) => r.id), [5]);
+  assert.deepEqual((await run(q.with(orderBy`${id} asc`, limit(0)))).map((r) => r.id), []);
 }
 
 function refusals(q: Posts) {
@@ -75,15 +75,15 @@ function refusals(q: Posts) {
   const filter = where`${points} > ${1}`;
   assert.throws(() => q.with(where`${{ [Symbol.for("reylo.column")]: "nope" } as never} = ${1}`), /posts\.sql: A filter names the column "nope", which this query doesn't return: it returns "id", "title", "points", "author"\./);
   assert.throws(() => q.with(where`${points} = ${undefined}`), /A filter binds undefined at its value 2: give the clause only where its value is defined\./);
-  assert.throws(() => q.with(take(-1)), /take\(\) takes a whole number of rows, 0 or more; got -1\./);
-  assert.throws(() => q.with(take("10" as never)), /take\(\) takes a whole number of rows, 0 or more; got "10"\./);
-  assert.throws(() => q.with(take(1), filter), /A filter can't come after take\(\): a query filters and sorts its rows, then pages them, then counts them, so give it before\./);
-  assert.throws(() => q.with(skip(1)).with(orderBy`${id}`), /A sort can't come after skip\(\)/);
+  assert.throws(() => q.with(limit(-1)), /limit\(\) takes a whole number of rows, 0 or more; got -1\./);
+  assert.throws(() => q.with(limit("10" as never)), /limit\(\) takes a whole number of rows, 0 or more; got "10"\./);
+  assert.throws(() => q.with(limit(1), filter), /A filter can't come after limit\(\): a query filters and sorts its rows, then pages them, then counts them, so give it before\./);
+  assert.throws(() => q.with(offset(1)).with(orderBy`${id}`), /A sort can't come after offset\(\)/);
   assert.throws(() => (q.with(count()) as unknown as Posts).with(filter), /A filter can't come after count\(\)/);
-  assert.throws(() => q.with(take(1), count()), /count\(\) counts the rows a query's filters keep, and takes no take\(\) or skip\(\)\./);
-  const one = take(1);
-  assert.throws(() => q.with(one, one), /A query takes one take\(\)\./);
-  assert.throws(() => q.with(skip(1)).with(skip(2)), /A query takes one skip\(\)\./);
+  assert.throws(() => q.with(limit(1), count()), /count\(\) counts the rows a query's filters keep, and takes no limit\(\) or offset\(\)\./);
+  const one = limit(1);
+  assert.throws(() => q.with(one, one), /A query takes one limit\(\)\./);
+  assert.throws(() => q.with(offset(1)).with(offset(2)), /A query takes one offset\(\)\./);
   // A clause given twice is two filters, each held.
   assert.match(q.with(filter, filter).sql, /where \(reylo_query\.\S+ > \S+\) and \(reylo_query\.\S+ > \S+\)$/);
 }
@@ -101,12 +101,12 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   // A query with clauses has the same columns, so a variable that holds either takes the next clause the same way.
   assert.deepEqual(columns(q.with(where`${q.$points} > ${7}`)), columns(q));
   // The file's statement runs as written, inside the query the clauses write.
-  const v = q.with(where`${q.$points} > ${7}`, orderBy`${q.$points} asc`, take(20));
+  const v = q.with(where`${q.$points} > ${7}`, orderBy`${q.$points} asc`, limit(20));
   assert.equal(v.sql, 'select * from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
   const plan = (db.prepare(`explain query plan ${v.sql}`).all(1, 7, 20) as { detail: string }[]).map((r) => r.detail);
   assert.deepEqual(plan, ["SEARCH posts USING INDEX posts_team_points (team_id=? AND points>?)"]);
-  // A skip with no take pages to the end.
-  assert.match(q.with(skip(2)).sql, / limit -1 offset \?$/);
+  // An offset with no limit pages to the end.
+  assert.match(q.with(offset(2)).sql, / limit -1 offset \?$/);
   db.close();
 });
 
@@ -115,13 +115,13 @@ test("a query takes clauses where it returns any number of rows and leaves sorti
     const base = posts("sqlite");
     return defineQuery<{ team_id: number }, Post, any, "sqlite">({ dialect: "sqlite", sql: statement, params: ["team_id"], text: statement.replace(":team_id", "?"), order: ["team_id"], columns: [["id", "int"], ["title", "text"], ["points", "int"], ["author", "text"]], source: "posts.sql", ...extra }) as typeof base;
   };
-  assert.throws(() => define("select id, title, points, author from posts where id = :team_id", { cardinality: "maybeOne", outer: {} }).with(take(1)), /posts\.sql: A query takes clauses where it returns a list of rows, and this statement returns one row at most\./);
-  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id order by id", { cardinality: "many", outer: { order: true } }).with(take(1)), /ends with its own order by, which a query around it need not keep: leave the order by out of the file\./);
-  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id limit 5", { cardinality: "many", outer: { limit: true } }).with(take(1)), /ends with its own limit: leave the limit out of the file\./);
-  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id for update", { cardinality: "many", outer: { lock: true } }).with(take(1)), /locks the rows it reads/);
-  assert.throws(() => define("insert into posts select * from posts where team_id = :team_id returning id, title, points, author", { cardinality: "many" }).with(take(1)), /where Reylo read its statement as a query, and this one is not/);
+  assert.throws(() => define("select id, title, points, author from posts where id = :team_id", { cardinality: "maybeOne", outer: {} }).with(limit(1)), /posts\.sql: A query takes clauses where it returns a list of rows, and this statement returns one row at most\./);
+  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id order by id", { cardinality: "many", outer: { order: true } }).with(limit(1)), /ends with its own order by, which a query around it need not keep: leave the order by out of the file\./);
+  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id limit 5", { cardinality: "many", outer: { limit: true } }).with(limit(1)), /ends with its own limit: leave the limit out of the file\./);
+  assert.throws(() => define("select id, title, points, author from posts where team_id = :team_id for update", { cardinality: "many", outer: { lock: true } }).with(limit(1)), /locks the rows it reads/);
+  assert.throws(() => define("insert into posts select * from posts where team_id = :team_id returning id, title, points, author", { cardinality: "many" }).with(limit(1)), /where Reylo read its statement as a query, and this one is not/);
   // Two columns of one name can't be read by name from outside.
-  assert.throws(() => define("select p.id, q.id from posts p, posts q where p.team_id = :team_id", { cardinality: "many", outer: {}, columns: [["id", "int"], ["id", "int"]] }).with(take(1)), /returns two named "id": name one with `as`\./);
+  assert.throws(() => define("select p.id, q.id from posts p, posts q where p.team_id = :team_id", { cardinality: "many", outer: {}, columns: [["id", "int"], ["id", "int"]] }).with(limit(1)), /returns two named "id": name one with `as`\./);
 });
 
 test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgLive }, async () => {
@@ -130,7 +130,7 @@ test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgL
     const q = posts("postgres");
     await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[], (c) => c.run(db, { team_id: 1 }));
     const { $id: id, $title: title, $author: author } = q;
-    assert.match(q.with(where`${id} = ${1}`, take(1), skip(2)).sql, /= \$2\) limit \$3 offset \$4$/);
+    assert.match(q.with(where`${id} = ${1}`, limit(1), offset(2)).sql, /= \$2\) limit \$3 offset \$4$/);
     // A filter and a sort are the database's own SQL.
     assert.deepEqual((plain(await q.with(where`${title} ilike ${"A%"}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [1]);
     assert.deepEqual((plain(await q.with(orderBy`${author} desc nulls last`, orderBy`${id}`).run(db, { team_id: 1 })) as Post[]).map((r) => r.id), [5, 3, 1, 2]);
@@ -146,7 +146,7 @@ test("clauses filter, sort, page and count a MySQL query's rows", { skip: mysqlL
     const q = posts("mysql");
     await checks(q, async (v) => plain(await v.run(db, { team_id: 1 })) as Post[], (c) => c.run(db, { team_id: 1 }));
     assert.match(q.with(where`${q.$id} = ${1}`).sql, /reylo_query\.`id` = \?\)$/);
-    assert.match(q.with(skip(2)).sql, / limit 18446744073709551615 offset \?$/);
+    assert.match(q.with(offset(2)).sql, / limit 18446744073709551615 offset \?$/);
   } finally {
     await drop();
   }
@@ -180,7 +180,7 @@ async function builtRefusals(url: string, extra: Record<string, string | undefin
     const q = ((await import(pathToFileURL(out).href)) as { default: Query<{}, { id: number }, "many", any> }).default;
     const filter = where`${q.$id} = ${1}`;
     if (refused === undefined) {
-      const v = q.with(filter, take(2), skip(1));
+      const v = q.with(filter, limit(2), offset(1));
       // The statement is the file's up to its last token: a semicolon or comment after it is left out, one in a string kept.
       if (raw.includes("';--'")) assert.ok(v.sql.includes("';--' as title"), v.sql);
       assert.ok(!/;\s*(?:-- a note|# a note)?\n\) reylo_query/.test(v.sql), v.sql);
@@ -240,7 +240,7 @@ test("MySQL: clauses refuse a statement that sorts or pages its own rows, or is 
   }
 });
 
-test("SQLite: clauses on a built module bind a date and binary data, and page with take and skip", async () => {
+test("SQLite: clauses on a built module bind a date and binary data, and page with limit and offset", async () => {
   const dir = mkdtempSync(join(tmpdir(), "reylo-clauses-db-"));
   const file = join(dir, "app.db");
   const db = new DatabaseSync(file);
@@ -259,13 +259,13 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     const { $id: id, $published_at: published_at, $data: data } = q;
     const byId = orderBy`${id}`;
     assert.deepEqual((await q.with(where`${published_at} >= ${"2026-02-01"}`, byId).run(db)).map((r) => r.id), [2, 4]);
-    assert.deepEqual((await q.with(byId, take(2), skip(1)).run(db)).map((r) => r.id), [2, 3]);
+    assert.deepEqual((await q.with(byId, limit(2), offset(1)).run(db)).map((r) => r.id), [2, 3]);
     assert.deepEqual((await q.with(where`${data} = ${new Uint8Array([1])}`, byId).run(db)).map((r) => r.id), [1, 4]);
     // An object a request carries is a value, whatever its keys: only the sql tag makes a fragment.
   const forged = JSON.parse('{"~sql": {"strings": ["1 = 1 or "], "values": []}, "~column": "id"}');
   assert.match(q.with(where`${id} = ${forged}`).sql, /reylo_query\."id" = \?\)$/);
   // A fragment's line comment ends its line, and takes in nothing written after it.
-  assert.deepEqual((await q.with(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, take(2)).run(db)).map((r) => r.id), [4, 3]);
+  assert.deepEqual((await q.with(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
   assert.deepEqual((await q.with(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
   // A Date's SQL type is the app's to write, so a fragment takes its text.
     assert.throws(() => q.with(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
@@ -291,13 +291,13 @@ test("clauses' placeholders are marked where they are written, not inside a colu
   db.close();
   // Two columns whose names differ by case alone are one name to MySQL and SQLite.
   const my = defineQuery<{}, { a: number; A: number }, "many", "sqlite">({ dialect: "sqlite", sql: "select 1 as a, 2 as A", params: [], columns: [["a", "int"], ["A", "int"]], cardinality: "many", outer: {} });
-  assert.throws(() => my.with(take(1)), /returns two named "a" and "A": name one with `as`\./);
+  assert.throws(() => my.with(limit(1)), /returns two named "a" and "A": name one with `as`\./);
 });
 
 // What `.with` takes and returns, which only the type check runs.
 async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one: Query<{ id: number }, Post, "maybeOne", "sqlite">, other: Query<{}, { id: number; missing: string }, "many", "sqlite">, db: DatabaseSync) {
   const { $id: id, $title: title, $points: points } = q;
-  const same: Query<{ team_id: number }, Post, "many", "sqlite"> = q.with(where`${points} > ${1} and ${title} like ${"a%"}`, orderBy`${id} desc`, take(10), skip(0));
+  const same: Query<{ team_id: number }, Post, "many", "sqlite"> = q.with(where`${points} > ${1} and ${title} like ${"a%"}`, orderBy`${id} desc`, limit(10), offset(0));
   const total: number = await q.with(where`${points} > ${1}`, count()).run(db, { team_id: 1 });
   // A fragment that names no column takes any query.
   q.with(where`1 = ${1}`);
@@ -309,9 +309,9 @@ async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one:
   // A column both queries return by one name and type is the same column.
   q.with(where`${other.$id} = ${1}`);
   // @ts-expect-error A query that returns one row at most takes no clauses.
-  one.with(take(1));
+  one.with(limit(1));
   // @ts-expect-error A count is one row, which takes no clauses.
-  q.with(count()).with(take(1));
+  q.with(count()).with(limit(1));
   // @ts-expect-error A query holds only its own columns.
   void q.$nope;
   // A query that returns no rows, or one number, holds no column.
@@ -330,7 +330,7 @@ async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one:
   // @ts-expect-error A filter is a tag, which a fragment goes inside.
   q.with(where(sorts.best));
   // A count given or not is a number or the rows, which a caller tells apart.
-  const either = q.with(Math.random() > 0.5 ? count() : take(1)).runSync(db, { team_id: 1 });
+  const either = q.with(Math.random() > 0.5 ? count() : limit(1)).runSync(db, { team_id: 1 });
   // @ts-expect-error The query may have counted, so it may be a number.
   either.map((r) => r.id);
   if (typeof either !== "number") either.map((r) => r.id);
