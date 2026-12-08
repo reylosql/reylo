@@ -1272,7 +1272,7 @@ impl Db {
         match self.dialect() {
             Dialect::Postgres => format!("${n}"),
             Dialect::Sqlserver => format!("@P{n}"),
-            _ => "?".into(),
+            Dialect::Mysql | Dialect::Sqlite => "?".into(),
         }
     }
 }
@@ -1313,7 +1313,7 @@ fn host_start(rest: &str) -> usize {
 /// `key` is a URL no project file names, as an app's own pool has.
 pub fn transaction_pooler(url: &str, key: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    if !matches!(scheme, "postgres" | "postgresql") {
+    if reylo_engine_core::dialect::Dialect::of_scheme(scheme) != Some(reylo_engine_core::dialect::Dialect::Postgres) {
         return None;
     }
     let rest = &rest[host_start(rest)..];

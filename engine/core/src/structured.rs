@@ -1257,7 +1257,7 @@ pub struct List {
 fn quote(name: &str, dialect: Dialect) -> String {
     match dialect {
         Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
-        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 
@@ -1347,7 +1347,7 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
 fn json_type(member: &Member, dialect: Dialect) -> String {
     match dialect {
         Dialect::Postgres => member.ty.clone(),
-        _ => "json".to_string(),
+        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => "json".to_string(),
     }
 }
 
@@ -1806,7 +1806,7 @@ pub const CODE: u32 = 20;
 fn read_as(sql: &str, dialect: Dialect, text: lex::MysqlText) -> Result<lex::Lexed, lex::LexError> {
     match dialect {
         Dialect::Mysql => lex::lex_mysql(sql, lex::Named::Dialect, text),
-        _ => lex::lex(sql, dialect),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => lex::lex(sql, dialect),
     }
 }
 
@@ -2336,7 +2336,7 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
 fn copy_of(expr: &str, cast: &str, dialect: Dialect) -> String {
     match dialect {
         Dialect::Postgres => format!("({expr})::{cast}"),
-        _ => format!("({})", sqlite_identifier_default(expr).unwrap_or_else(|| expr.to_string())),
+        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => format!("({})", sqlite_identifier_default(expr).unwrap_or_else(|| expr.to_string())),
     }
 }
 
@@ -2991,7 +2991,7 @@ mod tests {
             .iter()
             .map(|&(name, ty, not_null, default)| match dialect {
                 Dialect::Postgres => vec![json!(name), json!(ty), json!(ty), json!(not_null), json!(default.is_some()), json!(false), json!(false), json!(default), json!(ty), json!(false)],
-                _ => vec![json!(name), json!(ty), json!(not_null as i64), json!(default), json!(if name == "id" { 1 } else { 0 }), json!(0), json!(1)],
+                Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => vec![json!(name), json!(ty), json!(not_null as i64), json!(default), json!(if name == "id" { 1 } else { 0 }), json!(0), json!(1)],
             })
             .collect()
     }

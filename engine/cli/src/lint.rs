@@ -5,6 +5,7 @@
 use crate::analyze::Target;
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
+use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Diagnostic, DialectVersion};
 use reylo_migrate::commands::paint;
 
@@ -52,22 +53,25 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 async fn lint_all(target: &Target) -> i32 {
-    // ClickHouse's one index is the sort key its parts are stored in, and an analytic query reads
-    // every part of a table as its ordinary plan, so there is nothing to check.
-    if target.dialect == "clickhouse" {
-        eprintln!("reylo lint: ClickHouse isn't checked: its only index is the sort key, and reading a whole table is normal there");
-        return 0;
-    }
-    if target.dialect == "sqlserver" {
-        eprintln!("reylo lint: SQL Server isn't checked yet: its query plans aren't read");
-        return 0;
+    match target.dialect {
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => {}
+        // ClickHouse's one index is the sort key its parts are stored in, and an analytic query reads
+        // every part of a table as its ordinary plan, so there is nothing to check.
+        Dialect::Clickhouse => {
+            eprintln!("reylo lint: ClickHouse isn't checked: its only index is the sort key, and reading a whole table is normal there");
+            return 0;
+        }
+        Dialect::Sqlserver => {
+            eprintln!("reylo lint: SQL Server isn't checked yet: its query plans aren't read");
+            return 0;
+        }
     }
     let mut session = match target.open().await {
         Ok(session) => session,
         Err(message) => return fail(&message),
     };
     let (dialect, total) = (target.dialect, target.inputs.len());
-    let version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
+    let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
     let (mut scanning, mut unread, mut partial) = (0, 0, 0);
     for input in &target.inputs {
         let at = |failure: &Failure| match &input.file {
@@ -101,7 +105,7 @@ async fn lint_all(target: &Target) -> i32 {
         }
         if let Some(why) = planned.unchecked {
             partial += 1;
-            println!("{}", paint("dim", &format!("» {} stopped planning {} {why}", crate::scans::database_name(dialect), input.file.as_deref().unwrap_or("the statement"))));
+            println!("{}", paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
     let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };

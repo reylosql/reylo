@@ -60,7 +60,7 @@ fn folded(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Postgres | Dialect::Sqlite => name.to_ascii_lowercase(),
         Dialect::ClickHouse => name.to_string(),
-        _ => name.to_lowercase(),
+        Dialect::Mysql | Dialect::SqlServer => name.to_lowercase(),
     }
 }
 

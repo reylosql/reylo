@@ -152,7 +152,7 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     };
     let base = if given { cwd.clone() } else { project.root.clone() };
-    if dialect == "sqlite" {
+    if dialect == Dialect::Sqlite {
         if let Err(why) = project::sqlite_path(&url, &base) {
             eprintln!("reylo generate: Cannot read the SQLite URL {url} ({source}): {why}.");
             return 2;
@@ -176,7 +176,7 @@ pub fn run(args: &[String]) -> i32 {
     rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected))
 }
 
-async fn open_session(project: &Project, dialect: &str, url: &str, given: bool, base: &Path) -> Result<Session, String> {
+async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
     match Session::open(dialect, url, base).await {
         Ok(session) => Ok(session),
         Err(Failure::Refused(_)) if !given && project.url_runs_command() => match project.analysis_url() {
@@ -202,7 +202,7 @@ async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure>
 async fn run_all(
     project: &Project,
     cwd: &Path,
-    dialect: &'static str,
+    dialect: Dialect,
     url: &str,
     given: bool,
     base: &Path,
@@ -218,14 +218,7 @@ async fn run_all(
         }
     };
 
-    let dialect_version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
-    let engine_dialect = match dialect {
-        "postgres" => Dialect::Postgres,
-        "mysql" => Dialect::Mysql,
-        "clickhouse" => Dialect::Clickhouse,
-        "sqlserver" => Dialect::Sqlserver,
-        _ => Dialect::Sqlite,
-    };
+    let dialect_version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
 
     // 1. Analyze every query first; abort before invoking generators if any query fails.
     let mut queries = Vec::with_capacity(sql_paths.len());
@@ -244,7 +237,7 @@ async fn run_all(
             Ok(analysis) => {
                 let mut descriptor = analysis.descriptor(&raw, dialect_version.clone());
                 if project.strict_params() && analysis.diagnostics.is_empty() {
-                    descriptor.diagnostics.extend(untyped_params(&raw, &analysis, engine_dialect, project));
+                    descriptor.diagnostics.extend(untyped_params(&raw, &analysis, dialect, project));
                 }
                 if !descriptor.diagnostics.is_empty() {
                     for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {

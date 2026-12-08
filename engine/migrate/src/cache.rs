@@ -234,7 +234,7 @@ impl Cache {
         let target = match d {
             Dialect::Sqlite if crate::libsql::is_url(url) => crate::libsql::identity(url),
             Dialect::Sqlite => crate::db::sqlite_path(url, root),
-            _ => crate::redact(url),
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => crate::redact(url),
         };
         // MySQL has no copy of a database to start from.
         let copies = matches!(d, Dialect::Postgres | Dialect::Sqlite) && !texts.iter().any(|t| SESSION_STATE.iter().any(|r| r.is_match(t)));
@@ -301,7 +301,7 @@ impl Cache {
                 (0..keys.len()).filter(|&i| have.contains(&names[i])).collect()
             }
             (Dialect::Sqlite, _) => (0..keys.len()).filter(|&i| self.sqlite_file(&keys[i]).exists()).collect(),
-            _ => vec![],
+            (Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver, _) => vec![],
         };
         found.reverse();
         Ok(found)

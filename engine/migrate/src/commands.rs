@@ -612,7 +612,7 @@ fn begin(d: Dialect) -> &'static str {
     match d {
         Dialect::Mysql => "start transaction",
         Dialect::Sqlserver => "begin transaction",
-        _ => "begin",
+        Dialect::Postgres | Dialect::Sqlite => "begin",
     }
 }
 
@@ -658,12 +658,12 @@ async fn read_history(db: &mut Db) -> Result<Vec<HistoryRow>, Error> {
     let applied_at = match d {
         Dialect::Postgres => "applied_at::text",
         Dialect::Sqlserver => "convert(varchar(33), applied_at, 126)",
-        _ => "applied_at",
+        Dialect::Mysql | Dialect::Sqlite => "applied_at",
     };
     let tie = match d {
         Dialect::Sqlite => "rowid, ",
         Dialect::Sqlserver => "id, ",
-        _ => "",
+        Dialect::Postgres | Dialect::Mysql => "",
     };
     // T-SQL orders by no truth value, so the rows without a time go last by a case.
     let unapplied = if d == Dialect::Sqlserver { "case when applied_at is null then 1 else 0 end" } else { "applied_at is null" };
@@ -752,7 +752,7 @@ async fn ensure_history(db: &mut Db) -> Result<(), Error> {
     let text = match d {
         Dialect::Mysql => "longtext null",
         Dialect::Sqlserver => "nvarchar(max) null",
-        _ => "text",
+        Dialect::Postgres | Dialect::Sqlite => "text",
     };
     if !has_fingerprint(db).await? {
         db.exec(&format!("alter table {history} {add} fingerprint {}", if d == Dialect::Sqlserver { text } else { "text" })).await?;
@@ -1499,7 +1499,7 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
         }
         Dialect::Sqlserver => db.exec("set lock_timeout -1").await,
-        _ => Ok(()),
+        Dialect::Postgres | Dialect::Sqlite => Ok(()),
     }
 }
 
@@ -1613,7 +1613,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         // The run's transaction on SQL Server, which the migration must leave as it found it.
         let begun = match d {
             Dialect::Sqlserver => db.rows("select current_transaction_id() as t").await?.first().map(|r| r.text("t").to_string()),
-            _ => None,
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => None,
         };
         // A SQLite database holds no lock of a run's for its whole length where no file of this
         // machine's can stand for it (an app's own connection, a libSQL server another machine
@@ -5852,8 +5852,8 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     // search path.
     let table = match d {
         Dialect::Postgres => db.rows(&format!("select to_regclass({})::text as t", crate::db::literal(&b.table))).await.ok().and_then(|rows| rows.first().and_then(|r| r.get("t").map(String::from))).unwrap_or_else(|| b.table.clone()),
-        _ if b.table.is_empty() => "the table".to_string(),
-        _ => b.table.clone(),
+        Dialect::Mysql | Dialect::Sqlite | Dialect::Sqlserver if b.table.is_empty() => "the table".to_string(),
+        Dialect::Mysql | Dialect::Sqlite | Dialect::Sqlserver => b.table.clone(),
     };
     // A constraint the migration makes, as a `check` dropped and added under its own name, is in the
     // catalog after the rollback as it was before: its definition there isn't the one that failed,
@@ -9010,7 +9010,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
         // A libSQL server's database is there for as long as the server is.
         Dialect::Sqlite if crate::libsql::is_url(url) => return Ok(None),
         Dialect::Sqlite => (crate::db::sqlite_path(url, root), "SQLite"),
-        _ => return Ok(None),
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => return Ok(None),
     };
     Ok((path != ":memory:" && !Path::new(&path).exists()).then(|| (PathBuf::from(path), which)))
 }

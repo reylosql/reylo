@@ -106,7 +106,7 @@ impl Renderer {
                         (Some(p), None) => format!("{name}({p})"),
                         _ => name,
                     },
-                    _ => name,
+                    Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::ClickHouse | Dialect::SqlServer => name,
                 }
             }
             Kind::Text(t) => {
@@ -317,7 +317,7 @@ impl Renderer {
             (Dialect::Postgres, Some("time" | "timetz" | "timestamp" | "timestamptz")) => digits != 6,
             (Dialect::Mysql, Some("datetime" | "timestamp" | "time")) => digits != 0,
             (Dialect::ClickHouse, Some("DateTime64" | "Time64")) => true,
-            _ => false,
+            (Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::ClickHouse | Dialect::SqlServer, _) => false,
         };
         if declared && !self.json { format!("{name}({digits})") } else { name }
     }

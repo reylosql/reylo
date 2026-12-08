@@ -1,0 +1,22 @@
+[
+  { "url": "postgres://u@h/db", "dialect": "postgres" },
+  { "url": "postgresql://u@h/db", "dialect": "postgres" },
+  { "url": "PostgreSQL://u@h/db", "dialect": "postgres" },
+  { "url": "mysql://root@h", "dialect": "mysql" },
+  { "url": "MySQL://root@h", "dialect": "mysql" },
+  { "url": "mariadb://root@h", "dialect": "mysql" },
+  { "url": "file:./app.db", "dialect": "sqlite" },
+  { "url": "file:///abs/app.db", "dialect": "sqlite" },
+  { "url": "sqlite:./app.db", "dialect": "sqlite" },
+  { "url": "sqlserver://sa@h:1433;database=app", "dialect": "sqlserver" },
+  { "url": "mssql://sa@h/app", "dialect": "sqlserver" },
+  { "url": "clickhouse+http://h", "dialect": "clickhouse" },
+  { "url": "ClickHouse+HTTPS://app@h:8443/shop", "dialect": "clickhouse" },
+  { "url": "clickhouse://h:9000", "dialect": null },
+  { "url": "http://h", "dialect": null },
+  { "url": "libsql://app.turso.io", "dialect": null },
+  { "url": ":memory:", "dialect": null },
+  { "url": "./app.db", "dialect": null },
+  { "url": "1postgres://h", "dialect": null },
+  { "url": "", "dialect": null }
+]
