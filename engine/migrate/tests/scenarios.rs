@@ -8854,7 +8854,7 @@ mod adversarial {
         let files = written(&p, "name_note");
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(files[0].contains("not valid") && files[1].contains("validate constraint events_note_named"), "{files:?}");
-        assert!(!out.contains("for a null in"), "{out}");
+        assert!(!out.contains("for a null in") && !out.contains("Backfill existing rows"), "{out}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.output();
         // A partition made beside a default partition, and a table attached as one: each read is
@@ -8863,8 +8863,8 @@ mod adversarial {
         p.schema(&v3);
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "partition_logs", &Default::default(), log).await).await, 0, "{}", p.peek());
         let out = p.output();
-        assert!(out.contains("may check every row of logs_old against its partition bound"), "{out}");
-        assert!(out.contains("may check every row of logs_rest, the default partition"), "{out}");
+        assert!(out.contains("may read every row of logs_old to check its partition bound"), "{out}");
+        assert!(out.contains("may read every row of logs_rest, the default partition, for rows of the new bound while it blocks reads and writes to logs and its partitions"), "{out}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select count(*)::text as n from logs").await[0].text("n"), "3");
     }

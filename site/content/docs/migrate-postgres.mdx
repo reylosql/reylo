@@ -197,7 +197,7 @@ create table events_2026 partition of events
 
 Reylo tracks attached partition indexes and partition-level trigger overrides alongside the parent table.
 
-Attaching a partition, or adding one beside a default partition, can read every row while Postgres blocks it. Reylo Migrate says so with a `!` line rather than refusing it.
+Attaching a partition, or adding one beside a default partition, can read a whole partition. Postgres blocks reads and writes meanwhile. Reylo Migrate says so with a `!` line rather than refusing it.
 
 ### Row level security
 
