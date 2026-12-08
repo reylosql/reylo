@@ -851,13 +851,40 @@ pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<R
 
 /// The case's statements run over its seeded states, on libSQL for a libSQL case, with the
 /// engine's connection to the file closed first.
+///
+/// libSQL is built on an older SQLite than the one the engine reads statements with, and answers
+/// some statements otherwise. Where libSQL contradicts the analysis, SQLite runs the case on the
+/// same file too, and a statement SQLite ran whole with no contradiction ([`libsql_own`]) has
+/// libSQL's own answer: a note.
 pub(crate) fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
     if case.join("libsql").exists() {
         drop(db);
         let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
-        return seed::check_sqlite(&lib, analyzed, timeout_ms);
+        let report = seed::check_sqlite(&lib, analyzed, timeout_ms)?;
+        drop(lib);
+        if report.problems.is_empty() {
+            return Ok(report);
+        }
+        return Ok(match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) {
+            Ok(sqlite) => libsql_own(report, &sqlite, rusqlite::version()),
+            Err(_) => report,
+        });
     }
     seed::check_sqlite(&db, analyzed, timeout_ms)
+}
+
+/// libSQL's report of a case, each problem of a statement that SQLite `version`, on the same
+/// rows, ran whole and found no problem with made a note: SQLite answers every value tried, with
+/// rows the analysis holds of or an error of its own, so the difference is libSQL's. A statement
+/// SQLite contradicts too, in any way, or did not run whole, as where a run timed out, keeps its
+/// problems, since nothing shows the analysis holds there.
+fn libsql_own(mut libsql: seed::Report, sqlite: &seed::Report, version: &str) -> seed::Report {
+    let statement = |problem: &str| problem.split_once(": ").map(|(statement, _)| statement.to_string());
+    let upheld = |file: &str| sqlite.ran_whole.iter().any(|f| f == file) && !sqlite.problems.iter().any(|p| statement(p).as_deref() == Some(file));
+    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut libsql.problems).into_iter().partition(|p| statement(p).is_some_and(|file| upheld(&file)));
+    libsql.problems = kept;
+    libsql.notes.extend(own.into_iter().map(|p| format!("{p}: libSQL's own answer, which SQLite {version} does not give on the same rows")));
+    libsql
 }
 
 pub(crate) fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
@@ -1162,6 +1189,18 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_libsql_problem_is_libsql_s_own_only_where_sqlite_upholds_the_whole_statement() {
+        let report = |problems: &[&str], ran_whole: &[&str]| seed::Report { problems: problems.iter().map(|p| p.to_string()).collect(), ran_whole: ran_whole.iter().map(|f| f.to_string()).collect(), ..seed::Report::default() };
+        let libsql = report(&["one.sql: proven one, returned 0 rows with ()", "count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"], &[]);
+        // SQLite ran one.sql whole and found nothing; it contradicts count.sql too, with another
+        // count; and it did not run slow.sql whole, as where a run timed out.
+        let sqlite = report(&["count.sql: proven one, returned 3 rows with ()"], &["one.sql", "count.sql"]);
+        let out = libsql_own(libsql, &sqlite, "3.51.3");
+        assert_eq!(out.problems, ["count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"]);
+        assert_eq!(out.notes, ["one.sql: proven one, returned 0 rows with (): libSQL's own answer, which SQLite 3.51.3 does not give on the same rows"]);
+    }
     use serde_json::json;
 
     #[test]

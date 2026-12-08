@@ -24,19 +24,26 @@ Usage: reylo migrate <command> [flags]
 
 Commands:
   init                     Start migrations from this database
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
-  new <name>               Write the next migration, from schema.sql or this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
-    --blocking             Allow a statement that blocks writes while it reads every row
-    --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, without running it here
-      -- <command>         Then run the command, such as your build, typed against that shadow
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
-  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -74,7 +81,7 @@ $ reylo migrate init
     reylo migrate new <name>
 ```
 
-It reads every schema. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
+It reads every schema. Pass `--schema` to read only the schemas you name and any they refer to. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
 
 It leaves out the history tables of other migration tools, as it leaves out its own:
 
@@ -144,7 +151,7 @@ Writes the next migration, from your change to `schema.sql`.
 - It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
 - With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
 - Edit the file freely, and add any data changes.
-- On Postgres, new constraints and indexes never block writes while they read every row, and a table rewrite needs `--blocking`. A statement gives up a busy lock after half a second, and its migration runs again from the start.
+- On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a deferrable key, need `--blocking`. So does a table rewrite. A statement gives up a busy lock after half a second, and its migration runs again from the start.
 - On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
 - On Postgres, a changed index or key is built beside the old one, then takes its place.
 - On Postgres, a new enum value the change also uses gets a migration of its own, before its first use. Postgres can't use a value in the transaction that adds it.
@@ -240,7 +247,7 @@ On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration tha
 It needs no shadow database. It refuses to run:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
-- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index.
+- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index. On Postgres, only [the schemas your migrations own](/docs/migrate/usage#sharing-a-database) count.
 
 The refusal shows the change:
 
@@ -518,7 +525,8 @@ Commands:
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
   --url <url>              Use this database instead of direct_url
@@ -645,7 +653,6 @@ Where it can't check the schema, it prints the database's own dump instead, and 
 
 - Reylo's SQL can't make all of your schema
 - your role can't create a database, and `shadow_url` is unset
-- `--schema` names only some of your schemas
 
 On Postgres, the dump needs `pg_dump` of your server's version or newer. Where it checks the schema, a `shadow_url` whose server can't make a shadow database fails the run.
 

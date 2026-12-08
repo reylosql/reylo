@@ -240,7 +240,7 @@ test("lint names what it needs, and refuses a flag it doesn't take", () => {
   assert.match(flag.err, /^reylo lint: unknown option --format\n/);
   const help = lint(root, ["--help"]);
   assert.equal(help.status, 0);
-  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--watch\] \[--url <url>\]\n/);
+  assert.match(help.out, /^Usage: reylo lint <file\.sql \| directory \| 'glob' \| -> \.\.\. \[--watch\]\n {18}\[--url <url>\]\n/);
   const stdin = lint(root, ["-", "--watch"]);
   assert.equal(stdin.status, 2);
   assert.match(stdin.err, /^reylo lint: --watch checks files as they're saved, and - reads standard input once\n/);

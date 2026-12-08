@@ -3468,14 +3468,14 @@ impl Analyzer<'_> {
     /// that changes from row to row, and carries no COLLATE.
     fn key_pinned(&self, table: &str, cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
         let Some(info) = self.tree.tables.get(table) else { return false };
-        let pins: Vec<&str> = terms.iter().filter_map(|t| self.pins(t, cursor, done, index)).collect();
+        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, done, index)).collect();
         info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
     /// through `cursor`) to a value, as [`Self::key_pinned`] equates a table's.
     fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let pinned: Vec<i64> = terms.iter().filter_map(|t| self.pinned_column(t, cursor, done, index)).map(|c| c.index).collect();
+        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, done, index)).map(|c| c.index).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|p| pinned.contains(p)))
     }
 
@@ -3544,7 +3544,7 @@ impl Analyzer<'_> {
                 // one value.
                 let fixed = |c: &str| {
                     let none = vec![false; n];
-                    conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pinned_column(t, f.cursor, &none, &index).and_then(|col| col.column.as_deref()).is_some_and(|name| name.eq_ignore_ascii_case(c)))
+                    conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
                 for key in info.unique_keys.iter().filter(|k| !k.is_empty()) {
                     keys.extend(
@@ -3601,42 +3601,41 @@ impl Analyzer<'_> {
         keys
     }
 
-    /// The column of `cursor` a term equates to a value, if it does, under a comparison that
-    /// leaves the column as it is ([`keeps_column`]) and a collation its unique index holds to:
-    /// the left operand's column's, else the right's (`sqlite3BinaryCompareCollSeq`), which must
-    /// be BINARY or the key's own.
-    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Option<&'n str> {
-        self.pinned_column(t, cursor, done, index).and_then(|col| col.column.as_deref())
+    /// The columns of `cursor` a term equates to a value ([`Self::pinned_columns`]), by name.
+    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n str> {
+        self.pinned_columns(t, cursor, done, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
     }
 
-    /// [`Self::pins`]'s column itself.
-    fn pinned_column<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Option<&'n Node> {
-        if t.op == "in" {
-            return t.left.as_deref().filter(|col| col.op == "column" && col.cursor == cursor && t.select.as_deref().is_some_and(|sub| self.one_row_in(col, sub)));
-        }
-        if t.op != "=" {
-            return None;
-        }
-        let (l, r) = (t.left.as_deref()?, t.right.as_deref()?);
-        let collation = column_of(l).or_else(|| column_of(r)).and_then(|c| c.coll.as_deref()).unwrap_or("BINARY");
-        [(l, r), (r, l)].into_iter().find_map(|(col, other)| {
-            let value = col.op == "column"
-                && col.cursor == cursor
-                && !has_op(other, "collate")
-                && keeps_column(col, other)
-                && (collation.eq_ignore_ascii_case("BINARY") || col.coll.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(collation)))
-                && !self.calls_volatile(other)
-                && (scalar_subquery_value(other) || (other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])))));
-            value.then_some(col)
-        })
+    /// The columns of `cursor` a term equates to a value ([`Self::holds_to_one_value`]), where the
+    /// value reads no column of `cursor` and of this FROM only `done` items' (through `index`).
+    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
+        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])));
+        compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
     }
 
-    /// Whether `col IN (sub)` holds `col` to one value: `sub` reads nothing of the statement around
-    /// it, so SQLite runs it once, it returns one row at most, and its column is compared as `col`
-    /// holds its values ([`keeps_column`]), under `col`'s collation, which a COLLATE in it would
-    /// replace.
-    fn one_row_in(&self, col: &Node, sub: &Sel) -> bool {
-        self_contained(sub) && sub.columns.len() == 1 && !has_op(&sub.columns[0].expr, "collate") && keeps_column(col, &sub.columns[0].expr) && self.at_most_one(sub).is_ok()
+    /// Whether comparing column `col` with `value` holds it to one value: under a comparison that
+    /// leaves the column as it is ([`keeps_column`]), a `collation` its unique index holds to
+    /// (BINARY or the key's own), no COLLATE of the value's, which may compare more loosely than
+    /// the index distinguishes, and a value that is one for every row: an expression `read`
+    /// accepts or a subquery that reads nothing around it, which SQLite runs once, calling nothing
+    /// that changes from row to row. A subquery an IN reads must also return one row at most.
+    fn holds_to_one_value(&self, col: &Node, value: &Compared, collation: &str, read: &dyn Fn(&Node) -> bool) -> bool {
+        let collated = collation.eq_ignore_ascii_case("BINARY") || col.coll.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(collation));
+        let one = |other: &Node| !has_op(other, "collate") && keeps_column(col, other) && !self.calls_volatile(other);
+        collated
+            && match value {
+                Compared::Value(other) => one(other) && (scalar_subquery_value(other) || read(other)),
+                // A compound or a VALUES of several rows takes each field's affinity from its last
+                // row, where the tree holds the first: only a plain SELECT's field is the one compared.
+                Compared::Field(sub, at, count) | Compared::In(sub, at, count) => {
+                    self_contained(sub)
+                        && sub.rows.is_empty()
+                        && sub.arms().nth(1).is_none()
+                        && sub.columns.len() == *count
+                        && one(&sub.columns[*at].expr)
+                        && (matches!(value, Compared::Field(..)) || self.at_most_one(sub).is_ok())
+                }
+            }
     }
 
     /// Whether every row carries the same value of `e`: a column of a constant item, a column the
@@ -3656,7 +3655,7 @@ impl Analyzer<'_> {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| !t.outer_on).filter_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            return terms.iter().filter(|t| !t.outer_on).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
@@ -3702,35 +3701,14 @@ impl Analyzer<'_> {
     /// the value calls nothing that changes from row to row, or is a subquery that reads nothing
     /// around it; and `col IN (<such a subquery of one row at most>)`.
     fn equated(&self, where_: Option<&Node>) -> HashSet<(i64, String)> {
-        let mut out = HashSet::new();
-        for n in conjuncts(where_) {
-            if n.outer_on {
-                continue;
-            }
-            if n.op == "in" {
-                if let (Some(col), Some(sub)) = (n.left.as_deref(), n.select.as_deref()) {
-                    if let (true, Some(name)) = (col.op == "column" && self.one_row_in(col, sub), &col.column) {
-                        out.insert((col.cursor, name.clone()));
-                    }
-                }
-                continue;
-            }
-            if n.op != "=" {
-                continue;
-            }
-            if let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) {
-                for (col, other) in [(l, r), (r, l)] {
-                    // An explicit COLLATE (NOCASE) may compare more loosely than the
-                    // unique index distinguishes.
-                    if col.op == "column" && (!reads_column(other) || scalar_subquery_value(other)) && !has_op(other, "collate") && keeps_column(col, other) && !self.calls_volatile(other) {
-                        if let Some(name) = &col.column {
-                            out.insert((col.cursor, name.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        out
+        let read = |other: &Node| !reads_column(other);
+        conjuncts(where_)
+            .into_iter()
+            .filter(|n| !n.outer_on)
+            .flat_map(compared)
+            .filter(|(col, value, collation)| col.op == "column" && self.holds_to_one_value(col, value, collation, &read))
+            .filter_map(|(col, _, _)| Some((col.cursor, col.column.clone()?)))
+            .collect()
     }
 
     /// Whether `n` calls a function that may give each row another value: `random()`,
@@ -4168,6 +4146,46 @@ fn has_aggregate(n: &Node) -> bool {
 /// every row, since SQLite runs such a subquery once per statement (`OP_Once`) and takes its first
 /// row, or NULL for none. A COLLATE inside it leaves a comparison with it alone: SQLite reads no
 /// collation off a subquery.
+/// What a WHERE term compares an operand with, pair by pair, each pair with the collation SQLite
+/// compares it under (`sqlite3BinaryCompareCollSeq`: the left operand's column's, else the
+/// right's): `a = b` either way round; a row field by field, `(a, b) = (x, y)`, each field
+/// against the value at its place; a row against a subquery's row, `(a, b) = (SELECT x, y …)`;
+/// and `a IN (SELECT x …)` or `(a, b) IN (SELECT x, y …)`, each field against the subquery's
+/// column at its place.
+enum Compared<'n> {
+    Value(&'n Node),
+    /// Column `at` of a subquery whose row is `count` values wide, compared by `=`.
+    Field(&'n Sel, usize, usize),
+    /// Column `at` of a subquery an IN reads, `count` values wide.
+    In(&'n Sel, usize, usize),
+}
+
+fn compared(t: &Node) -> Vec<(&Node, Compared<'_>, &str)> {
+    fn collation<'n>(left: &'n Node, right: Option<&'n Node>) -> &'n str {
+        column_of(left).or_else(|| right.and_then(column_of)).and_then(|c| c.coll.as_deref()).unwrap_or("BINARY")
+    }
+    fn fields(n: &Node) -> Vec<&Node> {
+        if n.op == "vector" { n.list.iter().collect() } else { vec![n] }
+    }
+    match (t.op.as_str(), t.left.as_deref(), t.right.as_deref(), t.select.as_deref()) {
+        ("in", Some(left), _, Some(sub)) => {
+            let fields = fields(left);
+            let count = fields.len();
+            fields.into_iter().enumerate().map(|(at, field)| (field, Compared::In(sub, at, count), collation(field, None))).collect()
+        }
+        ("=", Some(l), Some(r), _) if l.op == "vector" && r.op == "vector" => match l.list.len() == r.list.len() {
+            true => l.list.iter().zip(&r.list).flat_map(|(a, b)| [(a, Compared::Value(b), collation(a, Some(b))), (b, Compared::Value(a), collation(a, Some(b)))]).collect(),
+            false => Vec::new(),
+        },
+        ("=", Some(l), Some(r), _) if l.op == "vector" && r.op == "select" => match r.select.as_deref() {
+            Some(sub) => l.list.iter().enumerate().map(|(at, field)| (field, Compared::Field(sub, at, l.list.len()), collation(field, None))).collect(),
+            None => Vec::new(),
+        },
+        ("=", Some(l), Some(r), _) if l.op != "vector" && r.op != "vector" => vec![(l, Compared::Value(r), collation(l, Some(r))), (r, Compared::Value(l), collation(l, Some(r)))],
+        _ => Vec::new(),
+    }
+}
+
 fn scalar_subquery_value(n: &Node) -> bool {
     n.op == "select" && n.select.as_deref().is_some_and(self_contained)
 }

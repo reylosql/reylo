@@ -14,31 +14,36 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -> ... [--url <url>] [--format <format>]
+pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -> ... [--url <url>]
+                     [--format <format>]
        reylo analyze --sql <statement> [--url <url>] [--format <format>]
 
-Prints what Reylo infers for each statement, as JSON by default, with the file it was read from
-when there are several. In a terminal each object takes one line where it fits; otherwise each
-statement takes one line. Each diagnostic also goes to standard error, as file:line:column and
-the message, with a caret under its place.
+Prints what Reylo infers for each statement, as JSON by default, with the file
+it was read from when there are several. In a terminal each object takes one
+line where it fits; otherwise each statement takes one line. Each diagnostic
+also goes to standard error, as file:line:column and the message, with a caret
+under its place.
 
-A directory is searched for .sql files, skipping node_modules, dist, build, out, target,
-coverage, hidden directories and what git ignores (unless git ignores the directory itself). A
-glob in quotes, as 'src/**/*.sql', is expanded by Reylo, and - reads one statement from standard
-input.
+A directory is searched for .sql files, skipping node_modules, dist, build, out,
+target, coverage, hidden directories and what git ignores (unless git ignores
+the directory itself). A glob in quotes, as 'src/**/*.sql', is expanded by
+Reylo, and - reads one statement from standard input.
 
 Formats:
   json                      The type descriptor, the default
   yaml                      The type descriptor, a YAML document per statement
-  typescript                Its parameters and what .run() resolves to, as TypeScript types
-  rust                      Its module for sqlx, as reylo generate rust-sqlx writes it
+  typescript                Its parameters and what .run() resolves to, as
+                            TypeScript types
+  rust                      Its module for sqlx, as reylo generate rust-sqlx
+                            writes it
 
-The database is --url; else, under reylo migrate deploy --dry-run -- <command>, its shadow
-database; else the project file's direct_url; else DATABASE_URL from the environment or the
-.env files. A relative SQLite path in --url is read from the working directory, one in the
-project's URL from the project's root. A statement Reylo can't analyze prints one diagnostic
-saying why. Exits with 1 when any statement has a diagnostic, and with 2 when the database
-can't be reached or the statements can't be read.";
+The database is --url; else, under reylo migrate deploy --dry-run -- <command>,
+its shadow database; else the project file's direct_url; else DATABASE_URL from
+the environment or the .env files. A relative SQLite path in --url is read from
+the working directory, one in the project's URL from the project's root. A
+statement Reylo can't analyze prints one diagnostic saying why. Exits with 1
+when any statement has a diagnostic, and with 2 when the database can't be
+reached or the statements can't be read.";
 
 
 /// How standard output writes each statement.
@@ -85,13 +90,13 @@ pub(crate) enum Session {
 
 impl Session {
     /// `base` is the directory a relative SQLite path is read from.
-    pub(crate) async fn open(dialect: &str, url: &str, base: &Path) -> Result<Session, Failure> {
+    pub(crate) async fn open(dialect: Dialect, url: &str, base: &Path) -> Result<Session, Failure> {
         Ok(match dialect {
-            "postgres" => Session::Postgres(reylo_engine::postgres::Session::open(url).await?),
-            "mysql" => Session::Mysql(reylo_engine::mysql::Session::open(url).await?),
-            "clickhouse" => Session::Clickhouse(reylo_engine::clickhouse::Session::open(url)?),
-            "sqlserver" => Session::Sqlserver(reylo_engine::sqlserver::Session::open(url).await?),
-            _ => Session::Sqlite(reylo_engine::sqlite::Session::open(&project::sqlite_path(url, base).map_err(|why| Failure::Error(format!("Cannot read the SQLite URL {url}: {why}.")))?, base)?),
+            Dialect::Postgres => Session::Postgres(reylo_engine::postgres::Session::open(url).await?),
+            Dialect::Mysql => Session::Mysql(reylo_engine::mysql::Session::open(url).await?),
+            Dialect::Clickhouse => Session::Clickhouse(reylo_engine::clickhouse::Session::open(url)?),
+            Dialect::Sqlserver => Session::Sqlserver(reylo_engine::sqlserver::Session::open(url).await?),
+            Dialect::Sqlite => Session::Sqlite(reylo_engine::sqlite::Session::open(&project::sqlite_path(url, base).map_err(|why| Failure::Error(format!("Cannot read the SQLite URL {url}: {why}.")))?, base)?),
         })
     }
 
@@ -191,9 +196,11 @@ pub fn run(args: &[String]) -> i32 {
         Err(message) => return fail(&message),
     };
     let (dialect, project, cwd) = (target.dialect, &target.project, target.cwd.clone());
-    // The Rust crate runs its queries on sqlx, which has no ClickHouse driver.
-    if dialect == "clickhouse" && format == Format::Rust {
-        return fail("Cannot print a Rust module for ClickHouse: the Rust crate runs its queries on sqlx, which has no ClickHouse driver. Its types print with --format typescript.");
+    // The Rust crate types the statements of the databases sqlx has a driver for.
+    if format == Format::Rust {
+        if let Err(why) = reylo_build::Dialect::of_engine(dialect) {
+            return fail(&format!("Cannot print a Rust module for {}: {why}. Its types print with --format typescript.", dialect.title()));
+        }
     }
     let settings = Settings {
         codecs: serde_json::to_value(&project.config.js.codecs).unwrap_or(Value::Null),
@@ -214,7 +221,7 @@ pub(crate) struct Target {
     pub(crate) url: String,
     /// Whether `--url` gave the URL.
     pub(crate) given: bool,
-    pub(crate) dialect: &'static str,
+    pub(crate) dialect: Dialect,
     /// The directory a relative SQLite path in the URL is read from.
     pub(crate) base: PathBuf,
     pub(crate) cwd: PathBuf,
@@ -253,7 +260,7 @@ impl Target {
         // A relative SQLite path in a URL typed on the command line is the shell's, from the working
         // directory; one in the project's URL is from the project's root, as the type check reads it.
         let base = if given { cwd.clone() } else { project.root.clone() };
-        if dialect == "sqlite" {
+        if dialect == Dialect::Sqlite {
             if let Err(why) = project::sqlite_path(&url, &base) {
                 return Err(format!("Cannot read the SQLite URL {url} ({source}): {why}."));
             }
@@ -299,7 +306,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         Ok(session) => session,
         Err(message) => return fail(&message),
     };
-    let version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
+    let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
     let mut flagged = false;
     // Whether a statement is printed yet, which the next one is set apart from.
     let mut shown = false;
@@ -369,11 +376,8 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Format::Rust => {
                 // A statement with a diagnostic has no module: what it says is on standard error.
                 let Some(analysis) = analyzed.as_ref().filter(|_| descriptor.diagnostics.is_empty()) else { continue };
-                let rust_dialect = match dialect {
-                    "postgres" => reylo_build::Dialect::Postgres,
-                    "mysql" => reylo_build::Dialect::Mysql,
-                    _ => reylo_build::Dialect::Sqlite,
-                };
+                // A database the crate types none of is refused before any statement is read.
+                let Ok(rust_dialect) = reylo_build::Dialect::of_engine(dialect) else { unreachable!("refused above") };
                 // The crate a file is in names the types its module may use, as for `reylo generate`;
                 // a statement of no file takes the working directory's.
                 let dir = input.path.as_deref().and_then(Path::parent).unwrap_or(&settings.cwd);
@@ -401,7 +405,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
 /// engine's analysis of it, where the engine finished one. A statement the engine alone could not
 /// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
 /// failure no later statement can be read past: the connection is gone, or never was the database's.
-pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: &str, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
     match session.analyze(sql).await {
         Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
         Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => Err(failure),
@@ -426,23 +430,12 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
 /// reports: the engine's own, and where it found none, each parameter nothing in the statement
 /// types, unless the project allows them. `reylo analyze`, `reylo lint` and the language server
 /// all read a statement's diagnostics here.
-pub(crate) fn descriptor(sql: &str, analysis: &Analysis, version: DialectVersion, dialect: &str, project: Option<&Project>) -> StatementDescriptor {
+pub(crate) fn descriptor(sql: &str, analysis: &Analysis, version: DialectVersion, dialect: Dialect, project: Option<&Project>) -> StatementDescriptor {
     let mut descriptor = analysis.descriptor(sql, version);
     if let Some(project) = project.filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
-        descriptor.diagnostics.extend(untyped_params(sql, analysis, engine_dialect(dialect), project));
+        descriptor.diagnostics.extend(untyped_params(sql, analysis, dialect, project));
     }
     descriptor
-}
-
-/// The engine's dialect of a database's name.
-fn engine_dialect(dialect: &str) -> Dialect {
-    match dialect {
-        "postgres" => Dialect::Postgres,
-        "mysql" => Dialect::Mysql,
-        "sqlserver" => Dialect::Sqlserver,
-        "clickhouse" => Dialect::Clickhouse,
-        _ => Dialect::Sqlite,
-    }
 }
 
 /// A failure that stops the run, with the file it was met in.
@@ -508,7 +501,7 @@ fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, project: &Pr
     // placeholders are the ones the analysis read.
     let placeholders: Vec<(String, usize, usize)> = match dialect {
         Dialect::Mysql => analysis.rewritten.spans.iter().zip(&analysis.rewritten.order).map(|(&(start, end, _, _), name)| (name.clone(), start, end)).collect(),
-        _ => reylo_engine_core::lex::lex(sql, dialect).map(|l| l.placeholders.into_iter().map(|p| (p.name, p.start, p.end)).collect()).unwrap_or_default(),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => reylo_engine_core::lex::lex(sql, dialect).map(|l| l.placeholders.into_iter().map(|p| (p.name, p.start, p.end)).collect()).unwrap_or_default(),
     };
     let file = project.file.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ".reylo.yaml".into());
     analysis

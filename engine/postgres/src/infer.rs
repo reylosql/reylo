@@ -2626,7 +2626,7 @@ impl Reader<'_> {
                             };
                             Expr::Every(operands, ty)
                         }
-                        _ => Expr::Unknown,
+                        Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                     Coercion::Value { .. } => match self.dialect {
                         Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
@@ -2648,7 +2648,7 @@ impl Reader<'_> {
                             let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
                             Expr::Every(vec![operand], ty)
                         }
-                        _ => Expr::Unknown,
+                        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                 }
             }

@@ -598,22 +598,20 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
         jsx('InferenceCardRow', [['label', 'Params']], [codeNode('ts', params ? formatType(params, width) : 'void')]),
         jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('ts', formatType(resultType(row, cardinality), width))]),
       ];
-      // The same statement as `#[reylo::query]` types it, where the docs show Rust (lib/languages.ts).
+      // The same statement as `#[reylo::query]` types it, where the docs show Rust (lib/languages.ts). Every
+      // card must hold its Rust types whether or not the docs show Rust, so that turning Rust on breaks no build.
       const captured = captures[dialect]?.[block.name!]?.[block.hash];
-      if (SHOW_RUST && captured === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no type descriptor for the ${DIALECT_NAME[dialect]} statement ${block.name} of this inference card; run \`nub run capture\` in site/ (with the scratch databases running and REYLO_DOCS_RUST naming the Rust renderer), then build again.`);
-      const rust = !SHOW_RUST || captured === undefined
+      if (captured === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no type descriptor for the ${DIALECT_NAME[dialect]} statement ${block.name} of this inference card; run \`nub run capture\` in site/ (with the scratch databases running and REYLO_DOCS_RUST naming the Rust renderer), then build again.`);
+      if (captured.rust === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no Rust types for the ${DIALECT_NAME[dialect]} statement ${block.name}; run \`nub run capture\` with REYLO_DOCS_RUST naming the Rust renderer.`);
+      const rust = !SHOW_RUST
         ? []
-        : captured.rust === undefined
-          ? (() => {
-              throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no Rust types for the ${DIALECT_NAME[dialect]} statement ${block.name}; run \`nub run capture\` with REYLO_DOCS_RUST naming the Rust renderer.`);
-            })()
-          : 'error' in captured.rust
-            ? [jsx('InferenceCardRow', [['label', 'Error']], [codeNode('text', captured.rust.error)])]
-            : [
-                // A statement with no parameters has a unit `Query`, which says nothing worth a row.
-                ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', captured.rust.params)])]),
-                jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', captured.rust.returns)]),
-              ];
+        : 'error' in captured.rust
+          ? [jsx('InferenceCardRow', [['label', 'Error']], [codeNode('text', captured.rust.error)])]
+          : [
+              // A statement with no parameters has a unit `Query`, which says nothing worth a row.
+              ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', captured.rust.params)])]),
+              jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', captured.rust.returns)]),
+            ];
       rows.push(
         jsx('InferenceLanguages', [], [
           jsx('InferenceLanguage', [['value', 'TypeScript']], [jsx('InferenceCardTypes', [], typescript)]),

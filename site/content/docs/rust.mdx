@@ -27,6 +27,8 @@ To use Reylo in Rust, you'll need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
+ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+
 <div className="dk-steps">
 
 ### Install
@@ -35,14 +37,14 @@ Add Reylo and sqlx to `Cargo.toml`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-reylo = { version = "0.8", features = ["chrono", "uuid"] }
+reylo = { version = "0.10", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
 ```
 
 Reylo's features choose the database and the Rust types the attribute writes:
 
 ```toml title="Cargo.toml"
-reylo = { version = "0.8", features = [
+reylo = { version = "0.10", features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
   "chrono",        # dates and times as chrono's types; or "time"
@@ -59,7 +61,7 @@ On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-reylo = { version = "0.8", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
+reylo = { version = "0.10", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono"] }
 ```
 
@@ -104,7 +106,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-reylo-cli = "0.8"
+reylo-cli = "0.10"
 ```
 
 ```rust title="tools/src/main.rs"
@@ -431,7 +433,15 @@ An edited query fails to compile until the file is written again.
 
 ### Build scripts
 
-To commit nothing generated, write the modules in `build.rs` instead:
+To commit nothing generated, write the modules in `build.rs` instead. Add `reylo-build` as a build dependency with your database's feature:
+
+```toml title="Cargo.toml"
+[build-dependencies]
+reylo-build = "0.10"                                       # Postgres
+# reylo-build = { version = "0.10", features = ["mysql"] } # or "sqlite"
+```
+
+Then generate the queries in `build.rs`:
 
 ```rust title="build.rs"
 fn main() {

@@ -1,0 +1,1 @@
+SELECT CASE WHEN 1 = 0 THEN toDecimal64({p1:Int64}, 2) WHEN 1 = 1 THEN a1.c0 END AS c0, 1 AS c1, 1 AS c2 FROM t0_438 AS a1

@@ -14,31 +14,41 @@
 //! a constant is computed with as the statement is read, so no one value stands for a parameter:
 //! `toDate('a')` fails where `toDate({day:String})` is a fine statement. So:
 //!
-//! - The statement's types are the ones it has as it runs, every parameter a constant. Each type
-//!   has a list of values that stand for a parameter of it ([`constants`]), a string's among them
-//!   the texts a statement commonly computes with: a number, a date, a time, a zone, a unit. The
-//!   statement is described with each parameter's first value, then its second, and where both
-//!   fail, with each later one, then with one parameter changed at a time, until it describes.
-//!   Two describes that answer alike give the statement's types; two that differ show a value
-//!   deciding a type, and the parameter is refused.
+//! - The statement is described as it runs, every parameter a constant. Each type has a list of
+//!   values that stand for a parameter of it ([`constants`]), a string's among them the texts a
+//!   statement commonly computes with: a number, a date, a time, a zone, a unit. The statement is
+//!   described with each parameter's first value, then its second, and where both fail, with each
+//!   later one, then with one parameter changed at a time, until it describes. The columns' names
+//!   are the ones these describes give.
 //! - The statement is described with each parameter a column too,
 //!   `materialize(defaultValueOfTypeName('T'))`, which has the parameter's type and no value to
 //!   read. ClickHouse refuses it wherever it needs a constant, which finds the parameters it reads
 //!   as constants. A `LIMIT`, an `OFFSET` and the right side of an `IN` take a constant and
-//!   decide no type, so a parameter there is written as one.
-//! - A parameter the server reads as a constant is tried with every value of its list: the same
-//!   types with another of them, and they are the statement's (`formatDateTime(t,
-//!   {format:String})`, `quantile({level:Float64})(x)`, `dateDiff({unit:String}, a, b)`); other
-//!   types with one, and it is refused where it stands. A value the statement fails with says
-//!   nothing of its types, since the statement fails with it as it runs too.
+//!   decide no type, so a parameter there is written as one. The columns' types are this
+//!   describe's, each parameter the server reads as a constant written as one: ClickHouse folds a
+//!   value it knows into what the statement computes, so that a CASE one value settles takes its
+//!   branch's type, and a describe with values answers with types these keep ([`types::kept`]).
+//!   One that answers with a type they do not keep shows a value deciding it, and the parameter
+//!   is refused.
+//! - The statement is described once more with every table it names read as empty, through the
+//!   setting `additional_table_filters`. ClickHouse runs a scalar subquery as it describes a
+//!   statement and folds its answer into the type, so a type can follow the rows a table holds;
+//!   each column takes the type of the two describes that keeps the other's, and is `unknown`
+//!   where neither does. A session that may change no setting is refused.
+//! - A parameter the server reads as a constant is tried with every value of its list: types the
+//!   statement's keep with another of them, and they hold for it (`formatDateTime(t,
+//!   {format:String})`, `quantile({level:Float64})(x)`, `dateDiff({unit:String}, a, b)`); a type
+//!   they do not keep with one, and it is refused where it stands. A value the statement fails
+//!   with says nothing of its types, since the statement fails with it as it runs too.
 //! - A column the statement gives no name is named by its expression's text, which holds each
 //!   constant in it, a parameter's value too. One such column alone is the statement's value, and
 //!   goes by no name; among others it is refused, as a name that changes from run to run.
 //!
 //! No list of values shows that a type holds for every value, so the run time holds the types each
-//! result comes back with against the ones read here, and refuses a result that differs
-//! (src/decode-clickhouse.ts). A parameter that names a column or a table, `{c:Identifier}`,
-//! changes what the statement reads, and is refused.
+//! result comes back with against the ones read here: it takes a type the one read here keeps,
+//! each value as the type read here gives it, and refuses any other (src/decode-clickhouse.ts). A
+//! parameter that names a column or a table, `{c:Identifier}`, changes what the statement reads,
+//! and is refused.
 //!
 //! How many rows the statement returns is read from the server's query tree ([`crate::tree`]). A
 //! write (`INSERT`, `DELETE`, `UPDATE`, `ALTER TABLE … UPDATE` or `DELETE`) returns no rows, and
@@ -251,33 +261,40 @@ fn position(sql: &str, lexed: &Lexed, p: &Placeholder) -> Position {
             return Position::Limit;
         }
     }
-    // The parentheses the placeholder stands in: the list of an `IN`, as in `x IN (1, {n:UInt8})`,
-    // and not the subquery an `IN` reads, whose parameters are values as anywhere.
+    // The parentheses the placeholder stands in, and each around those: the list of an `IN`, as in
+    // `x IN (1, {n:UInt8})`, a tuple or a call inside it too, as in `(a, b) IN ((1, {n:UInt8}))`,
+    // since the whole list is a set of constants as the statement runs; and not the subquery an
+    // `IN` reads, whose parameters are values as anywhere.
     let skip = skipped(lexed, p);
-    let (mut i, mut depth, mut open) = (p.start, 0usize, None);
-    while i > 0 {
-        if let Some(&(start, _)) = skip.iter().find(|&&(_, end)| end == i) {
-            i = start;
-            continue;
-        }
-        i -= 1;
-        match b[i] {
-            b')' => depth += 1,
-            b'(' if depth == 0 => {
-                open = Some(i);
-                break;
+    let mut i = p.start;
+    loop {
+        let (mut depth, mut open) = (0usize, None);
+        while i > 0 {
+            if let Some(&(start, _)) = skip.iter().find(|&&(_, end)| end == i) {
+                i = start;
+                continue;
             }
-            b'(' => depth -= 1,
-            _ => {}
+            i -= 1;
+            match b[i] {
+                b')' => depth += 1,
+                b'(' if depth == 0 => {
+                    open = Some(i);
+                    break;
+                }
+                b'(' => depth -= 1,
+                _ => {}
+            }
+        }
+        let Some(open) = open else { return Position::Value };
+        let first = code_after(sql, lexed, open + 1);
+        let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
+        if matches!(word.as_str(), "select" | "with" | "from") {
+            return Position::Value;
+        }
+        if word_before(sql, code_before(sql, lexed, open)).0 == "in" {
+            return Position::In;
         }
     }
-    let Some(open) = open else { return Position::Value };
-    let first = code_after(sql, lexed, open + 1);
-    let word = sql[first..].bytes().take_while(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase() as char).collect::<String>();
-    if word_before(sql, code_before(sql, lexed, open)).0 == "in" && !matches!(word.as_str(), "select" | "with" | "from") {
-        return Position::In;
-    }
-    Position::Value
 }
 
 /// The texts a statement commonly computes with as it reads a string: plain letters first, then
@@ -768,12 +785,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
     let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
-    let (rows, tree, varying) = match run {
+    let (rows, tree, varying, typed_with) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
             Ok(rows) => {
                 let varying = vec![false; rows.len()];
-                (rows, tree, varying)
+                (rows, tree, varying, parameters.columns(&first))
             }
             Err(e) => return refuse(vec![server_error(sql, &lexed, &parameters, &asked, DESCRIBE, &e)]),
         },
@@ -794,15 +811,69 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
             let text = parameters.text(body, &lexed, &parameters.columns(&ran.base));
             let tree = if text.sql == asked.sql { tree } else { host.query(&format!("{TREE}{}", text.sql), Vec::new(), Scope::Statement)? };
-            (ran.rows, tree, ran.varying)
+            (ran.rows, tree, ran.varying, ran.typed_with)
         }
     };
+    // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
+    // as it describes the statement and folds its answer into the type, `String` where the table
+    // held a row and `Nullable(String)` where it held none, so the types follow the rows the
+    // database holds. The statement is described with every table read as empty (the setting
+    // `additional_table_filters`, which reaches every subquery, WITH query and view), and where
+    // it fails so, as where a subquery of a type no `Nullable` holds finds no row, with each table
+    // alone read as empty, a state it may run in. Of the types of each state that answers, a
+    // column takes the one that keeps the others' values ([`types::kept`]); where none does, its
+    // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
+    // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
+    // stand in for these, and is refused.
+    let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
+    if crate::tree::setting(&parsed_lines, "additional_table_filters") == Some(true) {
+        return refuse(vec![whole(sql, "The statement sets additional_table_filters, which the type check reads every table as empty with, since a scalar subquery's type follows the rows a table holds: set it in the user's profile instead.", 10, None)]);
+    }
+    let tables = crate::tree::tables(&parsed_lines);
+    let text = parameters.text(body, &lexed, &typed_with).sql;
+    let emptied = |names: &[&String]| {
+        let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
+        own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
+    };
+    let mut states: Vec<Rows> = Vec::new();
+    if !tables.is_empty() {
+        match emptied(&tables.iter().collect::<Vec<_>>())? {
+            Ok(empty) => states.push(empty),
+            // A read-only session takes no setting, and one a profile's constraint fixes no other.
+            Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
+            Err(_) if tables.len() > 1 => {
+                let alone: Vec<_> = tables.iter().map(|table| emptied(&[table])).collect();
+                for state in alone {
+                    states.extend(state?.ok());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let mut unknown = vec![false; rows.len()];
+    let mut rows = rows;
+    let ty = |row: &Vec<Value>| row.get(1).and_then(as_str).and_then(types::parse);
+    let width = rows.len();
+    for state in states.into_iter().filter(|state| state.len() == width) {
+        for (c, (row, empty)) in rows.iter_mut().zip(state).enumerate() {
+            // A type Reylo cannot read is refused as it is below.
+            match (ty(row), ty(&empty)) {
+                _ if unknown[c] => {}
+                (Some(held), Some(none)) if types::kept(&held, &none) => row[1] = empty[1].clone(),
+                (Some(held), Some(none)) if !types::kept(&none, &held) => unknown[c] = true,
+                _ => {}
+            }
+        }
+    }
     let mut unread = Vec::new();
     let columns: Vec<Column> = rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
             let name = row.first().and_then(as_str).unwrap_or_default().to_string();
+            if unknown[i] {
+                return Column::new(name, Type::unknown(), true);
+            }
             let described = row.get(1).and_then(as_str).unwrap_or_default();
             match types::parse(described).map(|ty| (types::slot(&ty), ty)) {
                 Some((Ok(slot), ty)) => Column { described: Some(ty.to_string()), ..Column::new(name, slot.ty, slot.nullable) },
@@ -856,42 +927,6 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     } else {
         (Cardinality::Many, Some("ClickHouse enforces no unique key, so only a LIMIT of 1 or an aggregate with no GROUP BY bounds a result"))
     };
-    // A scalar subquery the server ran as it described the statement and folded in as a constant
-    // gives what it computes the type of the answer it found: `String` where it found a row, and
-    // `Nullable(String)` where it found none. The resolved tree shows each one the server folded,
-    // through the subqueries a column reads ([`crate::tree::folded`]); the tree as the statement is
-    // written shows one in a branch a parameter's value then folded away, whose answer typed the
-    // column all the same ([`crate::tree::written_subqueries`]). Such a column is typed as a
-    // subquery that finds no row types it, and marked, so the run time takes it back without the
-    // `Nullable` too ([`types::without_null`]).
-    let mut columns = columns;
-    let resolved = crate::tree::folded(&lines).filter(|folded| folded.len() == columns.len());
-    let written = parsed.as_ref().ok().and_then(|rows| crate::tree::written_subqueries(&node_lines(rows))).filter(|written| written.len() == columns.len());
-    let folded: Option<Vec<bool>> = match (resolved, written) {
-        (Some(resolved), Some(written)) => Some(resolved.iter().zip(&written).map(|(a, b)| *a || *b).collect()),
-        (one, other) => one.or(other),
-    };
-    // A column a CAST at its top converts has the type the statement names, whatever the subquery
-    // found ([`crate::tree::conversions`]), where the statement writes it so: the server may fold a
-    // CASE into the CAST of its first branch, whose type its other branches still decide
-    // ([`crate::tree::written_casts`]).
-    let written_casts = parsed.as_ref().ok().and_then(|rows| crate::tree::written_casts(&node_lines(rows))).filter(|casts| casts.len() == columns.len());
-    let converted: Vec<bool> = crate::tree::conversions(&lines).filter(|converted| converted.len() == columns.len()).unwrap_or_default().into_iter().enumerate().map(|(c, converted)| converted && written_casts.as_ref().is_none_or(|casts| casts[c])).collect();
-    let folded = folded.map(|folded| folded.iter().enumerate().map(|(c, f)| *f && !converted.get(c).copied().unwrap_or(false)).collect::<Vec<bool>>());
-    if let Some(folded) = folded {
-        for (column, _) in columns.iter_mut().zip(folded).filter(|(_, folded)| *folded) {
-            let Some(described) = column.described.as_deref().and_then(types::parse) else { continue };
-            match types::or_null(&described) {
-                Some(ty) => match types::slot(&ty) {
-                    Ok(slot) => *column = Column { described: Some(ty.to_string()), folded: true, ..Column::new(column.name.clone(), slot.ty, slot.nullable) },
-                    Err(_) => continue,
-                },
-                // One already nullable, or of a type no `Nullable` holds, whose type may follow the
-                // rows past nullability: an array's elements (a documented limit).
-                None => column.folded = true,
-            }
-        }
-    }
     typed.columns = columns;
     typed.cardinality = cardinality;
     typed.cardinality_reason = reason.map(String::from);
@@ -924,11 +959,25 @@ fn types_of(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter().map(|row| row.get(1).and_then(as_str).map_or_else(String::new, |ty| types::parse(ty).map_or_else(|| ty.to_string(), |ty| ty.to_string()))).collect()
 }
 
+/// Whether each column of `of` has a type the one of `by`'s column in its place keeps
+/// ([`types::kept`]), and a type whose name Reylo cannot read the same name.
+fn kept_by(of: &[Vec<Value>], by: &[Vec<Value>]) -> bool {
+    let named = |row: &Vec<Value>| row.get(1).and_then(as_str).map(|ty| (ty.to_string(), types::parse(ty)));
+    of.len() == by.len()
+        && of.iter().zip(by).all(|(of, by)| match (named(of), named(by)) {
+            (Some((_, Some(of))), Some((_, Some(by)))) => types::kept(&of, &by),
+            (Some((of, None)), Some((by, None))) => of == by,
+            _ => false,
+        })
+}
+
 /// How two describes of one statement differ, the parameter at `k` written as `first` in one and
-/// as `second` in the other: the first column whose type changed, or the columns' count.
-fn difference(first: (&[Vec<Value>], &str), second: (&[Vec<Value>], &str)) -> String {
+/// as `second` in the other, where `typed`, the statement's types, do not keep the second's: the
+/// first column whose type they do not keep, or the columns' count.
+fn difference(first: (&[Vec<Value>], &str), second: (&[Vec<Value>], &str), typed: &[Vec<Value>]) -> String {
     let (a, b) = (types_of(first.0), types_of(second.0));
-    match a.iter().zip(&b).position(|(a, b)| a != b) {
+    let unkept = (0..a.len().min(b.len())).find(|&i| !kept_by(&second.0[i..=i], typed.get(i..=i).unwrap_or_default()));
+    match unkept {
         Some(i) => {
             let name = first.0[i].first().and_then(as_str).unwrap_or_default();
             format!("column {} ({name}) has the type {} with {} and {} with {}", i + 1, a[i], first.1, b[i], second.1)
@@ -958,10 +1007,13 @@ fn refused(sql: &str, lexed: &Lexed, parameters: &Parameters, k: usize, why: &st
 
 /// The statement as it runs, every parameter a constant.
 struct Ran {
-    /// What its describe answers with the values of `base`.
+    /// Its columns: each one's name as its describe with the values of `base` gives it, and its
+    /// type as its describe with no value known does.
     rows: Rows,
     /// The values the statement describes with: each parameter's constant.
     base: Choice,
+    /// How each parameter is written in the describe the types are of.
+    typed_with: Choice,
     /// The parameters the server reads as constants, each by the index of its first placeholder.
     constants: Vec<usize>,
     /// Which of the columns are named by text that changes with a parameter's value.
@@ -1021,7 +1073,6 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
         let Err(error) = &tried[0].1 else { unreachable!("no describe answered") };
         return unvalued(sql, lexed, parameters, body, column, error, host).map(Err);
     };
-    let types = types_of(&rows);
 
     // The parameters the server reads as constants: where the statement is refused with its
     // parameters columns, each one it is refused with as a column alone, or all of them where no
@@ -1061,18 +1112,40 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
         }
     }
 
-    // A describe with other types shows a value deciding one: the parameter's, where one alone changed.
+    // The statement's types are the ones it has with no value known: each parameter a column, but
+    // those the server reads as constants, with the values it describes with. A value it knows,
+    // ClickHouse folds into what the statement computes (a CASE that one settles takes its branch's
+    // type), so a describe with values answers with types these keep ([`types::kept`]), and the
+    // run time takes a result that comes back so. Where they do not keep the types the statement
+    // describes with its values, the types are those. The describe with each parameter a column
+    // is asked again with the values the statement describes with where it failed, since the first
+    // value of a parameter that stands as a constant, in an `IN` list, can be the one it fails with.
+    let no_value = match column {
+        Ok(_) => parameters.columns(&parameters.joint(0)),
+        Err(_) => constants.iter().fold(parameters.columns(&base), |choice, &k| parameters.with(lexed, &choice, k, base[k])),
+    };
+    let unknown = match column {
+        Ok(_) => column.clone(),
+        Err(_) => describe(&no_value)?,
+    };
+    let (typed, typed_with): (Rows, Choice) = match unknown {
+        Ok(unknown) if kept_by(&rows, &unknown) => (unknown, no_value),
+        _ => (rows.clone(), base.clone()),
+    };
+
+    // A describe with types these do not keep shows a value deciding one: the parameter's, where
+    // one alone changed.
     let changed = |choice: &Choice| ones.iter().copied().filter(|&k| parameters.differs(k, choice, &base)).collect::<Vec<usize>>();
     let decides = |k: usize, choice: &Choice, other: &Rows| {
         let p = &lexed.placeholders[k];
-        let why = difference((&rows, parameters.shown(k, &base)), (other, parameters.shown(k, choice)));
+        let why = difference((&rows, parameters.shown(k, &base)), (other, parameters.shown(k, choice)), &typed);
         if constants.contains(&k) {
             refused(sql, lexed, parameters, k, &format!("the result's types change with its value: {why}"), None)
         } else {
             at(p, format!("The result's types change with the value of {}: {why}. Write the value in the statement.", &sql[p.start..p.end]), 10)
         }
     };
-    let differing: Vec<(&Choice, &Rows)> = tried.iter().filter_map(|(choice, answer)| answer.as_ref().ok().filter(|other| types_of(other) != types).map(|other| (choice, other))).collect();
+    let differing: Vec<(&Choice, &Rows)> = tried.iter().filter_map(|(choice, answer)| answer.as_ref().ok().filter(|other| !kept_by(other, &typed)).map(|other| (choice, other))).collect();
     if let Some(&(choice, other)) = differing.first() {
         let mut out: Vec<Diagnostic> = Vec::new();
         let mut blamed: Vec<usize> = Vec::new();
@@ -1089,14 +1162,14 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
             let alone: Vec<_> = changed(choice).into_iter().map(|k| parameters.with(lexed, &base, k, choice[k])).map(|single| (describe(&single), single)).collect();
             for (answer, single) in alone {
                 if let (Ok(with_other), [k]) = (answer?, &changed(&single)[..]) {
-                    if types_of(&with_other) != types {
+                    if !kept_by(&with_other, &typed) {
                         out.push(decides(*k, &single, &with_other));
                     }
                 }
             }
         }
         if out.is_empty() {
-            out.push(whole(sql, format!("The result's types change with the values of the statement's parameters: {}. Write the values in the statement.", difference((&rows, "one value of each"), (other, "another"))), 10, None));
+            out.push(whole(sql, format!("The result's types change with the values of the statement's parameters: {}. Write the values in the statement.", difference((&rows, "one value of each"), (other, "another"), &typed)), 10, None));
         }
         return Some(Err(out));
     }
@@ -1130,7 +1203,18 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
             tried.iter().any(|(_, answer)| matches!(answer, Ok(other) if other.len() == rows.len() && name(other, i) != own)) || ones.iter().any(|&k| base[k].is_some_and(|j| own.contains(parameters.constant(k, j).0.as_str())))
         })
         .collect();
-    Some(Ok(Ran { rows, base, constants, varying }))
+    // The names are the ones it describes with values, which hold each constant in an expression.
+    let rows = rows
+        .into_iter()
+        .zip(&typed)
+        .map(|(mut row, typed)| {
+            if let (Some(at), Some(ty)) = (row.get_mut(1), typed.get(1)) {
+                *at = ty.clone();
+            }
+            row
+        })
+        .collect();
+    Some(Ok(Ran { rows, base, typed_with, constants, varying }))
 }
 
 /// Why the statement describes with no value tried for its parameters: the diagnostics of each
@@ -2613,7 +2697,9 @@ mod tests {
 
     #[test]
     fn a_statement_has_the_types_it_runs_with_where_a_constant_is_typed_otherwise_than_a_column() {
-        // ClickHouse types `x IN (constants)` a UInt8, and a Nullable(UInt8) where one of them is a column.
+        // ClickHouse types `x IN (constants)` a UInt8, and a Nullable(UInt8) where one of them is a
+        // column: a parameter anywhere in the list, a tuple's inside it too, is the constant it is
+        // as the statement runs, in every describe.
         let by_text = |sent: &str| match sent.strip_prefix(DESCRIBE) {
             Some(text) if text.contains("materialize(") => Ok(vec![vec![json!("hit"), json!("Nullable(UInt8)")]]),
             Some(_) => Ok(vec![vec![json!("hit"), json!("UInt8")]]),
@@ -2642,8 +2728,8 @@ mod tests {
     #[test]
     fn a_statement_is_described_with_values_it_computes_with() {
         // A function of a LowCardinality column and a constant is LowCardinality, and of two columns
-        // is not: the types are the ones the statement runs with, a date standing for the string a
-        // date is made of, which no letter is.
+        // is not: the type is the one with no value known, which keeps the one the statement runs
+        // with, and a date stands for the string a date is made of, which no letter is.
         let asked = std::cell::RefCell::new(Vec::new());
         let sql = "SELECT concat(plan, {suffix:String}) AS label FROM users WHERE created >= toDateTime({since:String})";
         let a = run(sql, &|sent| {
@@ -2656,7 +2742,7 @@ mod tests {
             }
         });
         assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
-        assert_eq!(a.columns[0].described.as_deref(), Some("LowCardinality(String)"));
+        assert_eq!(a.columns[0].described.as_deref(), Some("String"));
         // No parameter is one the server reads as a constant, so none is asked about alone.
         assert_eq!(asked.borrow().iter().filter(|s| s.starts_with(DESCRIBE)).count(), 1 + STRINGS.len());
 
@@ -2685,6 +2771,51 @@ mod tests {
         assert_eq!(c.diagnostics.len(), 1, "{:?}", c.diagnostics);
         assert_eq!(&sql[c.diagnostics[0].start..c.diagnostics[0].start + c.diagnostics[0].length], "{code:String}");
         assert_eq!(c.diagnostics[0].message, "ClickHouse computes with {code:String} as it reads the statement, and the statement fails with each value tried in its place, as with 'a'. Declare the parameter as the type the statement converts it to, or write the value in the statement. (Cannot parse the code: In scope SELECT parse({code:String}). (CANNOT_PARSE_TEXT))");
+    }
+
+    #[test]
+    fn a_column_is_typed_with_no_value_known_which_keeps_each_value_s_type() {
+        // ClickHouse folds a CASE that a parameter's value settles into the branch it takes: the
+        // first value tried takes the UInt8 branch, and with no value known the CASE is an Int64.
+        let sql = "SELECT CASE WHEN {n:Float64} > 100 THEN 1 ELSE {big:Int64} END AS c FROM users";
+        let answering = |other: &'static str| {
+            let first = std::cell::RefCell::new(None::<String>);
+            move |sent: &str| match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("materialize(") => Ok(vec![vec![json!("c"), json!("Int64")]]),
+                Some(text) => {
+                    let n = text.split("CASE WHEN ").nth(1).and_then(|rest| rest.split(" > 100").next()).unwrap_or_default().to_string();
+                    let first = first.borrow_mut().get_or_insert(n.clone()).clone();
+                    Ok(vec![vec![json!("c"), json!(if n == first { "UInt8" } else { other })]])
+                }
+                None => server(&[], "QUERY id: 0")(sent),
+            }
+        };
+        // Another value takes the Int64 branch: each type is one the type with none keeps.
+        let a = run(sql, &answering("Int64"));
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns[0].described.as_deref(), Some("Int64"));
+        // A type the one with no value known does not keep shows a value deciding it.
+        let b = run(sql, &answering("String"));
+        assert_eq!(b.diagnostics.len(), 1, "{:?}", b.diagnostics);
+        assert!(b.diagnostics[0].message.starts_with("The result's types change with the value of {n:Float64}: column 1 (c) has the type UInt8 with "), "{}", b.diagnostics[0].message);
+    }
+
+    #[test]
+    fn a_column_is_typed_with_no_value_known_where_the_first_value_in_a_list_fails() {
+        // The first value of the parameter in the `IN` list fails, with a column and with a
+        // constant alike, and the second describes: with no value known, the CASE is an Int64.
+        let sql = "SELECT CASE WHEN {n:Float64} > 100 THEN 1 ELSE {big:Int64} END AS c FROM users WHERE id IN ({ids:UInt64})";
+        let a = run(sql, &|sent| match sent.strip_prefix(DESCRIBE) {
+            Some(text) if text.contains("IN (CAST(1, 'UInt64 /*reylo 2*/'))") => {
+                let code = if text.contains("materialize(") { "43" } else { "36" };
+                Err(error(&format!("Code: {code}. DB::Exception: No such id. (BAD_ARGUMENTS) (version 26.9)"), code))
+            }
+            Some(text) if text.contains("materialize(") => Ok(vec![vec![json!("c"), json!("Int64")]]),
+            Some(_) => Ok(vec![vec![json!("c"), json!("UInt8")]]),
+            None => server(&[], "QUERY id: 0")(sent),
+        });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns[0].described.as_deref(), Some("Int64"));
     }
 
     #[test]
@@ -2936,6 +3067,76 @@ mod tests {
     fn parsed(items: &[(&str, &str)]) -> Vec<Vec<Value>> {
         let nodes: Vec<String> = items.iter().enumerate().map(|(i, (kind, rest))| format!("      {kind} id: {}, {rest}", i + 2)).collect();
         format!("QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: {}\n{}\n  JOIN TREE\n    IDENTIFIER id: 99, identifier: t", items.len(), nodes.join("\n")).lines().map(|line| vec![json!(line)]).collect()
+    }
+
+    #[test]
+    fn a_column_is_typed_with_every_table_read_as_empty_too() {
+        // A scalar subquery's answer types what holds it: with the table's rows and with none.
+        let sql = "SELECT (SELECT name FROM users LIMIT 1) AS a, (SELECT [age] FROM users LIMIT 1) AS b, 1 AS c FROM users";
+        let items = [("IDENTIFIER", "alias: a, identifier: x"), ("IDENTIFIER", "alias: b, identifier: y"), ("CONSTANT", "alias: c, constant_value: UInt64_1, constant_value_type: UInt8")];
+        let answering = |held: &'static [(&'static str, &'static str)], none: Result<&'static [(&'static str, &'static str)], (&'static str, &'static str)>| {
+            move |sent: &str| {
+                if sent.starts_with(PARSED) {
+                    return Ok(parsed(&items));
+                }
+                match (sent.strip_prefix(DESCRIBE), none) {
+                    (Some(text), Ok(none)) if text.contains("SETTINGS additional_table_filters = {'t': '0'}") => server(none, "QUERY id: 0")(sent),
+                    (Some(text), Err((message, code))) if text.contains("additional_table_filters") => Err(error(message, code)),
+                    _ => server(held, "QUERY id: 0")(sent),
+                }
+            }
+        };
+        fn described(a: &Analysis) -> Vec<Option<&str>> {
+            a.columns.iter().map(|c| c.described.as_deref()).collect()
+        }
+        // The type with no row keeps the one with the table's rows: an answer may be NULL.
+        let held: &[(&str, &str)] = &[("a", "String"), ("b", "Array(UInt8)"), ("c", "UInt8")];
+        let a = run(sql, &answering(held, Ok(&[("a", "Nullable(String)"), ("b", "Array(Nullable(UInt8))"), ("c", "UInt8")])));
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(described(&a), [Some("Nullable(String)"), Some("Array(Nullable(UInt8))"), Some("UInt8")]);
+        // Neither keeps the other's values: the column may hold either, and is unknown.
+        let b = run(sql, &answering(held, Ok(&[("a", "UInt8"), ("b", "Array(UInt8)"), ("c", "UInt8")])));
+        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        assert_eq!((b.columns[0].ty.kind.name(), b.columns[0].nullable, b.columns[0].described.as_deref()), ("unknown", true, None));
+        // A statement that fails with every table read as empty, and names one, keeps its types:
+        // it fails so as it runs.
+        let c = run(sql, &answering(held, Err(("Code: 125. DB::Exception: Scalar subquery returned empty result of type Array(UInt8) which cannot be Nullable. (INCORRECT_RESULT_OF_SCALAR_SUBQUERY) (version 26.9)", "125"))));
+        assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
+        assert_eq!(described(&c), [Some("String"), Some("Array(UInt8)"), Some("UInt8")]);
+        // A read-only session takes no setting.
+        let d = run(sql, &answering(held, Err(("Code: 164. DB::Exception: Cannot modify 'additional_table_filters' setting in readonly mode. (READONLY) (version 26.9)", "164"))));
+        assert_eq!(d.diagnostics.len(), 1, "{:?}", d.diagnostics);
+        assert!(d.diagnostics[0].message.starts_with("The type check describes the statement with every table read as empty"), "{}", d.diagnostics[0].message);
+        // A statement's own filters would stand in for the type check's, inside it: refused.
+        let own = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                let mut tree = parsed(&items);
+                tree.push(vec![json!("  SETTINGS additional_table_filters=[('t', '1')]")]);
+                return Ok(tree);
+            }
+            server(held, "QUERY id: 0")(sent)
+        };
+        let e = run(&format!("{sql} SETTINGS additional_table_filters = {{'t': '1'}}"), &own);
+        assert_eq!(e.diagnostics.len(), 1, "{:?}", e.diagnostics);
+        assert!(e.diagnostics[0].message.starts_with("The statement sets additional_table_filters"), "{}", e.diagnostics[0].message);
+        // Where every table read as empty fails, each table alone read so is a state the statement
+        // may run in: here `u`'s subquery, of a type no Nullable holds, finds no row and fails,
+        // and `t` alone read as empty answers.
+        let two = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                let mut tree = parsed(&items);
+                tree.push(vec![json!("    IDENTIFIER id: 98, identifier: u")]);
+                return Ok(tree);
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters = {'t': '0'}") => server(&[("a", "Nullable(String)"), ("b", "Array(UInt8)"), ("c", "UInt8")], "QUERY id: 0")(sent),
+                Some(text) if text.contains("additional_table_filters") => Err(error("Code: 125. DB::Exception: Scalar subquery returned empty result of type LowCardinality(String) which cannot be Nullable. (INCORRECT_RESULT_OF_SCALAR_SUBQUERY) (version 26.8)", "125")),
+                _ => server(held, "QUERY id: 0")(sent),
+            }
+        };
+        let f = run(sql, &two);
+        assert!(f.diagnostics.is_empty(), "{:?}", f.diagnostics);
+        assert_eq!(described(&f), [Some("Nullable(String)"), Some("Array(UInt8)"), Some("UInt8")]);
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { findProjectFile, packageDir, readEnvFile, resolveProject } from "../src/project.ts";
+import { dialectOf, findProjectFile, packageDir, readEnvFile, resolveProject } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -28,6 +28,12 @@ test("the type check's URL is DATABASE_URL or direct_url as written, whatever PG
   // A project that builds its URL from them says so, where anyone can read it.
   writeFileSync(join(dir, ".reylo.yaml"), "direct_url: postgres://app:${PGPASSWORD}@db.internal/${PGDATABASE}\n");
   assert.equal(resolveProject(e, dir, {}).url, "postgres://app:s3cret@db.internal/shop");
+});
+
+test("a URL names its database as the binary reads it", () => {
+  // The binary's reader is held to the same cases (engine/native/src/project.rs).
+  const cases: { url: string; dialect: string | null }[] = JSON.parse(readFileSync(new URL("../engine/native/src/url-dialect-cases.json", import.meta.url), "utf8"));
+  for (const c of cases) assert.equal(dialectOf(c.url) ?? null, c.dialect, c.url);
 });
 
 test("an env file reads as dotenv reads it, and as the binary reads it", () => {

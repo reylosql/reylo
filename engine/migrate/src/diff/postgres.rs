@@ -1621,10 +1621,11 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select tg.oid, format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and tg.tgparentid = 0 and {ns} and {} and {} and {trigger_function} and {kept_rel} and not {}",
+            where not tg.tgisinternal and tg.tgparentid = 0 and ({ns} or {platform_tg}) and {} and {} and {trigger_function} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
             not_platform("f.proowner"),
-            crate::catalog::pg_tool_trigger("tg")
+            crate::catalog::pg_tool_trigger("tg"),
+            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
         ))
         .await?
     {
@@ -1657,9 +1658,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, tg.tgenabled as enabled, tg.tgparentid as parent,
               (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) as parent_enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace
-            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and {ns} and {} and {kept_rel} and not {}",
+            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and ({ns} or {platform_tg}) and {} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
-            crate::catalog::pg_tool_trigger("tg")
+            crate::catalog::pg_tool_trigger("tg"),
+            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
         ))
         .await?
     {
@@ -1691,7 +1693,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where ({ns} or {platform_po}) and {kept_rel}",
+            platform_po = crate::exclude::pg_platform_policy("p", "n")
         ))
         .await?
     {
@@ -1959,11 +1962,12 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select w.oid, format('%I', w.fdwname) as name, case when w.fdwhandler <> 0 then format('%s', w.fdwhandler::regproc) end as handler,
               case when w.fdwvalidator <> 0 then format('%s', w.fdwvalidator::regproc) end as validator, {} as options, {} as acl
-            from pg_foreign_data_wrapper w where {} and {}",
+            from pg_foreign_data_wrapper w where {} and {} and {}",
             option_pairs("w.fdwoptions"),
             acl("w.fdwacl", 'F', "w.fdwowner"),
             crate::catalog::not_extension("pg_foreign_data_wrapper", "w"),
-            database_wide("w.fdwowner")
+            database_wide("w.fdwowner"),
+            crate::exclude::pg_whole_database()
         ))
         .await?
     {
@@ -1995,9 +1999,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select s.oid, format('%I', s.srvname) as name, format('%I', w.fdwname) as fdw, s.srvtype as type, s.srvversion as version,
               (select string_agg(format('%I %L', split_part(o, '=', 1), substr(o, strpos(o, '=') + 1)), ', ') from unnest(s.srvoptions) o) as options, {} as acl
-            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
+            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {} and {}",
             acl("s.srvacl", 'S', "s.srvowner"),
-            database_wide("s.srvowner")
+            database_wide("s.srvowner"),
+            crate::exclude::pg_whole_database()
         ))
         .await?
     {
@@ -3674,9 +3679,26 @@ fn ahead(was: &str, is: &str, descending: bool) -> bool {
 /// nextval(…)`, a view's default, a domain's), where its rows are isn't known, and it stays where it
 /// is. A value past the rows outside the new bounds, `low` to `high`, is passed over, as rows there
 /// can't be got past.
-fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high: &str) -> [String; 2] {
+///
+/// On Aurora DSQL, which has no table locks, no exception blocks and no setting of Reylo's own, and
+/// runs each statement alone, it is one block after the alter: it reads the columns and moves the
+/// sequence with `setval`.
+fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high: &str, dsql: bool) -> (Option<String>, String) {
     let (edge, past, beyond) = if increment.starts_with('-') { ("min", "- 1", "<") } else { ("max", "+ 1", ">") };
     let columns = sequence_columns("s");
+    if dsql {
+        return (
+            None,
+            dollar_block(&format!(
+                "declare s regclass := {sequence}; goal numeric := {start}; reach numeric; stands numeric; c record; \
+                begin for c in {columns} loop if not c.plain then return; end if; \
+                execute format('select {edge}(%I)::numeric {past} from %s', c.attname, c.rel) into reach; \
+                if reach {beyond} goal and reach between {low} and {high} then goal := reach; end if; end loop; \
+                execute format('select case when is_called then last_value::numeric + ({increment}) else last_value end from %s', s) into stands; \
+                if goal {beyond} stands then perform setval(s, goal::bigint, false); end if; end"
+            )),
+        );
+    }
     let first = dollar_block(&format!(
         "declare s regclass := {sequence}; goal numeric := {start}; reach numeric; c record; \
         begin for c in {columns} loop if not c.plain then return; end if; \
@@ -3690,7 +3712,7 @@ fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high:
         execute format('select case when is_called then last_value::numeric + ({increment}) else last_value end from %s', s) into stands; \
         if goal {beyond} stands then execute format('alter sequence %s restart with %s', s, goal); end if; end"
     ));
-    [first, second]
+    (Some(first), second)
 }
 
 /// Whether `name` is one Postgres gives a not null it makes on `table`'s `column`, the column's name
@@ -4552,6 +4574,9 @@ pub struct PostgresAlterer {
     pub explicit: BTreeSet<(String, String)>,
     /// The enums and domains of the schema a plan starts from and of the one it reaches.
     pub types: std::cell::RefCell<[BTreeMap<String, TypeOf>; 2]>,
+    /// Whether the server is Aurora DSQL, which moves a sequence to its start in a form of its own
+    /// ([`moved_to_start`]).
+    pub dsql: bool,
 }
 
 /// What a type a column's values convert by is: an enum, whose values convert to another enum's by
@@ -4591,7 +4616,7 @@ impl PostgresAlterer {
         let assignment = rows.iter().filter(|r| r.text("c") != "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let explicit = rows.iter().filter(|r| r.text("c") == "e").map(|r| (r.text("s").to_string(), r.text("t").to_string())).collect();
         let strings = strings.iter().map(|r| r.text("t").to_string()).collect();
-        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default() })
+        Ok(PostgresAlterer { version, assignment, strings, explicit, types: Default::default(), dsql: db.is_dsql() })
     }
 
     /// A type as its values are, with whether it is an enum: a domain as the type under it, as far
@@ -5496,15 +5521,15 @@ impl Alterer for PostgresAlterer {
                         // the sequence moved after it, under its lock.
                         let moved = (ahead(&ex["start with"], &ey["start with"], descending) && !disjoint).then(|| {
                             let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
-                            moved_to_start(&sequence, &ey["start with"], &ey["increment by"], &ey["minvalue"], &ey["maxvalue"])
+                            moved_to_start(&sequence, &ey["start with"], &ey["increment by"], &ey["minvalue"], &ey["maxvalue"], self.dsql)
                         });
-                        if let Some([read, _]) = &moved {
+                        if let Some((Some(read), _)) = &moved {
                             out.push(read.clone());
                         }
                         if !set.is_empty() {
                             out.push(format!("{at} {}", set.join(" ")));
                         }
-                        if let Some([_, restart]) = moved {
+                        if let Some((_, restart)) = moved {
                             out.push(restart);
                         }
                     }
@@ -5739,13 +5764,13 @@ impl Alterer for PostgresAlterer {
                 let start = ey.get("start with").cloned().unwrap_or_default();
                 let moved = (ahead(ex.get("start with").map_or("", |s| s.as_str()), &start, descending) && !disjoint).then(|| {
                     let bound = |key: &str| ey.get(key).cloned().unwrap_or_default();
-                    moved_to_start(&literal(name), &start, ey.get("increment by").map_or("1", |i| i.as_str()), &bound("minvalue"), &bound("maxvalue"))
+                    moved_to_start(&literal(name), &start, ey.get("increment by").map_or("1", |i| i.as_str()), &bound("minvalue"), &bound("maxvalue"), self.dsql)
                 });
-                if let Some([read, _]) = &moved {
+                if let Some((Some(read), _)) = &moved {
                     out.push(read.clone());
                 }
                 out.push(format!("alter sequence {name} {}{}", to.def, if disjoint { " restart" } else { "" }));
-                if let Some([_, restart]) = moved {
+                if let Some((_, restart)) = moved {
                     out.push(restart);
                 }
                 Some(out)
@@ -6268,7 +6293,7 @@ mod tests {
 
     #[test]
     fn a_value_made_an_array_narrows_as_its_element_does() {
-        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default() };
+        let alterer = PostgresAlterer { version: 180000, assignment: BTreeSet::new(), strings: BTreeSet::new(), explicit: BTreeSet::new(), types: Default::default(), dsql: false };
         let column = |def: &str| Object { id: "column public.t.c".into(), kind: Some(Kind::Column), def: def.into(), ..Object::default() };
         let narrows = |a: &str, b: &str| alterer.narrows(&column(a), &column(b));
         assert!(narrows("timestamp without time zone", "date[]").is_some_and(|w| w.contains("keeps only the date")));
@@ -6290,6 +6315,18 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_moves_to_its_start_on_dsql_in_one_block_it_runs() {
+        let (read, moved) = moved_to_start("'public.ticket_no'", "100", "5", "10", "100000", true);
+        assert!(read.is_none());
+        for refused in ["exception", "set_config", "current_setting", "lock table", "alter sequence"] {
+            assert!(!moved.contains(refused), "DSQL refuses {refused}: {moved}");
+        }
+        assert!(moved.contains("perform setval(s, goal::bigint, false)"), "{moved}");
+        let (read, moved) = moved_to_start("'public.ticket_no'", "100", "5", "10", "100000", false);
+        assert!(read.is_some_and(|r| r.contains("lock table")) && moved.contains("restart with"));
+    }
+
+    #[test]
     fn a_type_change_with_no_cast_narrows_but_from_one_enum_to_another() {
         let pair = |s: &str, t: &str| (s.to_string(), t.to_string());
         let alterer = PostgresAlterer {
@@ -6298,6 +6335,7 @@ mod tests {
             strings: ["text".to_string(), "character varying".to_string()].into_iter().collect(),
             explicit: [pair("integer", "bytea")].into_iter().collect(),
             types: Default::default(),
+            dsql: false,
         };
         let typed = |id: &str, def: &str, extra: &[&str]| Object { id: id.into(), kind: Some(Kind::Type), def: def.into(), extra: extra.iter().map(|l| l.to_string()).collect(), ..Object::default() };
         let mut from = Schema::default();

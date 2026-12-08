@@ -375,9 +375,7 @@ fn placeholder_end(sql: &str, i: usize, rules: &Rules) -> Result<usize, LexError
     // SQLite's parameter is its prefix and the name after it; elsewhere the name runs on alone.
     let message = match rules.dialect {
         Dialect::Sqlite => format!("SQLite reads {} as one parameter, and a placeholder's name is ASCII letters, digits and _ alone; rename it", &sql[i..whole]),
-        Dialect::Mysql => format!("MySQL reads {} as one name, and a placeholder's name is ASCII letters, digits and _ alone; rename the parameter", &sql[i + 1..whole]),
-        Dialect::Sqlserver => format!("SQL Server reads {} as one name, and a placeholder's name is ASCII letters, digits and _ alone; rename the parameter", &sql[i + 1..whole]),
-        _ => format!("Postgres reads {} as one name, and a placeholder's name is ASCII letters, digits and _ alone; rename the parameter", &sql[i + 1..whole]),
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => format!("{} reads {} as one name, and a placeholder's name is ASCII letters, digits and _ alone; rename the parameter", rules.dialect.title(), &sql[i + 1..whole]),
     };
     Err(LexError { message, offset: i })
 }
@@ -1108,7 +1106,7 @@ fn foreign(sql: &str, i: usize, dialect: Dialect) -> LexError {
     let message = match dialect {
         Dialect::Sqlite => format!("SQLite reads {written} as a parameter that Reylo does not bind; write {fix}"),
         Dialect::Clickhouse => format!("{written} is not a placeholder on ClickHouse, which writes a parameter with its type; write {{{}:Type}}", if digits { format!("p{}", &sql[i + 1..end]) } else { sql[i + 1..end].to_string() }),
-        _ => format!("{written} is not a placeholder here; Reylo's named placeholder is {fix}"),
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => format!("{written} is not a placeholder here; Reylo's named placeholder is {fix}"),
     };
     LexError { message, offset: i }
 }

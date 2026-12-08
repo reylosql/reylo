@@ -6,23 +6,27 @@
 use crate::analyze::{check, failed, reported, Session, Target};
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
+use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Diagnostic, DialectVersion};
 use reylo_migrate::commands::{clock, paint};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch] [--url <url>]
+pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch]
+                  [--url <url>]
 
-Checks each statement against the database, printing each error as reylo analyze does. On
-Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN and reports filters or
-joins that read a whole table without an index. Nothing executes and no rows are needed, so a
-development database works.
+Checks each statement against the database, printing each error as reylo analyze
+does. On Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN
+and reports filters or joins that read a whole table without an index. Nothing
+executes and no rows are needed, so a development database works.
 
-Directories are searched for .sql files, quoted globs are expanded by Reylo, and - reads one
-statement from standard input. ClickHouse and SQL Server are checked for errors only.
+Directories are searched for .sql files, quoted globs are expanded by Reylo, and
+- reads one statement from standard input. ClickHouse and SQL Server are checked
+for errors only.
 
 Flags:
-  --watch                   Check again each time a file is saved, added, or removed
+  --watch                   Check again each time a file is saved, added, or
+                            removed
   --url <url>               Use this database instead of the project's
 
 Exit codes:
@@ -72,7 +76,7 @@ pub fn run(args: &[String]) -> i32 {
     // ClickHouse's client waits on each request in the thread the watch runs on, where a handler
     // couldn't run until it returned, so Ctrl-C ends that watch at once, as usual; its session holds
     // nothing to remove.
-    if watch && target.dialect == "clickhouse" {
+    if watch && target.dialect == Dialect::Clickhouse {
         return runtime.block_on(watch_all(target, &paths, url));
     }
     if watch {
@@ -100,11 +104,11 @@ pub fn run(args: &[String]) -> i32 {
 /// Why the database's plans aren't read, where they aren't: its statements are checked for errors
 /// only. ClickHouse's one index is the sort key its parts are stored in, and an analytic query
 /// reads every part of a table as its ordinary plan, so there is nothing to check there.
-fn unplanned(dialect: &str) -> Option<&'static str> {
+fn unplanned(dialect: Dialect) -> Option<&'static str> {
     match dialect {
-        "clickhouse" => Some("ClickHouse is checked for errors only; its sort key is its index, so full-table reads are normal"),
-        "sqlserver" => Some("SQL Server is checked for errors only; query plans aren't read yet"),
-        _ => None,
+        Dialect::Clickhouse => Some("ClickHouse is checked for errors only; its sort key is its index, so full-table reads are normal"),
+        Dialect::Sqlserver => Some("SQL Server is checked for errors only; query plans aren't read yet"),
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => None,
     }
 }
 
@@ -114,7 +118,7 @@ fn unplanned(dialect: &str) -> Option<&'static str> {
 async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(String)) -> Result<i32, String> {
     let (dialect, total) = (target.dialect, target.inputs.len());
     let plans = unplanned(dialect).is_none();
-    let version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
+    let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
     let (mut scanning, mut erring, mut partial) = (0, 0, 0);
     for input in &target.inputs {
         let (descriptor, analysis) = check(session, &input.sql, &version, dialect, &target.project).await.map_err(|failure| failed(input, &failure))?;
@@ -142,7 +146,7 @@ async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(St
         crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false).into_iter().for_each(&mut *out);
         if let Some(why) = planned.unchecked {
             partial += 1;
-            out(paint("dim", &format!("» {} stopped planning {} {why}", crate::scans::database_name(dialect), input.file.as_deref().unwrap_or("the statement"))));
+            out(paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
     let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };

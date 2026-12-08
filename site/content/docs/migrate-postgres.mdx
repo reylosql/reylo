@@ -257,6 +257,8 @@ A few Postgres kinds are compared by name only or skipped, so write their change
 
 Reylo Migrate writes Postgres migrations to avoid long locks on live tables.
 
+An exclusion constraint or a deferrable key on an existing table needs `--blocking`. Postgres blocks writes while it builds its index.
+
 ### Concurrent indexes
 
 Adding an index to an existing table builds it with `concurrently`, without blocking writes:

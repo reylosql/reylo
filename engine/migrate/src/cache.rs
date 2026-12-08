@@ -227,14 +227,21 @@ impl Cache {
         let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
-        // A replay read with another list of what the project leaves out reads another schema.
+        // A replay read with another list of what the project leaves out, or of the schemas it owns,
+        // reads another schema.
         h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
+        if let Some(owned) = &crate::exclude::owned().check {
+            h.part(b"owned");
+            for s in owned {
+                h.part(s.as_bytes());
+            }
+        }
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
             Dialect::Sqlite if crate::libsql::is_url(url) => crate::libsql::identity(url),
             Dialect::Sqlite => crate::db::sqlite_path(url, root),
-            _ => crate::redact(url),
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => crate::redact(url),
         };
         // MySQL has no copy of a database to start from.
         let copies = matches!(d, Dialect::Postgres | Dialect::Sqlite) && !texts.iter().any(|t| SESSION_STATE.iter().any(|r| r.is_match(t)));
@@ -301,7 +308,7 @@ impl Cache {
                 (0..keys.len()).filter(|&i| have.contains(&names[i])).collect()
             }
             (Dialect::Sqlite, _) => (0..keys.len()).filter(|&i| self.sqlite_file(&keys[i]).exists()).collect(),
-            _ => vec![],
+            (Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver, _) => vec![],
         };
         found.reverse();
         Ok(found)
@@ -890,7 +897,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "4a6bc016fd00";
+    const READER_CODE: &str = "e026b89bfafc";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

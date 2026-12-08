@@ -53,6 +53,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
 
 /// What the seeding of one case found.
+#[derive(Default)]
 pub struct Report {
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
@@ -62,6 +63,10 @@ pub struct Report {
     /// The statements whose every run on a seeded state failed, each with its first error: only
     /// the empty state, which reads no row, checked them.
     pub empty_only: Vec<(String, String)>,
+    /// The statements every run of which ended, with rows or with an error of the database's own,
+    /// none stopped by the timeout, and that returned rows on a seeded state: each value tried, on
+    /// every state, has the database's answer.
+    pub ran_whole: Vec<String>,
 }
 
 /// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
@@ -133,7 +138,11 @@ impl Tally {
 pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], timeout_ms: u64, mut problems: Vec<String>, mut notes: Vec<String>) -> Report {
     let mut unchecked = Vec::new();
     let mut empty_only = Vec::new();
+    let mut ran_whole = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
+        if tally.refused.is_none() && tally.timed_out == 0 && tally.ran > tally.ran_empty {
+            ran_whole.push(file.clone());
+        }
         let runs = tally.ran + tally.timed_out + tally.failed;
         let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
         if let Some(why) = &tally.refused {
@@ -149,7 +158,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only }
+    Report { problems, notes, unchecked, empty_only, ran_whole }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -1980,6 +1989,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 // How a try went ([`Fill`]), and its refusal of a NULL: SQLite names
                                 // the column or the constraint in the message.
                                 let before = e.to_string();
+                                // A try the timeout stopped says nothing, and leaves the statement
+                                // not run whole ([`Report::ran_whole`]).
+                                let stopped = std::cell::Cell::new(false);
                                 let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<(Fill, Option<String>), String> {
                                     db.run_batch("SAVEPOINT q").map_err(|e| e.to_string())?;
                                     let (_, outcome) = run_sqlite_statement(db, &text, &bind(&values), timeout_ms, |_| {});
@@ -1992,6 +2004,10 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         db.run_batch("ROLLBACK TO q; RELEASE q").map_err(|e| e.to_string())?;
                                     }
                                     Ok(match outcome {
+                                        Err(f) if interrupted(&f) => {
+                                            stopped.set(true);
+                                            (Fill::Nothing, None)
+                                        }
                                         Ok(()) if wrote => (Fill::Wrote, None),
                                         Err(f) if sqlite_refuses_null(&f) && f.to_string() == before => (Fill::Refused, Some(f.to_string())),
                                         Err(f) if sqlite_refuses_null(&f) => (Fill::Past, Some(f.to_string())),
@@ -2017,6 +2033,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }
                                     }
+                                }
+                                if stopped.get() {
+                                    tally.timed_out += 1;
                                 }
                             }
                         }

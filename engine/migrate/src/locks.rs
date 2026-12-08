@@ -214,6 +214,38 @@ fn key_columns(keys: &[syntax::postgres::protobuf::Node]) -> Option<Vec<String>>
         .collect()
 }
 
+/// A key's storage parameters as an index takes them, ` with (fillfactor = 70)`, or nothing for
+/// none; `None` for a value written in a form this doesn't read.
+fn storage_parameters(options: &[syntax::postgres::protobuf::Node]) -> Option<String> {
+    let mut out = Vec::new();
+    for option in options {
+        let Some(N::DefElem(d)) = &option.node else { return None };
+        if !d.defnamespace.is_empty() {
+            return None;
+        }
+        let value = match d.arg.as_ref().and_then(|a| a.node.as_ref()) {
+            None => None,
+            Some(N::Integer(i)) => Some(i.ival.to_string()),
+            Some(N::Float(f)) => Some(f.fval.clone()),
+            Some(N::Boolean(b)) => Some(b.boolval.to_string()),
+            Some(N::String(s)) => Some(sql_string(&s.sval)),
+            Some(N::TypeName(n)) => match n.names.as_slice() {
+                [name] => match &name.node {
+                    Some(N::String(s)) if n.typmods.is_empty() && n.array_bounds.is_empty() => Some(quote_ident(&s.sval)),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            Some(_) => return None,
+        };
+        out.push(match value {
+            Some(value) => format!("{} = {value}", quote_ident(&d.defname)),
+            None => quote_ident(&d.defname),
+        });
+    }
+    Some(if out.is_empty() { String::new() } else { format!(" with ({})", out.join(", ")) })
+}
+
 /// The name of the check that proves a column holds no null before `set not null` reads it: the
 /// column's, cut where a name would pass Postgres's 63 bytes.
 fn not_null_check(column: &str) -> String {
@@ -248,11 +280,12 @@ fn is<T: Into<i32>>(field: i32, value: T) -> bool {
 }
 
 /// The columns, as (table as the statement names it, column), that a statement of `plan` needs not
-/// null when it runs: one given an identity, and the key of a primary key added to a table. Their
-/// `set not null` can't wait for the last file.
-fn needs_not_null(trees: &[Option<N>]) -> BTreeSet<(String, String)> {
-    let mut out = BTreeSet::new();
-    for tree in trees {
+/// null when it runs, each with the first statement that does: one given an identity, and the key
+/// of a primary key added to a table. Their `set not null` can't wait for the last file.
+fn needs_not_null(trees: &[Option<N>]) -> BTreeMap<(String, String), usize> {
+    let mut found: Vec<((String, String), usize)> = Vec::new();
+    for (k, tree) in trees.iter().enumerate() {
+        let mut out = BTreeSet::new();
         let Some(N::AlterTableStmt(a)) = tree else { continue };
         let Some(rel) = a.relation.as_ref().map(named) else { continue };
         for cmd in &a.cmds {
@@ -279,8 +312,13 @@ fn needs_not_null(trees: &[Option<N>]) -> BTreeSet<(String, String)> {
                 }
             }
         }
+        found.extend(out.into_iter().map(|column| (column, k)));
     }
-    out
+    let mut first = BTreeMap::new();
+    for (column, k) in found {
+        first.entry(column).or_insert(k);
+    }
+    first
 }
 
 /// What one statement of a plan becomes in the lock-safe shape. A table's columns a later statement
@@ -292,9 +330,10 @@ enum Shape {
     /// In the file being written; then, in the last file, a validation (a scan that blocks no
     /// writes) and what finishes the change once every validation has run (`set not null`, which
     /// holds a lock that blocks reads and writes until the file commits); plus an optional
-    /// lock-free `do` pre-check to place at the top of the file before any DDL when `strict_checks`
-    /// is on.
-    Later(String, String, Vec<String>, Option<Precheck>),
+    /// non-blocking `do` pre-check to place at the top of the file before any DDL when
+    /// `strict_checks` is on. Where a primary key built later needs the change finished, its
+    /// validation and finish open the file that adds the key instead: the key's index.
+    Later(String, String, Vec<String>, Option<Precheck>, Option<usize>),
     /// An index built concurrently in a file of its own, then what takes it as the plan's in the
     /// file after.
     Built(Build),
@@ -345,7 +384,7 @@ impl Precheck {
                 }
                 using.push(format!("table = {}", sql_string(&table_name)));
                 using.push(format!("column = {}", sql_string(column)));
-                (format!("{} is null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
+                (format!("{} is not distinct from null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
             }
         };
         // PL/pgSQL declares an implicit `FOUND` variable in every `do` block; when the check
@@ -499,7 +538,7 @@ enum Built {
     /// `create index`, as the plan writes it, and the schema its table is named in (`billing.`).
     Index { statement: String, schema: String },
     /// A unique constraint or a primary key: its index, then the constraint added over it.
-    Key { rel: String, primary: bool, columns: Vec<String>, including: Vec<String>, nulls_not_distinct: bool },
+    Key { rel: String, primary: bool, columns: Vec<String>, including: Vec<String>, nulls_not_distinct: bool, with: String, tablespace: String },
 }
 
 /// `create [unique] index [if not exists] <name> on`, its name apart. Spacing is ASCII's, as
@@ -545,9 +584,9 @@ impl Build {
                     }
                 }
             }
-            Built::Key { rel, columns, including, nulls_not_distinct, .. } => {
+            Built::Key { rel, columns, including, nulls_not_distinct, with, tablespace, .. } => {
                 let include = if including.is_empty() { String::new() } else { format!(" include ({})", including.join(", ")) };
-                format!("create unique index concurrently {} on {rel} ({}){include}{}", quote_ident(under), columns.join(", "), if *nulls_not_distinct { " nulls not distinct" } else { "" })
+                format!("create unique index concurrently {} on {rel} ({}){include}{}{with}{tablespace}", quote_ident(under), columns.join(", "), if *nulls_not_distinct { " nulls not distinct" } else { "" })
             }
         }
     }
@@ -567,7 +606,7 @@ impl Build {
 
 /// `statement` (whose parse tree is `tree`) in the shape that holds no lock that blocks writes to a
 /// table in `tables` while it reads every row.
-fn shape(statement: &str, tree: Option<&N>, tables: &BTreeMap<String, String>, needs_not_null: &BTreeSet<(String, String)>) -> Shape {
+fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, String>, needs_not_null: &BTreeMap<(String, String), usize>) -> Shape {
     let kept = || Shape::Kept;
     let Some(node) = tree else { return kept() };
     match node {
@@ -599,34 +638,39 @@ fn shape(statement: &str, tree: Option<&N>, tables: &BTreeMap<String, String>, n
                     } else {
                         None
                     };
-                    return Shape::Later(format!("{} not valid", statement.trim_end()), format!("alter table {rel} validate constraint {}", quote_ident(&c.conname)), vec![], precheck);
+                    return Shape::Later(format!("{} not valid", statement.trim_end()), format!("alter table {rel} validate constraint {}", quote_ident(&c.conname)), vec![], precheck, None);
                 }
-                // Its index built concurrently, then taken as the constraint's: an index takes no
-                // other storage parameters or tablespace in that place. Not a deferrable key's, whose
-                // index would check each row at once until the key takes it, refusing writes its
-                // deferral lets through.
-                let plain = c.options.is_empty() && c.indexname.is_empty() && c.indexspace.is_empty() && c.access_method.is_empty() && !c.without_overlaps && c.where_clause.is_none() && !c.deferrable && !c.initdeferred;
+                // Its index built concurrently, with the key's storage parameters and tablespace,
+                // then taken as the constraint's. Not a deferrable key's, whose index would check
+                // each row at once until the key takes it, refusing writes its deferral lets through.
+                let plain = c.indexname.is_empty() && c.access_method.is_empty() && !c.without_overlaps && c.where_clause.is_none() && !c.deferrable && !c.initdeferred;
                 let primary = is(c.contype, ConstrType::ConstrPrimary);
                 if (is(c.contype, ConstrType::ConstrUnique) || primary) && plain {
-                    let (Some(columns), Some(including)) = (key_columns(&c.keys), key_columns(&c.including)) else { return kept() };
-                    return Shape::Built(Build { table: table.clone(), name: c.conname.clone(), what: Built::Key { rel, primary, columns, including, nulls_not_distinct: c.nulls_not_distinct } });
+                    let (Some(columns), Some(including), Some(with)) = (key_columns(&c.keys), key_columns(&c.including), storage_parameters(&c.options)) else { return kept() };
+                    let tablespace = if c.indexspace.is_empty() { String::new() } else { format!(" tablespace {}", quote_ident(&c.indexspace)) };
+                    return Shape::Built(Build { table: table.clone(), name: c.conname.clone(), what: Built::Key { rel, primary, columns, including, nulls_not_distinct: c.nulls_not_distinct, with, tablespace } });
                 }
                 return kept();
             }
-            // A validated check that the column is not null lets `set not null` skip its scan.
-            // Unless a later statement needs the column not null, which an identity and a primary
-            // key do: then it stays where it is, and the lint says what it holds.
-            if is(cmd.subtype, At::AtSetNotNull) && !cmd.name.is_empty() && !needs_not_null.contains(&(rel.clone(), cmd.name.clone())) && !needs_not_null.contains(&(rel.clone(), "*".to_string())) {
+            // A validated check that the column is not null lets `set not null` skip its scan. A
+            // statement that needs the column not null (a primary key, an identity, a parent, a
+            // partition's) keeps it where it is, and the lint says what it holds; but for a primary
+            // key built after it, which has it proven and set in the file that adds the key.
+            let needed = [cmd.name.clone(), "*".to_string()].into_iter().filter_map(|c| needs_not_null.get(&(rel.clone(), c)).copied()).min();
+            if is(cmd.subtype, At::AtSetNotNull) && !cmd.name.is_empty() && needed.is_none_or(|j| j > k) {
                 let column = quote_ident(&cmd.name);
                 let check = quote_ident(&not_null_check(&cmd.name));
                 let only = !a.relation.as_ref().is_some_and(|r| r.inh);
                 let from = if only { format!("only {rel}") } else { rel.clone() };
                 let precheck = Some(Precheck { table: table.clone(), from, rel: rel.clone(), columns: BTreeSet::from([cmd.name.clone()]), kind: PrecheckKind::NotNull { column: cmd.name.clone() } });
                 return Shape::Later(
-                    format!("alter table {rel} add constraint {check} check ({column} is not null) not valid"),
+                    // A null datum, as `set not null` reads it: a composite with a null field is
+                    // `is not null` false, but holds no null.
+                    format!("alter table {rel} add constraint {check} check ({column} is distinct from null) not valid"),
                     format!("alter table {rel} validate constraint {check}"),
                     vec![statement.trim_end().to_string(), format!("alter table {rel} drop constraint {check}")],
                     precheck,
+                    needed,
                 );
             }
             kept()
@@ -1075,7 +1119,7 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         .collect();
     let tables: BTreeMap<String, String> = existing.tables.iter().filter(|(_, t)| !made.contains(*t)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let needs_not_null = needs_not_null(&trees);
-    let mut shapes: Vec<Option<Shape>> = plan.statements.iter().zip(&trees).map(|(s, t)| (!s.starts_with("--") && s != crate::diff::COMMIT).then(|| shape(s, t.as_ref(), &tables, &needs_not_null))).collect();
+    let mut shapes: Vec<Option<Shape>> = plan.statements.iter().zip(&trees).enumerate().map(|(k, (s, t))| (!s.starts_with("--") && s != crate::diff::COMMIT).then(|| shape(k, s, t.as_ref(), &tables, &needs_not_null))).collect();
 
     // Each table's drops of an index or a key wait for its last build, which they then follow in one
     // transaction: the foreign keys on the keys it drops, the drops, what takes each new index in
@@ -1165,6 +1209,19 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         }
     }
 
+    // A not null that anything but a primary key built concurrently needs first stays where it is.
+    // An identity's file reads the table's highest value under its lock, and a table that joins a
+    // parent may have left it earlier in the plan: a file of their own would block, or split the two.
+    for k in 0..shapes.len() {
+        if let Some(Shape::Later(_, _, _, _, Some(j))) = &shapes[k] {
+            if deferred.contains(j) || !matches!(&shapes[*j], Some(Shape::Built(b)) if b.primary()) {
+                shapes[k] = Some(Shape::Kept);
+            }
+        }
+    }
+    // The validations and finishes a primary key needs done before it, by its index: they open the
+    // file that adds the key, after its index is built, ahead of any lock that file takes.
+    let mut early: BTreeMap<usize, (Vec<String>, Vec<String>)> = BTreeMap::new();
     let mut files: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut file_prechecks: Vec<String> = Vec::new();
@@ -1236,12 +1293,21 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
                 current.push(statement.clone());
                 record_precheck_taint(trees[k].as_ref(), &tables, &mut tainted_tables, &mut tainted_columns, &mut tainted_env, &mut tainted_resolution);
             }
-            Some(Shape::Later(s, validation, finish, precheck)) => {
+            Some(Shape::Later(s, validation, finish, precheck, needed)) => {
                 changed = true;
                 current.append(&mut comments);
                 current.push(s);
-                validations.push(validation);
-                finishes.extend(finish);
+                match needed {
+                    Some(j) => {
+                        let e = early.entry(j).or_default();
+                        e.0.push(validation);
+                        e.1.extend(finish);
+                    }
+                    None => {
+                        validations.push(validation);
+                        finishes.extend(finish);
+                    }
+                }
                 if strict_checks {
                     if let Some(p) = precheck {
                         let env_ok = !tainted_resolution && (matches!(p.kind, PrecheckKind::NotNull { .. }) || !tainted_env);
@@ -1282,6 +1348,10 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
                 alone.push(build.create(&under));
                 files.push(alone);
                 current.extend(settings.iter().cloned());
+                if let Some((validated, finished)) = early.remove(&k) {
+                    current.extend(validated);
+                    current.extend(finished);
+                }
                 let mut own = build.finish(&under);
                 if let Some(&at) = held.get(&k).filter(|&&at| at != k) {
                     held_finishes.entry(at).or_default().append(&mut own);
@@ -1305,7 +1375,7 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
                     emitted.insert(*d);
                     let text = stash.remove(d).unwrap_or_else(|| vec![plan.statements[*d].clone()]);
                     match shapes[*d].take() {
-                        Some(Shape::Later(s, validation, finish, _)) => {
+                        Some(Shape::Later(s, validation, finish, _, _)) => {
                             current.extend(text.iter().filter(|t| t.starts_with("--")).cloned());
                             current.push(s);
                             validations.push(validation);
@@ -1369,13 +1439,15 @@ pub fn file_texts(plan: &Plan, files: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// The column named by a `check (<col> is not null)` expression, if `expr` has that shape.
+/// The column named by a `check (<col> is not null)` or `check (<col> is distinct from null)`
+/// expression, if `expr` has one of those shapes.
 fn not_null_expr_column(expr: Option<&syntax::postgres::protobuf::Node>) -> Option<String> {
-    let N::NullTest(nt) = expr?.node.as_ref()? else { return None };
-    if nt.nulltesttype != syntax::postgres::protobuf::NullTestType::IsNotNull as i32 {
-        return None;
-    }
-    let N::ColumnRef(cr) = nt.arg.as_deref()?.node.as_ref()? else { return None };
+    let arg = match expr?.node.as_ref()? {
+        N::NullTest(nt) if nt.nulltesttype == syntax::postgres::protobuf::NullTestType::IsNotNull as i32 => nt.arg.as_deref()?,
+        N::AExpr(e) if e.kind == syntax::postgres::protobuf::AExprKind::AexprDistinct as i32 && matches!(e.rexpr.as_deref().and_then(|r| r.node.as_ref()), Some(N::AConst(c)) if c.isnull) => e.lexpr.as_deref()?,
+        _ => return None,
+    };
+    let N::ColumnRef(cr) = arg.node.as_ref()? else { return None };
     let [field] = cr.fields.as_slice() else { return None };
     match &field.node {
         Some(N::String(s)) => Some(s.sval.clone()),
@@ -2623,7 +2695,7 @@ fn with_option(statement: &str, option: &str) -> Option<(String, String)> {
 
 /// The check constraints that prove a column holds no null: (table, column) to (name, validated).
 async fn not_null_proofs(db: &mut Db) -> Result<BTreeMap<(String, String), (String, bool)>, Error> {
-    static PROOF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^CHECK \(\(?("(?:[^"]|"")+"|[a-z_][a-z0-9_$]*) IS NOT NULL\)?\)(?: NOT VALID)?$"#).expect("a valid pattern"));
+    static PROOF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^CHECK \(\(?("(?:[^"]|"")+"|[a-z_][a-z0-9_$]*) IS (?:NOT NULL|DISTINCT FROM NULL)\)?\)(?: NOT VALID)?$"#).expect("a valid pattern"));
     let rows = db.rows("select conrelid::regclass::text as t, conname as name, convalidated as valid, pg_get_constraintdef(oid) as def from pg_constraint where contype = 'c'").await?;
     let mut out = BTreeMap::new();
     for r in rows {
@@ -3517,8 +3589,8 @@ mod tests {
             files,
             vec![
                 vec![
-                    "do $$\nbegin\n  if exists (select 1 from users where email is null) then\n    raise exception 'existing rows in users have null values in column \"email\"'\n      using errcode = 'not_null_violation', table = 'users', column = 'email';\n  end if;\nend $$".to_string(),
-                    "alter table users add constraint email_not_null check (email is not null) not valid".to_string(),
+                    "do $$\nbegin\n  if exists (select 1 from users where email is not distinct from null) then\n    raise exception 'existing rows in users have null values in column \"email\"'\n      using errcode = 'not_null_violation', table = 'users', column = 'email';\n  end if;\nend $$".to_string(),
+                    "alter table users add constraint email_not_null check (email is distinct from null) not valid".to_string(),
                 ],
                 vec!["alter table users validate constraint email_not_null".to_string(), "alter table users alter column email set not null".to_string(), "alter table users drop constraint email_not_null".to_string()],
             ]
@@ -3527,7 +3599,7 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                vec!["alter table users add constraint email_not_null check (email is not null) not valid".to_string()],
+                vec!["alter table users add constraint email_not_null check (email is distinct from null) not valid".to_string()],
                 vec!["alter table users validate constraint email_not_null".to_string(), "alter table users alter column email set not null".to_string(), "alter table users drop constraint email_not_null".to_string()],
             ]
         );
@@ -3550,24 +3622,32 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_not_null_an_identity_or_a_primary_key_needs() {
-        // Adding an identity, or a primary key, refuses a column not yet not null.
-        assert_eq!(lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity"]), &existing(&["v"])), None);
-        // The key's index is built concurrently after it, all the same.
+    fn proves_a_not_null_a_primary_key_needs_in_the_file_that_adds_it() {
+        // Proven in the file after the key's index is built, ahead of the key.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v add constraint v_pkey primary key (r)"]), &existing(&["v"])).unwrap();
-        assert_eq!(files[0], strings(&["alter table v alter column r set not null"]));
-        // Another column's is still proven first, with its pre-check before any alter table.
-        let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v alter column s set not null"]), &existing(&["v"])).unwrap();
         assert_eq!(
-            files[0],
+            files,
             vec![
-                "do $$\nbegin\n  if exists (select 1 from v where s is null) then\n    raise exception 'existing rows in v have null values in column \"s\"'\n      using errcode = 'not_null_violation', table = 'v', column = 's';\n  end if;\nend $$".to_string(),
-                "alter table v alter column r set not null".to_string(),
-                "alter table v alter column r add generated always as identity".to_string(),
-                "alter table v add constraint s_not_null check (s is not null) not valid".to_string(),
+                strings(&[PRE_R, "alter table v add constraint r_not_null check (r is distinct from null) not valid"]),
+                strings(&["create unique index concurrently v_pkey on v (r)"]),
+                strings(&["alter table v validate constraint r_not_null", "alter table v alter column r set not null", "alter table v drop constraint r_not_null", "alter table v add constraint v_pkey primary key using index v_pkey"]),
             ]
         );
     }
+
+    #[test]
+    fn keeps_a_not_null_an_identity_or_a_parent_needs() {
+        // An identity's file reads the column's highest value under its lock: refused rather than split.
+        assert_eq!(lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity"]), &existing(&["v"])), None);
+        // A parent the table joins, which it may have left earlier in the plan.
+        assert_eq!(lock_safe(&plan(&["alter table v no inherit p", "alter table v alter column r set not null", "alter table v inherit p"]), &existing(&["v", "p"])), None);
+        // Another column's is still proven first, with its pre-check before any alter table.
+        let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v alter column s set not null"]), &existing(&["v"])).unwrap();
+        assert_eq!(files[0], strings(&[PRE_S, "alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v add constraint s_not_null check (s is distinct from null) not valid"]));
+    }
+
+    const PRE_R: &str = "do $$\nbegin\n  if exists (select 1 from v where r is not distinct from null) then\n    raise exception 'existing rows in v have null values in column \"r\"'\n      using errcode = 'not_null_violation', table = 'v', column = 'r';\n  end if;\nend $$";
+    const PRE_S: &str = "do $$\nbegin\n  if exists (select 1 from v where s is not distinct from null) then\n    raise exception 'existing rows in v have null values in column \"s\"'\n      using errcode = 'not_null_violation', table = 'v', column = 's';\n  end if;\nend $$";
 
     #[test]
     fn builds_indexes_concurrently_alone() {
@@ -3873,7 +3953,10 @@ mod tests {
         let at = |s: &str| all.iter().position(|l| l.starts_with(s)).unwrap_or_else(|| panic!("{s}: {all:?}"));
         assert!(!files[0].iter().any(|l| l.contains("drop constraint")), "{files:?}");
         assert!(at("alter table child drop constraint child_fk") < at("alter table parent drop constraint parent_id_key"));
-        assert!(at("alter table child add constraint child_fk ") < at("alter table parent add constraint zzz"));
+        // The key with storage parameters is built concurrently too, last on its table, so the swap
+        // waits for it, and the key's own foreign key comes back in that file.
+        let swap = files.iter().find(|f| f.iter().any(|l| l.starts_with("alter table parent drop constraint parent_id_key"))).unwrap();
+        assert!(swap.iter().any(|l| l.starts_with("alter table child add constraint child_fk ")), "{files:?}");
         assert!(at("alter table parent add constraint zzz") < at("alter table child add constraint child_alt_fk"));
     }
 
@@ -4001,10 +4084,17 @@ mod tests {
     }
 
     #[test]
+    fn builds_a_key_with_its_storage_parameters_and_tablespace() {
+        let files = lock_safe(&plan(&["alter table users add constraint k unique (email) with (fillfactor = 70, deduplicate_items = off) using index tablespace fast"]), &existing(&["users"])).unwrap();
+        assert_eq!(files, vec![strings(&["create unique index concurrently k on users (email) with (fillfactor = 70, deduplicate_items = off) tablespace fast"]), strings(&["alter table users add constraint k unique using index k"])]);
+        let files = lock_safe(&plan(&["alter table users add constraint users_pkey primary key (id) with (fillfactor=90)"]), &existing(&["users"])).unwrap();
+        assert_eq!(files[0], strings(&["create unique index concurrently users_pkey on users (id) with (fillfactor = 90)"]));
+    }
+
+    #[test]
     fn keeps_what_has_no_lock_safe_shape() {
-        // With options the index can't carry into the constraint.
-        assert_eq!(lock_safe(&plan(&["alter table users add constraint k unique (email) with (fillfactor = 70)"]), &existing(&["users"])), None);
-        assert_eq!(lock_safe(&plan(&["alter table users add constraint k unique (email) using index tablespace fast"]), &existing(&["users"])), None);
+        // A deferrable key, whose index would check each row before the key defers it.
+        assert_eq!(lock_safe(&plan(&["alter table users add constraint k unique (email) deferrable"]), &existing(&["users"])), None);
         // Already not valid, or already concurrent.
         assert_eq!(lock_safe(&plan(&["alter table users add constraint c check (n > 0) not valid", "create index concurrently i on users (n)"]), &existing(&["users"])), None);
         // Qualified names match the table's qualified name.
