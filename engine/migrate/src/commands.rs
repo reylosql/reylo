@@ -700,6 +700,21 @@ async fn has_column(db: &mut Db, column: &str) -> Result<bool, Error> {
     Ok(db.rows(&sql).await?.first().is_some_and(|r| r.flag("ok")))
 }
 
+/// Takes from a table Reylo just made every privilege the database's default privileges granted it,
+/// but its owner's ([`ensure_history`]).
+async fn revoke_granted(db: &mut Db, table: &str) -> Result<(), Error> {
+    let granted = db
+        .rows(&format!(
+            "select distinct case when a.grantee = 0 then 'public' else quote_ident(r.rolname) end as grantee from pg_class c cross join aclexplode(c.relacl) a left join pg_roles r on r.oid = a.grantee where c.oid = to_regclass({}) and a.grantee <> c.relowner",
+            history_text(table)
+        ))
+        .await?;
+    for r in granted {
+        db.exec(&format!("revoke all on table {table} from {}", r.text("grantee"))).await?;
+    }
+    Ok(())
+}
+
 /// Makes the history table, or adds what an earlier build's table lacks. On Postgres it is made
 /// with no privilege but its owner's: on a database whose default privileges grant on every new
 /// table (to an app's role, or to `anon` and `authenticated` on Supabase), a table made after them
@@ -712,15 +727,7 @@ async fn ensure_history(db: &mut Db) -> Result<(), Error> {
         db.exec("begin").await?;
         let made = async {
             db.exec(&history_ddl(d, &history)).await?;
-            let granted = db
-                .rows(&format!(
-                    "select distinct case when a.grantee = 0 then 'public' else quote_ident(r.rolname) end as grantee from pg_class c cross join aclexplode(c.relacl) a left join pg_roles r on r.oid = a.grantee where c.oid = to_regclass({}) and a.grantee <> c.relowner",
-                    history_text(&history)
-                ))
-                .await?;
-            for r in granted {
-                db.exec(&format!("revoke all on table {history} from {}", r.text("grantee"))).await?;
-            }
+            revoke_granted(db, &history).await?;
             // On Supabase, how the database began, which its shadows begin as: it has run no
             // migration of Reylo's yet.
             if let Some(on) = api_began(db).await? {
@@ -855,8 +862,8 @@ macro_rules! with_lock {
         match lock($db, $opts).await? {
             Err(problem) => Ok(refuse(&[problem], $log)),
             Ok($held) => {
-                let (result, interrupted) = until_interrupted(matches!($held, Held::Row { .. }), $run).await;
-                unheld($db, $held, result, interrupted).await
+                let result = $run.await;
+                unheld($db, $held, result).await
             }
         }
     };
@@ -864,41 +871,12 @@ macro_rules! with_lock {
 
 /// The end of a run [`with_lock!`] held the lock for: the lock released, and the run's result, or why
 /// the lock couldn't be.
-async fn unheld(db: &mut Db, held: Held, result: Result<i32, Error>, interrupted: bool) -> Result<i32, Error> {
-    // An interrupted run's last statement may still be running on the connection, as a wait for an
-    // index's build is, and the release waits behind it: ten seconds at most, since the run now catches
-    // the Ctrl-C that would otherwise end the wait.
-    let released = if interrupted {
-        tokio::time::timeout(std::time::Duration::from_secs(10), release(db, held)).await.unwrap_or_else(|_| Err(release_failed("it was still running a statement")))
-    } else {
-        release(db, held).await
-    };
-    match (result, released) {
+async fn unheld(db: &mut Db, held: Held, result: Result<i32, Error>) -> Result<i32, Error> {
+    match (result, release(db, held).await) {
         (result, Ok(())) => result,
         (Ok(_), Err(e)) => Err(e),
         (Err(e), Err(also)) => Err(Error { message: format!("{}\n{}", e.message, also.message), ..e }),
     }
-}
-
-/// A run, and whether a signal stopped it: one holding what outlives it (`outlives`, Aurora DSQL's row)
-/// is stopped where an interrupt or a termination arrives first (Ctrl-C, a cancelled CI job), so that
-/// the row is released rather than left for the next run to refuse; it exits as a shell reports a signal, 128 and its number. A statement it was
-/// running goes on to its end on the server, and a migration it cut off is the next deploy's to
-/// settle, as one a crash cut off is.
-async fn until_interrupted(outlives: bool, run: impl std::future::Future<Output = Result<i32, Error>>) -> (Result<i32, Error>, bool) {
-    if !outlives {
-        return (run.await, false);
-    }
-    #[cfg(feature = "cli")]
-    {
-        let mut signals = Signals::new();
-        tokio::select! {
-            result = run => (result, false),
-            n = signals.next() => (Ok(128 + n), true),
-        }
-    }
-    #[cfg(not(feature = "cli"))]
-    (run.await, false)
 }
 
 /// Releases what [`lock`] took that the run's end doesn't: Aurora DSQL's row, deleted only where it
@@ -914,12 +892,7 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
         Held::Row { table, holder } => (table, holder),
     };
     let delete = format!("delete from {table} where id = 1 and holder = {}", crate::db::literal(&holder));
-    retried(db, &delete).await.map(|_| ()).map_err(|e| release_failed(&e.message))
-}
-
-/// Why a run's row stayed, and what frees the database it holds.
-fn release_failed(why: &str) -> Error {
-    Error::new(format!("couldn't mark this run finished on the database ({why}), so the next run will refuse it: once nothing else is running, free it with reylo migrate release"))
+    retried(db, &delete).await.map(|_| ()).map_err(|e| Error::new(format!("couldn't mark this run finished on the database ({}), so the next run will refuse it: once nothing else is running, free it with reylo migrate release", e.message)))
 }
 
 /// Runs a statement on Aurora DSQL, again where it lost a race to another transaction (40001), as
@@ -928,7 +901,8 @@ async fn retried(db: &mut Db, sql: &str) -> Result<Vec<crate::db::Row>, Error> {
     let mut tries = 0;
     loop {
         match db.rows(sql).await {
-            Err(e) if crate::dsql::conflicted(&e) && tries < 5 => {
+            // A conflict with another transaction (40001), which DSQL fails at the commit.
+            Err(e) if e.code.as_deref() == Some("40001") && tries < 5 => {
                 tries += 1;
                 db.sleep(std::time::Duration::from_millis(50 << tries)).await?;
             }
@@ -960,12 +934,20 @@ async fn take_run_row(db: &mut Db) -> Result<Result<Held, Problem>, Error> {
         crate::db::literal(&host_name()),
         std::process::id()
     );
-    let taken = match retried(db, &insert).await {
-        // Undefined: no run on this database needed it yet.
-        Err(e) if e.code.as_deref() == Some("42P01") => {
-            retried(db, &format!("create table if not exists {table} (id int primary key, holder text not null, host text not null, pid int not null, started_at timestamptz not null default now())")).await?;
-            retried(db, &insert).await?
+    let taken = async {
+        match retried(db, &insert).await {
+            // Undefined: no run on this database needed it yet.
+            Err(e) if e.code.as_deref() == Some("42P01") => {
+                retried(db, &format!("create table if not exists {table} (id int primary key, holder text not null, host text not null, pid int not null, started_at timestamptz not null default now())")).await?;
+                revoke_granted(db, &table).await?;
+                retried(db, &insert).await
+            }
+            other => other,
         }
+    }
+    .await;
+    let taken = match taken {
+        Err(e) if denied(&e) => return Ok(Err(run_table_denied(db, &table).await?)),
         other => other?,
     };
     if !taken.is_empty() {
@@ -976,6 +958,20 @@ async fn take_run_row(db: &mut Db) -> Result<Result<Held, Problem>, Error> {
 
 /// What a row of [`RUN_TABLE`] says of its run, as [`run_started`] reads it.
 const RUN_COLUMNS: &str = "(date_trunc('second', started_at) at time zone 'UTC')::text as at, host, pid::text as pid";
+
+/// Whether the database refused this role a privilege (42501).
+fn denied(e: &Error) -> bool {
+    e.code.as_deref() == Some("42501")
+}
+
+/// The refusal of a role the run table ([`RUN_TABLE`]) grants nothing, as the history table's own
+/// owner-only grants leave a second role that deploys ([`history_table`]).
+async fn run_table_denied(db: &mut Db, table: &str) -> Result<Problem, Error> {
+    let role = db.rows("select quote_ident(current_user) as r").await?.first().map(|r| r.text("r").to_string()).unwrap_or_default();
+    Ok(Problem::new("run-table-denied", format!("This role can't use Reylo's run table, {table}"))
+        .note("Aurora DSQL has no advisory locks, so each run marks the database as in use with a row in it.")
+        .fix("Grant it the use of the table, as the table's owner", &[&format!("grant select, insert, delete on table {table} to {role}")]))
+}
 
 /// When and where a run of [`RUN_COLUMNS`] started: `2026-12-07 10:42:13 UTC on build-7 (process 4121)`.
 fn run_started(r: &crate::db::Row) -> String {
@@ -990,6 +986,16 @@ async fn holding_run(db: &mut Db, table: &str) -> Result<Option<String>, Error> 
         rows => rows?,
     };
     Ok(rows.first().map(run_started))
+}
+
+/// When and where the run holding an Aurora DSQL database started ([`run_started`]), where one holds
+/// it: a run going on now, or one cut off, which only `reylo migrate release` frees. None elsewhere.
+async fn dsql_hold(db: &mut Db) -> Result<Option<String>, Error> {
+    if !db.is_dsql() {
+        return Ok(None);
+    }
+    let table = run_table(db).await?;
+    holding_run(db, &table).await
 }
 
 /// The refusal of a database another run holds, with when it started and where where the database
@@ -3498,6 +3504,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // Whether another run holds a MySQL database, asked before its history is read: a dry run takes no
     // lock, so a row marked started may be a deploy's still running ([`cut_off_problem`]).
     let running = server.is_some() && deploy_running(db).await;
+    // An Aurora DSQL database another run holds is the deploy's first refusal, so the dry run's too.
+    // A role the run table grants nothing to read finds no hold here, as before; the deploy says what to grant.
+    if let Some(started) = if server.is_some() { dsql_hold(db).await.unwrap_or(None) } else { None } {
+        return Ok(Plan { problems: vec![running_problem(Some(&started))], ..Plan::default() });
+    }
     let history = read_history(db).await?;
     // A migrations directory that isn't there, on a database that ran migrations, is one refusal: a
     // typo in dir, not every migration taken away.
@@ -5981,14 +5992,9 @@ fn commits_each_statement_note(db: &Db) -> &'static str {
     if db.is_dsql() { "Aurora DSQL commits each statement" } else { "MySQL commits each statement" }
 }
 
-/// Whether another run holds this MySQL or Aurora DSQL database's migration lock: a deploy running now.
+/// Whether another session holds this MySQL database's migration lock: a deploy running now. An Aurora
+/// DSQL database's is [`dsql_hold`].
 async fn deploy_running(db: &mut Db) -> bool {
-    if db.is_dsql() {
-        return match run_table(db).await {
-            Ok(table) => holding_run(db, &table).await.is_ok_and(|run| run.is_some()),
-            Err(_) => false,
-        };
-    }
     if db.dialect() != Dialect::Mysql {
         return false;
     }
@@ -8362,6 +8368,7 @@ async fn release_on(db: &mut Db, log: Log<'_>) -> Result<i32, Error> {
     let table = run_table(db).await?;
     let rows = match retried(db, &format!("delete from {table} where id = 1 returning {RUN_COLUMNS}")).await {
         Err(e) if e.code.as_deref() == Some("42P01") => vec![],
+        Err(e) if denied(&e) => return Ok(refuse(&[run_table_denied(db, &table).await?], log)),
         rows => rows?,
     };
     match rows.first() {
@@ -9012,7 +9019,9 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let schema_sql = opts.schema_text()?;
     // A row marked started on MySQL while another run holds the migration lock may be a deploy's
     // now: asked before the history is read.
-    let running = deploy_running(db).await;
+    // A role the run table grants nothing to read finds no hold, as a dry run doesn't.
+    let hold = dsql_hold(db).await.unwrap_or(None);
+    let running = hold.is_some() || deploy_running(db).await;
     let history = if has_history(db).await? { read_history(db).await? } else { vec![] };
     let times = applied_times(db).await?;
     let order = run_order(opts, &files);
@@ -9173,6 +9182,9 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     }
     for line in &said {
         log(line);
+    }
+    if let Some(started) = &hold {
+        log(&then(note(format!("Another reylo migrate run has used this database since {started}")), &[("If it was interrupted and nothing else is running, free the database", &["reylo migrate release --url <url>"])]));
     }
     for line in &partway {
         log(line);
@@ -9342,11 +9354,14 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     // Emptied, a file Turso's engine wrote holds none of its tables until the migrations make the
     // tables again, each with its sequence.
     let turso = crate::catalog::holds_turso_tables(db).await?;
-    match emptied(db, server, opts, log).await? {
-        0 => {}
-        code => return Ok(code),
-    }
-    match dev_on(db, server, 0, opts, "", log).await? {
+    // Held across both, so that no run starts on the database emptied, before its migrations run again.
+    let rebuilt = with_lock!(db, opts, log, |_held| async {
+        match emptied(db, server, opts, log).await? {
+            0 => dev_locked(db, server, opts, "", log).await,
+            code => Ok(code),
+        }
+    });
+    match rebuilt? {
         0 => {}
         code => return Ok(code),
     }
@@ -9363,11 +9378,6 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
 /// first, so that a reset cut off leaves migrations to run again, never ones recorded over nothing.
 #[cfg(feature = "cli")]
 async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
-    with_lock!(db, opts, log, |_held| emptied_locked(db, server, opts, log))
-}
-
-#[cfg(feature = "cli")]
-async fn emptied_locked(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     let mut shadows = Shadows::new(server, &opts.url, &opts.root, &opts.cache, &[]).await;
     let lane = shadows.lane();
     let empty = async {
