@@ -1,0 +1,38 @@
+---
+title: Dialects
+description: Databases supported by Reylo Migrate, with dedicated guides for Postgres, MySQL, and SQLite.
+---
+
+<p className="dk-subheader">Databases supported by Reylo Migrate</p>
+
+[Reylo Migrate](/docs/migrate) diffs your `schema.sql` and runs migrations on Postgres, MySQL, and SQLite.
+
+| Database | Versions | Shadow databases | Programmatic `migrate(client)` |
+| --- | --- | --- | --- |
+| **[Postgres](/docs/migrate/postgres)** | 14 to 19 | `CREATE DATABASE` (cached up to 32) or `shadow_url` | `pg`, postgres.js 4+ |
+| **[MySQL](/docs/migrate/mysql)** | 8.0.38 and 8.4+ | `CREATE DATABASE` or `shadow_url` | `mysql2` |
+| **[SQLite](/docs/migrate/sqlite)** | Bundled 3.53, libSQL, Turso engine | In memory | `better-sqlite3`, `node:sqlite`, `bun:sqlite`, `@tursodatabase/database`, Durable Objects |
+
+## Postgres
+
+Diff Postgres objects in `schema.sql` and run non-blocking migrations in production ([Postgres guide](/docs/migrate/postgres)):
+
+- **Non-blocking DDL:** Builds indexes with `concurrently` and splits new constraints into `not valid` plus `validate`.
+- **Full object coverage:** Tracks custom types, materialized views, and partitions. Diffs triggers, RLS policies, and grants too.
+- **Safe deploys:** Refreshes planner statistics on retyped columns and serializes deploys with advisory locks.
+
+## MySQL
+
+Catch write-blocking table copies early and keep implicit-commit DDL safe on deploy ([MySQL guide](/docs/migrate/mysql)):
+
+- **Copy and lock guards:** Probes `LOCK=NONE` and `LOCK=SHARED` on a shadow database and requires `--blocking` for table copies.
+- **Full object coverage:** Tracks table options, `CHECK` constraints, and generated columns. Diffs triggers, routines, and scheduled events too.
+- **Safe deploys:** Runs `ALTER TABLE` in strict mode and swaps triggers under `LOCK TABLES`.
+
+## SQLite
+
+Automate foreign-key-safe table rebuilds and test every change against instant in-memory shadows ([SQLite guide](/docs/migrate/sqlite)):
+
+- **Safe table rebuilds:** Rebuilds tables and referencing tables together while keeping rows, `rowid`, and dependent objects intact.
+- **SQLite-native DDL:** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns, partial indexes, and FTS5 virtual tables.
+- **In-process and edge deploys:** Uses `BEGIN IMMEDIATE` write locking and embeds via WebAssembly for local files, Turso, and Durable Objects.

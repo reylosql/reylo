@@ -57,44 +57,32 @@ impl Connection {
     /// comparison false and the plan empty). A statement MySQL won't plan so reports none; one
     /// whose plan ends at a key lookup that finds no row (`no matching row in const table`) reports
     /// none of the tables joined after it.
-    async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        let conn = &mut self.conn;
-        // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
-        // of its own: two bound to one value would make a range empty and end the plan there.
-        let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().enumerate().map(|(i, name)| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), i)).collect();
-        let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
-        let plan = match explained {
-            Ok(Some(text)) => text,
-            Ok(None) => return Ok(Default::default()),
-            // Only a connection lost is a failure: a statement the server or the driver won't
-            // explain (one whose text the driver reads a `:name` in) has no plan to read.
-            Err(e @ mysql_async::Error::Io(_)) => return Err(Failure::Unreachable(e.to_string())),
-            Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+    ///
+    /// The plan waits on a lock for a second at most, the least `lock_wait_timeout` MySQL takes: the
+    /// analysis's prepares waited already where they had to, or were answered from what the session
+    /// learned before, so a table another session holds locked stops the plan, and the lock is met
+    /// as on every round. A type check, whose note the plan is, answers without it rather than wait;
+    /// `reylo lint`, whose finding it is, says the statement wasn't checked. The session's own
+    /// `lock_wait_timeout` is put back after, by its number.
+    async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
+        let kept: Option<u64> = self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten();
+        let bounded = match kept {
+            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
+            None => false,
         };
-        let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
-        let lost = |e: mysql_async::Error| Failure::Unreachable(e.to_string());
-        // The statement as MySQL rewrote it, which names each alias's table.
-        let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(lost)?;
-        let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
-        // Each table with its database, as the rewritten statement names it, and the first column of
-        // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
-        // invisible one), from each of those databases.
-        let tables = crate::scans::mysql_aliases(rewritten);
-        let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
-        databases.sort();
-        databases.dedup();
-        let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
-        if !databases.is_empty() {
-            let marks = vec!["?"; databases.len()].join(", ");
-            let first: Vec<(String, String, String, String)> = conn
-                .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
-                .await
-                .map_err(lost)?;
-            for (db, table, index, column) in first {
-                leading.entry((db, table)).or_default().insert(index, column);
+        let mut planned = plan(&mut self.conn, analysis).await;
+        if let (true, Some(kept)) = (bounded, kept) {
+            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
+                planned = planned.and(Err(answers::failed(e, |m| m)));
             }
         }
-        Ok(crate::scans::mysql(&plan, &tables, &leading))
+        match planned {
+            Ok(planned) => Ok(planned),
+            Err(e) => {
+                let gone = e.kind != HostErrorKind::Locked && self.lost().await;
+                Err(crate::failed(&ReplayError::Host(e), gone))
+            }
+        }
     }
 
     /// A query's rows, as mysql2 reads them, over the connection opened again once where it was
@@ -105,7 +93,8 @@ impl Connection {
             self.reopen().await?;
             result = rows(&mut self.conn, text).await;
         }
-        result.map_err(|e| failure(&e))
+        // A lock is answered as on every round; any other failure as `open`'s is.
+        result.map_err(|e| answers::lock(&e).map_or_else(|| failure(&e), |locked| crate::failed(&ReplayError::Host(locked), false)))
     }
 
     /// Whether the connection is gone, after a call failed with something other than the server's
@@ -134,15 +123,55 @@ impl Connection {
         }
         match result {
             Ok(analysis) => Ok(analysis),
-            // Another session's lock: the database answers, and the next analysis asks again.
-            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
-            // The connection went while the engine asked: the database cannot be reached.
-            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
-                Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
+            // Another session's lock: the database answers, and the next analysis asks again. A
+            // connection that went while the engine asked: the database cannot be reached.
+            Err(e) => {
+                let gone = matches!(&e, ReplayError::Host(h) if h.kind != HostErrorKind::Locked) && self.lost().await;
+                Err(crate::failed(&e, gone))
             }
-            Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }
+}
+
+/// The plan of `analysis`'s statement over `conn` ([`Connection::scans`]); a failure that is not
+/// the plan's own is the host's.
+async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Planned, crate::HostError> {
+    // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
+    // of its own: two bound to one value would make a range empty and end the plan there.
+    let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().enumerate().map(|(i, name)| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), i)).collect();
+    let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
+    let plan = match explained {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Default::default()),
+        // A lock, or a connection lost: the host's. A statement the server or the driver won't
+        // explain (one whose text the driver reads a `:name` in) has no plan to read.
+        Err(e) if answers::lock(&e).is_some() || matches!(e, mysql_async::Error::Io(_)) => return Err(answers::failed(e, |m| m)),
+        Err(e) => return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {e}")) }),
+    };
+    let Ok(plan) = serde_json::from_str::<Value>(&plan) else { return Ok(Default::default()) };
+    let failed = |e: mysql_async::Error| answers::failed(e, |m| m);
+    // The statement as MySQL rewrote it, which names each alias's table.
+    let notes: Vec<(String, u32, String)> = conn.query("show warnings").await.map_err(failed)?;
+    let rewritten = notes.iter().find(|(_, code, _)| *code == 1003).map_or("", |(_, _, text)| text.as_str());
+    // Each table with its database, as the rewritten statement names it, and the first column of
+    // each index MySQL can read a comparison through (not a FULLTEXT or SPATIAL index, nor an
+    // invisible one), from each of those databases.
+    let tables = crate::scans::mysql_aliases(rewritten);
+    let mut databases: Vec<String> = tables.values().map(|(db, _)| db.clone()).collect();
+    databases.sort();
+    databases.dedup();
+    let mut leading: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+    if !databases.is_empty() {
+        let marks = vec!["?"; databases.len()].join(", ");
+        let first: Vec<(String, String, String, String)> = conn
+            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where table_schema in ({marks}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), databases)
+            .await
+            .map_err(failed)?;
+        for (db, table, index, column) in first {
+            leading.entry((db, table)).or_default().insert(index, column);
+        }
+    }
+    Ok(crate::scans::mysql(&plan, &tables, &leading))
 }
 
 /// A connection to the MySQL server a URL names, as the program opens one, refused where the
@@ -191,7 +220,7 @@ impl Session {
     /// The tables the statement reads every row of where an index could narrow the read
     /// ([`Connection::scans`]).
     pub async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
-        self.connection.scans(analysis).await
+        self.connection.scans(analysis).await.map_err(|answer| Failure::of(&answer))
     }
 }
 
@@ -234,11 +263,11 @@ impl Program for Mysql {
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
-        let op = request["op"].as_str()?;
+        let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
-            "open" => {
+            crate::Op::Open => {
                 let url = request["url"].as_str().unwrap_or_default();
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
@@ -251,7 +280,7 @@ impl Program for Mysql {
                     Err(failure) => failure,
                 }
             }
-            "run" => match self.connections.get_mut(&id) {
+            crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql).await {
                     Ok(mut analysis) => {
@@ -269,7 +298,7 @@ impl Program for Mysql {
             },
             // A query the host runs itself (a host's own catalog query), its rows as mysql2 reads
             // them, and its failure told apart as `open`'s is: a refused login, a lost server, an error.
-            "query" => match self.connections.get_mut(&id) {
+            crate::Op::Query => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     let params = request["params"].as_array().cloned().unwrap_or_default();
@@ -283,7 +312,7 @@ impl Program for Mysql {
                 }
             },
             // The schema's fingerprint, as every host reads it ([`schema`]).
-            "schema" => match self.connections.get_mut(&id) {
+            crate::Op::Schema => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string()).await {
                     Ok(rows) => crate::Schema::of(&rows, None).answer(),
@@ -291,20 +320,21 @@ impl Program for Mysql {
                 },
             },
             // The schema changed: what the engine was told about the old one is stale.
-            "forget" => match self.connections.get_mut(&id) {
+            crate::Op::Forget => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     c.answers.clear();
                     json!({ "status": "ok" })
                 }
             },
-            "close" => {
+            crate::Op::Close => {
                 if let Some(c) = self.connections.remove(&id) {
                     let _ = c.conn.disconnect().await;
                 }
                 json!({ "status": "ok" })
             }
-            _ => return None,
+            // Postgres's alone.
+            crate::Op::Describe => return None,
         })
     }
 }

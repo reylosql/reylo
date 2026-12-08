@@ -164,32 +164,27 @@ impl ConcurrentAnswerer<Describe> for PreparedAnswers<'_> {
 
 /// A statement described over `client`: its parameters' types, and each column's type, table and column number.
 async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError>, HostError> {
+    match described(client, sql).await? {
+        Ok(value) => serde_json::from_value(value).map(Ok).map_err(|e| HostError::new(Kind::Host, e.to_string())),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+/// A statement described over `client`, as JSON: `params`, each parameter's type, and `columns`,
+/// each column's name, type, table, column number and type modifier. The statement's own error is
+/// the answer; any other is the host's.
+async fn described(client: &Client, sql: &str) -> Result<Result<Value, DbError>, HostError> {
     match client.prepare(sql).await {
-        Ok(stmt) => {
-            let params: Vec<u32> = stmt.params().iter().map(Type::oid).collect();
-            let columns: Vec<Value> = stmt
-                .columns()
-                .iter()
-                .map(|c| json!({ "name": c.name(), "oid": c.type_().oid(), "table": c.table_oid().unwrap_or(0), "attnum": c.column_id().map_or(0, i32::from), "typmod": c.type_modifier() }))
-                .collect();
-            serde_json::from_value(json!({ "params": params, "columns": columns })).map(Ok).map_err(|e| HostError::new(Kind::Host, e.to_string()))
-        }
+        Ok(stmt) => Ok(Ok(described_json(&stmt))),
+        // The session's: its end, another session's lock, a pooler sharing it. A lock on a table the
+        // statement names was waited for until `lock_timeout`, which is not the statement's answer,
+        // so nothing is kept as its error, and the next analysis asks again.
+        Err(e) if session_error(&e).is_some() => Err(session_error(&e).expect("matched")),
         Err(e) => match e.as_db_error() {
-            // The session's end rather than the statement's answer: the replay ends as on a
-            // lost connection, and nothing is kept as the statement's error.
-            Some(d) if ended(&e) => Err(HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(&e))).code(d.code().code())),
-            // Another session's lock on a table the statement names, waited for until `lock_timeout`:
-            // not the statement's answer either, so nothing is kept as its error, and the next
-            // analysis asks again. The server cannot say which session it waited for once the wait
-            // has ended, so none is named.
-            Some(d) if *d.code() == SqlState::LOCK_NOT_AVAILABLE => Err(HostError::new(Kind::Locked, LOCKED).code(d.code().code())),
             // A describe cancelled, as by a `statement_timeout` shorter than the lock wait or a
             // `pg_cancel_backend` while it waited on such a lock: a describe runs nothing, so the
             // cancel says nothing of the statement either, and nothing is kept as its error.
             Some(d) if *d.code() == SqlState::QUERY_CANCELED => Err(HostError::new(Kind::Transient, format!("The server cancelled the analysis of this statement: {}", pg_message(&e))).code(d.code().code())),
-            // A statement the client named itself, left by another client on the session or gone from
-            // it, as on a transaction pooler that shares server sessions between clients.
-            Some(d) if pooled(d) => Err(shared(&e)),
             // Any other error that is not the statement's, as the deadlock a describe waiting on one
             // table while another session waits on the table it holds is chosen to end: the next
             // analysis asks again.
@@ -207,21 +202,50 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
     }
 }
 
+/// A prepared statement's description as JSON: `params`, each parameter's type, and `columns`, each
+/// column's name, type, table, column number and type modifier.
+pub(crate) fn described_json(stmt: &Statement) -> Value {
+    let params: Vec<u32> = stmt.params().iter().map(Type::oid).collect();
+    let columns: Vec<Value> = stmt
+        .columns()
+        .iter()
+        .map(|c| json!({ "name": c.name(), "oid": c.type_().oid(), "table": c.table_oid().unwrap_or(0), "attnum": c.column_id().map_or(0, i32::from), "typmod": c.type_modifier() }))
+        .collect();
+    json!({ "params": params, "columns": columns })
+}
+
+/// What an error the server answered with is where it is the session's rather than an answer to
+/// what was asked, whichever round met it: the session's end ([`ended`]), another session's lock on
+/// a table the statement names, waited for until `lock_timeout` (the server cannot say which session
+/// it waited for once the wait has ended, so none is named), or a statement the client named itself
+/// left by another client on the session or gone from it ([`pooled`]). Every round over a client
+/// (each describe and catalog query of an analysis, the plan read for its note, the schema's
+/// fingerprint) reads an error here first, so that each meets a lock the same way.
+pub fn session_error(e: &::tokio_postgres::Error) -> Option<HostError> {
+    let d = e.as_db_error()?;
+    Some(if ended(e) {
+        HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(e))).code(d.code().code())
+    } else if *d.code() == SqlState::LOCK_NOT_AVAILABLE {
+        HostError::new(Kind::Locked, LOCKED).code(d.code().code())
+    } else if pooled(d) {
+        shared(e)
+    } else {
+        return None;
+    })
+}
+
+/// A catalog query's error where it is not the session's ([`session_error`]): the query's own, `what`
+/// saying how it failed, with the query under it.
+pub fn query_error(e: &::tokio_postgres::Error, what: &str, sql: &str) -> HostError {
+    session_error(e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(e))) })
+}
+
 /// The rows of a catalog query over `client`, its statement taken from `prepared` where there is one.
 /// A privilege the session's role lacks (42501) is an answer where it is of a schema a name is looked
 /// up in ([`refusal`]), and fails the analysis where it is of the catalog itself. Any other error
 /// fails the analysis.
 async fn query(client: &Client, prepared: Option<&Prepared>, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, DbError>, HostError> {
-    let failed = |what: &str, e: ::tokio_postgres::Error| {
-        let code = e.as_db_error().map(|d| d.code().code().to_string());
-        let error = match e.as_db_error() {
-            _ if ended(&e) => HostError::new(Kind::Ended, format!("{ENDED}: {}", pg_message(&e))),
-            Some(d) if pooled(d) => return shared(&e),
-            Some(d) if *d.code() == SqlState::LOCK_NOT_AVAILABLE => HostError::new(Kind::Locked, LOCKED),
-            _ => HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(&e))),
-        };
-        HostError { code, ..error }
-    };
+    let failed = |what: &str, e: ::tokio_postgres::Error| query_error(&e, what, sql);
     let stmt = match prepared {
         Some(prepared) => prepared.statement(client, sql).await,
         None => client.prepare(sql).await,
@@ -359,8 +383,8 @@ fn cell(row: &::tokio_postgres::Row, i: usize) -> Value {
 /// How the message of a host error that is the session's end opens.
 const ENDED: &str = "the server ended the session";
 
-/// The message of a lock timeout: a describe waited until `lock_timeout` for another session's lock
-/// on a table the statement names.
+/// The message of a lock timeout: a round waited until `lock_timeout` for another session's lock on
+/// a table the statement names.
 const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout. Run it again once the lock is released: pg_locks lists the session that holds it";
 
 /// Whether `d` says the session is shared between clients, as a transaction pooler shares it, so

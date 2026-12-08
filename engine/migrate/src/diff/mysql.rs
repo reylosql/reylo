@@ -2042,8 +2042,8 @@ impl Alterer for MysqlAlterer {
             def.find("generated always as").map(|at| if def[at..].contains(" virtual") { "virtual" } else { "stored" })
         };
         match (generated(&from.def), generated(&to.def)) {
-            (Some("virtual"), None) => return Some("stops being a virtual column, which leaves its rows without the values it computed".into()),
-            (None, Some(_)) => return Some("becomes a generated column, which replaces its values with the expression's".into()),
+            (Some("virtual"), None) => return Some("changes from a virtual column to a plain one, which leaves its rows without the values it computed".into()),
+            (None, Some(_)) => return Some("changes to a generated column, which replaces its values with the expression's".into()),
             _ => {}
         }
         let (a, b) = (type_of(&from.def), type_of(&to.def));

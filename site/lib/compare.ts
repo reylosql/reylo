@@ -89,7 +89,7 @@ export const migrateRows: { id: string; label: string; asks?: string }[] = [
   { id: 'check', label: 'Check constraints', asks: 'A new or changed check constraint becomes a migration.' },
   { id: 'expression-indexes', label: 'Expression indexes', asks: 'An index on an expression, such as `lower(email)`, becomes a migration.' },
   { id: 'partial-indexes', label: 'Partial indexes', asks: 'An index with a `where` clause becomes a migration.' },
-  { id: 'generated-columns', label: 'Computed columns', asks: 'A generated column, or a change to its expression, becomes a migration.' },
+  { id: 'generated-columns', label: 'Generated columns', asks: 'A generated column, or a change to its expression, becomes a migration.' },
   { id: 'domains', label: 'Domains', asks: 'A domain, and a column of it, becomes a migration.' },
   { id: 'views', label: 'Views', asks: "A new view, or a change to its query, becomes a migration." },
   { id: 'functions', label: 'Functions', asks: "A new function, or a change to its body, becomes a migration." },

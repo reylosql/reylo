@@ -97,8 +97,9 @@ pub enum HostErrorKind {
     /// exceptions (class 08), as a restart or an administrator's `pg_terminate_backend` ends it.
     Ended,
     /// Another session's lock on a table the statement names, waited for until the session's
-    /// limit (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`). The connection may still have
-    /// describes queued behind the same lock.
+    /// limit (Postgres's and SQL Server's `lock_timeout`, MySQL's `lock_wait_timeout`, ClickHouse's
+    /// `lock_acquire_timeout`), or for a second by a plan read for its note. The connection may still
+    /// have describes queued behind the same lock.
     Locked,
     /// The server failed what it was asked for a reason of its own, as a cancel, a deadlock, its
     /// memory or a replica not serving: the next try may not fail.
@@ -190,11 +191,59 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3))
 }
 
-/// A program's answer for an analysis given up on at another session's lock ([`HostErrorKind::Locked`]),
-/// which [`Failure::Locked`] reads.
-#[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(dead_code))]
-fn locked(message: &str) -> Value {
-    json!({ "status": "locked", "message": message })
+/// A program's answer for a round that failed with `e` over a connection, `gone` where the
+/// connection is: a lock given up on, which [`Failure::Locked`] reads, a connection lost, by its
+/// message's first line (a catalog query's text is under it), and anything else as an error. Every
+/// round a program runs against its server (a statement's analysis, its plan, the schema's
+/// fingerprint, a host's own describe or query) answers a failure here, so a lock waited for reaches
+/// the host as one, wherever it was met.
+#[cfg_attr(not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
+fn failed(e: &ReplayError<HostError>, gone: bool) -> Value {
+    match e {
+        ReplayError::Host(e) if e.kind == HostErrorKind::Locked => json!({ "status": "locked", "message": e.message, "code": e.code }),
+        ReplayError::Host(e) if gone || matches!(e.kind, HostErrorKind::Lost | HostErrorKind::Ended) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
+        ReplayError::Host(e) => json!({ "status": "error", "message": e.message, "code": e.code }),
+        e => json!({ "status": "error", "message": e.to_string() }),
+    }
+}
+
+/// A request a program answers over one of its connections, by the name the host gives it in `op`:
+/// open a connection, analyze a statement over it (its plan's note included), describe a statement
+/// (Postgres), run a host's own query, read the schema's fingerprint, forget what was learned of the
+/// schema, close it. Every program matches on all of them, so that one added here is one each
+/// program answers or leaves to the core, and one the walk of every request under another session's
+/// lock sends (`lock_waits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Open,
+    Run,
+    Describe,
+    Query,
+    Schema,
+    Forget,
+    Close,
+}
+
+impl Op {
+    pub const ALL: [Op; 7] = [Op::Open, Op::Run, Op::Describe, Op::Query, Op::Schema, Op::Forget, Op::Close];
+
+    /// The request's `op`, where it is one a program answers over a connection; any other is the core's.
+    pub fn of(request: &Value) -> Option<Op> {
+        let name = request["op"].as_str()?;
+        Op::ALL.into_iter().find(|op| op.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Open => "open",
+            Op::Run => "run",
+            Op::Describe => "describe",
+            Op::Query => "query",
+            Op::Schema => "schema",
+            Op::Forget => "forget",
+            Op::Close => "close",
+        }
+    }
 }
 
 /// The project file, `.reylo.yaml`, and the database it names, as every frontend reads them.
@@ -207,6 +256,8 @@ pub mod clickhouse;
 pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(test)]
+mod lock_waits;
 /// Amazon Aurora DSQL's IAM login token, which a connection to its endpoint signs for itself.
 #[cfg(all(feature = "postgres", not(target_family = "wasm")))]
 pub mod dsql;

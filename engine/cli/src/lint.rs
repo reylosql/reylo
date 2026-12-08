@@ -4,7 +4,9 @@
 //! with `--watch`, again on each save.
 
 use crate::analyze::{check, failed, reported, Session, Target};
-use reylo_engine_core::types::DialectVersion;
+use reylo_engine::Failure;
+use reylo_engine_core::api::utf16_offset;
+use reylo_engine_core::types::{Diagnostic, DialectVersion};
 use reylo_migrate::commands::{clock, paint};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -123,7 +125,17 @@ async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(St
             continue;
         }
         let Some(analysis) = analysis.filter(|_| plans) else { continue };
-        let planned = session.scans(&input.sql, &analysis).await.map_err(|failure| failed(input, &failure))?;
+        // A plan stopped at another session's lock on a table the statement names checked nothing:
+        // its line says so, and the run goes on, as for an analysis that met the lock.
+        let planned = match session.scans(&input.sql, &analysis).await {
+            Ok(planned) => planned,
+            Err(Failure::Locked(message) | Failure::Error(message)) => {
+                erring += 1;
+                reported(input.file.as_deref(), &input.sql, &[Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }]).into_iter().for_each(&mut *out);
+                continue;
+            }
+            Err(failure) => return Err(failed(input, &failure)),
+        };
         if !planned.scans.is_empty() {
             scanning += 1;
         }

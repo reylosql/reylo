@@ -280,8 +280,9 @@ What `reylo lint` checks:
 - **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Queries asking for every row and `order by` sorts aren't reported.
 - **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite. ClickHouse and SQL Server check errors only.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+- **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
-Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check.
+Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
 
 ## `reylo migrate`
 
