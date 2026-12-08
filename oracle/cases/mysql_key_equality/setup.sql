@@ -28,3 +28,6 @@ insert into pairs values (1, 1, 1), (1, 2, 1), (2, 1, 2);
 -- `IN ((SELECT …))` is an IN of the subquery's every row, not a comparison with one value.
 create table k (a int primary key, b int not null, v int);
 insert into k values (1, 1, 10), (2, 1, 20), (3, 2, 30);
+-- IN converts its values by a type of its own: a number beside a DATETIME(6) key matches more than `=` does.
+create table dt (a datetime(6) not null, b int not null, primary key (a, b));
+insert into dt values ('2020-01-01 00:00:00.000001', 1), ('2020-01-01 00:00:00.000002', 1);

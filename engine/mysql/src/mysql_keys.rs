@@ -427,9 +427,11 @@ impl<'a> From<'a> {
                 Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), class, i, done, true)),
                 expr => own(expr) && self.subquery_value(subquery, 0, 1, class, i, done, true),
             },
-            // `IN (v)` of one value is `= v`; `IN ((SELECT …))` is an IN of the subquery's every
-            // row, however the parentheses read.
-            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) => self.equates(&eq(expr, &list[0]), i, column, class, done),
+            // `IN (v)` of one value compares as `= v` where the key is an exact number: IN converts
+            // its values by a type of its own, which for a temporal key and a number is not the
+            // key's. `IN ((SELECT …))` is an IN of the subquery's every row, however the
+            // parentheses read.
+            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done),
             Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
                 (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done)),
                 (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false)),
@@ -486,7 +488,9 @@ impl<'a> From<'a> {
         // theirs is an enclosing query's even where a sibling of the join holds it: only a
         // qualified name is placed there.
         let on = sub.conjuncts.iter().filter(|c| c.may_pin.is_some()).map(|c| c.expr);
-        let exprs = std::iter::once(value).chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
+        // Every value of the row, not the compared one alone: another may pick which row a LIMIT
+        // keeps (`ORDER BY 2`), and so read a column of the query around.
+        let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
         exprs.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, true)) && on.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, false))
             && sub.output_class(value).is_some_and(Class::exact)
             && (!bounded || at_most_one_in(q, &self.ctes, true, self.keys).is_ok())

@@ -134,7 +134,8 @@ int_xor.sql: many (id: int32) -> { id: int }
 prefix_key.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
 prefix_key_scan.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
 row_equal.sql: at_most_one (tenant: int32, slug: varchar) -> { id: int }
-row_in_one_row.sql: at_most_one (tenant: int32, slug: varchar) -> { id: int }
+row_in_one_row.sql: many (tenant: int32, slug: varchar) -> { id: int }
+row_in_one_row_temporal.sql: many () -> { a: datetime }
 row_in_paren_subquery.sql: many (v: int32) -> { v: int? }
 row_in_subquery.sql: many (id: int32) -> { id: int }
 row_in_subquery_many.sql: many (name: varchar) -> { id: int }
@@ -143,6 +144,7 @@ row_in_subquery_numbers_many.sql: many (a: int32) -> { v: int? }
 row_subquery.sql: many (id: int32) -> { id: int }
 row_subquery_correlated.sql: many () -> { id: int }
 row_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
+row_subquery_ordered_by_correlated.sql: many () -> { a: int }
 set_param.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
 set_scan.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
 system_variable_key.sql: many () -> { id: int }
