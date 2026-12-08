@@ -15,6 +15,7 @@ The `postgres@4.2.0` rows are from a later filtered run, `DM_PG_URL=<Postgres 18
 | postgres@4.2.0 | node 26.11.1 | Postgres 14 (local) | 139 | 0 | 0 | 0 | 0 |
 | postgres@4.1.1 | node 26.11.1 | Postgres 14 (local) | 139 | 0 | 0 | 0 | 0 |
 | postgres@3.4.9 | node 26.11.1 | Postgres 14 (local) | 139 | 0 | 0 | 0 | 0 |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | 67 | 0 | 0 | 0 | 0 |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | 67 | 0 | 0 | 0 | 0 |
 | @electric-sql/pglite@0.4.6 | node 26.11.1 | PGlite (in-process) | 67 | 0 | 0 | 0 | 0 |
 | @electric-sql/pglite@0.3.16 | node 26.11.1 | PGlite (in-process) | 67 | 0 | 0 | 0 | 0 |
@@ -808,72 +809,139 @@ Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is 
 | postgres@3.4.9 | node 26.11.1 | Postgres 14 (local) | sql.reserve() | S11c round trip: a number JSON has none for, inside JSON a statement builds, goes back in as a JSON parameter as its database's JSON holds it | pass |  |
 | postgres@3.4.9 | node 26.11.1 | Postgres 14 (local) | sql.reserve() | S12 nested arrays: under allow_nested_arrays, an array of segments, polygons, multiranges, boxes, points, ranges or integers comes back and goes back in at depths 1 to 3 | pass |  |
 | postgres@3.4.9 | node 26.11.1 | Postgres 14 (local) | sql.reserve() | S8 20 concurrent queries resolve with the right rows | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere | pass | reylo called query(); run returned a promise and rejected on a failing statement; runSync refused the client before calling it |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere | pass | reylo called query(); run returned a promise and rejected on a failing statement; runSync refused the client before calling it |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1a params: int, text, bool, null | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1a params: int, text, bool, null | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1b omitted param (undefined) binds NULL | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1b omitted param (undefined) binds NULL | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1c binary params: a plain Uint8Array and a view into a larger buffer bind as their bytes | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1c binary params: a plain Uint8Array and a view into a larger buffer bind as their bytes | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1d array params: = any(:ids) over an int and a text array | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1d array params: = any(:ids) over an int and a text array | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1e JSON params: an array bound to :a::jsonb is stored as that JSON array | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1e JSON params: an array bound to :a::jsonb is stored as that JSON array | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1g JSON params: a string, a number, a boolean, JSON text, an object and arrays are stored as their JSON, null as NULL | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1g JSON params: a string, a number, a boolean, JSON text, an object and arrays are stored as their JSON, null as NULL | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1i JSON null: a JSON parameter the statement takes no null for is stored as JSON's null for null, and is refused when left out | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1i JSON null: a JSON parameter the statement takes no null for is stored as JSON's null for null, and is refused when left out | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1h date and time params: a timestamptz takes its zoned text, timestamp and date their text, and a Date for any of them is refused before the driver is called | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1h date and time params: a timestamptz takes its zoned text, timestamp and date their text, and a Date for any of them is refused before the driver is called | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S1f array params: bool[], timestamptz[] and bytea[] | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S1f array params: bool[], timestamptz[] and bytea[] | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S2a many: 3 rows | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S2a many: 3 rows | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S2b one: the row | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S2b one: the row | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S2c maybeOne: zero rows gives null | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S2c maybeOne: zero rows gives null | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S2d maybeOne: two rows throw reylo's error | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S2d maybeOne: two rows throw reylo's error | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S2e with(client)(params) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S2e with(client)(params) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S3 write without RETURNING (none), then a separate read | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S3 write without RETURNING (none), then a separate read | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S3n write without parameters (none), then a separate read | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S3n write without parameters (none), then a separate read | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S4 INSERT ... RETURNING | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S4 INSERT ... RETURNING | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S5a repeated :id (runtime lexer) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S5a repeated :id (runtime lexer) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S5b repeated :id (mapper text/order) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S5b repeated :id (mapper text/order) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S6a syntax error rejects with the driver's error | pass | me: syntax error at or near "selec" [code=42601 severity=ERROR] |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S6a syntax error rejects with the driver's error | pass | me: syntax error at or near "selec" [code=42601 severity=ERROR] |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S6b unique violation rejects with the driver's error | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S6b unique violation rejects with the driver's error | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S6d try: rows resolve to the value; Reylo's own error rejects; a syntax error resolves to the database's error | pass | QueryError code=42601 position=1: syntax error at or near "selec" |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S6d try: rows resolve to the value; Reylo's own error rejects; a syntax error resolves to the database's error | pass | QueryError code=42601 position=1: syntax error at or near "selec" |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S10 representation: every value is Reylo's one type for its SQL type, whatever the driver gives by itself | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S10 representation: every value is Reylo's one type for its SQL type, whatever the driver gives by itself | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, is that number; other JSON text stays a string | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, is that number; other JSON text stays a string | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S11 round trip: the row S10 returns goes back in as the parameters it came from, every column equal | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S11 round trip: the row S10 returns goes back in as the parameters it came from, every column equal | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S11b round trip: an instant past 9999 and one before 1 go back in | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S11b round trip: an instant past 9999 and one before 1 go back in | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S11c round trip: a number JSON has none for, inside JSON a statement builds, goes back in as a JSON parameter as its database's JSON holds it | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S11c round trip: a number JSON has none for, inside JSON a statement builds, goes back in as a JSON parameter as its database's JSON holds it | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S12 nested arrays: under allow_nested_arrays, an array of segments, polygons, multiranges, boxes, points, ranges or integers comes back and goes back in at depths 1 to 3 | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S12 nested arrays: under allow_nested_arrays, an array of segments, polygons, multiranges, boxes, points, ranges or integers comes back and goes back in at depths 1 to 3 | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | PGlite | S8 20 concurrent queries resolve with the right rows | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | PGlite | S8 20 concurrent queries resolve with the right rows | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere | pass | reylo called query(); run returned a promise and rejected on a failing statement; runSync refused the client before calling it |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere | pass | reylo called query(); run returned a promise and rejected on a failing statement; runSync refused the client before calling it |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1a params: int, text, bool, null | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1a params: int, text, bool, null | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1b omitted param (undefined) binds NULL | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1b omitted param (undefined) binds NULL | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1c binary params: a plain Uint8Array and a view into a larger buffer bind as their bytes | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1c binary params: a plain Uint8Array and a view into a larger buffer bind as their bytes | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1d array params: = any(:ids) over an int and a text array | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1d array params: = any(:ids) over an int and a text array | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1e JSON params: an array bound to :a::jsonb is stored as that JSON array | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1e JSON params: an array bound to :a::jsonb is stored as that JSON array | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1g JSON params: a string, a number, a boolean, JSON text, an object and arrays are stored as their JSON, null as NULL | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1g JSON params: a string, a number, a boolean, JSON text, an object and arrays are stored as their JSON, null as NULL | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1i JSON null: a JSON parameter the statement takes no null for is stored as JSON's null for null, and is refused when left out | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1i JSON null: a JSON parameter the statement takes no null for is stored as JSON's null for null, and is refused when left out | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1h date and time params: a timestamptz takes its zoned text, timestamp and date their text, and a Date for any of them is refused before the driver is called | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1h date and time params: a timestamptz takes its zoned text, timestamp and date their text, and a Date for any of them is refused before the driver is called | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1f array params: bool[], timestamptz[] and bytea[] | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S1f array params: bool[], timestamptz[] and bytea[] | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2a many: 3 rows | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2a many: 3 rows | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2b one: the row | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2b one: the row | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2c maybeOne: zero rows gives null | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2c maybeOne: zero rows gives null | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2d maybeOne: two rows throw reylo's error | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2d maybeOne: two rows throw reylo's error | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2e with(client)(params) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S2e with(client)(params) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S3 write without RETURNING (none), then a separate read | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S3 write without RETURNING (none), then a separate read | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S3n write without parameters (none), then a separate read | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S3n write without parameters (none), then a separate read | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S4 INSERT ... RETURNING | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S4 INSERT ... RETURNING | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S5a repeated :id (runtime lexer) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S5a repeated :id (runtime lexer) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S5b repeated :id (mapper text/order) | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S5b repeated :id (mapper text/order) | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6a syntax error rejects with the driver's error | pass | me: syntax error at or near "selec" [code=42601 severity=ERROR] |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6a syntax error rejects with the driver's error | pass | me: syntax error at or near "selec" [code=42601 severity=ERROR] |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6b unique violation rejects with the driver's error | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6b unique violation rejects with the driver's error | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6d try: rows resolve to the value; Reylo's own error rejects; a syntax error resolves to the database's error | pass | QueryError code=42601 position=1: syntax error at or near "selec" |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S6d try: rows resolve to the value; Reylo's own error rejects; a syntax error resolves to the database's error | pass | QueryError code=42601 position=1: syntax error at or near "selec" |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7a tx: write then commit is visible | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7a tx: write then commit is visible | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7b tx: write then rollback is not visible | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7b tx: write then rollback is not visible | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7c tx: savepoint rollback keeps the outer write | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7c tx: savepoint rollback keeps the outer write | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7d tx: a failing statement rolls the transaction back | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7d tx: a failing statement rolls the transaction back | pass | me: duplicate key value violates unique constraint "uniq_pkey" [code=23505 severity=ERROR] |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7n tx: a write without parameters, then commit, is visible | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S7n tx: a write without parameters, then commit, is visible | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S10 representation: every value is Reylo's one type for its SQL type, whatever the driver gives by itself | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S10 representation: every value is Reylo's one type for its SQL type, whatever the driver gives by itself | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, is that number; other JSON text stays a string | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, is that number; other JSON text stays a string | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11 round trip: the row S10 returns goes back in as the parameters it came from, every column equal | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11 round trip: the row S10 returns goes back in as the parameters it came from, every column equal | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11b round trip: an instant past 9999 and one before 1 go back in | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11b round trip: an instant past 9999 and one before 1 go back in | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11c round trip: a number JSON has none for, inside JSON a statement builds, goes back in as a JSON parameter as its database's JSON holds it | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S11c round trip: a number JSON has none for, inside JSON a statement builds, goes back in as a JSON parameter as its database's JSON holds it | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S12 nested arrays: under allow_nested_arrays, an array of segments, polygons, multiranges, boxes, points, ranges or integers comes back and goes back in at depths 1 to 3 | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S12 nested arrays: under allow_nested_arrays, an array of segments, polygons, multiranges, boxes, points, ranges or integers comes back and goes back in at depths 1 to 3 | pass |  |
+| @electric-sql/pglite@0.6.3 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S8 20 concurrent queries resolve with the right rows | pass |  |
 | @electric-sql/pglite@0.5.8 | node 26.11.1 | PGlite (in-process) | db.transaction(tx) | S8 20 concurrent queries resolve with the right rows | pass |  |
 | @electric-sql/pglite@0.4.6 | node 26.11.1 | PGlite (in-process) | PGlite | S0 run() returns a promise on every client; runSync() returns the value on a sync client and is refused elsewhere | pass | reylo called query(); run returned a promise and rejected on a failing statement; runSync refused the client before calling it |
 | @electric-sql/pglite@0.4.6 | node 26.11.1 | PGlite (in-process) | PGlite | S1a params: int, text, bool, null | pass |  |

@@ -10,9 +10,10 @@
 //   oid itself: a parser the app registered (globally, on a pool or a client) never applies to
 //   Reylo's query, and pg's own (an interval object, a lossy numeric[], an enum array as text)
 //   neither.
-// - PGlite takes a per-query `parsers` table, which it merges over the instance's: the table names
-//   the statement's own oids, learned from its earlier runs, since PGlite copies the whole table on
-//   every query (a table of every oid cost +70% on a one-row query).
+// - PGlite takes a per-query `parsers` table: the table names the statement's own oids, learned from
+//   its earlier runs, since PGlite before 0.6.3 copies the instance's whole table under it on every
+//   query (a table of every oid cost +70% on a one-row query); 0.6.3 and later read it a type at a
+//   time, where the small table costs nothing more.
 // - postgres.js from 4.2 takes a query's own parsers and leaves the app's `types` and `transform` out
 //   of it, so each value comes as the server's text. Before, `.raw()` hands over each value's bytes,
 //   past `types` and the value and column transforms. Reylo builds the rows with the module's column

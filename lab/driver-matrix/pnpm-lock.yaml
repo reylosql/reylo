@@ -128,6 +128,9 @@ importers:
       pglite-05:
         specifier: npm:@electric-sql/pglite@0.5.8
         version: '@electric-sql/pglite@0.5.8(ws@8.22.0)'
+      pglite-06:
+        specifier: npm:@electric-sql/pglite@0.6.3
+        version: '@electric-sql/pglite@0.6.3'
       planetscale-1:
         specifier: npm:@planetscale/database@1.20.2
         version: '@planetscale/database@1.20.2'
@@ -257,6 +260,9 @@ packages:
     peerDependenciesMeta:
       ws:
         optional: true
+
+  '@electric-sql/pglite@0.6.3':
+    resolution: {integrity: sha512-iTCYXXUbH81ZxLZ2A79/pOSpVfPlP2lzxmWSCKTfvI6C6MoXuouHPl/PJwSPbvdq9YzJX+Vqp0SmsmykrUAYOQ==}
 
   '@emnapi/runtime@1.11.3':
     resolution: {integrity: sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==}
@@ -2254,6 +2260,10 @@ snapshots:
 
   '@electric-sql/pglite@0.5.8(ws@8.22.0)':
     dependencies:
+      ws: 8.22.0
+
+  '@electric-sql/pglite@0.6.3':
+    optionalDependencies:
       ws: 8.22.0
 
   '@emnapi/runtime@1.11.3':
