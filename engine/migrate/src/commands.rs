@@ -5968,25 +5968,20 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
     let (query, unchecked, column) = match d {
         Dialect::Postgres => match catalog {
             Some(c) => (c.query.or_else(|| b.rows.clone()), c.unchecked, c.column.or_else(|| b.column.clone())),
-            // A NOT NULL a statement set, rather than validated, is named by its column.
+            // A NOT NULL a statement set, rather than validated, is named by its column. A pre-check's
+            // rows are the ones its own condition selects, as the file that failed wrote it.
             None if b.kind == Breaks::NotNull => {
                 let column = match &b.column {
                     Some(c) => db.rows(&format!("select quote_ident({}) as q", crate::db::literal(c))).await.ok().and_then(|rows| rows.first().map(|r| r.text("q").to_string())),
                     None => None,
                 };
-                (column.as_ref().map(|c| format!("select * from {from} where {c} is not distinct from null;")), false, column)
+                let query = match &precheck {
+                    Some(p) => Some(format!("select * from {from} where {};", p.filter)),
+                    None => column.as_ref().map(|c| format!("select * from {from} where {c} is not distinct from null;")),
+                };
+                (query, false, column)
             }
-            None => (
-                precheck
-                    .and_then(|p| p.expr)
-                    .map(|e| {
-                        let nl = if crate::sql::has_trailing_line_comment(&e) { "\n" } else { "" };
-                        format!("select * from {from} where not ({e}{nl});")
-                    })
-                    .or_else(|| b.rows.clone()),
-                false,
-                None,
-            ),
+            None => (precheck.map(|p| format!("select * from {from} where {};", p.filter)).or_else(|| b.rows.clone()), false, None),
         },
         Dialect::Mysql => (mysql_rows_query(&m.sql, b), false, None),
         Dialect::Sqlite | Dialect::Sqlserver => return None,
