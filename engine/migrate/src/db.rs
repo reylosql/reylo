@@ -690,6 +690,11 @@ pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, E
     if let Some(set) = crate::exclude::pg_settings(&exclude, false) {
         client.batch_execute(&set).await.map_err(pg_error)?;
     }
+    // And the schemas it reads, on a command that reaches a database the project may share.
+    let owned = crate::exclude::owned();
+    if owned.check.is_some() {
+        client.batch_execute(&owned.session(owned.check.as_deref())).await.map_err(pg_error)?;
+    }
     if crate::exclude::may_leave_out_partitions(&exclude) {
         let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
         let named: Vec<(String, String)> = rows.iter().map(|r| (r.get::<_, String>("part"), r.get::<_, String>("root"))).collect();
@@ -1622,13 +1627,24 @@ fn without_password(url: &str) -> (String, Option<String>) {
 /// where there is none, the rest, and the note that says what every shadow leaves out.
 #[cfg(feature = "cli")]
 async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[String]) -> Result<(Vec<String>, Option<String>), Error> {
+    // None of the platform's schemas is the project's, and a session of a command that owns only some
+    // of a database's reads those alone ([`crate::exclude::Owned`]): they are read with it set aside.
+    let owned = crate::exclude::owned();
+    let scoped = owned.check.is_some();
+    if scoped {
+        target.exec(&crate::exclude::pg_owned_setting(None)).await?;
+    }
     let read = async {
         let unread = crate::diff::postgres::platform_unread(target, schemas).await?;
         let platform = crate::diff::postgres::read_platform(target, schemas).await?;
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let (unread, plan) = read.await.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
+    let read = read.await;
+    if scoped {
+        target.exec(&owned.session(owned.check.as_deref())).await?;
+    }
+    let (unread, plan) = read.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;

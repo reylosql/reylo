@@ -204,7 +204,8 @@ fn pg_tool_table(c: &str) -> String {
 /// Bucardo's `bucardo`, a Slony cluster's `_<cluster>`, and Zero's: its app's schema, each shard's
 /// `<app>_<n>`, and the shard's `/cdc` and `/cvr`. Each but Hasura's is told by what it holds, since
 /// a project may name a schema of its own so. So is every schema the project's `migrate.exclude.schemas`
-/// names. The schemas are found once, in a subquery of their
+/// names, and, on a command that reaches a database the project may share, every schema it doesn't
+/// own ([`crate::exclude::Owned`]). The schemas are found once, in a subquery of their
 /// own, which a read hashes rather than run for each row it reads.
 macro_rules! pg_tool_schema {
     () => {
@@ -217,7 +218,8 @@ macro_rules! pg_tool_schema {
           or exists (select 1 from pg_namespace tz where tsch.nspname in (tz.nspname || '/cdc', tz.nspname || '/cvr')
             and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'replicas'))
           or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))
-          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n')))"
+          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n'))
+          or coalesce(current_setting('reylo.owned_schemas', true), '') <> '' and n.nspname <> all (string_to_array(current_setting('reylo.owned_schemas', true), E'\\n')))"
     };
 }
 
@@ -270,9 +272,17 @@ pub(crate) fn pg_published(c: &str, n: &str) -> String {
 /// Whether the publication `p` (a `pg_publication` row) is another tool's: Zero's, by its name
 /// ([`zero_publication`]). What a publication covers never makes it a tool's, so that one the project
 /// declares stays its own whatever a tool adds to it; one that lists another tool's table or covers
-/// its schema is refused by init instead.
+/// its schema is refused by init instead. Where a session reads only the schemas a project owns, a
+/// publication is the project's only where it lists a table or a schema of them: one for all tables,
+/// or for others alone, is the database's, as a replication tool's is.
 pub(crate) fn pg_tool_publication(p: &str) -> String {
-    format!("({} or {})", zero_publication(p), crate::exclude::pg_named("publications", &format!("{p}.pubname")))
+    format!(
+        "({} or {} or not {} and ({p}.puballtables or not exists (select 1 from pg_publication_tables tpt where tpt.pubname = {p}.pubname and not {})))",
+        zero_publication(p),
+        crate::exclude::pg_named("publications", &format!("{p}.pubname")),
+        crate::exclude::pg_whole_database(),
+        crate::exclude::pg_unowned("tpt.schemaname")
+    )
 }
 
 /// Whether the publication `p` (a `pg_publication` row) is one of Zero's: `_<app>_metadata_<n>` or
@@ -753,6 +763,40 @@ pub async fn user_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
+/// The schemas a project owns, as its lock records them ([`crate::lock::Lock::schemas`]), read off a
+/// Postgres database its migrations made: each that holds a table, a view, a sequence, a type or a
+/// routine of the project's own, and each other but `public` the migrations made, holding nothing yet
+/// or only what a schema's grants and defaults are. None an extension made counts, so a schema that
+/// holds an extension and nothing of the project's is never the project's; nor does what comes with
+/// another object (a table's index, row type or sequence), a history table, or anything of a
+/// platform's or another tool's. None on another dialect, whose database is one namespace.
+pub async fn owned_schemas(db: &mut Db) -> Result<Option<Vec<String>>, Error> {
+    if db.dialect() != Dialect::Postgres {
+        return Ok(None);
+    }
+    let comes_with = |catalog: &str, alias: &str| format!("exists (select 1 from pg_depend ow where ow.classid = '{catalog}'::regclass and ow.objid = {alias}.oid and ow.deptype in ('a', 'i'))");
+    let rows = db
+        .rows(&format!(
+            "select n.nspname as name from pg_namespace n where {PG_USER_NS} and {} and {} and (
+               exists (select 1 from pg_class c where c.relnamespace = n.oid and c.relkind in ('r', 'p', 'v', 'm', 'S', 'f', 'c') and {} and {} and not {})
+               or exists (select 1 from pg_type t where t.typnamespace = n.oid and t.typtype in ('b', 'd', 'e', 'r') and {} and not {})
+               or exists (select 1 from pg_proc p where p.pronamespace = n.oid and {})
+               or n.nspname <> 'public' and not exists (select 1 from pg_extension ox where ox.extnamespace = n.oid)
+                 and not exists (select 1 from pg_depend oe where oe.classid = 'pg_namespace'::regclass and oe.objid = n.oid and oe.deptype = 'e'))
+             order by 1",
+            not_platform_schema("n"),
+            pg_not_history_schema("n"),
+            not_extension("pg_class", "c"),
+            pg_not_history("c"),
+            comes_with("pg_class", "c"),
+            not_extension("pg_type", "t"),
+            comes_with("pg_type", "t"),
+            not_extension("pg_proc", "p")
+        ))
+        .await?;
+    Ok(Some(rows.iter().map(|r| r.text("name").to_string()).collect()))
+}
+
 pub(crate) const PG_USER_NS: &str = concat!(
     r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ",
     pg_tool_schema!()
@@ -987,8 +1031,10 @@ pub(crate) async fn platform_owners(db: &mut Db) -> Result<Vec<String>, Error> {
 /// platform's owner owns is the platform's only in a schema of the platform's or in `pg_catalog`
 /// (Azure's `pgaadauth`).
 pub(crate) fn project_extension(x: &str, n: &str) -> String {
-    // One in a schema the project's `migrate.exclude` names goes with it.
-    format!("(({} or {}) and not {})", not_platform(&format!("{x}.extowner")), in_project_schema(n), crate::exclude::pg_named("schemas", &format!("{n}.nspname")))
+    // One in a schema the project's `migrate.exclude` names goes with it, and so does one in a schema
+    // it doesn't own: the database's, which its migrations may need but never drop.
+    let schema = format!("{n}.nspname");
+    format!("(({} or {}) and not {} and not {})", not_platform(&format!("{x}.extowner")), in_project_schema(n), crate::exclude::pg_named("schemas", &schema), crate::exclude::pg_unowned(&schema))
 }
 
 /// Whether the schema `n` (a `pg_namespace` row) holds the project's extensions, by its owner alone:
@@ -1105,7 +1151,19 @@ const PINNED: [(&str, &str); 7] = [
 /// ones. Aurora DSQL numbers its built-in casts from 20000 and refuses `create cast`, so none is
 /// there (and it compares oids as signed numbers, so no bound above 2^31 tells them apart).
 pub(crate) fn user_cast(dsql: bool, alias: &str) -> String {
-    if dsql { "false".to_string() } else { format!("{alias}.oid >= 16384") }
+    if dsql {
+        return "false".to_string();
+    }
+    // Where a session reads only the schemas a project owns, a cast is the project's where its source,
+    // its target or its function is in one of them, and the database's otherwise.
+    let owned = |n: &str| format!("not {}", crate::exclude::pg_unowned(&format!("{n}.nspname")));
+    format!(
+        "{alias}.oid >= 16384 and ({} or exists (select 1 from pg_type ct join pg_namespace ctn on ctn.oid = ct.typnamespace where ct.oid in ({alias}.castsource, {alias}.casttarget) and {})
+          or exists (select 1 from pg_proc cf join pg_namespace cfn on cfn.oid = cf.pronamespace where cf.oid = {alias}.castfunc and {}))",
+        crate::exclude::pg_whole_database(),
+        owned("ctn"),
+        owned("cfn")
+    )
 }
 
 /// The table access method `a` (a `pg_am` row) names where it is no default: none for Postgres's
@@ -1415,6 +1473,7 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
 fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
     let ns = PG_USER_NS;
+    let whole = crate::exclude::pg_whole_database();
     let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
@@ -1767,7 +1826,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         .rows(format!(
             "select pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and {ns} and {} and {} and {} and not {}",
+            where not tg.tgisinternal and ({ns} or {}) and {} and {} and {} and not {}",
+            crate::exclude::pg_platform_trigger("tg", "n"),
             not_extension("pg_class", "c"),
             not_platform("f.proowner"),
             pg_not_history("c"),
@@ -1783,7 +1843,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             "select format('%I.%I', n.nspname, c.relname) as rel, p.polname as name, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'PUBLIC' else pg_get_userbyid(r) end, ',' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {} and {}",
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where ({ns} or {}) and {} and {}",
+            crate::exclude::pg_platform_policy("p", "n"),
             pg_not_history("c"),
             // One on an extension's table is the extension's, as pg_dump has it (pg_cron's on `cron.job`).
             not_extension("pg_class", "c")
@@ -1843,20 +1904,20 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             union all select 'statistics ' || format('%I.%I', n.nspname, sx.stxname), null, obj_description(sx.oid, 'pg_statistic_ext'), null
             from pg_statistic_ext sx join pg_namespace n on n.oid = sx.stxnamespace where {ns} and {kept_sx}
             union all select 'trigger ' || format('%I', tg.tgname) || ' on ' || format('%I.%I', n.nspname, c.relname), null, obj_description(tg.oid, 'pg_trigger'), null
-            from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and {ns} and {} and not {}
+            from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and ({ns} or {platform_tg}) and {} and not {}
             union all select 'policy ' || format('%I', po.polname) || ' on ' || format('%I.%I', n.nspname, c.relname), null, obj_description(po.oid, 'pg_policy'), null
-            from pg_policy po join pg_class c on c.oid = po.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {} and {}
+            from pg_policy po join pg_class c on c.oid = po.polrelid join pg_namespace n on n.oid = c.relnamespace where ({ns} or {platform_po}) and {} and {}
             union all select 'collation ' || format('%I.%I', n.nspname, co.collname), null, obj_description(co.oid, 'pg_collation'), null
             from pg_collation co join pg_namespace n on n.oid = co.collnamespace where {ns} and {}
             union all select 'publication ' || format('%I', pb.pubname), null, obj_description(pb.oid, 'pg_publication'), null from pg_publication pb where not {tool_publication_pb}
             union all select 'rule ' || format('%I', ru.rulename) || ' on ' || format('%I.%I', n.nspname, c.relname), null, obj_description(ru.oid, 'pg_rewrite'), null
             from pg_rewrite ru join pg_class c on c.oid = ru.ev_class join pg_namespace n on n.oid = c.relnamespace where ru.rulename <> '_RETURN' and {ns} and {}
             union all select 'event trigger ' || format('%I', et.evtname), null, obj_description(et.oid, 'pg_event_trigger'), null from pg_event_trigger et where {}
-            union all select 'foreign data wrapper ' || format('%I', w.fdwname), {}, obj_description(w.oid, 'pg_foreign_data_wrapper'), null from pg_foreign_data_wrapper w where {}
-            union all select 'server ' || format('%I', sv.srvname), {}, obj_description(sv.oid, 'pg_foreign_server'), null from pg_foreign_server sv where {}
+            union all select 'foreign data wrapper ' || format('%I', w.fdwname), {}, obj_description(w.oid, 'pg_foreign_data_wrapper'), null from pg_foreign_data_wrapper w where {whole} and {}
+            union all select 'server ' || format('%I', sv.srvname), {}, obj_description(sv.oid, 'pg_foreign_server'), null from pg_foreign_server sv where {whole} and {}
             union all select 'extension ' || format('%I', x.extname), null, nullif(obj_description(x.oid, 'pg_extension'), (select a.comment from pg_available_extensions a where a.name = x.extname)), null
             from pg_extension x join pg_namespace n on n.oid = x.extnamespace where {}
-            union all select 'language ' || format('%I', l.lanname), null, obj_description(l.oid, 'pg_language'), null from pg_language l where l.lanpltrusted",
+            union all select 'language ' || format('%I', l.lanname), null, obj_description(l.oid, 'pg_language'), null from pg_language l where l.lanpltrusted and {whole}",
             acl("c.relacl", "c.relowner", 's'),
             owner_lacks("c.relacl", "c.relowner", 's'),
             not_extension("pg_class", "c"),
@@ -1887,6 +1948,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             acl("sv.srvacl", "sv.srvowner", 'S'),
             not_platform("sv.srvowner"),
             project_extension("x", "n"),
+            platform_tg = crate::exclude::pg_platform_trigger("tg", "n"),
+            platform_po = crate::exclude::pg_platform_policy("po", "n"),
         ))?
     {
         let name = r.text("name");
@@ -1964,7 +2027,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         .rows(format!(
             "select format('foreign data wrapper %I handler=%s validator=%s', w.fdwname, w.fdwhandler::regproc, w.fdwvalidator::regproc)
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(w.fdwoptions) o) || ')', '') as line
-            from pg_foreign_data_wrapper w where {} and {}
+            from pg_foreign_data_wrapper w where {} and {} and {whole}
             union all select format('event trigger %I on %s tags=(%s) function=%s enabled=%s', et.evtname, et.evtevent,
               coalesce((select string_agg(t, ', ' order by t) from unnest(et.evttags) t), ''), et.evtfoid::regprocedure, et.evtenabled)
             from pg_event_trigger et where {} and {}",
@@ -1982,8 +2045,9 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         .rows(format!(
             "select format('server %I wrapper=%I', s.srvname, w.fdwname) || coalesce(' type=' || s.srvtype, '') || coalesce(' version=' || s.srvversion, '')
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(s.srvoptions) o) || ')', '') as line
-            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
-            not_platform("s.srvowner")
+            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {} and {}",
+            not_platform("s.srvowner"),
+            crate::exclude::pg_whole_database()
         ))?
     {
         lines.push(r.text("line").to_string());
@@ -2143,6 +2207,7 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
         return Ok(vec![]);
     }
     let ns = PG_USER_NS;
+    let whole = crate::exclude::pg_whole_database();
     let user_casts = user_cast(db.is_dsql(), "x");
     let made_with = |table: &str| format!("not exists (select 1 from pg_depend dep where dep.classid = '{table}'::regclass and dep.objid = x.oid and dep.deptype = 'i')");
     let in_ns = |table: &str, nsp: &str, owner: &str| format!("select '{table}'::regclass as classid, x.oid as objid from {table} x join pg_namespace n on n.oid = x.{nsp} where {ns} and {} and {}", not_extension(table, "x"), not_platform(&format!("x.{owner}")));
@@ -2158,11 +2223,11 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
     let not_read = [
         format!("select 'pg_ts_parser'::regclass as classid, x.oid as objid from pg_ts_parser x join pg_namespace n on n.oid = x.prsnamespace where {ns} and {}", not_extension("pg_ts_parser", "x")),
         format!("select 'pg_ts_template'::regclass, x.oid from pg_ts_template x join pg_namespace n on n.oid = x.tmplnamespace where {ns} and {}", not_extension("pg_ts_template", "x")),
-        format!("select 'pg_language'::regclass, x.oid from pg_language x where x.oid >= 16384 and {}", not_extension("pg_language", "x")),
-        format!("select 'pg_transform'::regclass, x.oid from pg_transform x where {}", not_extension("pg_transform", "x")),
-        format!("select 'pg_am'::regclass, x.oid from pg_am x where x.oid >= 16384 and {}", not_extension("pg_am", "x")),
+        format!("select 'pg_language'::regclass, x.oid from pg_language x where x.oid >= 16384 and {} and {whole}", not_extension("pg_language", "x")),
+        format!("select 'pg_transform'::regclass, x.oid from pg_transform x where {} and {whole}", not_extension("pg_transform", "x")),
+        format!("select 'pg_am'::regclass, x.oid from pg_am x where x.oid >= 16384 and {} and {whole}", not_extension("pg_am", "x")),
         // The view, which every role may read; the table under it is a superuser's alone.
-        format!("select 'pg_user_mapping'::regclass, x.umid from pg_user_mappings x join pg_foreign_server s on s.oid = x.srvid where {}", not_platform("s.srvowner")),
+        format!("select 'pg_user_mapping'::regclass, x.umid from pg_user_mappings x join pg_foreign_server s on s.oid = x.srvid where {} and {whole}", not_platform("s.srvowner")),
     ];
     let mut out = Vec::new();
     for (queries, why) in [(&by_name[..], "read by name only"), (&not_read[..], "not read")] {

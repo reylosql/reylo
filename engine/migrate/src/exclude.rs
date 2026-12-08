@@ -10,6 +10,174 @@ use std::sync::Arc;
 
 tokio::task_local! {
     static CURRENT: Arc<Exclude>;
+    static OWNED: Arc<Owned>;
+}
+
+/// The schemas of a Postgres database a project owns, on a command that reaches a database it may
+/// share ([`owning`]): the schemas its migrations put their tables, views, types and routines in,
+/// which its lock records ([`crate::lock::Lock::schemas`]). Every other schema, and what it holds, is
+/// the database's, left out of every read as [`Exclude::schemas`] leaves one out. None is the whole
+/// database, as a project with no lock, or one written before Reylo recorded its schemas, owns.
+#[derive(Debug, Default)]
+pub(crate) struct Owned {
+    /// What the command's checks read: the schemas the database's last run left the project, which
+    /// its stored fingerprint was read in, so that the two compare; the lock's, where no run has.
+    pub check: Option<Vec<String>>,
+    /// The lock's alone, which a run leaves the project: its fingerprint is read in them, and the
+    /// history records them ([`crate::commands`]).
+    pub store: Option<Vec<String>>,
+    /// The checksum of the lock's first migration, which the project's history begins with.
+    pub first: Option<String>,
+    /// The project's history table, by its oid: the one whose first migration is the lock's first,
+    /// wherever it is, which the command found as it began or made as it ran. Another project's
+    /// history is never this one's, whatever schema it is in.
+    pub history: std::sync::Mutex<Option<String>>,
+    /// How the database began, read before the project's first migration where its history is made
+    /// with that migration ([`crate::commands`]).
+    pub began: std::sync::Mutex<Option<([bool; 2], Vec<String>)>>,
+    /// What of other apps' depended on the project's as the command's first migration began, each by
+    /// its catalog identity: what a later migration may never take away ([`crate::commands`]).
+    pub watched: std::sync::Mutex<Option<std::collections::HashSet<String>>>,
+}
+
+impl Owned {
+    /// Owning `schemas` alone, read and stored, with no history found yet.
+    pub(crate) fn of(schemas: Vec<String>) -> Owned {
+        Owned { check: Some(schemas.clone()), store: Some(schemas), ..Default::default() }
+    }
+
+    /// The project's history table's oid, where one is known.
+    pub(crate) fn history(&self) -> Option<String> {
+        self.history.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
+    /// The project's schemas as a migration's run sees them: those its last run left it and those its
+    /// lock names. None where it owns the whole database.
+    pub(crate) fn inside(&self) -> Option<Vec<String>> {
+        let mut inside = self.check.clone()?;
+        inside.extend(self.store.iter().flatten().cloned());
+        inside.sort();
+        inside.dedup();
+        Some(inside)
+    }
+
+    /// Of `now`, each a key and what it is, those that were there as the command's first migration
+    /// began, which the first call records.
+    pub(crate) fn watched(&self, now: Vec<(String, String)>) -> Vec<(String, String)> {
+        let Ok(mut watched) = self.watched.lock() else { return now };
+        let start = watched.get_or_insert_with(|| now.iter().map(|(k, _)| k.clone()).collect());
+        now.into_iter().filter(|(k, _)| start.contains(k)).collect()
+    }
+
+    /// Records `oid` as the project's history table.
+    pub(crate) fn found(&self, oid: String) {
+        if let Ok(mut h) = self.history.lock() {
+            *h = Some(oid);
+        }
+    }
+
+    /// The statement that gives a Postgres session `schemas` as the ones it reads ([`pg_owned_setting`]).
+    pub(crate) fn session(&self, schemas: Option<&[String]>) -> String {
+        pg_owned_setting(schemas)
+    }
+}
+
+/// Runs `f` with `owned` as the schemas the project owns ([`Owned`]): every Postgres session it opens
+/// reads `owned.check` alone.
+pub(crate) async fn owning<F: std::future::Future>(owned: Owned, f: F) -> F::Output {
+    OWNED.scope(Arc::new(owned), f).await
+}
+
+/// The schemas the running command owns: the whole database outside an [`owning`].
+pub(crate) fn owned() -> Arc<Owned> {
+    OWNED.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// The Postgres session setting that carries the schemas a session reads, one per line, each line
+/// ended, so that owning none (one line feed) differs from the whole database (nothing).
+pub(crate) const OWNED_SETTING: &str = "reylo.owned_schemas";
+
+/// The statement that gives a Postgres session `schemas` as the ones it reads ([`OWNED_SETTING`]).
+pub(crate) fn pg_owned_setting(schemas: Option<&[String]>) -> String {
+    let value: String = match schemas {
+        None => String::new(),
+        Some([]) => "\n".to_string(),
+        Some(l) => l.iter().map(|s| format!("{s}\n")).collect(),
+    };
+    format!("select set_config('{OWNED_SETTING}', {}, false)", crate::db::literal(&value))
+}
+
+/// A condition that holds where the session reads the whole database: no [`OWNED_SETTING`]. Where it
+/// reads only the schemas a project owns, what belongs to no schema (a foreign server and its wrapper,
+/// a user mapping, a language, a transform, an access method) is the database's, as an extension
+/// outside them is: the project's objects may need it, and its migrations make it where missing, but
+/// nothing of it is compared or dropped.
+pub(crate) fn pg_whole_database() -> String {
+    format!("(coalesce(current_setting('{OWNED_SETTING}', true), '') = '')")
+}
+
+/// A condition that holds where the schema named by `nspname`, an expression, is none the session's
+/// owned schemas name ([`OWNED_SETTING`]): the database's, which every read leaves out.
+pub(crate) fn pg_unowned(nspname: &str) -> String {
+    format!(r"(coalesce(current_setting('{OWNED_SETTING}', true), '') <> '' and {nspname} <> all (string_to_array(current_setting('{OWNED_SETTING}', true), E'\n')))")
+}
+
+/// A condition that holds, where the session owns only some schemas, for the trigger `tg` (a
+/// `pg_trigger` row) on a table of a platform's own schemas, `n` (its `pg_namespace` row), that is the
+/// project's. No app owns the platform's tables (Supabase's `auth.users`), so a trigger on one is the
+/// project's where the function it runs is, and, where the project owns `public`, the schema the
+/// platform serves its app from, where that function is no other app's: the platform's own or the
+/// database's.
+pub(crate) fn pg_platform_trigger(tg: &str, n: &str) -> String {
+    format!(
+        "(not {} and {} and exists (select 1 from pg_proc pf join pg_namespace pn on pn.oid = pf.pronamespace where pf.oid = {tg}.tgfoid and (not {} or {} and not {})))",
+        pg_whole_database(),
+        on_platform_table(n),
+        pg_unowned("pn.nspname"),
+        owns_public(),
+        another_apps("pn")
+    )
+}
+
+/// [`pg_platform_trigger`] for the policy `po` (a `pg_policy` row): the project's where its
+/// expressions read a table, a type or a function of an owned schema, and, where the project owns
+/// `public`, where they read nothing of another app's.
+pub(crate) fn pg_platform_policy(po: &str, n: &str) -> String {
+    let read = |which: &str| {
+        format!(
+            "exists (select 1 from pg_depend pd join pg_namespace pn on pn.oid = case pd.refclassid
+               when 'pg_class'::regclass::oid then (select pc.relnamespace from pg_class pc where pc.oid = pd.refobjid)
+               when 'pg_proc'::regclass::oid then (select pp.pronamespace from pg_proc pp where pp.oid = pd.refobjid)
+               when 'pg_type'::regclass::oid then (select pt.typnamespace from pg_type pt where pt.oid = pd.refobjid) end
+             where pd.classid = 'pg_policy'::regclass and pd.objid = {po}.oid and pd.deptype = 'n' and {which})"
+        )
+    };
+    format!(
+        "(not {} and {} and ({} or {} and not {}))",
+        pg_whole_database(),
+        on_platform_table(n),
+        read(&format!("not {}", pg_unowned("pn.nspname"))),
+        owns_public(),
+        read(&another_apps("pn"))
+    )
+}
+
+/// Whether the session's owned schemas name `public`.
+fn owns_public() -> String {
+    format!(r"('public' = any (string_to_array(current_setting('{OWNED_SETTING}', true), E'\n')))")
+}
+
+/// Whether the schema `pn` (a `pg_namespace` row) is another app's: none the session owns, nor a
+/// platform's own, nor the database's.
+fn another_apps(pn: &str) -> String {
+    let names = crate::catalog::PLATFORM_SCHEMAS.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+    format!("({} and {pn}.nspname <> all (array[{names}]) and {pn}.nspname not in ('pg_catalog', 'information_schema'))", pg_unowned(&format!("{pn}.nspname")))
+}
+
+/// Whether the schema `n` (a `pg_namespace` row) is one of a platform's own, on a platform's database.
+fn on_platform_table(n: &str) -> String {
+    let names = crate::catalog::PLATFORM_SCHEMAS.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+    format!("({n}.nspname = any (array[{names}]) and {})", crate::catalog::platform_names())
 }
 
 /// Runs `f` with `exclude` as what every read leaves out.
