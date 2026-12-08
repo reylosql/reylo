@@ -53,6 +53,8 @@ test("each family reaches the values that hold its kind, on every database, and 
   // which runs past 24 hours and below zero; its BOOLEAN is a tinyint(1); its SET is a Set.
   const onMy = (t: EngineType) => leafCodec(t, "mysql", every);
   assert.deepEqual(["bigint", "decimal", "datetime", "timestamp", "date", "blob", "time", "set", "tinyint(1)", "int"].map((n) => onMy(my(n))), [undefined, "decimal:number", "datetime", "datetime", "date", "bytes:string", "duration", "set:array", undefined, undefined]);
+  // A BIT of one bit is a boolean, and a wider one its bytes.
+  assert.deepEqual([onMy(my("bit", 1)), onMy(my("bit", 8))], [undefined, "bytes:string"]);
   // SQLite has no date type, and enforces no declaration that names one: a column declared
   // DATETIME may hold Unix time, so it takes no date's codec.
   const onLite = (t: EngineType) => leafCodec(t, "sqlite", every);
