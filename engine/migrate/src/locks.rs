@@ -3429,13 +3429,15 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             }
         }
         for (table, oid) in read {
-            if before.values().any(|s| s.oid == oid) && !found.contains(&table) {
+            if before.values().any(|s| s.oid == oid) && !truncated.contains(&table) && !found.contains(&table) {
                 found.push(table);
             }
         }
     }
     for table in &found {
-        add(table, format!("reads every row of {table} while it blocks writes to it, to move a sequence past them"));
+        // A new identity's file holds the lock its adding takes, which blocks reads too.
+        let blocks = if identified.iter().any(|(t, _)| t == table) { "reads and writes" } else { "writes" };
+        add(table, format!("reads every row of {table} while it blocks {blocks} to it, to move a sequence past them"));
     }
     // A table renamed keeps its storage; one given new storage was copied, but for a truncate,
     // which empties it at once. An index given new storage on a table that wasn't copied was

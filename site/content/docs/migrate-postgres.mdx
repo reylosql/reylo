@@ -135,7 +135,7 @@ create table line_items (
 );
 ```
 
-Adding an identity to an existing column starts its sequence past existing rows. Where no index leads with that column, finding the highest value reads every row under a lock. Reylo Migrate asks for `--blocking` then.
+Adding an identity to an existing column starts its sequence past existing rows. Where no index already leads with that column, finding the highest value reads every row under a lock. Reylo Migrate asks for `--blocking` then.
 
 ### Exclusion constraints
 

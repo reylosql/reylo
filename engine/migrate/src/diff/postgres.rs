@@ -5455,20 +5455,17 @@ impl Alterer for PostgresAlterer {
                         out.push(format!("{at} add {named}"));
                         // A new identity starts past the rows the table holds, or its first insert
                         // collides: moved as a sequence's new start is, so that a file that reads
-                        // every row to do it is named. Its start, step and least value are the
-                        // identity's own, 1 where it names none; its greatest is read from the
-                        // sequence it made, which its type bounds. One that counts down is left
-                        // where it starts.
+                        // every row to do it is named. Its start and step are the identity's own,
+                        // Postgres's where it names none. It passes every row, none of which it
+                        // gave: one past its bounds fails the file rather than being passed over.
                         let (_, options) = identity_parts(kind);
-                        if options.get("increment by").is_none_or(|i| !i.starts_with('-')) {
-                            let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
-                            let low = options.get("minvalue").map_or("1", |v| v.as_str());
-                            let start = options.get("start with").map_or(low, |v| v.as_str());
-                            let increment = options.get("increment by").map_or("1", |v| v.as_str());
-                            let (read, moved) = moved_to_start(&sequence, start, increment, low, "(select seqmax from pg_sequence where seqrelid = s)", self.dsql);
-                            out.extend(read);
-                            out.push(moved);
-                        }
+                        let increment = options.get("increment by").map_or("1", |v| v.as_str());
+                        let (first, edge) = if increment.starts_with('-') { ("-1", "maxvalue") } else { ("1", "minvalue") };
+                        let start = options.get("start with").or(options.get(edge)).map_or(first, |v| v.as_str());
+                        let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
+                        let (read, moved) = moved_to_start(&sequence, start, increment, "'-infinity'::numeric", "'infinity'::numeric", self.dsql);
+                        out.extend(read);
+                        out.push(moved);
                     }
                     (Some(x), Some(y)) if x != y => {
                         let ((kx, ox), (ky, oy)) = (identity_parts(x), identity_parts(y));
