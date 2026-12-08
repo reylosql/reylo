@@ -331,9 +331,8 @@ enum Shape {
     /// writes) and what finishes the change once every validation has run (`set not null`, which
     /// holds a lock that blocks reads and writes until the file commits); plus an optional
     /// non-blocking `do` pre-check to place at the top of the file before any DDL when
-    /// `strict_checks` is on. Where a later statement needs the change finished (a primary key or
-    /// an identity over the column), its validation and finish open the file that statement is in
-    /// instead, the statement's index.
+    /// `strict_checks` is on. Where a primary key built later needs the change finished, its
+    /// validation and finish open the file that adds the key instead: the key's index.
     Later(String, String, Vec<String>, Option<Precheck>, Option<usize>),
     /// An index built concurrently in a file of its own, then what takes it as the plan's in the
     /// file after.
@@ -654,9 +653,9 @@ fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, 
                 return kept();
             }
             // A validated check that the column is not null lets `set not null` skip its scan. A
-            // later statement that needs the column not null, which an identity and a primary key
-            // do, has it proven and set in the file it opens; one earlier keeps it where it is, and
-            // the lint says what it holds.
+            // statement that needs the column not null (a primary key, an identity, a parent, a
+            // partition's) keeps it where it is, and the lint says what it holds; but for a primary
+            // key built after it, which has it proven and set in the file that adds the key.
             let needed = [cmd.name.clone(), "*".to_string()].into_iter().filter_map(|c| needs_not_null.get(&(rel.clone(), c)).copied()).min();
             if is(cmd.subtype, At::AtSetNotNull) && !cmd.name.is_empty() && needed.is_none_or(|j| j > k) {
                 let column = quote_ident(&cmd.name);
@@ -1208,17 +1207,19 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         }
     }
 
-    // A not null a statement that waits for a build needs stays where it is: that statement goes
-    // where no file opens for it.
+    // A not null that anything but a primary key built concurrently needs first stays where it is.
+    // An identity's file reads the table's highest value under its lock, and a table that joins a
+    // parent may have left it earlier in the plan: a file of their own would block, or split the two.
     for k in 0..shapes.len() {
-        if matches!(&shapes[k], Some(Shape::Later(_, _, _, _, Some(j))) if deferred.contains(j)) {
-            shapes[k] = Some(Shape::Kept);
+        if let Some(Shape::Later(_, _, _, _, Some(j))) = &shapes[k] {
+            if deferred.contains(j) || !matches!(&shapes[*j], Some(Shape::Built(b)) if b.primary()) {
+                shapes[k] = Some(Shape::Kept);
+            }
         }
     }
-    // The validations and finishes a statement needs done before it, by its index: they open the
-    // file it is in, ahead of any lock that file takes.
+    // The validations and finishes a primary key needs done before it, by its index: they open the
+    // file that adds the key, after its index is built, ahead of any lock that file takes.
     let mut early: BTreeMap<usize, (Vec<String>, Vec<String>)> = BTreeMap::new();
-    let mut opening: Option<(Vec<String>, Vec<String>)> = None;
     let mut files: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut file_prechecks: Vec<String> = Vec::new();
@@ -1284,29 +1285,6 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
             stash.insert(k, with);
             continue;
         }
-        if let Some(needed) = early.remove(&k) {
-            if matches!(shapes[k], Some(Shape::Built(_))) {
-                // The file after the build, which takes it.
-                opening = Some(needed);
-            } else {
-                if does_something(&current) {
-                    prepend_prechecks(&mut current, &mut file_prechecks);
-                    current.extend(resets(&settings));
-                    files.push(std::mem::take(&mut current));
-                    current.extend(settings.iter().cloned());
-                } else {
-                    file_prechecks.clear();
-                    current.retain(|s| s.starts_with("--"));
-                    current.extend(settings.iter().cloned());
-                }
-                tainted_tables.clear();
-                tainted_columns.clear();
-                tainted_env = false;
-                tainted_resolution = false;
-                current.extend(needed.0);
-                current.extend(needed.1);
-            }
-        }
         match shapes[k].take() {
             None | Some(Shape::Kept) => {
                 current.append(&mut comments);
@@ -1368,7 +1346,7 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
                 alone.push(build.create(&under));
                 files.push(alone);
                 current.extend(settings.iter().cloned());
-                if let Some((validated, finished)) = opening.take() {
+                if let Some((validated, finished)) = early.remove(&k) {
                     current.extend(validated);
                     current.extend(finished);
                 }
@@ -1408,10 +1386,6 @@ fn plan_lock_safe(plan: &Plan, existing: &Existing, build_first: bool, strict_ch
         }
     }
     current.append(&mut comments);
-    for (v, f) in std::mem::take(&mut early).into_values() {
-        validations.extend(v);
-        finishes.extend(f);
-    }
     if !changed {
         return None;
     }
@@ -3644,8 +3618,8 @@ mod tests {
     }
 
     #[test]
-    fn proves_a_not_null_a_primary_key_or_an_identity_needs_in_the_file_it_opens() {
-        // A primary key over the column: proven in the file after its index is built, ahead of the key.
+    fn proves_a_not_null_a_primary_key_needs_in_the_file_that_adds_it() {
+        // Proven in the file after the key's index is built, ahead of the key.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v add constraint v_pkey primary key (r)"]), &existing(&["v"])).unwrap();
         assert_eq!(
             files,
@@ -3655,27 +3629,17 @@ mod tests {
                 strings(&["alter table v validate constraint r_not_null", "alter table v alter column r set not null", "alter table v drop constraint r_not_null", "alter table v add constraint v_pkey primary key using index v_pkey"]),
             ]
         );
-        // An identity: in a file of its own after the check is added, which it opens.
-        let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity"]), &existing(&["v"])).unwrap();
-        assert_eq!(
-            files,
-            vec![
-                strings(&[PRE_R, "alter table v add constraint r_not_null check (r is not null) not valid"]),
-                strings(&["alter table v validate constraint r_not_null", "alter table v alter column r set not null", "alter table v drop constraint r_not_null", "alter table v alter column r add generated always as identity"]),
-            ]
-        );
-        // Another column's is still proven in the last file.
+    }
+
+    #[test]
+    fn keeps_a_not_null_an_identity_or_a_parent_needs() {
+        // An identity's file reads the column's highest value under its lock: refused rather than split.
+        assert_eq!(lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity"]), &existing(&["v"])), None);
+        // A parent the table joins, which it may have left earlier in the plan.
+        assert_eq!(lock_safe(&plan(&["alter table v no inherit p", "alter table v alter column r set not null", "alter table v inherit p"]), &existing(&["v", "p"])), None);
+        // Another column's is still proven first, with its pre-check before any alter table.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v alter column s set not null"]), &existing(&["v"])).unwrap();
-        assert_eq!(
-            files,
-            vec![
-                strings(&[PRE_R, "alter table v add constraint r_not_null check (r is not null) not valid"]),
-                strings(&[PRE_S, "alter table v validate constraint r_not_null", "alter table v alter column r set not null", "alter table v drop constraint r_not_null", "alter table v alter column r add generated always as identity", "alter table v add constraint s_not_null check (s is not null) not valid"]),
-                strings(&["alter table v validate constraint s_not_null", "alter table v alter column s set not null", "alter table v drop constraint s_not_null"]),
-            ]
-        );
-        // A statement that needs the column not null before the plan sets it keeps it where it is.
-        assert_eq!(lock_safe(&plan(&["alter table v alter column r add generated always as identity", "alter table v alter column r set not null"]), &existing(&["v"])), None);
+        assert_eq!(files[0], strings(&[PRE_S, "alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v add constraint s_not_null check (s is not null) not valid"]));
     }
 
     const PRE_R: &str = "do $$\nbegin\n  if exists (select 1 from v where r is null) then\n    raise exception 'existing rows in v have null values in column \"r\"'\n      using errcode = 'not_null_violation', table = 'v', column = 'r';\n  end if;\nend $$";
