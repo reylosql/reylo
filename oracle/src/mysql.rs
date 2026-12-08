@@ -803,8 +803,9 @@ fn admitted(ty: &Value) -> Vec<Js> {
 }
 
 /// The geometries a parameter of `geometry`'s type admits, as the GeoJSON codec sends them: of the
-/// shape the type fixes, any where it fixes none, under the SRID it fixes or 0. The last, a point
-/// at (2 2), is one no seeded row holds.
+/// shape the type fixes, else a point, a MultiPoint and a collection (which a GEOMCOLLECTION
+/// column, claiming no shape, takes), under the SRID it fixes or 0. The last, a point at (2 2), is
+/// one no seeded row holds.
 fn geometries(geometry: &GeometryType) -> Vec<Js> {
     let point = |x: f64, y: f64| -> Vec<u8> { [x.to_le_bytes(), y.to_le_bytes()].concat() };
     let wkb = |code: u8, body: Vec<u8>| -> Vec<u8> { [vec![1, code, 0, 0, 0], body].concat() };
@@ -812,7 +813,8 @@ fn geometries(geometry: &GeometryType) -> Vec<Js> {
     let line = || [count(2), point(0.0, 0.0), point(1.0, 1.0)].concat();
     let ring = || [count(1), count(4), point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.0)].concat();
     let shapes = match geometry.subtype {
-        Some(GeometrySubtype::Point) | None => vec![wkb(1, point(1.0, 1.0)), wkb(1, point(2.0, 2.0))],
+        Some(GeometrySubtype::Point) => vec![wkb(1, point(1.0, 1.0)), wkb(1, point(2.0, 2.0))],
+        None => vec![wkb(1, point(1.0, 1.0)), wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(1, point(2.0, 2.0))],
         Some(GeometrySubtype::Linestring) => vec![wkb(2, line())],
         Some(GeometrySubtype::Polygon) => vec![wkb(3, ring())],
         Some(GeometrySubtype::Multipoint) => vec![wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat())],
