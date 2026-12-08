@@ -814,15 +814,15 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             (ran.rows, tree, ran.varying, ran.typed_with)
         }
     };
-    // The types with no row in any table the statement names. ClickHouse runs a scalar subquery
+    // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
     // as it describes the statement and folds its answer into the type, `String` where the table
     // held a row and `Nullable(String)` where it held none, so the types follow the rows the
-    // database holds. Each table read as empty (the setting `additional_table_filters`, which
-    // reaches every subquery, WITH query and view) answers the other way, and a column takes the
-    // type of the two that keeps the other's values ([`types::kept`]); where neither does, its
-    // values may be of either, and it is `unknown`. A statement that fails with no row keeps its
-    // types: where every table is empty it fails so as it runs, and where some are, a result of
-    // another type is one the run time refuses. A table function's own rows, as `merge()` and
+    // database holds. The statement is described with every table read as empty (the setting
+    // `additional_table_filters`, which reaches every subquery, WITH query and view), and where
+    // it fails so, as where a subquery of a type no `Nullable` holds finds no row, with each table
+    // alone read as empty, a state it may run in. Of the types of each state that answers, a
+    // column takes the one that keeps the others' values ([`types::kept`]); where none does, its
+    // values may be of either, and it is `unknown`. A table function's own rows, as `merge()` and
     // `remote()` read them, stay as they are; a statement's own `additional_table_filters` would
     // stand in for these, and is refused.
     let parsed_lines: Vec<&str> = parsed.as_ref().map(|rows| node_lines(rows)).unwrap_or_default();
@@ -830,33 +830,41 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         return refuse(vec![whole(sql, "The statement sets additional_table_filters, which the type check reads every table as empty with, since a scalar subquery's type follows the rows a table holds: set it in the user's profile instead.", 10, None)]);
     }
     let tables = crate::tree::tables(&parsed_lines);
-    let mut unknown = vec![false; rows.len()];
-    let rows = if tables.is_empty() {
-        rows
-    } else {
-        let filters = tables.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
-        let empty = own_columns(host.query(&format!("{DESCRIBE}{}\n) SETTINGS additional_table_filters = {{{filters}}}", parameters.text(body, &lexed, &typed_with).sql), Vec::new(), Scope::Statement))?;
-        match empty {
+    let text = parameters.text(body, &lexed, &typed_with).sql;
+    let emptied = |names: &[&String]| {
+        let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
+        own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
+    };
+    let mut states: Vec<Rows> = Vec::new();
+    if !tables.is_empty() {
+        match emptied(&tables.iter().collect::<Vec<_>>())? {
+            Ok(empty) => states.push(empty),
             // A read-only session takes no setting, and one a profile's constraint fixes no other.
             Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
-            Ok(empty) if empty.len() == rows.len() => rows
-                .into_iter()
-                .zip(empty)
-                .enumerate()
-                .map(|(c, (mut row, empty))| {
-                    let ty = |row: &Vec<Value>| row.get(1).and_then(as_str).and_then(types::parse);
-                    // A type Reylo cannot read is refused as it is below.
-                    match (ty(&row), ty(&empty)) {
-                        (Some(held), Some(none)) if types::kept(&held, &none) => row[1] = empty[1].clone(),
-                        (Some(held), Some(none)) if !types::kept(&none, &held) => unknown[c] = true,
-                        _ => {}
-                    }
-                    row
-                })
-                .collect(),
-            _ => rows,
+            Err(_) if tables.len() > 1 => {
+                let alone: Vec<_> = tables.iter().map(|table| emptied(&[table])).collect();
+                for state in alone {
+                    states.extend(state?.ok());
+                }
+            }
+            Err(_) => {}
         }
-    };
+    }
+    let mut unknown = vec![false; rows.len()];
+    let mut rows = rows;
+    let ty = |row: &Vec<Value>| row.get(1).and_then(as_str).and_then(types::parse);
+    let width = rows.len();
+    for state in states.into_iter().filter(|state| state.len() == width) {
+        for (c, (row, empty)) in rows.iter_mut().zip(state).enumerate() {
+            // A type Reylo cannot read is refused as it is below.
+            match (ty(row), ty(&empty)) {
+                _ if unknown[c] => {}
+                (Some(held), Some(none)) if types::kept(&held, &none) => row[1] = empty[1].clone(),
+                (Some(held), Some(none)) if !types::kept(&none, &held) => unknown[c] = true,
+                _ => {}
+            }
+        }
+    }
     let mut unread = Vec::new();
     let columns: Vec<Column> = rows
         .iter()
@@ -3090,7 +3098,8 @@ mod tests {
         let b = run(sql, &answering(held, Ok(&[("a", "UInt8"), ("b", "Array(UInt8)"), ("c", "UInt8")])));
         assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
         assert_eq!((b.columns[0].ty.kind.name(), b.columns[0].nullable, b.columns[0].described.as_deref()), ("unknown", true, None));
-        // A statement that fails with no row keeps its types: it fails so as it runs.
+        // A statement that fails with every table read as empty, and names one, keeps its types:
+        // it fails so as it runs.
         let c = run(sql, &answering(held, Err(("Code: 125. DB::Exception: Scalar subquery returned empty result of type Array(UInt8) which cannot be Nullable. (INCORRECT_RESULT_OF_SCALAR_SUBQUERY) (version 26.9)", "125"))));
         assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
         assert_eq!(described(&c), [Some("String"), Some("Array(UInt8)"), Some("UInt8")]);
@@ -3110,6 +3119,24 @@ mod tests {
         let e = run(&format!("{sql} SETTINGS additional_table_filters = {{'t': '1'}}"), &own);
         assert_eq!(e.diagnostics.len(), 1, "{:?}", e.diagnostics);
         assert!(e.diagnostics[0].message.starts_with("The statement sets additional_table_filters"), "{}", e.diagnostics[0].message);
+        // Where every table read as empty fails, each table alone read so is a state the statement
+        // may run in: here `u`'s subquery, of a type no Nullable holds, finds no row and fails,
+        // and `t` alone read as empty answers.
+        let two = |sent: &str| {
+            if sent.starts_with(PARSED) {
+                let mut tree = parsed(&items);
+                tree.push(vec![json!("    IDENTIFIER id: 98, identifier: u")]);
+                return Ok(tree);
+            }
+            match sent.strip_prefix(DESCRIBE) {
+                Some(text) if text.contains("additional_table_filters = {'t': '0'}") => server(&[("a", "Nullable(String)"), ("b", "Array(UInt8)"), ("c", "UInt8")], "QUERY id: 0")(sent),
+                Some(text) if text.contains("additional_table_filters") => Err(error("Code: 125. DB::Exception: Scalar subquery returned empty result of type LowCardinality(String) which cannot be Nullable. (INCORRECT_RESULT_OF_SCALAR_SUBQUERY) (version 26.8)", "125")),
+                _ => server(held, "QUERY id: 0")(sent),
+            }
+        };
+        let f = run(sql, &two);
+        assert!(f.diagnostics.is_empty(), "{:?}", f.diagnostics);
+        assert_eq!(described(&f), [Some("Nullable(String)"), Some("Array(UInt8)"), Some("UInt8")]);
     }
 
     #[test]

@@ -681,7 +681,8 @@ pub fn tables(lines: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for j in 0..tree.nodes.len() {
         let read = matches!(tree.kind(j), "IDENTIFIER" | "TABLE_FUNCTION") && parent(j).is_some_and(|p| matches!(tree.nodes[p].1, "JOIN TREE" | "TABLE EXPRESSION" | "LEFT TABLE EXPRESSION" | "RIGHT TABLE EXPRESSION"));
-        let name = fields(tree.nodes[j].1).into_iter().find(|&(key, _)| matches!(key, "identifier" | "table_function_name")).map(|(_, name)| name);
+        // The name is the line's last field, and may hold a comma of its own: `` `sales, archive` ``.
+        let name = [", identifier: ", ", table_function_name: "].into_iter().find_map(|key| tree.nodes[j].1.split_once(key)).map(|(_, name)| name);
         if let Some(name) = name.filter(|&name| read && name != "system.one" && !out.iter().any(|seen| seen == name)) {
             out.push(name.to_string());
         }
@@ -1163,6 +1164,8 @@ mod tests {
         IDENTIFIER id: 11, identifier: users.id";
         let lines: Vec<&str> = tree.lines().collect();
         assert_eq!(super::tables(&lines), ["shop.orders", "users", "numbers"]);
+        // A name is the line's last field, a comma of its own and all.
+        assert_eq!(super::tables(&["QUERY id: 0", "  PROJECTION", "    LIST id: 1, nodes: 1", "      IDENTIFIER id: 2, identifier: x", "  JOIN TREE", "    IDENTIFIER id: 3, alias: s, identifier: sales, archive"]), ["sales, archive"]);
         // A query with no FROM reads the one row of system.one.
         assert!(super::tables(&["QUERY id: 0", "  PROJECTION", "    LIST id: 1, nodes: 1", "      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8", "  JOIN TREE", "    IDENTIFIER id: 3, identifier: system.one"]).is_empty());
     }
