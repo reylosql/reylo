@@ -316,10 +316,20 @@ fn closed(id: u64) -> Value {
 
 /// The server a URL names, once it has answered as that login, and its `version()`.
 fn connect(url: &str) -> Result<(Server, String), Value> {
-    let server = Server::of(url).map_err(|message| json!({ "status": "error", "message": message }))?;
-    match server.ask("SELECT version()") {
+    let mut server = Server::of(url).map_err(|message| json!({ "status": "error", "message": message }))?;
+    match server.ask("SELECT version(), toUInt8(getSetting('readonly')), toUInt64(getSetting('lock_acquire_timeout'))") {
         Ok(Outcome::Rows(rows)) => {
-            let version = rows.first().and_then(|row| row.first()).and_then(Value::as_str).unwrap_or_default().to_string();
+            let row = rows.first().cloned().unwrap_or_default();
+            let version = row.first().and_then(Value::as_str).unwrap_or_default().to_string();
+            // A number as the server's JSON writes it: a 64-bit one in quotes.
+            let number = |at: usize| row.get(at).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            // Waiting on a table's lock at most as long as a connection may take to open, as every
+            // program does, so that a statement whose table a `TRUNCATE` or `DROP` waits on ends with
+            // a message: the server's own 120 seconds outlast a request. A shorter wait the user's
+            // settings give is kept, and a read-only user, who may change no setting, keeps theirs.
+            if number(1) != Some(1) && number(2).is_none_or(|seconds| seconds == 0 || seconds > LOCK_WAIT) {
+                server.set("lock_acquire_timeout", &LOCK_WAIT.to_string());
+            }
             match too_old(&version) {
                 Some(message) => Err(json!({ "status": "error", "message": message })),
                 None => Ok((server, version)),
@@ -329,6 +339,9 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
         Err(e) => Err(json!({ "status": "unreachable", "message": e })),
     }
 }
+
+/// How many seconds a request waits on a table's lock ([`connect`]).
+const LOCK_WAIT: u64 = 10;
 
 /// The first release Reylo types statements on: since 25.11 the HTTP interface answers an error
 /// with the error alone, whatever format was asked for, and marks one that ends a result after

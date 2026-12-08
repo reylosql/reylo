@@ -246,9 +246,9 @@ What `reylo lint` checks:
 - **Filters and joins.** Reports unindexed filters (on Postgres and SQLite, including expressions like `lower(name) = :name`) and unindexed join columns. A query that asks for every row of a table, and an `order by` sort, are not reported.
 - **Dialects.** Supports Postgres, MySQL, and SQLite. ClickHouse is skipped because its sort key is its index and full-part reads are normal there. SQL Server is skipped while it's in preview.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
-- **Locked tables.** Planning never waits on a locked table, giving up at once on Postgres and after a second on MySQL. Locked statements are reported as not checked, and `reylo lint` exits with 1.
+- **Locked tables.** Planning waits at most a second on a locked table. Locked statements are reported as not checked, and `reylo lint` exits with 1.
 
-The same note shows in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked, those omit the note and return your types immediately.
+The same note shows in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked, those omit the note and return your types within a second.
 
 ## `reylo migrate`
 

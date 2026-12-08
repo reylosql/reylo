@@ -173,17 +173,9 @@ async fn describe(client: &Client, sql: &str) -> Result<Result<Describe, DbError
 /// A statement described over `client`, as JSON: `params`, each parameter's type, and `columns`,
 /// each column's name, type, table, column number and type modifier. The statement's own error is
 /// the answer; any other is the host's.
-pub(crate) async fn described(client: &Client, sql: &str) -> Result<Result<Value, DbError>, HostError> {
+async fn described(client: &Client, sql: &str) -> Result<Result<Value, DbError>, HostError> {
     match client.prepare(sql).await {
-        Ok(stmt) => {
-            let params: Vec<u32> = stmt.params().iter().map(Type::oid).collect();
-            let columns: Vec<Value> = stmt
-                .columns()
-                .iter()
-                .map(|c| json!({ "name": c.name(), "oid": c.type_().oid(), "table": c.table_oid().unwrap_or(0), "attnum": c.column_id().map_or(0, i32::from), "typmod": c.type_modifier() }))
-                .collect();
-            Ok(Ok(json!({ "params": params, "columns": columns })))
-        }
+        Ok(stmt) => Ok(Ok(described_json(&stmt))),
         // The session's: its end, another session's lock, a pooler sharing it. A lock on a table the
         // statement names was waited for until `lock_timeout`, which is not the statement's answer,
         // so nothing is kept as its error, and the next analysis asks again.
@@ -208,6 +200,18 @@ pub(crate) async fn described(client: &Client, sql: &str) -> Result<Result<Value
             None => Err(HostError::new(Kind::Lost, format!("the describe did not reach the server: {e}"))),
         },
     }
+}
+
+/// A prepared statement's description as JSON: `params`, each parameter's type, and `columns`, each
+/// column's name, type, table, column number and type modifier.
+pub(crate) fn described_json(stmt: &Statement) -> Value {
+    let params: Vec<u32> = stmt.params().iter().map(Type::oid).collect();
+    let columns: Vec<Value> = stmt
+        .columns()
+        .iter()
+        .map(|c| json!({ "name": c.name(), "oid": c.type_().oid(), "table": c.table_oid().unwrap_or(0), "attnum": c.column_id().map_or(0, i32::from), "typmod": c.type_modifier() }))
+        .collect();
+    json!({ "params": params, "columns": columns })
 }
 
 /// What an error the server answered with is where it is the session's rather than an answer to

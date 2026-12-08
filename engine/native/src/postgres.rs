@@ -38,6 +38,11 @@ const LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '10s', fal
 /// check on (Windows) refuses any value but 0, and is analyzed without it.
 const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_check_interval', '100ms', false) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'client_connection_check_interval' and setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0";
 
+/// What a plan runs under ([`Driven::plan`]): a `lock_timeout` of a second, for its transaction alone,
+/// where the server lists the setting. Long enough that a lock held for a moment (autovacuum's
+/// truncation of a table's empty end, which it gives up for any waiter) stops no plan.
+const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout'; ";
+
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
 /// postgres.js read; any other parameter is left out, since tokio-postgres refuses a parameter it
@@ -116,12 +121,31 @@ impl Driven {
 
     /// The schema's fingerprint over the session ([`schema`]).
     pub async fn schema(&self) -> Result<crate::Schema, HostError> {
-        schema(&self.client).await.map_err(|e| self.met(answers::session_error(&e).unwrap_or_else(|| HostError::new(Kind::Catalog, format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))))))
+        schema(&self.client).await.map_err(|e| {
+            self.met(answers::session_error(&e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }))
+        })
     }
 
-    /// A statement described over the session, as JSON ([`answers::described`]).
+    /// A statement described over the session, as JSON ([`answers::described_json`]), for a host
+    /// that reads the server's errors itself: any error the server answered that is not the
+    /// session's ([`answers::session_error`]) is an answer, with its code and the character it
+    /// points at.
     pub async fn describe(&self, sql: &str) -> Result<Result<Value, crate::DbError>, HostError> {
-        answers::described(&self.client, sql).await.map_err(|e| self.met(e))
+        match self.client.prepare(sql).await {
+            Ok(stmt) => Ok(Ok(answers::described_json(&stmt))),
+            Err(e) => match (answers::session_error(&e), e.as_db_error()) {
+                (Some(host), _) => Err(self.met(host)),
+                (None, Some(d)) => Ok(Err(crate::DbError {
+                    message: d.message().to_string(),
+                    code: Some(d.code().code().to_string()),
+                    position: match d.position() {
+                        Some(tokio_postgres::error::ErrorPosition::Original(p)) => Some(*p as usize),
+                        _ => None,
+                    },
+                })),
+                (None, None) => Err(HostError::new(Kind::Lost, format!("the describe did not reach the server: {e}"))),
+            },
+        }
     }
 
     /// A query's rows over the session, its statement prepared once in `prepared`, as the engine's
@@ -138,11 +162,11 @@ impl Driven {
     /// batch inside a transaction it ends itself, so a transaction pooler keeps it on one session
     /// and nothing of it outlives the batch. A statement Postgres won't plan so reports none.
     ///
-    /// The plan waits on no lock: the analysis's describes waited already where they had to, or were
-    /// answered from what the session learned before, so a table another session holds locked stops
-    /// the plan at once, at a `lock_timeout` of a millisecond, the least the server takes, and the
-    /// lock is met as on every round. A type check, whose note the plan is, answers without it rather
-    /// than wait; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
+    /// The plan waits on a lock for a second at most ([`PLAN_LOCK_WAIT`]): the analysis's describes
+    /// waited already where they had to, or were answered from what the session learned before, so
+    /// a table another session holds locked stops the plan, and the lock is met as on every round. A
+    /// type check, whose note the plan is, answers without it rather than wait out the session's
+    /// bound; `reylo lint`, whose finding it is, says the statement wasn't checked. A server that
     /// took no `lock_timeout` when the session opened (`bounded`, [`bound_lock_wait`]), as Aurora
     /// DSQL, which waits on no lock, plans without one.
     async fn plan(&self, sql: &str, analysis: &Analysis, bounded: bool) -> Result<crate::scans::Planned, HostError> {
@@ -155,19 +179,22 @@ impl Driven {
         // session never stops a later one from being prepared.
         static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let bound = if bounded { "set local lock_timeout = '1ms'; " } else { "" };
+        let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
         let batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan; prepare {name} as {}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name}; rollback", analysis.rewritten.sql);
         let rows = match client.simple_query(&batch).await {
             Ok(rows) => rows,
             Err(e) => {
-                if let Some(e) = session(&e) {
-                    return Err(e);
+                let failed = session(&e);
+                // The batch stopped at its error inside its transaction: on a session that goes on,
+                // end that, then let go of the statement if it was prepared, which a rollback leaves.
+                if !self.retired() && !client.is_closed() {
+                    let _ = client.batch_execute("rollback").await;
+                    let _ = client.batch_execute(&format!("deallocate {name}")).await;
                 }
-                // The batch stopped at its error inside its transaction: end that, then let go of the
-                // statement if it was prepared, which a rollback leaves.
-                let _ = client.batch_execute("rollback").await;
-                let _ = client.batch_execute(&format!("deallocate {name}")).await;
-                return Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) });
+                return match failed {
+                    Some(e) => Err(e),
+                    None => Ok(crate::scans::Planned { scans: Vec::new(), unchecked: Some(format!("with an error: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }),
+                };
             }
         };
         let Some(plan) = rows.iter().find_map(|m| match m {

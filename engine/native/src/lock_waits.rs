@@ -3,11 +3,14 @@
 //! for the lock, and none waits out the session's bound and then says nothing of it. A statement
 //! analyzed once already, whose describes the connection answers from what it learned, is analyzed
 //! again too, so that the plan read for its note meets the lock on its own. Once the lock is
-//! released, each request is answered on the same connection as before it.
+//! released, each request is answered on the same connection as before it, whatever the lock left
+//! of its session.
 //!
 //! Run against the servers `REYLO_TEST_PG`, `REYLO_TEST_MYSQL` and `REYLO_TEST_SQLSERVER` name, each
-//! skipped where its variable is not set. SQLite reads a copy of a file another connection holds,
-//! and ClickHouse's describe waits only behind a `DROP` or `RENAME`, which no session holds open.
+//! skipped where its variable is not set. SQLite reads a copy of a file another connection holds.
+//! ClickHouse's describe waits only behind a `DROP`, `TRUNCATE` or `RENAME` that itself waits on a
+//! query reading the table, which no statement holds for a set time: its lock reads as one by its
+//! error's number ([`crate::clients::clickhouse::lock`]).
 
 use crate::{Op, Program};
 use serde_json::{json, Value};
@@ -56,11 +59,11 @@ async fn walk<P: Program + Default>(url: &str, table: &str, bound: Duration, hol
     for op in Op::ALL {
         for at in 0..requests(op, url, 0, table).len() {
             let mut program = P::default();
-            let conn = opened(&mut program, url, table).await;
+            let conn = within(bound, "opening a connection", opened(&mut program, url, table)).await;
             walked.push((op, requests(op, url, conn, table).swap_remove(at), program));
         }
     }
-    hold.await;
+    within(bound, "taking the lock", hold).await;
     let answers = futures(walked.iter_mut().map(|(op, request, program)| async move {
         let started = Instant::now();
         let answer = tokio::time::timeout(bound * 3, program.serve(&*request)).await.unwrap_or_else(|_| panic!("{} waited past three times the bound: {request}", op.name()));
@@ -73,14 +76,19 @@ async fn walk<P: Program + Default>(url: &str, table: &str, bound: Duration, hol
         assert!(answer["status"] == "locked" || *took < bound / 2, "{} waited {took:?} on the lock and answered {answer} to {request}", op.name());
         assert!(!matches!(answer["status"].as_str(), Some("error" | "unreachable")), "{} answered {answer} to {request}", op.name());
     }
-    // Each request that met the lock is answered on the same connection once it is gone.
-    release.await;
+    // Each request is answered on the same connection once the lock is gone.
+    within(bound, "releasing the lock", release).await;
     for ((op, request, program), (answer, _)) in walked.iter_mut().zip(answers) {
-        if answer.is_some_and(|a| a["status"] == "locked") {
-            let again = program.serve(&*request).await.expect("an answer");
+        if answer.is_some() {
+            let again = within(bound, "a request after the lock", program.serve(&*request)).await.expect("an answer");
             assert!(!matches!(again["status"].as_str(), Some("locked" | "error" | "unreachable")), "{} answered {again} to {request} after the lock", op.name());
         }
     }
+}
+
+/// `future`'s output, failing the walk where it takes three times the bound, rather than hanging it.
+async fn within<F: Future>(bound: Duration, what: &str, future: F) -> F::Output {
+    tokio::time::timeout(bound * 3, future).await.unwrap_or_else(|_| panic!("{what} took past three times the bound"))
 }
 
 /// The futures' outputs, polled together.
@@ -105,7 +113,7 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime")
 }
 
-/// On Postgres, with a session `lock_timeout` of four seconds, which the program keeps.
+/// On Postgres, with a session `lock_timeout` of six seconds, which the program keeps.
 #[cfg(feature = "postgres")]
 #[test]
 fn every_postgres_request_answers_a_lock_as_one() {
@@ -114,7 +122,7 @@ fn every_postgres_request_answers_a_lock_as_one() {
         return;
     };
     let table = table();
-    let url = format!("{base}{}options=-c%20lock_timeout%3D4s", if base.contains('?') { '&' } else { '?' });
+    let url = format!("{base}{}options=-c%20lock_timeout%3D6s", if base.contains('?') { '&' } else { '?' });
     runtime().block_on(async {
         let (setup, _) = crate::postgres::open(&base).await.expect("the test server");
         setup.batch_execute(&format!("drop table if exists {table}; create table {table} (id int primary key, name text not null)")).await.unwrap();
@@ -122,7 +130,7 @@ fn every_postgres_request_answers_a_lock_as_one() {
         walk::<crate::postgres::Postgres>(
             &url,
             &table,
-            Duration::from_secs(4),
+            Duration::from_secs(6),
             async { holder.batch_execute(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap() },
             async { holder.batch_execute("rollback").await.unwrap() },
         )
@@ -171,23 +179,32 @@ fn every_sqlserver_request_answers_a_lock_as_one() {
         eprintln!("skipped: REYLO_TEST_SQLSERVER is not set");
         return;
     };
-    let table = table();
+    // A database of the walk's own, so that the lock blocks nothing of another test's.
+    let (table, database) = (table(), table());
+    let url = match base.split_once('?') {
+        Some((path, query)) => format!("{}/{database}?{query}", &path[..path.rfind('/').expect("a database in the URL")]),
+        None => format!("{}/{database}", &base[..base.rfind('/').expect("a database in the URL")]),
+    };
     runtime().block_on(async {
         async fn batch(client: &mut crate::sqlserver::Conn, sql: &str) {
             client.simple_query(sql).await.unwrap().into_results().await.unwrap();
         }
         let (mut setup, _) = crate::sqlserver::open(&base).await.expect("the test server");
-        batch(&mut setup, &format!("drop table if exists {table}; create table {table} (id int primary key, name nvarchar(50) not null)")).await;
-        let (holder, _) = crate::sqlserver::open(&base).await.expect("the test server");
+        batch(&mut setup, &format!("drop database if exists {database}; create database {database}")).await;
+        let (mut owner, _) = crate::sqlserver::open(&url).await.expect("the test database");
+        batch(&mut owner, &format!("create table {table} (id int primary key, name nvarchar(50) not null)")).await;
+        drop(owner);
+        let (holder, _) = crate::sqlserver::open(&url).await.expect("the test database");
         let holder = std::cell::RefCell::new(holder);
         walk::<crate::sqlserver::Sqlserver>(
-            &base,
+            &url,
             &table,
             Duration::from_secs(10),
             async { batch(&mut holder.borrow_mut(), &format!("begin transaction; alter table {table} add held int null")).await },
             async { batch(&mut holder.borrow_mut(), "rollback").await },
         )
         .await;
-        batch(&mut setup, &format!("drop table {table}")).await;
+        drop(holder);
+        batch(&mut setup, &format!("alter database {database} set single_user with rollback immediate; drop database {database}")).await;
     });
 }

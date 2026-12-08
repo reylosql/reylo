@@ -98,8 +98,8 @@ pub enum HostErrorKind {
     Ended,
     /// Another session's lock on a table the statement names, waited for until the session's
     /// limit (Postgres's and SQL Server's `lock_timeout`, MySQL's `lock_wait_timeout`, ClickHouse's
-    /// `lock_acquire_timeout`), or for the plan's note no longer than the database allows. The
-    /// connection may still have describes queued behind the same lock.
+    /// `lock_acquire_timeout`), or for a second by a plan read for its note. The connection may still
+    /// have describes queued behind the same lock.
     Locked,
     /// The server failed what it was asked for a reason of its own, as a cancel, a deadlock, its
     /// memory or a replica not serving: the next try may not fail.

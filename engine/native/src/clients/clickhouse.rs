@@ -155,6 +155,12 @@ impl Server {
         Ok(Server { agent: ureq::Agent::new_with_config(config), endpoint: format!("{scheme}://{host}{pathname}/"), parameters, headers, tag, answered: Mutex::default() })
     }
 
+    /// Every request after this carries the setting `name` as `value`, in place of any it carried.
+    pub fn set(&mut self, name: &str, value: &str) {
+        self.parameters.retain(|(n, _)| n != name);
+        self.parameters.push((name.to_string(), value.to_string()));
+    }
+
     /// The servers that answered since this was last called, by the name each answer carries in
     /// `X-ClickHouse-Server-Display-Name`, `None` for an answer that carries none or an empty one, which
     /// a server of 25.11 or later always names: one server unless the connection reaches several replicas.

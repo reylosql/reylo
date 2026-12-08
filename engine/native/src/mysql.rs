@@ -33,11 +33,6 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
-/// What a plan runs under ([`Connection::scans`]): the least `lock_wait_timeout` MySQL takes, the
-/// session's own kept to be put back after ([`SESSION_LOCK_WAIT`]).
-const PLAN_LOCK_WAIT: &str = "set @reylo_lock_wait = @@session.lock_wait_timeout, session lock_wait_timeout = 1";
-const SESSION_LOCK_WAIT: &str = "set session lock_wait_timeout = @reylo_lock_wait";
-
 #[derive(Default)]
 pub struct Mysql {
     connections: HashMap<u64, Connection>,
@@ -68,12 +63,16 @@ impl Connection {
     /// learned before, so a table another session holds locked stops the plan, and the lock is met
     /// as on every round. A type check, whose note the plan is, answers without it rather than wait;
     /// `reylo lint`, whose finding it is, says the statement wasn't checked. The session's own
-    /// `lock_wait_timeout` is put back after.
+    /// `lock_wait_timeout` is put back after, by its number.
     async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Value> {
-        let bounded = self.conn.query_drop(PLAN_LOCK_WAIT).await.is_ok();
+        let kept: Option<u64> = self.conn.query_first("select @@session.lock_wait_timeout").await.ok().flatten();
+        let bounded = match kept {
+            Some(_) => self.conn.query_drop("set session lock_wait_timeout = 1").await.is_ok(),
+            None => false,
+        };
         let mut planned = plan(&mut self.conn, analysis).await;
-        if bounded {
-            if let Err(e) = self.conn.query_drop(SESSION_LOCK_WAIT).await {
+        if let (true, Some(kept)) = (bounded, kept) {
+            if let Err(e) = self.conn.query_drop(format!("set session lock_wait_timeout = {kept}")).await {
                 planned = planned.and(Err(answers::failed(e, |m| m)));
             }
         }
