@@ -68,8 +68,10 @@ pub use reylo_engine_core::shape::{Probe, Shape};
 /// and the statements to describe to fill it in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    /// Result column name → its shape, in target-list order.
-    pub columns: Vec<(String, Shape)>,
+    /// Each target's place in the select list (or RETURNING list) → its shape, in that order. A
+    /// target's place, not its name, says which result column it is ([`crate::infer::places`]):
+    /// two columns may share a name, and a `*` before it moves it.
+    pub columns: Vec<(usize, Shape)>,
     pub probes: Vec<Probe>,
     /// Per probe, for a `to_jsonb(alias)` one whose alias an outer join may null, the same read
     /// with the alias's row always there ([`row_present`]): its columns are the row's fields as
@@ -191,14 +193,13 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         _ => Vec::new(),
     };
     let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust) };
-    let mut columns: Vec<(String, Shape)> = Vec::new();
-    for target in &targets {
+    let mut columns: Vec<(usize, Shape)> = Vec::new();
+    for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
         let Some(val) = rt.val.as_deref() else { continue };
         if !is_constructor(val) && !builder.reads_lateral(val) && !builder.reads_anonymous_row(val) {
             continue;
         }
-        let Some(name) = target_name(rt) else { continue };
         let before = builder.drafts.len();
         let shape = builder.walk(val);
         if builder.overflowed {
@@ -206,7 +207,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
             break;
         }
         if shape != Shape::Unknown {
-            columns.push((name, shape));
+            columns.push((place, shape));
         }
     }
     // A probe that reads one of the statement's own CTEs carries them, so a constructor reading
@@ -873,7 +874,8 @@ impl Builder<'_> {
         }
         let body = r.subquery.as_deref().and_then(as_select)?.clone();
         let set_op = body.op != protobuf::SetOperation::SetopNone as i32 && body.op != 0;
-        let star = body.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(is_star)));
+        // A `*`, `x.*` or `(row).*` moves the columns after it, which the alias's column list renames by their place.
+        let star = body.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(crate::infer::spreads)));
         if body.with_clause.is_some() || set_op || star || has_grouping_sets(&body) {
             return None;
         }
@@ -981,7 +983,7 @@ impl Builder<'_> {
     /// One value expression, as a column of the probe for the constructor's own `FROM` context.
     fn leaf(&mut self, expr: &Node) -> Shape {
         // A star expands to several columns of the probe, so it cannot be one of them.
-        if is_star(expr) {
+        if crate::infer::spreads(expr) {
             return Shape::Unknown;
         }
         if let Some(n) = param_number(expr) {
@@ -1529,6 +1531,29 @@ fn force_nullable(shape: Shape) -> Shape {
 /// statement is only ever prepared, never executed, so it needs no `WHERE` to stay cheap.
 pub(crate) fn select_text(version: i32, items: &[Node], from: &[Node], filter: Option<&Node>, with: Option<&protobuf::WithClause>) -> Option<String> {
     grouped_select_text(version, items, from, filter, &[], with)
+}
+
+/// Per target of `sql`'s select list, or of a write's RETURNING list ([`top_context`]), that is a
+/// `*`, `x.*` or `(row).*` ([`crate::infer::spreads`]): the statement selecting it alone over the
+/// statement's FROM, whose describe has as many columns as it expands to. `None` for every other
+/// target. A RETURNING list's old and new rows are read as the target relation's.
+pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
+    crate::stack::run(|| {
+        let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+        let version = parsed.protobuf.version;
+        let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
+        let Some((targets, from, with)) = top_context(top) else { return Vec::new() };
+        let rows = Rows::of(top);
+        targets
+            .iter()
+            .map(|target| {
+                let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
+                let val = rt.val.as_deref().filter(|v| crate::infer::spreads(v))?;
+                let val = rows.as_ref().map_or_else(|| val.clone(), |rows| rows.returned(val).0);
+                select_text(version, &[val], &from, None, with.as_ref())
+            })
+            .collect()
+    })
 }
 
 /// The alias of the subquery [`wrapped_text`] reads its columns from.
@@ -2222,8 +2247,8 @@ mod tests {
         assert_eq!(p.probes[0].sql, "SELECT c.id AS a0, c.body AS a1 FROM comments c");
         assert_eq!(p.probes[0].wider.as_deref(), Some("SELECT c.id AS a0, c.body AS a1 FROM posts p, comments c"));
         assert_eq!(p.columns.len(), 1);
-        let (name, shape) = &p.columns[0];
-        assert_eq!(name, "comments");
+        let (place, shape) = &p.columns[0];
+        assert_eq!(*place, 2, "the third target");
         let Shape::Array { items, non_null, .. } = shape else { panic!("{shape:?}") };
         assert!(non_null, "coalesce(…, '[]') makes the array non-null");
         assert_eq!(

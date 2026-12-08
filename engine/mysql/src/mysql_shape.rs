@@ -35,8 +35,10 @@ const MAX_PROBES: usize = 8;
 
 #[derive(Debug, Default)]
 pub struct Plan {
-    /// Result column alias → its shape, in projection order.
-    pub columns: Vec<(String, Shape)>,
+    /// Each projection item's place in the select list → its shape, in that order. The item's
+    /// place, not its alias, says which result column it is ([`crate::analysis::places`]): two
+    /// columns may share a name, and a `*` before it moves it.
+    pub columns: Vec<(usize, Shape)>,
     pub probes: Vec<Probe>,
     /// The leaves (probe, index) whose expression is a truth value: MySQL types a comparison as
     /// an integer, but writes it into a JSON document as `true` or `false`.
@@ -69,10 +71,11 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
         b.rowless.insert(0);
     }
     let mut columns = Vec::new();
-    for item in &select.projection {
+    for (place, item) in select.projection.iter().enumerate() {
         // The server names an unaliased expression by its text, which no build reproduces
-        // reliably, so only an aliased constructor is matched to a result column.
-        let SelectItem::ExprWithAlias { expr, alias } = item else { continue };
+        // reliably, and the result refuses a name that is no identifier: only an aliased
+        // constructor has a shape.
+        let SelectItem::ExprWithAlias { expr, .. } = item else { continue };
         if !is_constructor(expr) && !matches!(expr, Expr::Subquery(_)) {
             continue;
         }
@@ -83,7 +86,7 @@ pub fn plan(q: &Query, columns: &Columns) -> Plan {
             break;
         }
         if shape != Shape::Unknown {
-            columns.push((alias.value.clone(), shape));
+            columns.push((place, shape));
         }
     }
     let group = |d: &Draft| b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
@@ -1229,7 +1232,7 @@ mod tests {
         assert_eq!(plan.probes[1].wider, None);
         let posts = Shape::Array { items: Box::new(Shape::Object { fields: vec![("id".into(), Shape::Column { probe: 0, index: 0 }), ("title".into(), Shape::Column { probe: 0, index: 1 })], non_null: true }), non_null: true, distinct: false };
         let meta = Shape::Object { fields: vec![("email".into(), Shape::Column { probe: 1, index: 0 }), ("n".into(), Shape::Column { probe: 1, index: 1 })], non_null: true };
-        assert_eq!(plan.columns, vec![("posts".to_string(), posts), ("meta".to_string(), meta)]);
+        assert_eq!(plan.columns, vec![(1, posts), (2, meta)]);
     }
 
     #[test]
@@ -1350,7 +1353,7 @@ mod tests {
     fn a_key_given_twice_stays_twice() {
         let plan = plan(&query("select json_object('id', u.id, 'name', u.name, 'id', u.email) as o from users u"), &Columns::new());
         let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 0 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 }), ("id".to_string(), Shape::Column { probe: 0, index: 2 })];
-        assert_eq!(plan.columns, vec![("o".to_string(), Shape::Object { fields, non_null: true })]);
+        assert_eq!(plan.columns, vec![(0, Shape::Object { fields, non_null: true })]);
     }
 
     #[test]
@@ -1358,7 +1361,7 @@ mod tests {
         let q = query("select u.id, u.name, (select count(*) from posts p where p.user_id = u.id) as n, (select p.id from posts p where p.user_id = u.id limit 1) as first from users u where u.id = ?");
         let plan = plan(&q, &Columns::new());
         // The exactly-one aggregate keeps its column; the `limit 1` fetch falls back to the server's verdict.
-        assert_eq!(plan.columns, vec![("n".to_string(), Shape::Column { probe: 0, index: 0 })]);
+        assert_eq!(plan.columns, vec![(2, Shape::Column { probe: 0, index: 0 })]);
         assert_eq!(plan.probes[0].sql, "SELECT count(*) FROM posts p");
         let (sql, kept) = outer_probe(&q).unwrap();
         assert_eq!(sql, "SELECT u.id, u.name FROM users u WHERE u.id = ?");

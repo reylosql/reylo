@@ -1734,7 +1734,7 @@ impl<'a> From<'a> {
                 _ => vec![test],
             };
             // A `*` among the fields is as many as it expands to, which shifts every place after it.
-            if fields.iter().any(|f| expands(f)) {
+            if fields.iter().any(|f| crate::infer::spreads(f)) {
                 return false;
             }
             let count = fields.len();
@@ -2464,7 +2464,7 @@ fn projected(sub: &SelectStmt, c: &protobuf::ColumnRef, ctes: &[String], catalog
     // A name the alias lists is the inner value at its place, where each value is one column: a
     // `*`, `t.*` or `(x).*` is as many as it expands to, which nothing here counts.
     let values = row_values(inner)?;
-    if values.iter().any(|v| expands(v)) {
+    if values.iter().any(|v| crate::infer::spreads(v)) {
         return None;
     }
     let value = values.get(alias.colnames.iter().position(|n| field_name(n) == Some(name))?)?;
@@ -2973,17 +2973,6 @@ fn implicit_name(node: &protobuf::Node) -> Option<(String, u8)> {
     }
 }
 
-/// Whether an entry of a select list is a `*`, `t.*` or `(composite).*`, which expands to columns
-/// the statement does not count.
-fn expands(node: &protobuf::Node) -> bool {
-    let last_is_star = |items: &[protobuf::Node]| items.last().is_some_and(|f| matches!(f.node.as_ref(), Some(NodeEnum::AStar(_))));
-    match node.node.as_ref() {
-        Some(NodeEnum::ColumnRef(c)) => last_is_star(&c.fields),
-        Some(NodeEnum::AIndirection(i)) => last_is_star(&i.indirection),
-        _ => false,
-    }
-}
-
 /// The name an entry of a select list gives its output column, as Postgres names it.
 enum EntryName {
     /// A `*`, `t.*` or `(composite).*`, whose columns keep their own names: an alias on one is
@@ -2998,7 +2987,7 @@ enum EntryName {
 /// The name entry `r` of a select list gives its output column ([`EntryName`]).
 fn entry_name(r: &protobuf::ResTarget) -> EntryName {
     match r.val.as_deref() {
-        Some(value) if expands(value) => EntryName::Expands,
+        Some(value) if crate::infer::spreads(value) => EntryName::Expands,
         _ if !r.name.is_empty() => EntryName::Named(r.name.clone()),
         Some(value) => implicit_name(value).map_or(EntryName::Unread, |(name, _)| EntryName::Named(name)),
         None => EntryName::Unread,

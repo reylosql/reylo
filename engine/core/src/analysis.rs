@@ -164,25 +164,61 @@ pub fn repeated_field(ty: &Type) -> Option<String> {
 /// two of them. Empty where the targets cannot be the columns' (a list that expands some other way).
 fn placed_columns(columns: usize, targets: Option<&[ResultTarget]>) -> Vec<Option<(usize, ResultTarget)>> {
     let Some(targets) = targets else { return Vec::new() };
+    let widths: Vec<Option<usize>> = targets.iter().map(|t| (*t != ResultTarget::Star).then_some(1)).collect();
     let mut placed = vec![None; columns];
-    match targets.iter().position(|t| *t == ResultTarget::Star) {
-        None if targets.len() != columns => return Vec::new(),
-        None => {
-            for (k, t) in targets.iter().enumerate() {
-                placed[k] = Some((k, *t));
-            }
-        }
-        Some(_) if targets.len() - 1 > columns => return Vec::new(),
-        Some(first) => {
-            for (k, t) in targets[..first].iter().enumerate() {
-                placed[k] = Some((k, *t));
-            }
-            for (from_end, t) in targets.iter().rev().take_while(|t| **t != ResultTarget::Star).enumerate() {
-                placed[columns - 1 - from_end] = Some((targets.len() - 1 - from_end, *t));
-            }
+    for (k, (t, place)) in targets.iter().zip(places(&widths, columns)).enumerate() {
+        if let Some(place) = place.filter(|_| *t != ResultTarget::Star) {
+            placed[place.start] = Some((k, *t));
         }
     }
     placed
+}
+
+/// Where each target of a result list lies among the result's `count` columns, given how many
+/// columns each is (`None` where that is unknown, as for a `*`): a target of unknown width takes
+/// what the others leave, so the targets before the first such one are counted from the start and
+/// those after the last from the end, and one between two of them has no place. No target has one
+/// where the widths and `count` disagree. Every dialect matches what it says of a target to the
+/// column the target is by this, never by a name, which two columns may share.
+pub fn places(widths: &[Option<usize>], count: usize) -> Vec<Option<std::ops::Range<usize>>> {
+    let mut out = vec![None; widths.len()];
+    let known: usize = widths.iter().flatten().sum();
+    let unknown = widths.iter().filter(|w| w.is_none()).count();
+    if known > count || (unknown == 0 && known != count) {
+        return out;
+    }
+    let mut start = 0;
+    for (place, width) in out.iter_mut().zip(widths) {
+        let Some(width) = width else { break };
+        *place = Some(start..start + width);
+        start += width;
+    }
+    let mut end = count;
+    for (place, width) in out.iter_mut().zip(widths).rev() {
+        let Some(width) = width else { break };
+        *place = Some(end - width..end);
+        end -= width;
+    }
+    if unknown == 1 {
+        out[widths.iter().position(Option::is_none).expect("one target of unknown width")] = Some(start..end);
+    }
+    out
+}
+
+/// One value per target, put in the column the target is by its place ([`places`]): every other
+/// column, those a `*` expands to among them, gets `default`, and so does every column where the
+/// values are not one per place.
+pub fn by_column<T: Clone>(values: Vec<T>, places: &[Option<std::ops::Range<usize>>], count: usize, default: T) -> Vec<T> {
+    let mut out = vec![default; count];
+    if values.len() != places.len() {
+        return out;
+    }
+    for (value, place) in values.into_iter().zip(places) {
+        if let Some(place) = place.as_ref().filter(|p| p.len() == 1 && p.end <= count) {
+            out[place.start] = value;
+        }
+    }
+    out
 }
 
 /// Where each item of the statement's result list is written, trimmed of whitespace and comments:
@@ -450,6 +486,25 @@ mod tests {
         assert_eq!(found[0].1, "json_build_object takes keys and values in pairs, and this call has 3 arguments, which the database refuses when it runs.");
         assert!(found[1].1.contains("this call has 1 argument,"));
         assert_eq!(found[2].1, "json_build_object takes keys and values in pairs, and its call in the view v has 1 argument, which the database refuses when it runs.");
+    }
+
+    #[test]
+    fn a_target_is_placed_from_the_nearer_end_its_stars_leave() {
+        let one = Some(1);
+        // No `*`: each target is its column, where the counts agree.
+        assert_eq!(places(&[one, one], 2), [Some(0..1), Some(1..2)]);
+        assert_eq!(places(&[one, one], 3), [None, None]);
+        // One `*` is what the others leave, none at all included.
+        assert_eq!(places(&[None, one], 4), [Some(0..3), Some(3..4)]);
+        assert_eq!(places(&[one, None, one], 2), [Some(0..1), Some(1..1), Some(1..2)]);
+        // Two of unknown width leave what lies between them unplaced; a known width places it.
+        assert_eq!(places(&[one, None, one, None, one], 6), [Some(0..1), None, None, None, Some(5..6)]);
+        assert_eq!(places(&[None, one, Some(2)], 6), [Some(0..3), Some(3..4), Some(4..6)]);
+        assert_eq!(places(&[Some(0), one, Some(2)], 3), [Some(0..0), Some(0..1), Some(1..3)]);
+        assert_eq!(places(&[Some(2), one], 2), [None, None]);
+        // Values go to the columns of targets of one column, never a `*`'s.
+        assert_eq!(by_column(vec!['a', 'b', 'c'], &places(&[one, None, one], 4), 4, '-'), ['a', '-', '-', 'c']);
+        assert_eq!(by_column(vec!['a'], &places(&[one, one], 2), 2, '-'), ['-', '-']);
     }
 
     #[test]
