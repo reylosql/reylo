@@ -70,7 +70,7 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
 use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
@@ -627,7 +627,7 @@ fn spatial_shapes(data_type: &str) -> Option<Vec<&'static str>> {
         "multilinestring" => vec![MULTILINE],
         "multipolygon" => vec![MULTIPOLYGON],
         "geomcollection" | "geometrycollection" => vec![COLLECTION, MULTIPOINT, MULTILINE, MULTIPOLYGON],
-        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON, MULTIPOINT, COLLECTION],
+        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION],
         _ => return None,
     })
 }
@@ -759,6 +759,9 @@ enum Js {
     Number(f64),
     Text(&'static str),
     Bytes(&'static [u8]),
+    /// A geometry, as MySQL holds one and a codec sends it: its SRID in four bytes, least
+    /// significant first, then its WKB.
+    Geometry(Vec<u8>),
     /// A `Date`: year, month, day, hour.
     Date(u16, u8, u8, u8),
 }
@@ -793,9 +796,32 @@ fn admitted(ty: &Value) -> Vec<Js> {
         ],
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
         Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
+        Some((Kind::Geometry(geometry), _)) => geometries(geometry),
         Some((Kind::Text(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
     }
+}
+
+/// The geometries a parameter of `geometry`'s type admits, as the GeoJSON codec sends them: of the
+/// shape the type fixes, any where it fixes none, under the SRID it fixes or 0. The last, a point
+/// at (2 2), is one no seeded row holds.
+fn geometries(geometry: &GeometryType) -> Vec<Js> {
+    let point = |x: f64, y: f64| -> Vec<u8> { [x.to_le_bytes(), y.to_le_bytes()].concat() };
+    let wkb = |code: u8, body: Vec<u8>| -> Vec<u8> { [vec![1, code, 0, 0, 0], body].concat() };
+    let count = |n: u32| n.to_le_bytes().to_vec();
+    let line = || [count(2), point(0.0, 0.0), point(1.0, 1.0)].concat();
+    let ring = || [count(1), count(4), point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.0)].concat();
+    let shapes = match geometry.subtype {
+        Some(GeometrySubtype::Point) | None => vec![wkb(1, point(1.0, 1.0)), wkb(1, point(2.0, 2.0))],
+        Some(GeometrySubtype::Linestring) => vec![wkb(2, line())],
+        Some(GeometrySubtype::Polygon) => vec![wkb(3, ring())],
+        Some(GeometrySubtype::Multipoint) => vec![wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+        Some(GeometrySubtype::Multilinestring) => vec![wkb(5, [count(1), wkb(2, line())].concat())],
+        Some(GeometrySubtype::Multipolygon) => vec![wkb(6, [count(1), wkb(3, ring())].concat())],
+        Some(GeometrySubtype::Geometrycollection) => vec![wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+    };
+    let srid = u32::try_from(geometry.srid.unwrap_or(0)).unwrap_or(0).to_le_bytes();
+    shapes.into_iter().map(|shape| Js::Geometry([srid.to_vec(), shape].concat())).collect()
 }
 
 /// One value as it is bound, as a driver that binds nothing writes it into the statement's text,
@@ -839,6 +865,10 @@ fn bound(js: &Js, hint: Option<(u8, bool)>, hinted: bool) -> Bound {
         Js::Bytes(b) => {
             let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
             Bound { value: My::Bytes(b.to_vec()), literal: format!("X'{hex}'"), shown: format!("x'{hex}'") }
+        }
+        Js::Geometry(b) => {
+            let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            Bound { value: My::Bytes(b.clone()), literal: format!("X'{hex}'"), shown: format!("a geometry x'{hex}'") }
         }
         Js::Date(y, m, d, h) => Bound { value: My::Date(*y, *m, *d, *h, 0, 0, 0), literal: format!("'{y:04}-{m:02}-{d:02} {h:02}:00:00.000'"), shown: format!("Date {y:04}-{m:02}-{d:02} {h:02}:00:00") },
     }

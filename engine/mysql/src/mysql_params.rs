@@ -236,14 +236,21 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     let mut written: HashMap<String, Option<(String, String)>> = HashMap::new();
     for (param, table, target) in filled(statement, names, Fill::Bare) {
         let known = columns.get_key_value(&table).or_else(|| columns.get_key_value(&server_name(&table)?));
-        let place = known.and_then(|(name, known)| {
+        let column = known.and_then(|(name, known)| {
             let column = match &target {
                 Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
                 Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
             };
-            // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
-            column.filter(|(_, ty, _, _)| ty.is_none()).map(|(column, _, _, _)| (name.clone(), column.clone()))
+            column.map(|column| (name, column))
         });
+        // A spatial column's shape and SRID reach a bare parameter the SELECT that feeds an INSERT
+        // writes to it as well, which MySQL types by its column as it does one in VALUES.
+        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_)))) {
+            let ty = Some(ty.clone());
+            found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
+        }
+        // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
+        let place = column.filter(|(_, (_, ty, _, _))| ty.is_none()).map(|(name, (column, _, _, _))| (name.clone(), column.clone()));
         written.entry(param).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
     }
     out.written = written.into_iter().filter_map(|(param, place)| place.map(|place| (param, place))).collect();

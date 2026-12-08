@@ -9,6 +9,8 @@ create table places (
   shape geometry srid 4326,
   anything geometry,
   stops multipoint srid 4326,
+  lines multilinestring srid 3857,
+  regions multipolygon,
   collected geomcollection srid 0
 );
 -- A view of a column clones its definition, and one of an expression lists the shape the expression

@@ -802,6 +802,11 @@ test("MySQL: a geometry is GeoJSON with its SRID, typed by the shape and SRID it
     assert.match((await transform(dir, { "add.sql": add }))["add.sql"]!.text, /p\?: import\("geojson"\)\.Point & \{ srid\?: number \} \| null/);
     await (await codecModule(dir, "add", add)).query.run(own.db, { id: 3, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
     assert.deepEqual(await own.rows("select ST_SRID(p) as s, ST_X(p) as lat, ST_Y(p) as lng from shapes where id = 3"), [{ s: 4326, lat: 37.8024, lng: -122.4058 }]);
+    // So does one the SELECT that feeds an INSERT writes to it.
+    const copied = "insert into shapes (id, g, p) select :id, :g, :p";
+    assert.match((await transform(dir, { "copied.sql": copied }))["copied.sql"]!.text, /p\??: import\("geojson"\)\.Point & \{ srid\?: number \}/);
+    await (await codecModule(dir, "copied", copied)).query.run(own.db, { id: 4, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
+    assert.deepEqual(await own.rows("select ST_SRID(p) as s from shapes where id = 4"), [{ s: 4326 }]);
     // Without @types/geojson the file says what to install.
     const bare = codecProject(own.url, "    geometry: GeoJSON\n", "mysql2", []);
     assert.deepEqual((await transform(bare, { "get.sql": get }))["get.sql"]!.diagnostics.map((d) => [d.messageText, d.code]), [["js.codecs.geometry is GeoJSON in the project file, whose types are @types/geojson's, and @types/geojson is not installed where this file can import it: install it (npm install --save-dev @types/geojson).", 11]]);
