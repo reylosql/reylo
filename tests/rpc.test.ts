@@ -17,8 +17,10 @@ test("a request to a child that exits fails with its exit code and the end of it
   await server.end();
 });
 
-test("a request a child never answers fails at the timeout, and ending the child kills it when it ignores its stdin closing", async () => {
+test("a request a child never answers fails at the timeout, and ending the child kills it when it ignores its stdin closing", async (t) => {
   const silent = child("setInterval(() => {}, 1000)");
+  // Killed whatever the client under test does, so a regression fails this test rather than holding the run.
+  t.after(() => silent.kill());
   const server = rpc("the server", silent, { timeout: 200 });
   await assert.rejects(server.request("shutdown", undefined), /^Error: the server answered no shutdown within 200 ms$/);
   assert.ok(server.failed());
