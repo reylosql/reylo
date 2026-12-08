@@ -14531,6 +14531,7 @@ mod tests {
     /// The bundler plugin and the Rust build print these refusals too, from copies their own tests
     /// hold to the same cases.
     #[test]
+    #[cfg_attr(windows, ignore = "a project outside the working directory shows its absolute paths, which Windows writes with its own separator")]
     fn the_lock_refusals_read_as_the_shared_cases_say() {
         let cases: serde_json::Value = serde_json::from_str(include_str!("../tests/lock-refusal-cases.json")).expect("valid cases");
         for (k, case) in cases["cases"].as_array().expect("its cases").iter().enumerate() {
