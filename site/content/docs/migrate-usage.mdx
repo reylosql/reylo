@@ -288,7 +288,7 @@ migrate:
   schema: $(cat schema/tables.sql schema/melange.generated.sql)
 ```
 
-Reylo reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
+Reylo treats the output as your whole desired schema, so anything missing is planned as a drop. It reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
 
 ## Disambiguation
 

@@ -498,6 +498,23 @@ migrate:
   schema: $(npx drizzle-kit export)
 ```
 
+Reylo treats the output of `migrate.schema` as your whole desired schema.
+
+<Details summary="Keeping triggers, functions, or other --custom SQL">
+
+Running `drizzle-kit export` prints only what `schema.ts` declares. Triggers, functions, and FTS5 tables from Drizzle Kit `--custom` migrations aren't in its output. Because they're missing, `reylo migrate new` plans to drop them. Keep their definitions in a SQL file and add it as a second substitution:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: |
+    $(npx drizzle-kit export)
+    $(cat reylo/custom.sql)
+```
+
+Keep them as separate `$(…)` commands so a failed export stops the run.
+
+</Details>
+
 Before deploying new constraints, dry-run the deploy against production to catch rows that break them:
 
 ```terminal
