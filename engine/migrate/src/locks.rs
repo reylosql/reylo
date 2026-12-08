@@ -2900,6 +2900,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     let resolve = |name: &str| -> Option<String> { tables.contains(name).then(|| name.to_string()).or_else(|| tables.iter().find(|k| k.rsplit_once('.').is_some_and(|(_, t)| t == name)).cloned()) };
     let mut hazards: Vec<Hazard> = Vec::new();
     let mut truncated: BTreeSet<String> = BTreeSet::new();
+    // Each table truncated, with the line of the file the truncate starts on: a read after it
+    // reads no row.
+    let mut truncated_at: Vec<(String, usize)> = Vec::new();
     let mut validated: BTreeSet<(String, String)> = BTreeSet::new();
     // The tables an earlier statement of the file locked against writes, until it commits.
     let mut locked: BTreeSet<String> = BTreeSet::new();
@@ -3184,8 +3187,10 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                     }
                 }
                 Some(N::TruncateStmt(t)) => {
+                    let line = m.sql.get(..raw.stmt_location.max(0) as usize).map_or(0, |s| s.matches('\n').count());
                     for r in &t.relations {
                         if let Some(N::RangeVar(r)) = &r.node {
+                            truncated_at.extend(resolve(&named(r)).map(|t| (t, line)));
                             truncated.extend(resolve(&named(r)));
                         }
                     }
@@ -3398,7 +3403,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
     }
     run(db, m).await?;
     let mut found: Vec<String> = Vec::new();
-    for (k, ((_, sequence), was)) in reads.iter().zip(&was).enumerate() {
+    for (k, ((at, sequence), was)) in reads.iter().zip(&was).enumerate() {
         let now = db.rows(&fed(sequence)).await.map(|rows| columns(&rows)).unwrap_or_default();
         let ahead = aheads.get(k).cloned().unwrap_or_default();
         let owner = db.rows(&format!("select relname from pg_class where oid = ({sequence})::regclass")).await.ok().and_then(|r| r.first().map(|r| r.text("relname").to_string())).unwrap_or_default();
@@ -3429,7 +3434,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             }
         }
         for (table, oid) in read {
-            if before.values().any(|s| s.oid == oid) && !truncated.contains(&table) && !found.contains(&table) {
+            if before.values().any(|s| s.oid == oid) && !truncated_at.iter().any(|(t, line)| *t == table && line < at) && !found.contains(&table) {
                 found.push(table);
             }
         }
