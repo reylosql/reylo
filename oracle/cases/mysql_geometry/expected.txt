@@ -4,3 +4,5 @@ compared.sql: many (loc: point) -> { id: int }
 derived.sql: many () -> { loc: geometry }
 expression.sql: many () -> { srid: bigint, made: geometry? }
 insert.sql: none (id: int, loc: point, route: linestring?) -> {  }
+view_column.sql: many () -> { loc: geometry }
+view_expression.sql: many () -> { box: geometry? }
