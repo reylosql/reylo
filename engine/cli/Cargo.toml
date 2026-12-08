@@ -15,9 +15,9 @@ name = "reylo"
 path = "src/main.rs"
 
 [dependencies]
-reylo-engine-core.workspace = true
+reylo-engine-core = { workspace = true, features = ["reading"] }
 syntax.workspace = true
-reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite"] }
+reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] }
 reylo-migrate = { workspace = true, features = ["cli"] }
 # reylo generate: each .sql file's module, and the .sql files a path, a directory or a glob names.
 reylo-build = { workspace = true, features = ["generate", "postgres", "mysql", "sqlite"] }
@@ -28,8 +28,9 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
 
 [dev-dependencies]
 serde_yaml = "0.9"

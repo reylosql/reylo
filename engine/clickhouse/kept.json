@@ -1,0 +1,150 @@
+{
+  "kept": [
+    {
+      "why": "The column's own type, under the names that change no value, and a time zone aside.",
+      "pairs": [
+        ["UInt8", ["UInt8", "LowCardinality(UInt8)", "Nullable(UInt8)", "LowCardinality(Nullable(UInt8))", "SimpleAggregateFunction(max, UInt8)"]],
+        ["String", ["String", "LowCardinality(String)", "Nullable(String)"]],
+        ["Nullable(String)", ["Nullable(String)", "LowCardinality(Nullable(String))"]],
+        ["DateTime", ["DateTime('UTC')"]],
+        ["DateTime64(3, 'UTC')", ["DateTime64(3)", "DateTime64(3, 'Europe/Berlin')", "DateTime64(6)", "DateTime64(8, 'UTC')"]],
+        ["DateTime64(9)", ["DateTime64(9, 'UTC')"]],
+        ["Decimal(9, 2)", ["Decimal32(2)"]],
+        ["Tuple(Float64, Float64)", ["Point"]],
+        ["Array(Tuple(a UInt8, b String))", ["Nested(a UInt8, b String)"]],
+        ["FixedString(2)", ["FixedString(2)"]],
+        ["JSON", ["JSON"]]
+      ]
+    },
+    {
+      "why": "A whole number where the column holds its whole range, a float in a wider one, and a decimal with room either side of the point.",
+      "pairs": [
+        ["UInt8", ["UInt16", "UInt64", "UInt256", "Int16", "Int64"]],
+        ["Int8", ["Int16", "Int256"]],
+        ["BFloat16", ["Float32", "Float64"]],
+        ["Float32", ["Float64"]],
+        ["Decimal(9, 2)", ["Decimal(18, 2)", "Decimal(18, 4)", "Decimal64(4)"]]
+      ]
+    },
+    {
+      "why": "A decimal of as many digits after the point, in a storage as wide: what a sum of the column's own type is.",
+      "pairs": [
+        ["Decimal(18, 2)", ["Decimal(12, 2)", "Decimal64(2)"]],
+        ["Decimal(9, 2)", ["Decimal(5, 2)"]]
+      ]
+    },
+    {
+      "why": "A whole number in a decimal with the digits for its furthest value.",
+      "pairs": [
+        ["UInt8", ["Decimal(9, 0)", "Decimal(5, 2)"]],
+        ["UInt32", ["Decimal(18, 4)", "Decimal(12, 2)"]],
+        ["Int64", ["Decimal(38, 2)", "Decimal(19, 0)"]],
+        ["UInt64", ["Decimal(38, 18)"]]
+      ]
+    },
+    {
+      "why": "Any value in a Dynamic, and a NULL or an empty array of no type where one of a type goes.",
+      "pairs": [
+        ["UInt64", ["Dynamic", "Dynamic(max_types=8)"]],
+        ["Nullable(String)", ["Dynamic"]],
+        ["Array(Tuple(UInt8, String))", ["Dynamic", "Array(Dynamic)"]],
+        ["Nullable(Nothing)", ["Nullable(String)", "Variant(String, UInt64)"]],
+        ["Array(Nothing)", ["Array(String)", "Array(Nullable(UInt8))"]]
+      ]
+    },
+    {
+      "why": "A whole number in a float that holds each of its values exactly.",
+      "pairs": [
+        ["UInt8", ["BFloat16", "Float32", "Float64"]],
+        ["Int16", ["Float32", "Float64"]],
+        ["UInt32", ["Float64", "Nullable(Float64)"]],
+        ["Int32", ["Float64"]]
+      ]
+    },
+    {
+      "why": "True and false in a whole number, a second in a finer clock, a day in the wider calendar.",
+      "pairs": [
+        ["Bool", ["UInt8", "Int8", "UInt64", "Nullable(UInt8)"]],
+        ["DateTime", ["DateTime64(3)", "DateTime64(3, 'UTC')", "DateTime64(0)", "DateTime64(9)"]],
+        ["DateTime('Asia/Tokyo')", ["DateTime64(3, 'UTC')"]],
+        ["Date", ["Date32", "Nullable(Date32)"]]
+      ]
+    },
+    {
+      "why": "An enum whose labels the column has, each at its number.",
+      "pairs": [
+        ["Enum8('a' = 1)", ["Enum8('a' = 1, 'b' = 2)", "Enum16('a' = 1, 'b' = 2)"]]
+      ]
+    },
+    {
+      "why": "A member's own type in a Variant, and a NULL.",
+      "pairs": [
+        ["UInt64", ["Variant(String, UInt64)", "Variant(LowCardinality(UInt64), String)"]],
+        ["Nullable(UInt64)", ["Variant(String, UInt64)"]],
+        ["String", ["Variant(String)"]],
+        ["Array(String)", ["Array(Variant(String))"]]
+      ]
+    },
+    {
+      "why": "Elements kept each in its place, and a tuple's names where both sides name them.",
+      "pairs": [
+        ["Array(UInt8)", ["Array(UInt64)", "Array(Nullable(UInt8))"]],
+        ["Tuple(a UInt8, b String)", ["Tuple(a UInt16, b String)", "Tuple(UInt8, String)"]],
+        ["Tuple(UInt8, String)", ["Tuple(a UInt8, b String)"]],
+        ["Map(String, UInt8)", ["Map(LowCardinality(String), Nullable(UInt8))"]]
+      ]
+    },
+    {
+      "why": "What a statement returns where ClickHouse folds in a value it knows as it runs: a CASE that a constant or a parameter's value settles takes its branch's type, a scalar subquery that finds a row its answer's, and a function of a LowCardinality column and a constant is LowCardinality too.",
+      "pairs": [
+        ["UInt8", ["Int64", "Nullable(Int64)"]],
+        ["Array(UInt8)", ["Array(Nullable(Int32))"]],
+        ["Nullable(Nothing)", ["Nullable(Float64)", "Nullable(Decimal(18, 2))"]],
+        ["Decimal(18, 4)", ["Nullable(Decimal(18, 4))"]],
+        ["Bool", ["Nullable(Bool)"]],
+        ["LowCardinality(String)", ["String", "Nullable(String)"]],
+        ["DateTime", ["Nullable(DateTime64(3))"]]
+      ]
+    }
+  ],
+  "changed": [
+    {
+      "why": "None of these is kept. ClickHouse 26.9 writes most of them with no error, and the column holds another value: a number wrapped, cut or rounded, a text read as what the column makes of it, a NULL become a default, an instant's digits or its years lost, a tuple's members moved. The rest it refuses only as the statement runs, or keeps by a rule that is not written down here.",
+      "pairs": [
+        ["UInt64", ["UInt8", "Int64", "Float64", "Bool", "Date", "DateTime", "DateTime64(3)", "IPv4", "Time", "Variant(String, UInt8)", "String", "Decimal(18, 0)", "Decimal(38, 20)"]],
+        ["Int8", ["UInt8", "UInt64"]],
+        ["UInt8", ["Int8", "Bool", "Date", "Variant(String, UInt64)", "Decimal(4, 2)"]],
+        ["UInt16", ["BFloat16"]],
+        ["UInt32", ["Float32", "Decimal(9, 0)", "Decimal(12, 4)"]],
+        ["Int64", ["Float64", "Decimal(18, 0)"]],
+        ["Nullable(Nothing)", ["String", "UInt8"]],
+        ["Float64", ["Float32", "Int32", "Decimal(9, 2)"]],
+        ["Decimal(18, 4)", ["Decimal(18, 2)", "Decimal(9, 4)", "Decimal(12, 2)", "Float64"]],
+        ["Decimal(38, 2)", ["Decimal(18, 2)", "Decimal(12, 2)"]],
+        ["Nullable(UInt8)", ["UInt8", "UInt64"]],
+        ["Bool", ["Date", "Float64", "String"]],
+        ["Date", ["BFloat16", "UInt16", "DateTime", "DateTime64(3)"]],
+        ["Date32", ["Date", "DateTime64(9)"]],
+        ["DateTime", ["Date", "Date32"]],
+        ["DateTime64(6)", ["DateTime64(3)", "DateTime64(9)", "DateTime"]],
+        ["Enum8('a' = 1)", ["Enum8('a' = 2)", "Enum8('b' = 1)", "UInt8"]],
+        ["Enum16('a' = 1000)", ["UInt8"]],
+        ["IPv6", ["IPv4"]],
+        ["FixedString(2)", ["FixedString(4)", "String"]],
+        ["JSON", ["JSON(max_dynamic_paths = 8)"]],
+        ["Array(Array(Float64))", ["Array(Array(Float32))"]],
+        ["Array(Nullable(UInt8))", ["Array(UInt8)"]],
+        ["Tuple(a UInt8, b UInt8)", ["Tuple(b UInt8, a UInt8)", "Tuple(a UInt8)"]],
+        ["Map(String, UInt64)", ["Map(String, UInt8)"]]
+      ]
+    },
+    {
+      "why": "A text in a Variant of more than text is stored as the member its text reads as: 123 as a number.",
+      "pairs": [
+        ["String", ["UInt8", "Date", "Array(UInt8)", "Enum8('a' = 1, 'b' = 2)", "FixedString(2)", "UUID", "JSON", "Variant(Date, UInt8)", "Variant(String, UInt64)"]],
+        ["Nullable(String)", ["Variant(String, UInt64)"]],
+        ["Array(String)", ["Array(Variant(Date, String))"]]
+      ]
+    }
+  ]
+}

@@ -8,20 +8,25 @@
 
 pub mod api;
 pub mod capabilities;
+pub mod does;
 pub mod errors;
 pub mod host;
 pub mod mysql;
-pub mod mysql_collation;
 pub mod mysql_derived;
+pub mod mysql_json_collation;
 pub mod mysql_keys;
 pub mod mysql_labels;
 pub mod mysql_literals;
+pub mod mysql_names;
 pub mod mysql_nulls;
 pub mod mysql_params;
 pub mod mysql_shape;
 pub mod mysql_types;
+pub mod schema_fingerprint;
 
-use reylo_engine_core::{analysis, dialect, fresh, lex, schema_type, shape, stack, structured, types};
+use reylo_engine_core::{analysis, dialect, fresh, lex, schema_type, shape, structured, types};
+#[cfg(test)]
+use reylo_engine_core::stack;
 
 pub use api::Mysql;
 

@@ -128,7 +128,8 @@ test("analyze prints each statement's parameters and what .run() resolves to wit
   writeFileSync(join(root, ".reylo.yaml"), "js:\n  codecs:\n    bytes: string\n    datetime: Temporal.PlainDateTime\n");
   const coded = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--sql", "select body, at from docs"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(coded.status, 0, coded.stderr);
-  assert.equal(coded.stdout, "type Returns = { body: string; at: Temporal.PlainDateTime }[];\n");
+  // A column declared DATETIME may hold Unix time, which SQLite does not refuse, so it takes no date's codec.
+  assert.equal(coded.stdout, "type Returns = { body: string; at: number | string }[];\n");
   // A column of no name and no type is still a result of its cardinality, as .run() resolves it.
   new DatabaseSync(join(root, "app.db")).exec("create table anys (v any) strict");
   const value = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--sql", "select coalesce(v, 0) from anys"], { cwd: root, env: inherited(), encoding: "utf8" });
@@ -144,6 +145,17 @@ test("analyze prints each statement's Rust module for sqlx with --format rust", 
   assert.match(run.stdout, /pub struct Row \{[^}]*\bpub id: i64,[^}]*\bpub name: String,/);
   assert.doesNotMatch(run.stdout, /positional/);
   assert.match(run.stderr, /^q\/positional\.sql: name each parameter/m);
+});
+
+test("analyze --format rust refuses a database sqlx has no driver for, before it connects", () => {
+  const root = project({});
+  // Nothing answers on port 1: the refusal comes before any connection.
+  for (const [url, title] of [["sqlserver://sa:x@127.0.0.1:1/app", "SQL Server"], ["clickhouse+http://127.0.0.1:1/app", "ClickHouse"]] as const) {
+    const run = spawnSync(nativeBinary(), ["analyze", "--format", "rust", "--sql", "select 1", "--url", url], { cwd: root, env: inherited(), encoding: "utf8" });
+    assert.equal(run.status, 2, run.stderr);
+    assert.equal(run.stdout, "");
+    assert.equal(run.stderr, `reylo analyze: Cannot print a Rust module for ${title}: the Rust crate runs its queries on sqlx, which has no ${title} driver. Its types print with --format typescript.\n`);
+  }
 });
 
 test("analyze reads a statement from --sql or standard input, and a file from a subdirectory finds the package's project", () => {
@@ -224,6 +236,14 @@ test("analyze prints a statement the engine cannot analyze as its line with one 
   const [diagnostic] = line.diagnostics as [Line["diagnostics"][number]];
   assert.match(diagnostic.message, /carray/);
   assert.deepEqual([diagnostic.start, diagnostic.end, diagnostic.code], [0, broken.length, undefined]);
+});
+
+test("analyze warns on standard error of a table a statement reads whole where an index could narrow it, and still exits 0", () => {
+  const root = project({ "q/by_name.sql": "select id from users where name = :name\n", "q/by_id.sql": "select name from users where id = :id\n" });
+  const run = spawnSync(nativeBinary(), ["analyze", "q"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.split("\n").filter(Boolean).length, 2);
+  assert.equal(run.stderr, ["q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name", "  select id from users where name = :name", "                 ^^^^^", ""].join("\n"));
 });
 
 test("analyze reads a relative SQLite path in --url from the working directory, and the project's from its root", () => {

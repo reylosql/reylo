@@ -8,7 +8,9 @@
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
 use regex::Regex;
+use reylo_engine_core::dialect::Dialect;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// The column the types are laid out within.
@@ -40,8 +42,8 @@ impl Printed {
 
 /// A statement's types from its analysis (core's `Analysis` as JSON), on `dialect`, with the
 /// project file's `js.codecs` (as JSON) and its `allow_nested_arrays`.
-pub fn printed(analysis: &Value, dialect: &str, codecs: &Value, allow_nested_arrays: bool) -> Printed {
-    let types = module_types(analysis, dialect, codecs, allow_nested_arrays && dialect == "postgres");
+pub fn printed(analysis: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> Printed {
+    let types = module_types(analysis, dialect, codecs, allow_nested_arrays && dialect == Dialect::Postgres);
     Printed {
         params: (types.params != "Record<never, never>").then(|| format_type(&types.params, WIDTH)),
         returns: format_type(&if types.analyzed { result_type(&types.row, &types.cardinality) } else { "unknown".to_string() }, WIDTH),
@@ -155,28 +157,40 @@ fn nests_any_deep(t: &Value) -> bool {
     t.get(NESTS).is_some()
 }
 
-/// A Postgres array type, by its name, at its innermost level.
+/// A Postgres array type, by its name, at its innermost level: its element is no Postgres array
+/// type, though it may be one the format structures as an array (`bit`, `vector`, `lseg`), or it is
+/// an array of whole arrays.
 fn postgres_array(t: &Value) -> bool {
-    kind(t) == "array" && bare_name(t).starts_with('_') && kind(&t["element"]["type"]) != "array"
+    let named = |t: &Value| kind(t) == "array" && bare_name(t).starts_with('_');
+    named(t) && (!named(&t["element"]["type"]) || holds_whole_arrays(t))
 }
 
-fn mark_nesting(t: &Value) -> Value {
+/// Whether a Postgres array's elements are each a whole array of their own, as an array of a
+/// domain over an array type is (src/engine-type.ts, `holdsWholeArrays`).
+fn holds_whole_arrays(t: &Value) -> bool {
+    let named = |t: &Value| kind(t) == "array" && bare_name(t).starts_with('_');
+    named(t) && named(&t["element"]["type"]) && label(&t["element"]["type"]) != label(t)
+}
+
+/// The type with each Postgres array marked to nest; an array of JSON never nests, and a parameter's
+/// array of whole arrays keeps one level outside them, which it writes each element of whole (src/engine-type.ts, `markNesting`).
+fn mark_nesting(t: &Value, parameter: bool) -> Value {
     let mut out = t.clone();
     match kind(t) {
         "array" => {
-            out["element"]["type"] = mark_nesting(&t["element"]["type"]);
-            if postgres_array(t) {
+            out["element"]["type"] = mark_nesting(&t["element"]["type"], parameter);
+            if postgres_array(t) && kind(&t["element"]["type"]) != "json" && !(parameter && holds_whole_arrays(t)) {
                 out[NESTS] = Value::Bool(true);
             }
         }
         "struct" => {
             if let Some(fields) = out["fields"].as_array_mut() {
                 for f in fields {
-                    f["type"] = mark_nesting(&f["type"]);
+                    f["type"] = mark_nesting(&f["type"], parameter);
                 }
             }
         }
-        "json" if t.get("content").is_some() => out["content"]["type"] = mark_nesting(&t["content"]["type"]),
+        "json" if t.get("content").is_some() => out["content"]["type"] = mark_nesting(&t["content"]["type"], parameter),
         _ => {}
     }
     out
@@ -279,27 +293,27 @@ fn either(kinds: Vec<String>) -> String {
 }
 
 /// The kind of a value of type `t` standing in a result row (src/values.ts, `columnKind`).
-fn column_kind(t: &Value, dialect: &str) -> String {
+fn column_kind(t: &Value, dialect: Dialect) -> String {
     let name = bare_name(t);
     match kind(t) {
         "boolean" => "bool".into(),
         "integer" => {
-            if dialect == "sqlite" {
+            if dialect == Dialect::Sqlite {
                 return if sqlite_wide(&name) { "int8" } else { "int" }.into();
             }
-            if dialect == "mysql" && name == "tinyint(1)" {
+            if dialect == Dialect::Mysql && name == "tinyint(1)" {
                 return "bool".into();
             }
             if t["bits"].as_f64().unwrap_or(0.0) > 32.0 { "int8" } else { "int" }.into()
         }
         "float" => "float".into(),
         "decimal" => "decimal".into(),
-        "bytes" => if dialect == "postgres" && (name == "macaddr" || name == "macaddr8") { "text" } else { "bytes" }.into(),
+        "bytes" => if dialect == Dialect::Postgres && (name == "macaddr" || name == "macaddr8") { "text" } else { "bytes" }.into(),
         "array" => {
             if is_mysql_set(t) {
-                return if dialect == "mysql" { "set" } else { "text" }.into();
+                return if dialect == Dialect::Mysql { "set" } else { "text" }.into();
             }
-            if dialect == "postgres" {
+            if dialect == Dialect::Postgres {
                 if name == "vector" || name == "halfvec" {
                     return "vector".into();
                 }
@@ -313,8 +327,12 @@ fn column_kind(t: &Value, dialect: &str) -> String {
                 if kind(element) == "opaque" && bare_name(element) == "record" {
                     return "text".into();
                 }
+                if holds_whole_arrays(t) {
+                    let inner = column_kind(element, dialect);
+                    return if inner.ends_with("[]") && delimiter_of(&element["element"]["type"]).is_none() { format!("{{{inner}}}[]") } else { "text".into() };
+                }
             }
-            if dialect == "mysql" && name == "bit" {
+            if dialect == Dialect::Mysql && name == "bit" {
                 return if t["size"]["exact"].as_f64() == Some(1.0) { "bool" } else { "bytes" }.into();
             }
             format!("{}[]", column_kind(&t["element"]["type"], dialect))
@@ -322,21 +340,22 @@ fn column_kind(t: &Value, dialect: &str) -> String {
         "json" => "json".into(),
         "date" => "date".into(),
         "datetime" => "timestamp".into(),
-        "instant" => if dialect == "mysql" { "timestamp" } else { "timestamptz" }.into(),
-        "duration" => if dialect == "mysql" { "text" } else { "interval" }.into(),
-        "map" => if dialect == "postgres" && name == "hstore" { "hstore" } else { "unknown" }.into(),
+        "instant" => if dialect == Dialect::Mysql { "timestamp" } else { "timestamptz" }.into(),
+        "duration" => if dialect == Dialect::Mysql { "text" } else { "interval" }.into(),
+        "map" => if dialect == Dialect::Postgres && name == "hstore" { "hstore" } else { "unknown" }.into(),
         "union" => {
-            if dialect == "sqlite" {
-                return label(t).map_or_else(|| "unknown".into(), sqlite_declared_kind);
+            // SQLite: what a declared column stores, or a number SQLite computes as an INTEGER or a REAL.
+            if let (true, Some(declared)) = (dialect == Dialect::Sqlite, label(t)) {
+                return sqlite_declared_kind(declared);
             }
-            if dialect == "postgres" && (name == "inet" || name == "cidr") {
+            if dialect == Dialect::Postgres && (name == "inet" || name == "cidr") {
                 return "text".into();
             }
             either(items(&t["members"]).iter().map(|m| column_kind(m, dialect)).collect())
         }
         "tagged_union" => "unknown".into(),
         "struct" => {
-            if dialect != "postgres" {
+            if dialect != Dialect::Postgres {
                 return "unknown".into();
             }
             if let Some(shape) = geometric(t) {
@@ -360,29 +379,29 @@ fn column_kind(t: &Value, dialect: &str) -> String {
         "text" => "text".into(),
         "enum" => {
             let labels = items(&t["values"]);
-            if dialect == "mysql" && name == "enum" && kind(&t["type"]) == "text" && !labels.iter().any(|v| v.as_str() == Some("")) {
+            if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "text" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
                 "enum".into()
             } else {
                 column_kind(&t["type"], dialect)
             }
         }
         k @ ("range" | "multirange") => {
-            if dialect == "postgres" {
+            if dialect == Dialect::Postgres {
                 format!("{k}:{}", column_kind(&t["subtype"], dialect))
             } else {
                 "text".into()
             }
         }
         "geometry" => match dialect {
-            "postgres" => "text".into(),
-            "mysql" => "geometry".into(),
-            _ => "unknown".into(),
+            Dialect::Postgres => "text".into(),
+            Dialect::Mysql => "geometry".into(),
+            Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => "unknown".into(),
         },
         "opaque" => {
-            if dialect == "postgres" && name == "money" {
+            if dialect == Dialect::Postgres && name == "money" {
                 return "money".into();
             }
-            if dialect == "postgres" { "text" } else { "unknown" }.into()
+            if dialect == Dialect::Postgres { "text" } else { "unknown" }.into()
         }
         "unknown" | "tuple" | "table" | "intersection" | "null" => "unknown".into(),
         _ => "text".into(),
@@ -432,21 +451,19 @@ fn codec_type_of(codec: &str) -> &'static str {
     }
 }
 
-static DECLARED_SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\(.*$").unwrap());
-
 /// The family of a value of type `t` that is no array, struct, map or tagged union.
-fn family(t: &Value, dialect: &str) -> Option<&'static str> {
+fn family(t: &Value, dialect: Dialect) -> Option<&'static str> {
     if kind(t) == "duration" {
         return Some("duration");
     }
     let name = bare_name(t);
-    if kind(t) == "array" && (dialect == "postgres" && (name == "vector" || name == "halfvec") || dialect == "mysql" && name == "vector") {
+    if kind(t) == "array" && (dialect == Dialect::Postgres && (name == "vector" || name == "halfvec") || dialect == Dialect::Mysql && name == "vector") {
         return Some("vector");
     }
-    if dialect == "postgres" && kind(t) == "union" && (name == "inet" || name == "cidr") {
+    if dialect == Dialect::Postgres && kind(t) == "union" && (name == "inet" || name == "cidr") {
         return Some("inet");
     }
-    if kind(t) == "geometry" && dialect != "sqlite" {
+    if kind(t) == "geometry" && dialect != Dialect::Sqlite {
         return Some("geometry");
     }
     match column_kind(t, dialect).as_str() {
@@ -457,18 +474,12 @@ fn family(t: &Value, dialect: &str) -> Option<&'static str> {
         "timestamptz" => (kind(t) != "zoned_datetime").then_some("instant"),
         "text" => (kind(t) == "time" && !truthy(t.get("offset"))).then_some("time"),
         "set" => Some("set"),
-        _ if dialect == "sqlite" && kind(t) == "union" => match DECLARED_SIZE.replace(name.trim(), "").to_uppercase().as_str() {
-            "DATE" => Some("date"),
-            "DATETIME" | "TIMESTAMP" => Some("datetime"),
-            "TIME" => Some("time"),
-            _ => None,
-        },
         _ => None,
     }
 }
 
 /// The codec a value of type `t` takes itself, where the project's codecs give its family one other than the default.
-fn leaf_codec(t: &Value, dialect: &str, codecs: &Value) -> Option<String> {
+fn leaf_codec(t: &Value, dialect: Dialect, codecs: &Value) -> Option<String> {
     let f = family(t, dialect)?;
     let v = codecs.get(f).and_then(Value::as_str);
     match f {
@@ -522,13 +533,25 @@ const JSON_TYPE: &str = "Json";
 const JSON_INPUT_TYPE: &str = "JsonInput";
 const NO_CODECS: &Value = &Value::Null;
 
-/// What Postgres writes inside a JSON document for a type whose form there its kind does not say.
+/// The form Postgres writes `t` in inside a JSON document, of those `json_image` names
+/// (src/in-document.ts, `postgresInJson`): a built-in structure is known by its own label, which a type
+/// of another schema never has, and any other type, pgvector's among them, by its name in whatever
+/// schema its extension was created in.
+fn postgres_json_image(t: &Value) -> Option<&'static str> {
+    let name = bare_name(t);
+    let structure = matches!(kind(t), "array" | "struct" | "union") && !(kind(t) == "array" && matches!(name.as_str(), "vector" | "halfvec" | "sparsevec"));
+    if structure { label(t).and_then(json_image) } else { json_image(&name) }
+}
+
+/// What Postgres writes inside a JSON document for a type whose form there its kind does not say:
+/// the text of each type core's schema writer names, and an hstore's, a geometry's and an unread
+/// row's own forms.
 fn json_image(name: &str) -> Option<&'static str> {
     Some(match name {
-        "bit" | "varbit" | "vector" | "halfvec" | "sparsevec" | "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" | "inet" | "cidr" | "money" | "tsvector" | "tsquery" | "regclass" | "regtype" | "ltree" | "lquery" | "ltxtquery" | "pg_lsn" | "jsonpath" | "xid" | "xid8" | "oid8" | "regdatabase" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regnamespace" | "regrole" | "regcollation" | "regconfig" | "regdictionary" | "geography" | "box2d" | "box3d" | "spheroid" | "raster" | "cube" | "seg" | "ean13" | "isbn" | "isbn13" | "ismn" | "ismn13" | "issn" | "issn13" | "upc" | "query_int" | "h3index" | "hll" | "hll_hashval" | "ip4" | "ip4r" | "ip6" | "ip6r" | "ipaddress" | "iprange" | "ulid" | "prefix_range" | "mol" | "qmol" | "xqmol" | "reaction" | "bfp" | "sfp" | "roaringbitmap" | "s3vec" | "semver" | "semverrange" | "semvermultirange" | "unit" | "unitrange" | "unitmultirange" | "rabitq8" | "rabitq4" => "string",
         "hstore" => "Record<string, string | null>",
         "geometry" => "{ type: string; [key: string]: Json | undefined }",
         "record" => "Record<string, Json>",
+        _ if reylo_engine_core::schema::POSTGRES_TEXT_IN_JSON.contains(&name) => "string",
         _ => return None,
     })
 }
@@ -572,18 +595,18 @@ fn js_number(n: &serde_json::Number) -> String {
     }
 }
 
-fn json_image_of(t: &Value, dialect: &str, in_union: bool) -> String {
+fn json_image_of(t: &Value, dialect: Dialect, in_union: bool) -> String {
     let name = bare_name(t);
     if is_mysql_set(t) {
-        return if dialect == "sqlite" { JSON_TYPE } else { "string" }.into();
+        return if dialect == Dialect::Sqlite { JSON_TYPE } else { "string" }.into();
     }
     match kind(t) {
         "boolean" => "boolean".into(),
         "enum" => enum_literal(t, &json_image_of(&t["type"], dialect, in_union)),
         "tuple" => tuple_of(t, &|e| json_image_of(e, dialect, false)),
-        "integer" => if dialect == "postgres" && name == "oid" { "string" } else { "number" }.into(),
+        "integer" => if dialect == Dialect::Postgres && name == "oid" { "string" } else { "number" }.into(),
         "float" | "decimal" => {
-            if dialect == "sqlite" || dialect == "postgres" && !in_union {
+            if dialect == Dialect::Sqlite || dialect == Dialect::Postgres && !in_union {
                 return "number".into();
             }
             let mut parts = vec!["number".to_string()];
@@ -598,17 +621,21 @@ fn json_image_of(t: &Value, dialect: &str, in_union: bool) -> String {
         }
         "text" => "string".into(),
         "union" => {
-            if dialect == "sqlite" {
+            // A SQLite column declared BOOLEAN holds 0 and 1, which SQLite writes as numbers.
+            if dialect == Dialect::Sqlite {
                 return if BOOLEAN.is_match(&name) {
-                    "boolean".into()
+                    "number".into()
                 } else if name.to_uppercase() == "NUMERIC" {
                     "number | string".into()
+                } else if items(&t["members"]).iter().all(|m| matches!(m["kind"].as_str(), Some("integer" | "float"))) {
+                    // An INTEGER that may be a REAL, which SQLite keeps outside a STRICT table.
+                    "number".into()
                 } else {
                     JSON_TYPE.into()
                 };
             }
-            if dialect == "postgres" {
-                if let Some(image) = json_image(&name) {
+            if dialect == Dialect::Postgres {
+                if let Some(image) = postgres_json_image(t) {
                     return image.into();
                 }
             }
@@ -618,8 +645,8 @@ fn json_image_of(t: &Value, dialect: &str, in_union: bool) -> String {
             }
             dedupe(parts.iter().flat_map(|p| p.split(" | ").map(String::from)).collect()).join(" | ")
         }
-        "bytes" | "uuid" | "date" | "time" | "datetime" | "instant" | "duration" | "range" | "multirange" | "xml" => if dialect == "sqlite" { JSON_TYPE } else { "string" }.into(),
-        _ => (if dialect == "postgres" { json_image(&name) } else { None }).unwrap_or(JSON_TYPE).into(),
+        "bytes" | "uuid" | "date" | "time" | "datetime" | "instant" | "duration" | "range" | "multirange" | "xml" => if dialect == Dialect::Sqlite { JSON_TYPE } else { "string" }.into(),
+        _ => (if dialect == Dialect::Postgres { postgres_json_image(t) } else { None }).unwrap_or(JSON_TYPE).into(),
     }
 }
 
@@ -630,7 +657,7 @@ fn range_of(bound: &str, input: bool) -> String {
 }
 
 /// The TypeScript of a value of type `t` (src/render.ts, `renderType`).
-fn render_type(t: &Value, in_json: bool, dialect: &str, codecs: &Value) -> String {
+fn render_type(t: &Value, in_json: bool, dialect: Dialect, codecs: &Value) -> String {
     let name = bare_name(t);
     if !in_json {
         if let Some(codec) = leaf_codec(t, dialect, codecs) {
@@ -641,15 +668,16 @@ fn render_type(t: &Value, in_json: bool, dialect: &str, codecs: &Value) -> Strin
         "enum" => return enum_literal(t, &render_type(&t["type"], in_json, dialect, codecs)),
         "tuple" => return tuple_of(t, &|e| render_type(e, in_json, dialect, codecs)),
         "array" => {
+            // A SET is its text inside a document, but on SQLite, which has none, any JSON (src/in-document.ts, `inDocument`).
             if is_mysql_set(t) {
-                return if !in_json && dialect == "mysql" { format!("Set<{}>", render_type(&t["element"]["type"], false, dialect, codecs)) } else { "string".into() };
+                return if !in_json && dialect == Dialect::Mysql { format!("Set<{}>", render_type(&t["element"]["type"], false, dialect, codecs)) } else if in_json && dialect == Dialect::Sqlite { JSON_TYPE.into() } else { "string".into() };
             }
-            if in_json && dialect == "postgres" {
-                if let Some(image) = json_image(&name) {
+            if in_json && dialect == Dialect::Postgres {
+                if let Some(image) = postgres_json_image(t) {
                     return image.into();
                 }
             }
-            if in_json && dialect == "mysql" && name == "bit" {
+            if in_json && dialect == Dialect::Mysql && name == "bit" {
                 return "string".into();
             }
             if !in_json {
@@ -667,18 +695,18 @@ fn render_type(t: &Value, in_json: bool, dialect: &str, codecs: &Value) -> Strin
         }
         "struct" => {
             if in_json {
-                return match json_image(&name) {
-                    Some(image) if dialect == "postgres" && name != "record" => image.into(),
+                return match postgres_json_image(t) {
+                    Some(image) if dialect == Dialect::Postgres && name != "record" => image.into(),
                     _ => render_fields(items(&t["fields"]), dialect, t.get("extra")),
                 };
             }
-            if dialect == "postgres" {
+            if dialect == Dialect::Postgres || dialect == Dialect::Clickhouse {
                 let fields = items(&t["fields"]);
                 if fields.is_empty() {
                     return "Record<never, never>".into();
                 }
-                let each: Vec<String> = fields
-                    .iter()
+                let each: Vec<String> = last_of_each_name(fields)
+                    .into_iter()
                     .map(|f| {
                         let ty = render_type(&f["type"], false, dialect, codecs);
                         format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
@@ -694,7 +722,7 @@ fn render_type(t: &Value, in_json: bool, dialect: &str, codecs: &Value) -> Strin
             }
             return match t.get("schema") {
                 None => JSON_TYPE.into(),
-                Some(_) => schema_type(&schema_of(t), false),
+                Some(_) => schema_type(&schema_of(t), false, false),
             };
         }
         "tagged_union" if !in_json => {
@@ -711,7 +739,14 @@ fn render_type(t: &Value, in_json: bool, dialect: &str, codecs: &Value) -> Strin
                 .collect::<Vec<_>>()
                 .join(" | ");
         }
-        k @ ("range" | "multirange") if !in_json && dialect == "postgres" => {
+        // A ClickHouse Variant's value is its member's own, so its type is the union of its
+        // members' (src/render.ts); a member of no known type leaves any value. A codec of the
+        // Variant whole took it above; past that no codec reaches a member.
+        "union" if !in_json && dialect == Dialect::Clickhouse => {
+            let members = dedupe(items(&t["members"]).iter().map(|m| render_type(m, false, dialect, NO_CODECS)).collect());
+            return if members.iter().any(|m| m == "unknown") { "unknown".into() } else { members.join(" | ") };
+        }
+        k @ ("range" | "multirange") if !in_json && dialect == Dialect::Postgres => {
             let range = range_of(&render_type(&t["subtype"], false, dialect, codecs), false);
             return if k == "range" { range } else { format!("({range})[]") };
         }
@@ -738,15 +773,16 @@ fn schema_of(t: &Value) -> Value {
     Value::Object(keywords)
 }
 
-/// The TypeScript type of a JSON value the engine's canonical JSON Schema describes.
-fn schema_type(schema: &Value, beside_objects: bool) -> String {
+/// The TypeScript type of a JSON value the engine's canonical JSON Schema describes; as a
+/// parameter's (`input`), an integer takes a BigInt too, which `.run()` writes as its digits.
+fn schema_type(schema: &Value, beside_objects: bool, input: bool) -> String {
     if schema == &Value::Bool(false) {
         return "never".into();
     }
     let Some(m) = schema.as_object() else { return JSON_TYPE.into() };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         let shared = beside_objects || object_alternatives(schema) > 1;
-        return union(any_of.iter().map(|s| schema_type(s, shared)).collect());
+        return union(any_of.iter().map(|s| schema_type(s, shared, input)).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
         return union(values.iter().map(literal_type).collect());
@@ -754,11 +790,13 @@ fn schema_type(schema: &Value, beside_objects: bool) -> String {
     if m.contains_key("not") {
         return "never".into();
     }
-    let kinds = kinds_of(m);
+    // A parameter's integer, `number | bigint`, holds every number it takes.
+    let all = kinds_of(m);
+    let kinds: Vec<&String> = all.iter().filter(|k| !(input && k.as_str() == "number" && all.iter().any(|x| x == "integer"))).collect();
     if kinds.is_empty() {
         return JSON_TYPE.into();
     }
-    union(kinds.iter().map(|k| schema_kind_type(k, m, beside_objects)).collect())
+    union(kinds.iter().map(|k| schema_kind_type(k, m, beside_objects, input)).collect())
 }
 
 fn kinds_of(m: &Map<String, Value>) -> Vec<String> {
@@ -780,15 +818,16 @@ fn object_alternatives(schema: &Value) -> usize {
     usize::from(kinds_of(m).iter().any(|k| k == "object"))
 }
 
-fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool) -> String {
+fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool) -> String {
     match kind {
         "string" => "string".into(),
-        "integer" | "number" => "number".into(),
+        "integer" => if input { "number | bigint" } else { "number" }.into(),
+        "number" => "number".into(),
         "boolean" => "boolean".into(),
         "null" => "null".into(),
         "array" => {
-            let prefix: Vec<String> = m.get("prefixItems").and_then(Value::as_array).map(|p| p.iter().map(|s| schema_type(s, false)).collect()).unwrap_or_default();
-            let rest = m.get("items").map_or_else(|| JSON_TYPE.to_string(), |s| schema_type(s, false));
+            let prefix: Vec<String> = m.get("prefixItems").and_then(Value::as_array).map(|p| p.iter().map(|s| schema_type(s, false, input)).collect()).unwrap_or_default();
+            let rest = m.get("items").map_or_else(|| JSON_TYPE.to_string(), |s| schema_type(s, false, input));
             if prefix.is_empty() {
                 return if rest == "never" { "[]".into() } else { format!("{}[]", grouped(&rest)) };
             }
@@ -803,16 +842,17 @@ fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool) ->
             let empty = Map::new();
             let properties = m.get("properties").and_then(Value::as_object).unwrap_or(&empty);
             let required = m.get("required").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let mut fields: Vec<String> = js_entries(properties).into_iter().map(|(key, value)| format!("{}{}: {}", ident(key), if required.iter().any(|r| r.as_str() == Some(key)) { "" } else { "?" }, schema_type(value, false))).collect();
+            let mut fields: Vec<String> = js_entries(properties).into_iter().map(|(key, value)| format!("{}{}: {}", ident(key), if required.iter().any(|r| r.as_str() == Some(key)) { "" } else { "?" }, schema_type(value, false, input))).collect();
             let additional = m.get("additionalProperties");
             let rest = match additional {
                 None | Some(Value::Bool(false)) => "never".to_string(),
-                Some(s) => schema_type(s, false),
+                Some(s) => schema_type(s, false, input),
             };
             let open = additional.is_none() || rest == JSON_TYPE;
             let signature = if fields.is_empty() { rest != "never" } else { (rest != "never" && rest != JSON_TYPE) || (open && beside_objects) };
             if signature {
-                let of = if fields.is_empty() { rest.clone() } else { format!("{JSON_TYPE} | undefined") };
+                // A parameter's named field may hold a BigInt, which `Json` doesn't, so a signature beside one is `unknown`.
+                let of = if fields.is_empty() { rest.clone() } else if input && fields.iter().any(|f| f.contains("bigint")) { "unknown".to_string() } else { format!("{JSON_TYPE} | undefined") };
                 fields.push(format!("[key: string]: {of}"));
             }
             if !fields.is_empty() {
@@ -863,7 +903,7 @@ fn union(parts: Vec<String>) -> String {
 
 /// An enum's values as TypeScript's literal types, where its base renders as the primitive they are values of.
 fn enum_literal(t: &Value, base: &str) -> String {
-    let values: Vec<&str> = items(&t["values"]).iter().map(|v| v.as_str().unwrap_or_default()).collect();
+    let values: Vec<&str> = items(&t["values"]).iter().map(|v| v["value"].as_str().unwrap_or_default()).collect();
     match (kind(&t["type"]), base) {
         ("boolean", "boolean") | ("integer", "number") | ("float", "number") => values.join(" | "),
         ("integer", "bigint") => values.iter().map(|v| format!("{v}n")).collect::<Vec<_>>().join(" | "),
@@ -917,11 +957,12 @@ fn grouped(ts: &str) -> String {
 
 /// The last of each name, as an object keeps the last of two keys of one name.
 fn last_of_each_name(items: &[Value]) -> Vec<&Value> {
-    items.iter().enumerate().filter(|(i, item)| !items[i + 1..].iter().any(|later| later["name"] == item["name"])).map(|(_, item)| item).collect()
+    let last: HashMap<String, usize> = items.iter().enumerate().map(|(i, item)| (item["name"].to_string(), i)).collect();
+    items.iter().enumerate().filter(|(i, item)| last[&item["name"].to_string()] == *i).map(|(_, item)| item).collect()
 }
 
 /// An object type of JSON-encoded fields, each nullable as the engine says.
-fn render_fields(fields: &[Value], dialect: &str, extra: Option<&Value>) -> String {
+fn render_fields(fields: &[Value], dialect: Dialect, extra: Option<&Value>) -> String {
     let fields = last_of_each_name(fields);
     let slot = |s: &Value| {
         let ty = render_type(&s["type"], true, dialect, NO_CODECS);
@@ -947,15 +988,43 @@ fn render_fields(fields: &[Value], dialect: &str, extra: Option<&Value>) -> Stri
 }
 
 /// The type a parameter accepts (src/render.ts, `renderParamType`).
-fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Value>, codecs: &Value) -> String {
+fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>, codecs: &Value) -> String {
     if let Some(codec) = leaf_codec(t, dialect, codecs) {
         return codec_type(&codec, t, &|e| render_param_type(e, dialect, true, None, NO_CODECS), true);
     }
     let kind = column_kind(t, dialect);
+    // A ClickHouse parameter's type says all of it: whether an array's elements or a tuple's may be
+    // NULL, and a tuple's names. A wide integer takes a BigInt, or a number that is whole.
+    if dialect == Dialect::Clickhouse {
+        let slot = |s: &Value| {
+            let ty = render_param_type(&s["type"], dialect, false, None, codecs);
+            if is_true(&s["nullable"]) {
+                or_null(&ty)
+            } else {
+                ty
+            }
+        };
+        match self::kind(t) {
+            "array" => return format!("{}[]", grouped(&slot(&t["element"]))),
+            "struct" => {
+                let fields = items(&t["fields"]);
+                if fields.is_empty() {
+                    return "Record<never, never>".into();
+                }
+                let each: Vec<String> = last_of_each_name(fields).into_iter().map(|f| format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), slot(f))).collect();
+                return format!("{{ {} }}", each.join("; "));
+            }
+            "tuple" => return format!("[{}]", items(&t["elements"]).iter().map(slot).collect::<Vec<_>>().join(", ")),
+            _ => {}
+        }
+        if kind == "int8" {
+            return "number | bigint".into();
+        }
+    }
     if self::kind(t) == "json" {
         return match t.get("schema") {
             None => JSON_INPUT_TYPE.into(),
-            Some(_) => schema_type(&schema_of(t), false),
+            Some(_) => schema_type(&schema_of(t), false, true),
         };
     }
     if members.is_some() {
@@ -968,7 +1037,9 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
             let fields: Vec<String> = items(&record["fields"])
                 .iter()
                 .map(|f| {
-                    let ty = render_param_type(&f["type"], dialect, true, None, codecs);
+                    // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
+                    let json_array = dialect == Dialect::Postgres && column_kind(&f["type"], dialect) == "json[]" && self::kind(&f["type"]["element"]["type"]) == "json";
+                    let ty = if json_array { format!("(Exclude<{}, readonly unknown[]> | null)[]", render_param_type(&f["type"]["element"]["type"], dialect, true, None, codecs)) } else { render_param_type(&f["type"], dialect, true, None, codecs) };
                     format!("{}{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["optional"]) { "?" } else { "" }, if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
                 })
                 .collect();
@@ -976,11 +1047,11 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
             return if self::kind(t) == "struct" { row } else { format!("readonly {row}[]") };
         }
     }
-    if dialect == "postgres" && matches!(self::kind(t), "range" | "multirange") {
+    if dialect == Dialect::Postgres && matches!(self::kind(t), "range" | "multirange") {
         let range = range_of(&render_param_type(&t["subtype"], dialect, false, None, codecs), true);
         return if self::kind(t) == "range" { range } else { format!("({range})[]") };
     }
-    if dialect == "postgres" && self::kind(t) == "struct" && members.is_none() && kind != "text" {
+    if dialect == Dialect::Postgres && self::kind(t) == "struct" && members.is_none() && kind != "text" {
         if !is_row_kind(&kind) {
             return render_type(t, false, dialect, codecs);
         }
@@ -988,8 +1059,8 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
         if fields.is_empty() {
             return "Record<never, never>".into();
         }
-        let each: Vec<String> = fields
-            .iter()
+        let each: Vec<String> = last_of_each_name(fields)
+            .into_iter()
             .map(|f| {
                 let ty = render_param_type(&f["type"], dialect, true, None, codecs);
                 format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
@@ -997,7 +1068,7 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
             .collect();
         return format!("{{ {} }}", each.join("; "));
     }
-    if dialect != "sqlite" {
+    if dialect != Dialect::Sqlite {
         if kind == "int8" {
             return "number | bigint | string".into();
         }
@@ -1005,7 +1076,7 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
             return "string".into();
         }
     }
-    if dialect == "sqlite" {
+    if dialect == Dialect::Sqlite {
         match kind.as_str() {
             "int" => return "number".into(),
             "int8" => return "number | bigint".into(),
@@ -1014,22 +1085,25 @@ fn render_param_type(t: &Value, dialect: &str, in_row: bool, members: Option<&Va
             _ => {}
         }
     }
-    if dialect == "mysql" && kind == "bool" && self::kind(t) != "boolean" {
+    if dialect == Dialect::Mysql && kind == "bool" && self::kind(t) != "boolean" {
         return "boolean | number".into();
     }
     if kind == "bytes" {
         return "Uint8Array".into();
     }
-    if kind == "decimal" && dialect != "sqlite" {
+    if kind == "decimal" && dialect != Dialect::Sqlite {
         return "string".into();
     }
     if self::kind(t) == "array" {
-        if dialect == "postgres" && kind == "text" && bare_name(&t["element"]["type"]) == "record" {
+        if dialect == Dialect::Postgres && kind == "text" && bare_name(&t["element"]["type"]) == "record" {
             return "string | string[]".into();
         }
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
             let inner = if in_row { or_null(&element) } else { element };
+            if nests_any_deep(t) {
+                return format!("NestedArray<{inner}>");
+            }
             return if UNION_MARK.is_match(&inner) { format!("({inner})[]") } else { format!("{inner}[]") };
         }
     }
@@ -1114,25 +1188,24 @@ fn object_type(fields: &[(String, Option<&str>)]) -> String {
 /// The diagnostic code of a statement the database refused (src/engine-core.ts, `DIAGNOSTIC.refused`).
 const REFUSED: u64 = 6;
 
-fn module_types(written: &Value, dialect: &str, codecs: &Value, allow_nested_arrays: bool) -> ModuleTypes {
+fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> ModuleTypes {
     let empty = Map::new();
     let domains = written.get("domains").and_then(Value::as_object).unwrap_or(&empty);
     let based = |t: &Value| if domains.is_empty() { t.clone() } else { with_bases(t, domains) };
-    let params: Vec<Value> = items(&written["params"]).iter().map(|p| with_type(p, based(&p["type"]))).collect();
-    let columns: Vec<Value> = items(&written["columns"])
-        .iter()
-        .map(|c| {
-            let ty = based(&c["type"]);
-            with_type(c, if allow_nested_arrays { mark_nesting(&ty) } else { ty })
-        })
-        .collect();
+    // A parameter nests where the project lets columns nest, so it takes back what a column of its type returns.
+    let nesting = |slot: &Value, parameter: bool| {
+        let ty = based(&slot["type"]);
+        with_type(slot, if allow_nested_arrays { mark_nesting(&ty, parameter) } else { ty })
+    };
+    let params: Vec<Value> = items(&written["params"]).iter().map(|p| nesting(p, true)).collect();
+    let columns: Vec<Value> = items(&written["columns"]).iter().map(|c| nesting(c, false)).collect();
     let cardinality = match written["cardinality"].as_str().unwrap_or("many") {
         "at_most_one" => "maybeOne",
         other => other,
     }
     .to_string();
     let refused = items(&written["diagnostics"]).iter().any(|d| d["code"].as_u64() == Some(REFUSED));
-    if refused || dialect == "postgres" && written.get("kind").is_none_or(Value::is_null) {
+    if refused || dialect == Dialect::Postgres && written.get("kind").is_none_or(Value::is_null) {
         return ModuleTypes { params: "unknown".into(), row: "unknown".into(), cardinality, analyzed: false };
     }
     let column_types: Vec<(String, Option<&str>)> = last_of_each_name(&columns)
@@ -1526,7 +1599,7 @@ mod tests {
             json!([{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }]),
             "at_most_one",
         );
-        let p = printed(&a, "postgres", &Value::Null, false);
+        let p = printed(&a, Dialect::Postgres, &Value::Null, false);
         assert_eq!(p.text(), "type Params = { id: number | bigint | string };\ntype Returns = { id: bigint; bio: string | null } | null;\n");
     }
 
@@ -1544,8 +1617,50 @@ mod tests {
     fn codecs_give_a_family_another_type() {
         let a = analysis(json!([{ "name": "price", "type": { "kind": "decimal", "label": "numeric" } }, { "name": "at", "type": { "kind": "instant", "label": "timestamptz" } }]), json!([]), "many");
         let codecs = json!({ "decimal": "number", "instant": "Temporal.Instant" });
-        assert_eq!(printed(&a, "postgres", &codecs, false).text(), "type Returns = { price: number; at: Temporal.Instant }[];\n");
-        assert_eq!(printed(&a, "postgres", &Value::Null, false).text(), "type Returns = { price: string; at: string }[];\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &codecs, false).text(), "type Returns = { price: number; at: Temporal.Instant }[];\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).text(), "type Returns = { price: string; at: string }[];\n");
+    }
+
+    #[test]
+    fn an_array_of_a_type_structured_as_an_array_nests_at_any_depth() {
+        let bit = json!({ "kind": "array", "size": { "exact": 3 }, "element": { "type": { "kind": "boolean" } }, "label": "bit" });
+        let float8 = json!({ "kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "label": "float8" });
+        let point = json!({ "kind": "struct", "fields": [{ "name": "x", "type": float8 }, { "name": "y", "type": float8 }], "label": "point" });
+        let lseg = json!({ "kind": "array", "size": { "exact": 2 }, "element": { "type": point }, "label": "lseg" });
+        let array_of = |label: &str, ty: &Value| json!({ "kind": "array", "label": label, "element": { "nullable": true, "type": ty } });
+        let a = analysis(
+            json!([
+                { "name": "flags", "type": array_of("_bit", &bit) },
+                { "name": "segments", "type": array_of("_lseg", &lseg) },
+                // `array[flags, flags]`: a level the statement builds over the column's array.
+                { "name": "stacked", "type": { "kind": "array", "label": "_bit", "element": { "type": array_of("_bit", &bit) } } },
+            ]),
+            json!([]),
+            "many",
+        );
+        assert_eq!(
+            printed(&a, Dialect::Postgres, &Value::Null, true).text(),
+            "type Returns = {\n  flags: NestedArray<string | null>;\n  segments: NestedArray<{ x: number; y: number }[] | null>;\n  stacked: NestedArray<string | null>[];\n}[];\n"
+        );
+    }
+
+    #[test]
+    fn an_array_parameter_nests_at_any_depth_where_columns_do() {
+        let int4 = json!({ "kind": "integer", "bits": 32, "label": "int4" });
+        let a = analysis(json!([]), json!([{ "name": "cells", "type": { "kind": "array", "label": "_int4", "element": { "type": int4 } } }]), "none");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).text(), "type Params = { cells: number[] };\ntype Returns = void;\n");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, true).text(), "type Params = { cells: NestedArray<number> };\ntype Returns = void;\n");
+        // An array of whole arrays, a domain's over `int4[]`, keeps one level outside them, which a parameter writes each of whole.
+        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "type": { "kind": "array", "label": "public.ints", "element": { "type": int4 } } } });
+        let mut b = analysis(json!([]), json!([{ "name": "x", "type": ints }]), "none");
+        b["domains"] = json!({ "public.ints": "_int4" });
+        assert_eq!(printed(&b, Dialect::Postgres, &Value::Null, true).text(), "type Params = { x: NestedArray<number>[] };\ntype Returns = void;\n");
+        // A JSON element may be an array itself, which a parameter writes whole.
+        let docs = analysis(json!([]), json!([{ "name": "docs", "type": { "kind": "array", "label": "_jsonb", "element": { "type": { "kind": "json", "label": "jsonb" } } } }]), "none");
+        assert_eq!(printed(&docs, Dialect::Postgres, &Value::Null, true).text(), printed(&docs, Dialect::Postgres, &Value::Null, false).text());
+        // A column of it too, which `.run()` holds to one dimension under the flag.
+        let column = analysis(json!([{ "name": "docs", "type": { "kind": "array", "label": "_jsonb", "element": { "nullable": true, "type": { "kind": "json", "label": "jsonb" } } } }]), json!([]), "many");
+        assert_eq!(printed(&column, Dialect::Postgres, &Value::Null, true).text(), printed(&column, Dialect::Postgres, &Value::Null, false).text());
     }
 
     #[test]
@@ -1558,16 +1673,43 @@ mod tests {
             json!([]),
             "many",
         );
-        assert_eq!(printed(&a, "postgres", &Value::Null, false).returns, "{\n  /** The user's id */\n  identifier: number;\n  email_address: string;\n}[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).returns, "{\n  /** The user's id */\n  identifier: number;\n  email_address: string;\n}[]");
         assert_eq!(format_type("{ a: string; b: number }", 10), "{\n  a: string;\n  b: number;\n}");
         assert_eq!(format_type(r#"import("geojson").Point & { srid: number }"#, 10), r#"import("geojson").Point & { srid: number }"#);
+    }
+
+    #[test]
+    fn an_array_of_a_domain_over_an_array_type_holds_whole_arrays_at_each_level() {
+        // `create domain ints as int4[]; create table d (x ints[] not null)`.
+        let int4 = json!({ "kind": "integer", "bits": 32, "label": "int4" });
+        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "nullable": true, "type": { "kind": "array", "label": "public.ints", "element": { "nullable": true, "type": int4 } } } });
+        let mut a = analysis(json!([{ "name": "x", "type": ints }]), json!([]), "many");
+        a["domains"] = json!({ "public.ints": "_int4" });
+        assert_eq!(column_kind(&with_bases(&ints, a["domains"].as_object().unwrap()), Dialect::Postgres), "{int[]}[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, false).returns, "{ x: ((number | null)[] | null)[] }[]");
+        assert_eq!(printed(&a, Dialect::Postgres, &Value::Null, true).returns, "{ x: NestedArray<NestedArray<number | null> | null> }[]");
+    }
+
+    #[test]
+    fn a_clickhouse_variant_is_whichever_of_its_types_its_value_has() {
+        // `Variant(Array(UInt8), String)`, and a Variant with a member of no known type.
+        let bytes = json!({ "kind": "array", "element": { "type": { "kind": "integer", "bits": 8, "unsigned": true, "label": "UInt8" } } });
+        let a = analysis(
+            json!([
+                { "name": "v", "nullable": true, "type": { "kind": "union", "members": [bytes.clone(), { "kind": "text", "label": "String" }] } },
+                { "name": "w", "nullable": true, "type": { "kind": "union", "members": [bytes, { "kind": "unknown" }] } },
+            ]),
+            json!([]),
+            "many",
+        );
+        assert_eq!(printed(&a, Dialect::Clickhouse, &Value::Null, false).returns, "{ v: number[] | string | null; w: unknown | null }[]");
     }
 
     #[test]
     fn a_statement_the_database_refused_is_unknown() {
         let mut a = analysis(json!([]), json!([]), "many");
         a["diagnostics"] = json!([{ "message": "no", "start": 0, "length": 1, "code": 6 }]);
-        assert_eq!(printed(&a, "sqlite", &Value::Null, false).text(), "type Params = unknown;\ntype Returns = unknown;\n");
+        assert_eq!(printed(&a, Dialect::Sqlite, &Value::Null, false).text(), "type Params = unknown;\ntype Returns = unknown;\n");
         assert_eq!(Printed::unknown().text(), "type Params = unknown;\ntype Returns = unknown;\n");
     }
 
@@ -1582,12 +1724,15 @@ mod tests {
     #[test]
     fn a_json_schema_reads_as_its_type() {
         let schema = json!({ "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": ["integer", "null"] } }, "required": ["a"], "additionalProperties": false });
-        assert_eq!(schema_type(&schema, false), "{ a: string; b?: number | null }");
-        assert_eq!(schema_type(&json!({ "enum": ["x", 1, 1.5, true, null] }), false), r#""x" | 1 | 1.5 | true | null"#);
-        assert_eq!(schema_type(&json!({ "type": "object" }), false), "Record<string, Json>");
+        assert_eq!(schema_type(&schema, false, false), "{ a: string; b?: number | null }");
+        assert_eq!(schema_type(&json!({ "enum": ["x", 1, 1.5, true, null] }), false, false), r#""x" | 1 | 1.5 | true | null"#);
+        assert_eq!(schema_type(&json!({ "type": "object" }), false, false), "Record<string, Json>");
         // An array index comes first, as JavaScript orders an object's keys.
         let keyed = json!({ "type": "object", "properties": { "name": { "type": "string" }, "10": { "type": "null" }, "2": { "type": "boolean" }, "01": { "type": "null" } }, "required": ["name"], "additionalProperties": false });
-        assert_eq!(schema_type(&keyed, false), r#"{ "2"?: boolean; "10"?: null; name: string; "01"?: null }"#);
+        assert_eq!(schema_type(&keyed, false, false), r#"{ "2"?: boolean; "10"?: null; name: string; "01"?: null }"#);
+        // A parameter's integer takes a BigInt, and holds the numbers beside it.
+        assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": ["integer", "number", "null"] } }), false, true), "(number | bigint | null)[]");
+        assert_eq!(schema_type(&json!({ "type": "integer" }), false, false), "number");
         assert_eq!(literal_type(&json!({ "b": 1, "1": 2 })), r#"{ "1": 2; b: 1 }"#);
     }
 }

@@ -1,0 +1,7 @@
+aggregate_join.sql: many () -> { rx: int8, q: int8 }
+count_beside.sql: one () -> { n: int8 }
+cte_pair.sql: one () -> { x: int4, q: int4 }
+derived_pair.sql: one () -> { x: int4 }
+expression.sql: one () -> { z: int4 }
+null_column.sql: one () -> { x: int4? }
+outer.sql: one () -> { y: int4? }

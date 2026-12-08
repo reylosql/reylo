@@ -52,7 +52,7 @@ datetime_concat.sql: at_most_one (a: varchar, b: varchar) -> { at: datetime }
 datetime_micro.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_micro_decimal.sql: at_most_one () -> { at6: datetime }
 datetime_micro_double.sql: at_most_one () -> { at6: datetime }
-datetime_micro_number.sql: at_most_one (n: int32) -> { at6: datetime }
+datetime_micro_number.sql: many (n: int32) -> { at6: datetime }
 datetime_micro_scan.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_now.sql: many () -> { at: datetime }
 datetime_number.sql: at_most_one () -> { at: datetime }
@@ -86,6 +86,8 @@ float_scan.sql: at_most_one (f: double) -> { f: float }
 function_of_another_collation.sql: many (x: varchar) -> { latin: varchar(≤20, windows-1252) }
 functional_key.sql: many (email: varchar) -> { id: int }
 functional_key_column.sql: many (email: varchar) -> { id: int }
+in_one_value.sql: at_most_one (id: int32) -> { name: varchar(≤20) }
+in_paren_subquery.sql: many (b: int32) -> { a: int }
 int_abs.sql: at_most_one (id: int32) -> { id: int }
 int_alias.sql: at_most_one (id: int32) -> { id: int }
 int_and_more.sql: at_most_one (id: int32, skip: varchar) -> { id: int, name: varchar(≤20) }
@@ -104,7 +106,7 @@ int_double_ampersand.sql: at_most_one (id: int32) -> { id: int }
 int_float_literal.sql: at_most_one () -> { id: int }
 int_for_update.sql: at_most_one (id: int32) -> { id: int }
 int_hex_literal.sql: many () -> { id: int }
-int_in.sql: many (id: int32) -> { id: int }
+int_in.sql: at_most_one (id: int32) -> { id: int }
 int_in_two.sql: many (a: int32, b: int32) -> { id: int }
 int_invisible_key.sql: at_most_one (id: int32) -> { id: int, at: timestamp }
 int_is_true.sql: many (id: int32) -> { id: int }
@@ -131,6 +133,18 @@ int_view.sql: at_most_one (id: int32) -> { id: int | bigint }
 int_xor.sql: many (id: int32) -> { id: int }
 prefix_key.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
 prefix_key_scan.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
+row_equal.sql: at_most_one (tenant: int32, slug: varchar) -> { id: int }
+row_in_one_row.sql: many (tenant: int32, slug: varchar) -> { id: int }
+row_in_one_row_temporal.sql: many () -> { a: datetime }
+row_in_paren_subquery.sql: many (v: int32) -> { v: int? }
+row_in_subquery.sql: many (id: int32) -> { id: int }
+row_in_subquery_many.sql: many (name: varchar) -> { id: int }
+row_in_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
+row_in_subquery_numbers_many.sql: many (a: int32) -> { v: int? }
+row_subquery.sql: many (id: int32) -> { id: int }
+row_subquery_correlated.sql: many () -> { id: int }
+row_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
+row_subquery_ordered_by_correlated.sql: many () -> { a: int }
 set_param.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
 set_scan.sql: at_most_one (flags: set{text('x' | 'y')}) -> { flags: set{text('x' | 'y')} }
 system_variable_key.sql: many () -> { id: int }
@@ -145,7 +159,7 @@ text_from_base64.sql: at_most_one (e: varchar) -> { id: int }
 text_hex_literal.sql: at_most_one () -> { id: int }
 text_literal.sql: at_most_one () -> { id: int }
 text_lower.sql: at_most_one (e: varchar) -> { id: int }
-text_md5.sql: many (e: varchar) -> { id: int }
+text_md5.sql: at_most_one (e: varchar) -> { id: int }
 text_nullable_key.sql: at_most_one (nick: varchar) -> { id: int }
 text_nullable_key_is_null.sql: many () -> { id: int }
 text_nullable_key_null_safe.sql: many (nick: varchar) -> { id: int }

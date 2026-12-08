@@ -1,4 +1,3 @@
-import type { Plugin } from 'vite';
 import { SHOW_RUST } from './languages.ts';
 
 /** The page that is Rust's alone. The site always builds it, at /rust; while SHOW_RUST is off it is unlisted. */
@@ -21,8 +20,8 @@ const wrapped = (tag: string) => [new RegExp(`^<${tag}>\\n[\\s\\S]*?\\n</${tag}>
 const tags = (tag: string) => [new RegExp(`^</?${tag}>\\n`, 'gm'), new RegExp(`</?${tag}>`, 'g')] as const;
 
 /**
- * A file of content/ as the site builds it. `<Rust>…</Rust>` wraps what the docs say only while
- * they show Rust, and `<NoRust>…</NoRust>` what they say only while they don't (lib/languages.ts),
+ * A file of content/ with its Rust content kept or left out, as builtContent reads it first
+ * (lib/built-content.ts). `<Rust>…</Rust>` wraps what the docs say only while they show Rust, and `<NoRust>…</NoRust>` what they say only while they don't (lib/languages.ts),
  * whether a phrase inside a line, as in the frontmatter, or whole blocks between tags on lines of
  * their own. The one left out goes with its tags, and the other keeps its content without them, so
  * that MDX never sees either tag, and a code tab inside one joins the tabs around it. While the docs
@@ -35,23 +34,4 @@ export function rustContent(source: string): string {
   for (const pattern of tags(shown)) out = out.replace(pattern, '');
   if (!SHOW_RUST) out = out.replace(/^<LanguagePanel value="Rust">\n[\s\S]*?\n<\/LanguagePanel>\n/gm, '');
   return out;
-}
-
-/**
- * Every file of content/ through rustContent before fumadocs-mdx compiles it, which reads the code
- * Vite hands it: its own transform is ordered `pre` too, so this plugin goes first in the list.
- */
-export function rustContentPlugin(): Plugin {
-  return {
-    name: 'reylo:rust-content',
-    enforce: 'pre',
-    transform: {
-      order: 'pre',
-      filter: { id: /\/content\/.*\.mdx(\?|$)/ },
-      handler(code) {
-        const out = rustContent(code);
-        return out === code ? null : { code: out, map: null };
-      },
-    },
-  };
 }

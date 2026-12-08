@@ -1,0 +1,11 @@
+leader_all.sql: at_most_one () -> { name: text(¬NUL, 'default'), leader_id: text(¬NUL) }
+lowered.sql: many () -> { name: text(¬NUL) } key (name)
+null_literal.sql: many () -> { id: int4 } key (id)
+nullable_key.sql: many () -> { k: text(¬NUL, 'a')?, v: int4? }
+session_cast.sql: many () -> { id: timestamptz } key (id)
+session_converted.sql: many () -> { id: timestamptz } key (id)
+singleton_all.sql: at_most_one () -> { id: int4, v: text(¬NUL) }
+singleton_update.sql: at_most_one () -> { v: text(¬NUL) }
+singleton_where.sql: at_most_one (v: text(¬NUL)) -> { id: int4, v: text(¬NUL) }
+two_values.sql: many () -> { id: int4 } key (id)
+unvalidated.sql: many () -> { id: int4, v: text(¬NUL)? } key (id)

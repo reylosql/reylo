@@ -5,10 +5,14 @@ description: Every command and flag of the reylo command, with where each is cov
 
 Every command and flag of `reylo`.
 
-In a JavaScript project, run it with `npx reylo`. Elsewhere, install the binary on its own:
+Install the `reylo` CLI (or run `npx reylo` inside a JavaScript project):
 
 ```bash tab="Homebrew"
 brew install reylosql/tap/reylo
+```
+
+```bash tab="npm"
+npm install --global reylo
 ```
 
 ```bash tab="curl"
@@ -32,10 +36,10 @@ To pin a version, name it in mise's `mise.toml`. Every developer and CI job then
 
 ```toml title="mise.toml"
 [tools]
-"github:reylosql/reylo" = "0.8.0"
+reylo = "{{version}}"
 ```
 
-The scripts take `REYLO_VERSION=0.8.0`. The image takes a tag, as `ghcr.io/reylosql/reylo:0.8.0`.
+The scripts take `REYLO_VERSION={{version}}`. The image takes a tag, as `ghcr.io/reylosql/reylo:{{version}}`.
 
 Each command reads the database your project names, as the type check does:
 
@@ -43,21 +47,25 @@ Each command reads the database your project names, as the type check does:
 Usage: reylo <command> [flags]
 
 Commands:
-  analyze <paths>          Print what Reylo infers for each statement
-    --sql <statement>      Read this statement, in place of files
-    --url <url>            The database, in place of the project's
-    --format <format>      json, the default, yaml or typescript
+  analyze <paths>          Print the types Reylo infers for each statement
+    --sql <statement>      Analyze this statement instead of files
+    --url <url>            Use this database instead of the project's
+    --format <format>      json (the default), yaml or typescript
 <Rust>
     --format rust          Print each statement's Rust module for sqlx
-
-  generate <generator>     Write each .sql file's module for a language
-    --out <file>           Write every module into one file
 </Rust>
-  migrate <command>        Write, check and run your migrations
+  lint <paths>             Check statements for errors and missing indexes
+    --watch                Check again on each save
+    --url <url>            Use this database instead of the project's
+  generate [generator]     Run generators from .reylo.yaml, or a built-in
+                           generator
+    --out <file>           The file to write (built-in generators)
+    --url <url>            Use this database instead of the project's
+  migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
-    --url <url>            The database, in place of the project's
+    --url <url>            Use this database instead of the project's
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -69,7 +77,7 @@ Flags:
 
 ## `reylo analyze`
 
-Prints what Reylo [infers](/inference) for each statement. Given this query:
+Prints what Reylo [infers](/docs/inference) for each statement ([details](/docs/reylo/cli#reylo-analyze)). Given this query:
 
 ```sql title="queries/get_user.sql"
 -- One user, by id.
@@ -133,16 +141,16 @@ Each field of the result:
 | `sql` | The statement as the database runs it, with the database's own placeholders |
 | `kind` | What the statement does: `select`, `insert`, `update`, `delete`, `merge` or `other` |
 | `comment` | The comment before the statement |
-| `params` | Each parameter's name and [type](/typedefs) |
+| `params` | Each parameter's name and [type](/docs/typedefs) |
 | `result` | Each column's name and type, and the cardinality: how many rows the statement returns |
 | `capabilities` | The tables the statement reads or writes |
 | `diagnostics` | What the database reports where it refuses the statement |
 
-All type information is presented using the [Reylo Type Defs](/typedefs) specification.
+All type information follows the [Reylo Type Defs](/docs/typedefs) specification.
 
-<Callout type="warning" title="A developing API">
+<Callout title="Preview">
 
-Reylo Type Defs is still changing. For now, consider it an internal detail of Reylo, and don't build on it.
+[Reylo Type Defs](/docs/typedefs) is in preview until 1.0.0, so fields may still change. It's designed for building [custom code generators](/docs/reylo/cli#custom-codegen) and tooling on top of Reylo.
 
 </Callout>
 
@@ -154,6 +162,8 @@ reylo analyze queries
 reylo analyze 'queries/**/*.sql'
 reylo analyze --sql 'select count(*) as n from users'
 ```
+
+Directory searches skip `node_modules`, build folders and hidden folders except `.server`. Git-ignored files are skipped unless you name the ignored directory itself.
 
 Piped, each statement prints as one line of JSON:
 
@@ -190,46 +200,141 @@ queries/broken.sql:4:7: column u.emial does not exist (42703)
         ^^^^^^^
 ```
 
+Filters or joins with no serving index print a warning on stderr without changing stdout or the exit code:
+
+```terminal
+$ reylo analyze q > types.json
+q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name
+  select id from users where name = :name
+                 ^^^^^
+```
+
+## `reylo lint`
+
+Checks every `.sql` statement against your dev database for errors and missing indexes. Nothing executes and no rows are needed:
+
+```terminal
+$ reylo lint queries
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+queries/post.sql:3:25: operator does not exist: text = integer (42883)
+  join users u on u.email = p.author_id
+                          ^
+
+✗ Errors in 2 of 3 statements
+```
+
+It also plans each statement with `EXPLAIN` to catch unindexed filters and joins on Postgres, MySQL, and SQLite:
+
+```terminal
+$ reylo lint q
+q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
+  select id, at from calls where status = :status
+                     ^^^^^
+q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
+  from workspaces w
+       ^^^^^^^^^^
+
+✗ Missing indexes: 2 of 4 statements read every row of a table
+```
+
+After adding indexes on `calls (status)` and `workspaces (name)`:
+
+```terminal
+$ reylo lint q
+✓ No errors or missing indexes in 4 statements
+```
+
+Pass `--watch` to check again when a `.sql` file is saved, added, or removed:
+
+```terminal
+$ reylo lint queries --watch
+Watching queries (checks on save, Ctrl-C to stop)
+
+06:39:15
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+
+✗ Errors in 1 of 3 statements
+
+06:39:19
+✓ No errors or missing indexes in 3 statements
+```
+
+Pass files, directories, or quoted globs. Use `-` for standard input, and `--url` to target another database:
+
+```sh
+reylo lint q/calls_by_status.sql
+reylo lint q
+reylo lint 'q/**/*.sql'
+reylo lint - < q/calls_by_status.sql
+reylo lint q --watch
+```
+
+The command exits with 0 when every statement is clean. It exits with 1 on any error or missing index, and 2 if the database or input cannot be read.
+
+What `reylo lint` checks:
+
+- **Errors.** Checks every statement against the database, including untyped parameters, using the same diagnostics as `reylo analyze`.
+- **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Queries asking for every row and `order by` sorts aren't reported.
+- **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite. ClickHouse and SQL Server check errors only.
+- **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+- **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
+
+Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+
 ## `reylo migrate`
 
-Write, check and run your [migrations](/migrate/docs#cli-reylo-migrate):
+Write, check and run your [migrations](/docs/migrate/cli):
 
 ```terminal
 Usage: reylo migrate <command> [flags]
 
 Commands:
-  init                     Start from this database
-    --schema <name>        A schema to read (Postgres; public by default)
-  new <name>               Write the next migration, from schema.sql or this database
-    --drop <names>         Accept what it drops: tables and columns
-    --rename <old>=<new>   Say a table or column was renamed
-    --blocking             Accept a statement that blocks writes while it reads every row
-  dev                      Take this database to the migrations, and lock them
+  init                     Start migrations from this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
-    --dry-run              Try it on a shadow database, running nothing here
+    --dry-run              Try it on a shadow database, without running it here
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
 
 ### `init`
 
-Starts your migrations from an existing database:
+Starts your migrations from an existing database ([details](/docs/migrate/cli#init)):
 
 ```sh
 reylo migrate init
-reylo migrate init --schema app
+reylo migrate init --schema public --schema billing
 ```
 
 ### `new`
 
-Writes the next migration, from your change to `schema.sql`:
+Writes the next migration from your change to `schema.sql` ([details](/docs/migrate/cli#new)):
 
 ```sh
 reylo migrate new add_bio
@@ -240,7 +345,7 @@ reylo migrate new add_bio --blocking
 
 ### `dev`
 
-Takes your development database to your migrations, and writes the lock:
+Applies pending migrations to your development database, rewinding if needed, and writes the lock ([details](/docs/migrate/cli#dev)). A rewind may drop data:
 
 ```sh
 reylo migrate dev
@@ -248,16 +353,22 @@ reylo migrate dev
 
 ### `deploy`
 
-Runs the lock's pending migrations, with no shadow database:
+Runs the lock's pending migrations with no shadow database ([details](/docs/migrate/cli#deploy)):
 
 ```sh
 reylo migrate deploy
 reylo migrate deploy --dry-run
 ```
 
+On [Aurora DSQL](/docs/aurora-dsql#migrations), a `--url` with no password signs in with your AWS credentials:
+
+```sh
+reylo migrate deploy --url postgres://abc123.dsql.us-east-1.on.aws/postgres
+```
+
 ### `status`
 
-Checks that a database and your files are in step, changing nothing:
+Checks that a database and your files are in step without changing anything ([details](/docs/migrate/cli#status)):
 
 ```sh
 reylo migrate status
@@ -266,15 +377,23 @@ reylo migrate status --url $PROD_URL
 
 ### `lock`
 
-Writes the lock from your database's history:
+Writes the lock from your database's history ([details](/docs/migrate/cli#lock)):
 
 ```sh
 reylo migrate lock
 ```
 
+### `release`
+
+Frees an [Aurora DSQL](/docs/aurora-dsql#migrations) or [Turso Cloud](/docs/turso#migrations) database left held by an interrupted run ([details](/docs/migrate/cli#release)):
+
+```sh
+reylo migrate release --url $PROD_URL
+```
+
 ### `history push`
 
-Records your migrations as run on a database that already has their schema:
+Records your migrations as run on a database that already has their schema ([details](/docs/migrate/cli#history-push)):
 
 ```sh
 reylo migrate history push --url $PROD_URL
@@ -282,7 +401,7 @@ reylo migrate history push --url $PROD_URL
 
 ### `history pull`
 
-Writes your migration files from a database's history:
+Writes your migration files from a database's history ([details](/docs/migrate/cli#history-pull)):
 
 ```sh
 reylo migrate history pull --url $PROD_URL
@@ -290,31 +409,32 @@ reylo migrate history pull --url $PROD_URL
 
 ## `reylo db`
 
-Push `schema.sql` to a [development database](/migrate/docs#db-push), reset it, wipe it or read its schema:
+Push `schema.sql` to a [development database](/docs/migrate/cli#push), reset it, wipe it or read its schema:
 
 ```terminal
 Usage: reylo db <command> [flags]
 
 Commands:
-  push                     Take this database to schema.sql, unrecorded
-    --drop <names>         Accept what it drops: tables and columns
-    --rename <old>=<new>   Say a table or column was renamed
-    --force                Accept everything it drops
+  push                     Sync this database with schema.sql (may drop data)
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --force                Allow every drop
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read (Postgres; public by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
 ```
 
 ### `push`
 
-Takes your development database to `schema.sql`, with no migration:
+Synchronizes your development database with `schema.sql` without writing a migration ([details](/docs/migrate/cli#push)):
 
 ```sh
 reylo db push
@@ -325,7 +445,7 @@ reylo db push --force
 
 ### `reset`
 
-Rebuilds your development database from your migrations:
+Rebuilds your development database from your migrations ([details](/docs/migrate/cli#reset)):
 
 ```sh
 reylo db reset
@@ -333,7 +453,7 @@ reylo db reset
 
 ### `wipe`
 
-Deletes every row, keeping the schema and the history:
+Deletes every row while keeping the schema and migration history ([details](/docs/migrate/cli#wipe)):
 
 ```sh
 reylo db wipe
@@ -341,23 +461,47 @@ reylo db wipe
 
 ### `introspect`
 
-Prints your database's schema as SQL:
+Prints your database's schema as SQL ([details](/docs/migrate/cli#introspect)):
 
 ```sh
 reylo db introspect
 reylo db introspect --schema app
 ```
 
-<Rust>
 ## `reylo generate`
 
-Writes each `.sql` file's module for a language, as [`#[reylo::query]`](/rust#codegen) does for Rust.
+Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml` or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
+
+Run every configured generator, name one, or scope `queries` to matching paths:
+
+```sh
+reylo generate
+reylo generate zod
+reylo generate zod 'src/queries/**/*.sql'
+reylo generate --url "$STAGING_DATABASE_URL"
+```
+
+Each custom generator receives your schema and analyzed queries over JSON-RPC ([Custom codegen](/docs/reylo/cli#custom-codegen)).
+
+Run the built-in `typescript` generator with `--out` to write every query into one [TypeScript file](/docs/typescript#codegen):
+
+```terminal
+$ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
+✓ Wrote src/queries.ts
+```
+
+<Rust>
+Name `rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
+
+```sh
+reylo generate rust-sqlx --out src/queries.rs
+```
 
 </Rust>
 
 ## `reylo run`
 
-Runs SQL on the database as written, outside any migration's history.
+Runs SQL on the database outside any migration's history ([details](/docs/reylo/cli#reylo-run)).
 
 It runs the statements you pass as text, then each `--file`, in order:
 
@@ -366,11 +510,23 @@ $ reylo run 'alter table users add column bio text'
 ✓ alter table users add column bio text
 ```
 
+A statement that returns rows prints them, up to 50:
+
+```terminal
+$ reylo run 'select id, email, bio from users'
+✓ select id, email, bio from users
+  id  email              bio
+  ──  ─────────────────  ───────────────────────
+   1  ada@example.com    Wrote the first program
+   2  grace@example.com  null
+  Returned 2 rows
+```
+
 On a SQLite file that isn't there, it refuses rather than make an empty database.
 
 ## `reylo play`
 
-Serves the playground on this machine.
+Serves the playground on this machine ([details](/docs/reylo/cli#reylo-play)).
 
 The page is a query editor. It shows Reylo's analysis of the query against your database at every keystroke, without running it. The `--no-open` flag leaves the browser closed, for a script or an agent. Either reads the same analysis as JSON:
 

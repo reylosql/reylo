@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 fn main() {
-    let options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal) };
+    let options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     for line in std::io::stdin().lock().lines() {
@@ -22,18 +22,17 @@ fn main() {
         }
         let input: Value = serde_json::from_str(&line).expect("a line of JSON");
         let key = input["key"].clone();
-        let dialect = match input["dialect"].as_str() {
-            Some("postgres") => Dialect::Postgres,
-            Some("mysql") => Dialect::Mysql,
-            Some("sqlite") => Dialect::Sqlite,
-            other => panic!("no dialect {other:?}"),
-        };
-        let answer = match reylo_build::items(dialect, options, &input["analysis"], Span::call_site()) {
-            Ok(tokens) => {
-                let (params, returns) = shown(syn::parse2(tokens).expect("the items parse"));
-                json!({ "key": key, "params": params, "returns": returns })
-            }
-            Err(e) => json!({ "key": key, "error": e.to_string() }),
+        let engine: reylo_engine_core::dialect::Dialect = serde_json::from_value(input["dialect"].clone()).expect("a dialect the engine reads");
+        // A database the crate types none of: why.
+        let answer = match Dialect::of_engine(engine) {
+            Err(why) => json!({ "key": key, "error": why }),
+            Ok(dialect) => match reylo_build::items(dialect, options, &input["analysis"], Span::call_site()) {
+                Ok(tokens) => {
+                    let (params, returns) = shown(syn::parse2(tokens).expect("the items parse"));
+                    json!({ "key": key, "params": params, "returns": returns })
+                }
+                Err(e) => json!({ "key": key, "error": e.to_string() }),
+            },
         };
         writeln!(out, "{answer}").expect("standard output");
     }

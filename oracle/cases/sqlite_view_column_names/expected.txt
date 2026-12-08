@@ -1,0 +1,2 @@
+drawn.sql: many () -> {  } !! reylo23: Column 6 is one of several columns named c0, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema or prepares the statement, so its name differs from run to run. Give the columns names of their own with `as` where the view, subquery or WITH query makes them.
+numbered.sql: many () -> { one: TEXT(UTF-8, ill-formed), four: TEXT(UTF-8, ill-formed) }

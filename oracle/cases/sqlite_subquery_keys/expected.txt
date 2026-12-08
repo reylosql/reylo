@@ -5,7 +5,9 @@ cross_join.sql: many (id: int64) -> { id: INTEGER }
 distinct.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 distinct_expression.sql: many (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), t: text(UTF-8, ill-formed) }
 except_left_keys.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
-expression.sql: many (id: int64) -> { id: int64, title: TEXT(text(UTF-8, ill-formed) | bytes) }
+expression.sql: many (id: int64) -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), title: TEXT(text(UTF-8, ill-formed) | bytes) }
+field_values_affinity.sql: many () -> { k: TEXT(text(UTF-8, ill-formed) | bytes)? }
+field_values_union_affinity.sql: many () -> { k: TEXT(text(UTF-8, ill-formed) | bytes)? }
 filtered_inside.sql: at_most_one (a: int64, id: int64) -> { id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
 group_by.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), n: int64 }
 group_by_ordinal.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), n: int64 }
@@ -30,6 +32,11 @@ null_extended_side.sql: many (id: int64) -> { id: INTEGER, name: TEXT(text(UTF-8
 recursive.sql: many (id: int64) -> { id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 renamed.sql: at_most_one (id: int64) -> { post_id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
 right_join.sql: many (id: int64) -> { id: INTEGER }
+row_equal.sql: at_most_one (post: int64, tag: text(UTF-8, ill-formed)) -> { post_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
+row_in_subquery.sql: at_most_one (post: int64) -> { post_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
+row_in_subquery_many.sql: many () -> { post_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
+row_subquery.sql: at_most_one (post: int64) -> { post_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
+row_subquery_correlated.sql: many () -> { post_id: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 second_key.sql: at_most_one (e: text(UTF-8, ill-formed)) -> { id: INTEGER, email: TEXT(text(UTF-8, ill-formed) | bytes) }
 self_join_key.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(text(UTF-8, ill-formed) | bytes) }
 self_join_nonkey.sql: many (id: int64) -> { id: INTEGER }

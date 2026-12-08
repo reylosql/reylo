@@ -71,6 +71,11 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
+    /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
+    /// data-modifying WITH included: it reaches the rows of the relation's children of plain
+    /// inheritance too. An INSERT, its ON CONFLICT's SET included, puts its rows in the relation
+    /// itself, and through partitioning in a partition, never in such a child.
+    pub inherited_fills: Vec<(i32, String, Filled)>,
     /// Whether RETURNING produces rows (for defaulting `returns`).
     pub has_returning: bool,
     /// Nullability degradation triggers: an outer join anywhere, a repeated table, a set op.
@@ -85,14 +90,15 @@ pub struct Analysis {
     /// ones, which the parse alone cannot know: a host with the catalog's word puts back a table
     /// no witness holds for.
     pub reductions: Vec<(String, Vec<Witness>)>,
-    /// Each WITH query's name beside every relation it reads, through the WITH queries it reads
-    /// in turn. The describe traces a column read through the query to its table, so an outer
-    /// join that nulls the query nulls those tables too ([`Analysis::nulled_tables`]).
+    /// Each WITH query's name beside every relation it reads itself. The describe traces a column
+    /// read through the query to its table, so an outer join that nulls the query nulls those
+    /// tables too, and those of the WITH queries among them in turn ([`Analysis::nulled_tables`]).
     pub with_tables: Vec<(String, Vec<String>)>,
     pub has_repeated_table: bool,
     pub has_set_op: bool,
-    /// `GROUP BY ROLLUP`, `CUBE`, or `GROUPING SETS` anywhere: a grouping column is NULL in the
-    /// rows that aggregate over it, whatever the catalog says about the column.
+    /// `GROUP BY ROLLUP`, `CUBE`, or `GROUPING SETS` in the top SELECT: a grouping column is NULL
+    /// in the rows that aggregate over it, whatever the catalog says about the column. A nested
+    /// query's null the tables it reads instead ([`Analysis::nullable_tables`]).
     pub has_grouping_sets: bool,
     /// Whether a write stands below the top statement, in a WITH query: `statement` then names
     /// one of the statement's writes, not each.
@@ -112,17 +118,27 @@ impl std::fmt::Display for AnalyzeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AnalyzeError::Parse(m) => write!(f, "SQL does not parse: {m}"),
-            AnalyzeError::TooDeep => write!(
-                f,
-                "the statement nests deeper than the analysis reads: at most {} levels of its parse tree, which is about {} levels of an expression such as `a + b + …`, a nested CASE or json_build_object, or {} nested subqueries",
-                crate::stack::MAX_DEPTH,
-                crate::stack::MAX_DEPTH / 2,
-                crate::stack::MAX_DEPTH / 6
-            ),
+            AnalyzeError::TooDeep => write!(f, "the statement nests deeper than the analysis reads: {}", reach()),
             AnalyzeError::NotOneStatement(n) => write!(f, "expected exactly one statement, found {n}"),
             AnalyzeError::UnsupportedStatement => f.write_str("only SELECT, INSERT, UPDATE, DELETE and MERGE statements are typed"),
         }
     }
+}
+
+/// How deeply the analysis reads a statement ([`crate::stack::MAX_DEPTH`]), in the shapes deep SQL takes.
+fn reach() -> String {
+    format!(
+        "at most {} levels of its parse tree, which is about {} levels of an expression such as `a + b + …`, a nested CASE or json_build_object, or {} nested subqueries",
+        crate::stack::MAX_DEPTH,
+        crate::stack::MAX_DEPTH / 2,
+        crate::stack::MAX_DEPTH / 6
+    )
+}
+
+/// The note on a statement [`AnalyzeError::TooDeep`] refuses, which is typed from the server's
+/// describe alone.
+pub fn too_deep_note() -> String {
+    format!("This statement nests deeper than the analysis reads, so it is typed from the server's describe alone: each column it returns may be null, in any number of rows. The analysis reads {}.", reach())
 }
 
 /// Analyze one rewritten statement (placeholders already `$n`).
@@ -135,9 +151,9 @@ thread_local! {
 }
 
 fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
-    let parsed = crate::stack::parse(sql).map_err(|e| match clean_parse_error(&e.to_string()) {
-        m if crate::stack::too_deep(&m) => AnalyzeError::TooDeep,
-        m => AnalyzeError::Parse(m),
+    let parsed = crate::stack::parse(sql).map_err(|e| match e {
+        syntax::postgres::Error::TooDeep => AnalyzeError::TooDeep,
+        e => AnalyzeError::Parse(clean_parse_error(&e.to_string())),
     })?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(AnalyzeError::NotOneStatement(parsed.protobuf.stmts.len()));
@@ -157,6 +173,10 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     };
 
     let tree = serde_json::to_value(&parsed.protobuf).map_err(|e| AnalyzeError::Parse(e.to_string()))?;
+    let top_select = tree.pointer("/stmts/0/stmt/node/SelectStmt");
+    let has_grouping_sets = top_select.is_some_and(groups_by_sets);
+    let (surfacing, uncorrelated) = grouped_scopes(&tree);
+    let every_table = relnames_in(&tree);
 
     let mut kind = top_kind;
     let mut has_locking = false;
@@ -164,7 +184,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut has_outer_join = false;
     let mut has_set_op = false;
     let mut has_repeated_table = false;
-    let mut has_grouping_sets = false;
     let mut writes = 0usize;
     let mut nullable_tables: Vec<String> = Vec::new();
     let mut relnames: Vec<String> = Vec::new();
@@ -177,6 +196,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut changes_keys = false;
     let mut filled: Vec<(i32, String, Filled)> = Vec::new();
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
+    let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
 
     let outer_joins = [
@@ -188,6 +208,23 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 
     visit(&tree, &mut |key, node| match key {
         "SelectStmt" => {
+            // A query nested in the statement that groups by grouping sets has NULL in a key in
+            // the rows of a set that leaves it out. Where its rows reach the result, through FROM
+            // items and WITH queries, it nulls the tables its keys may read by name, as an outer
+            // join nulls its side's, and its own columns are settled by its own probe: those of
+            // its own FROM where no outer query is there for a key to read, and every table of
+            // the statement elsewhere. One in a subquery expression reaches the result as that
+            // expression's value, which the rules read. The top SELECT's own grouping sets are
+            // the statement's to settle.
+            let reaches = |selects: &[&Value]| selects.iter().any(|b| std::ptr::eq(*b, node));
+            if !top_select.is_some_and(|t| std::ptr::eq(t, node)) && reaches(&surfacing) && groups_by_sets(node) {
+                let read = if reaches(&uncorrelated) { node.get("from_clause").map(relnames_in).unwrap_or_default() } else { every_table.clone() };
+                for rel in read {
+                    if !nullable_tables.contains(&rel) {
+                        nullable_tables.push(rel);
+                    }
+                }
+            }
             if node.get("locking_clause").and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_locking = true;
             }
@@ -197,7 +234,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 }
             }
         }
-        "GroupingSet" => has_grouping_sets = true,
         // A write anywhere makes the statement a mutation, a data-modifying WITH under a SELECT
         // included: `kind` is what a caller routes and wraps in a transaction by. The rows such
         // a statement returns are still the outer SELECT's, which is what `statement` is for.
@@ -205,6 +241,23 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             kind = StatementKind::Mutation;
             writes += 1;
             changes_keys |= key != "InsertStmt";
+            // A MERGE that acts where the source matches no target row joins the source on the
+            // nullable side (`transformMergeStmt`), as a LEFT JOIN of it would.
+            if key == "MergeStmt" {
+                let clauses = node.get("merge_when_clauses").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or_default();
+                let by_source = clauses.iter().filter_map(|c| c.get("node").and_then(|n| n.get("MergeWhenClause"))).any(|c| {
+                    c.get("match_kind").and_then(|k| k.as_i64()) == Some(protobuf::MergeMatchKind::MergeWhenNotMatchedBySource as i64)
+                        && c.get("command_type").and_then(|k| k.as_i64()) != Some(protobuf::CmdType::CmdNothing as i64)
+                });
+                if let (true, Some(source)) = (by_source, node.get("source_relation")) {
+                    has_outer_join = true;
+                    for rel in relnames_in(source) {
+                        if !nullable_tables.contains(&rel) {
+                            nullable_tables.push(rel);
+                        }
+                    }
+                }
+            }
             if node.get("returning_clause").and_then(|c| c.get("exprs")).and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_returning = true;
             }
@@ -214,7 +267,15 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             let schema = node.get("relation").and_then(|r| r.get("schemaname")).and_then(|r| r.as_str()).unwrap_or("");
             let relation = relation_name(schema, relname);
             let relation = relation.as_str();
-            let mut set = |targets: Option<&Value>| {
+            // The target is a reading of its table as a FROM item is, which the parse holds apart.
+            *occurrences.entry(relname.to_string()).or_default() += 1;
+            if relnames.iter().any(|r| r == relname) {
+                has_repeated_table = true;
+            } else {
+                relnames.push(relname.to_string());
+            }
+            // `reaching`: the write reaches the rows of the relation's children of plain inheritance.
+            let mut set = |targets: Option<&Value>, reaching: bool| {
                 for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
                     let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };
                     // `SET (a, b) = ($1, $2)` is a target per column, each the `colno`th element
@@ -225,16 +286,20 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     };
                     if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
                         filled.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        if reaching {
+                            inherited_fills.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        }
                         if val.and_then(bare_param_number).is_some() {
                             bare.push((n, relation.to_string(), Filled::Name(name.to_string())));
                         }
                     }
                 }
             };
+            let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
             match key {
-                "UpdateStmt" => set(node.get("target_list")),
+                "UpdateStmt" => set(node.get("target_list"), inherited),
                 "InsertStmt" => {
-                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")));
+                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")), false);
                     let columns: Vec<&str> = node
                         .get("cols")
                         .and_then(|c| c.as_array())
@@ -390,10 +455,11 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         });
     }
 
-    // The relations each WITH query reads, by name: its own, then those of the WITH queries it
-    // reads, until nothing new is added. A name is read as a WITH query wherever one has it,
-    // which nulls more than the query's scope does, never less.
+    // The relations each WITH query reads directly, by name. A name is read as a WITH query
+    // wherever one has it, which nulls more than the query's scope does, never less; the WITH
+    // queries it reads in turn are followed where an outer join nulls it ([`Analysis::nulled_tables`]).
     let mut with_tables: Vec<(String, Vec<String>)> = Vec::new();
+    let mut with_at: HashMap<String, usize> = HashMap::new();
     visit(&tree, &mut |key, node| {
         if key != "CommonTableExpr" {
             return;
@@ -410,32 +476,14 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 }
             }
         });
-        match with_tables.iter_mut().find(|(n, _)| n == name) {
-            Some((_, tables)) => tables.extend(read),
-            None => with_tables.push((name.to_string(), read)),
-        }
-    });
-    loop {
-        let mut grown = false;
-        for i in 0..with_tables.len() {
-            let more: Vec<String> = with_tables[i]
-                .1
-                .iter()
-                .filter_map(|t| with_tables.iter().find(|(n, _)| n == t))
-                .flat_map(|(_, tables)| tables.iter().cloned())
-                .filter(|t| !with_tables[i].1.contains(t))
-                .collect();
-            for t in more {
-                if !with_tables[i].1.contains(&t) {
-                    with_tables[i].1.push(t);
-                    grown = true;
-                }
+        match with_at.get(name) {
+            Some(&at) => with_tables[at].1.extend(read),
+            None => {
+                with_at.insert(name.to_string(), with_tables.len());
+                with_tables.push((name.to_string(), read));
             }
         }
-        if !grown {
-            break;
-        }
-    }
+    });
 
     let (read_set, write_set) = relations(&parsed.protobuf);
 
@@ -452,6 +500,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         filled,
         bare,
         selected,
+        inherited_fills,
         has_returning,
         has_outer_join,
         nullable_tables,
@@ -467,14 +516,18 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 impl Analysis {
     /// `tables`, the names an outer join nulls, with every relation a WITH query among them reads.
     pub fn nulled_tables(&self, mut tables: Vec<String>) -> Vec<String> {
-        for (query, read) in &self.with_tables {
-            if tables.iter().any(|t| t == query) {
-                for t in read {
-                    if !tables.contains(t) {
+        let at: HashMap<&str, usize> = self.with_tables.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i)).collect();
+        let mut seen: std::collections::HashSet<String> = tables.iter().cloned().collect();
+        let mut next = 0;
+        while next < tables.len() {
+            if let Some(&i) = at.get(tables[next].as_str()) {
+                for t in &self.with_tables[i].1 {
+                    if seen.insert(t.clone()) {
                         tables.push(t.clone());
                     }
                 }
             }
+            next += 1;
         }
         tables
     }
@@ -651,6 +704,74 @@ fn relations(tree: &protobuf::ParseResult) -> (Vec<String>, Vec<String>) {
         list.dedup();
     }
     (read, written)
+}
+
+/// The SELECTs, as the parse tree's JSON writes them, whose rows reach the result through FROM
+/// items and WITH queries, at any depth; and among them those no outer query is around: the body
+/// of a WITH query of the top statement, and of a subquery in its FROM (or a write's FROM, USING
+/// or MERGE source) that is not LATERAL, which read only their own FROM and the WITH queries
+/// before them.
+fn grouped_scopes(tree: &Value) -> (Vec<&Value>, Vec<&Value>) {
+    fn select<'v>(s: &'v Value, out: &mut Vec<&'v Value>) {
+        out.push(s);
+        for cte in s.pointer("/with_clause/ctes").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(body) = cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt") {
+                select(body, out);
+            }
+        }
+        for item in s.get("from_clause").and_then(Value::as_array).into_iter().flatten() {
+            from(item, out, &mut Vec::new());
+        }
+        for arm in ["larg", "rarg"] {
+            if let Some(arm) = s.get(arm).filter(|a| !a.is_null()) {
+                select(arm, out);
+            }
+        }
+    }
+    // `direct` gets the bodies of the non-LATERAL subqueries among the items.
+    fn from<'v>(item: &'v Value, out: &mut Vec<&'v Value>, direct: &mut Vec<&'v Value>) {
+        if let Some(j) = item.pointer("/node/JoinExpr") {
+            for side in ["larg", "rarg"] {
+                if let Some(side) = j.get(side) {
+                    from(side, out, direct);
+                }
+            }
+        } else if let Some(r) = item.pointer("/node/RangeSubselect") {
+            if let Some(body) = r.pointer("/subquery/node/SelectStmt") {
+                if r.get("lateral").and_then(Value::as_bool) != Some(true) {
+                    direct.push(body);
+                }
+                select(body, out);
+            }
+        }
+    }
+    let (mut surfacing, mut uncorrelated) = (Vec::new(), Vec::new());
+    let Some(top) = tree.pointer("/stmts/0/stmt/node").and_then(Value::as_object).and_then(|m| m.values().next()) else { return (surfacing, uncorrelated) };
+    for cte in top.pointer("/with_clause/ctes").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(body) = cte.pointer("/node/CommonTableExpr/ctequery/node/SelectStmt") {
+            uncorrelated.push(body);
+            select(body, &mut surfacing);
+        }
+    }
+    if tree.pointer("/stmts/0/stmt/node/SelectStmt").is_some() {
+        surfacing.push(top);
+        for arm in ["larg", "rarg"] {
+            if let Some(arm) = top.get(arm).filter(|a| !a.is_null()) {
+                select(arm, &mut surfacing);
+            }
+        }
+    }
+    let items = ["from_clause", "using_clause"].into_iter().flat_map(|key| top.get(key).and_then(Value::as_array).into_iter().flatten()).chain(top.get("source_relation"));
+    for item in items {
+        from(item, &mut surfacing, &mut uncorrelated);
+    }
+    (surfacing, uncorrelated)
+}
+
+/// Whether a SELECT, as the parse tree's JSON writes it, groups by grouping sets: `ROLLUP`, `CUBE`
+/// or `GROUPING SETS` in its own GROUP BY.
+fn groups_by_sets(select: &Value) -> bool {
+    select.get("group_clause").and_then(Value::as_array).is_some_and(|items| items.iter().any(|i| i.pointer("/node/GroupingSet").is_some()))
 }
 
 fn relnames_in(v: &Value) -> Vec<String> {
@@ -874,6 +995,18 @@ mod tests {
     }
 
     #[test]
+    fn a_long_chain_of_with_queries_reads_in_time_linear_in_its_length() {
+        // Each query reads the one before: an outer join that nulls the last nulls every query of
+        // the chain and the table under it, found once each rather than once per query per pass.
+        let n = 3_000;
+        let chain = (1..n).fold("WITH c0 AS (SELECT * FROM tags)".to_string(), |q, i| format!("{q}, c{i} AS (SELECT * FROM c{})", i - 1));
+        let a = analyze(&format!("{chain} SELECT * FROM people p LEFT JOIN c{} ON false", n - 1)).unwrap();
+        let nulled = a.nulled_tables(a.nullable_tables.clone());
+        assert_eq!(nulled.len(), n + 1);
+        assert_eq!(nulled.last().map(String::as_str), Some("tags"));
+    }
+
+    #[test]
     fn outer_join_and_repeated_table_flags() {
         let a = analyze("SELECT a.id FROM a LEFT JOIN b ON b.a_id = a.id").unwrap();
         assert!(a.has_outer_join);
@@ -882,7 +1015,14 @@ mod tests {
         let c = analyze("SELECT 1 UNION SELECT 2").unwrap();
         assert!(c.has_set_op);
         assert!(analyze("SELECT owner_id, count(*) FROM todos GROUP BY ROLLUP (owner_id)").unwrap().has_grouping_sets);
-        assert!(analyze("SELECT x FROM (SELECT a AS x FROM t GROUP BY CUBE (a)) s").unwrap().has_grouping_sets);
+        let nested = analyze("SELECT x FROM (SELECT a AS x FROM t GROUP BY CUBE (a)) s JOIN u ON true").unwrap();
+        assert!(!nested.has_grouping_sets);
+        assert_eq!(nested.nullable_tables, vec!["t".to_string()]);
+        // A key that may read an outer query's column nulls every table.
+        let lateral = analyze("SELECT s.x FROM o, LATERAL (SELECT o.a AS x FROM u GROUP BY ROLLUP (o.a)) s").unwrap();
+        assert_eq!(lateral.nullable_tables, vec!["o".to_string(), "u".to_string()]);
+        // One in a subquery expression reaches the result as the expression's value alone.
+        assert!(analyze("SELECT o.a FROM o WHERE EXISTS (SELECT 1 FROM u GROUP BY ROLLUP (o.a))").unwrap().nullable_tables.is_empty());
         assert!(!analyze("SELECT owner_id, count(*) FROM todos GROUP BY owner_id").unwrap().has_grouping_sets);
         // A write in a WITH query stands below the statement's own, or below a SELECT.
         let nested = |sql: &str| analyze(sql).unwrap().nested_writes;
