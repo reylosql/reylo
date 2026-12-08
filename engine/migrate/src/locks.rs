@@ -2936,10 +2936,11 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
             unknown.push(hazard);
         }
     };
-    // The tables given a partition: the parent as written, the partition as the catalog names it
-    // where it was there before, and whether it is made as one (which locks the parent too) rather
-    // than attached. A default partition there before is read for rows of the new one's bound.
-    let mut partitioned: Vec<(String, Option<String>, bool)> = Vec::new();
+    // The tables given a partition, in the file's order: the parent as written, the partition as
+    // the catalog names it where it was there before, whether it is made as one (which locks the
+    // parent too) rather than attached, and whether it is the default. A default partition, there
+    // before or attached earlier in the file, is read for rows of the new one's bound.
+    let mut partitioned: Vec<(String, Option<String>, bool, bool)> = Vec::new();
     // The columns given a new type, which keep their checks and foreign keys, and those given a new
     // expression: (table, column).
     let mut retyped: Vec<(String, String)> = Vec::new();
@@ -2956,6 +2957,18 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         for raw in &result.protobuf.stmts {
             match raw.stmt.as_ref().and_then(|s| s.node.as_ref()) {
                 Some(N::AlterTableStmt(a)) => {
+                    // A table attached as a partition is read whether its parent was there before or
+                    // is made in the file.
+                    for cmd in &a.cmds {
+                        let Some(N::AlterTableCmd(cmd)) = &cmd.node else { continue };
+                        if !is(cmd.subtype, At::AtAttachPartition) {
+                            continue;
+                        }
+                        let Some(N::PartitionCmd(pc)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
+                        let Some(part) = pc.name.as_ref() else { continue };
+                        let written = a.relation.as_ref().map(named).unwrap_or_default();
+                        partitioned.push((written, resolve(&named(part)), false, pc.bound.as_ref().is_some_and(|b| b.is_default)));
+                    }
                     let Some(table) = a.relation.as_ref().and_then(|r| resolve(&named(r))) else { continue };
                     let mut locks = false;
                     for cmd in &a.cmds {
@@ -3057,13 +3070,9 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                                 }
                             }
                             // The partition attached is checked against its bound, and a default
-                            // partition for rows of it, unless a check proves them.
-                            At::AtAttachPartition => {
-                                let Some(N::PartitionCmd(pc)) = cmd.def.as_ref().and_then(|d| d.node.as_ref()) else { continue };
-                                let Some(part) = pc.name.as_ref() else { continue };
-                                let written = a.relation.as_ref().map(named).unwrap_or_default();
-                                partitioned.push((written, resolve(&named(part)), false));
-                            }
+                            // partition for rows of it, unless a check proves them: read above, with
+                            // a parent made in the file too.
+                            At::AtAttachPartition => {}
                             // Catalog changes that read no row.
                             At::AtAddColumnToView
                             | At::AtColumnDefault
@@ -3135,7 +3144,7 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
                 // A partition made of a table that has a default partition: that one is read.
                 Some(N::CreateStmt(c)) if c.partbound.is_some() => {
                     if let Some(Some(N::RangeVar(parent))) = c.inh_relations.first().map(|r| r.node.as_ref()) {
-                        partitioned.push((named(parent), None, true));
+                        partitioned.push((named(parent), None, true, c.partbound.as_ref().is_some_and(|b| b.is_default)));
                     }
                 }
                 Some(N::IndexStmt(i)) => {
@@ -3180,14 +3189,22 @@ pub(crate) async fn run_watched(db: &mut Db, m: &Migration) -> Result<Watched, E
         }
         }
     });
-    for (parent, attached, made) in &partitioned {
+    // The default partition a table there before became earlier in the file, by its parent as written.
+    let mut attached_defaults: BTreeMap<String, String> = BTreeMap::new();
+    for (parent, attached, made, is_default) in &partitioned {
         let literal = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        let default = db
+        let catalogs = db
             .rows(&format!("select c.oid::regclass::text as d from pg_partitioned_table p join pg_class c on c.oid = p.partdefid where p.partrelid = to_regclass({})", literal(parent)))
             .await
             .ok()
             .and_then(|r| r.first().map(|r| r.text("d").to_string()))
             .and_then(|d| resolve(&d));
+        let default = attached_defaults.get(parent).cloned().or(catalogs);
+        if *is_default {
+            if let Some(part) = attached {
+                attached_defaults.insert(parent.clone(), part.clone());
+            }
+        }
         if let Some(part) = attached {
             warn(part, format!("may read every row of {part} to check its partition bound and build {parent}'s indexes on it, while it blocks reads and writes to it"));
         }

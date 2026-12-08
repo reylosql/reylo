@@ -8840,11 +8840,11 @@ mod adversarial {
     }
 
     pub async fn new_splits_a_named_not_null_and_says_where_a_partition_is_read(mut p: P) {
-        let v1 = "create table events (id int primary key, note text);\ncreate table logs (at int not null, msg text) partition by range (at);\ncreate table logs_rest partition of logs default;\ncreate table logs_old (at int not null, msg text);";
+        let v1 = "create table events (id int primary key, note text);\ncreate table logs (at int not null, msg text) partition by range (at);\ncreate table logs_rest partition of logs default;\ncreate table logs_old (at int not null, msg text);\ncreate table archive_2025 (at int not null, msg text);";
         p.schema(v1);
         p.file("20261027100000_base.sql", v1);
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        p.exec("insert into events values (1, 'a'), (2, 'b'); insert into logs values (5, 'x'), (500, 'y'); insert into logs_old values (150, 'z')").await;
+        p.exec("insert into events values (1, 'a'), (2, 'b'); insert into logs values (5, 'x'), (500, 'y'); insert into logs_old values (150, 'z'); insert into archive_2025 values (7, 'w')").await;
         p.output();
         // A not null of its own name is added not valid, and validated in the file after.
         let v2 = v1.replace("note text)", "note text constraint events_note_named not null)");
@@ -8867,6 +8867,15 @@ mod adversarial {
         assert!(out.contains("may read every row of logs_rest, the default partition, for rows of the new bound while it blocks reads and writes to logs and its partitions"), "{out}");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select count(*)::text as n from logs").await[0].text("n"), "3");
+        p.output();
+        // A table attached to a parent the same migration makes is read as well.
+        let v4 = v3.replace("create table archive_2025 (at int not null, msg text);", "create table archive (at int not null, msg text) partition by range (at);\ncreate table archive_2025 partition of archive for values from (0) to (1000);");
+        p.schema(&v4);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "partition_archive", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("may read every row of archive_2025 to check its partition bound"), "{out}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select count(*)::text as n from archive").await[0].text("n"), "1");
     }
 
     pub async fn strict_checks_precheck_existing_rows_before_adding_not_valid(mut p: P) {
