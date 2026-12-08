@@ -36,11 +36,12 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 /// Each column's type of the named tables of the current schema, for [`typed`]: its
 /// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
 /// comment, empty for none (a view's column has its table column's), its character set, NULL
-/// for a column that is no text, and the SRID a spatial column's `SRID` attribute fixes, NULL for
-/// none. Each table is named as a column's origin in the prepare names it,
+/// for a column that is no text, the SRID a spatial column's `SRID` attribute fixes, NULL for
+/// none, and whether its table is a view. Each table is named as a column's origin in the prepare names it,
 /// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW' from information_schema.columns c \
+    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The parameter each `?` of the rewritten text is, by where it stands as the parser counts:
@@ -184,15 +185,19 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         // members, each one of its labels, which the prepare types as text.
         let unsigned = if column_type.contains("unsigned") { 32 } else { 0 };
         let width = column_type.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse::<u32>().ok());
-        // A spatial column's shape and SRID, which the prepare describes as any geometry.
+        // A spatial column's shape and SRID, which the prepare describes as any geometry. A view's
+        // column is none: MySQL lists the shape an expression declares (`ST_MakeEnvelope` a
+        // polygon), which its values need not have.
         let srid = row.get(7).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+        let view = row.get(8).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1"));
         let ty = match data_type.to_ascii_lowercase().as_str() {
             "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
             "tinyint" if column_type.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
             "bit" => Some(crate::mysql_types::bits(width)),
             "enum" => Some(crate::mysql_types::enumeration(labels)),
             "set" => Some(crate::mysql_types::set_of(labels)),
-            other => crate::mysql_types::spatial(other, srid),
+            other if !view => crate::mysql_types::spatial(other, srid),
+            _ => None,
         };
         if matches!(data_type.to_ascii_lowercase().as_str(), "enum" | "set") {
             if let Some(ty) = &ty {

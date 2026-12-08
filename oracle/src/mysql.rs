@@ -594,11 +594,13 @@ fn pool(col: &Column, scenario: Scenario) -> Vec<String> {
             }
         }
         // A value of each shape the column takes, under the SRID it fixes, which it refuses any other
-        // for: a GEOMETRY column takes every shape.
+        // for, or under two where it fixes none: what MySQL accepts, not what a type claims.
         spatial if spatial_shapes(spatial).is_some() => {
-            let srid = col.srid.unwrap_or(0);
-            for shape in spatial_shapes(spatial).unwrap_or_default() {
-                out.push(format!("ST_GeomFromText('{shape}', {srid})"));
+            let srids = col.srid.map_or(vec![0, 4326], |srid| vec![srid]);
+            for srid in srids {
+                for shape in spatial_shapes(spatial).unwrap_or_default() {
+                    out.push(format!("ST_GeomFromText('{shape}', {srid})"));
+                }
             }
         }
         _ => push(&["'1'", "'a'"]),
@@ -607,20 +609,25 @@ fn pool(col: &Column, scenario: Scenario) -> Vec<String> {
 }
 
 /// The values of each shape a spatial column of `data_type` takes, as well-known text, or None for
-/// a type that is no spatial type.
+/// a type that is no spatial type: a GEOMCOLLECTION column takes each multi shape too, and a
+/// GEOMETRY column every shape.
 fn spatial_shapes(data_type: &str) -> Option<Vec<&'static str>> {
     const POINTS: [&str; 2] = ["POINT(1 1)", "POINT(0 0)"];
     const LINE: &str = "LINESTRING(0 0,1 1)";
     const POLYGON: &str = "POLYGON((0 0,1 0,1 1,0 0))";
+    const MULTIPOINT: &str = "MULTIPOINT((1 1),(0 0))";
+    const MULTILINE: &str = "MULTILINESTRING((0 0,1 1))";
+    const MULTIPOLYGON: &str = "MULTIPOLYGON(((0 0,1 0,1 1,0 0)))";
+    const COLLECTION: &str = "GEOMETRYCOLLECTION(POINT(1 1))";
     Some(match data_type {
         "point" => POINTS.to_vec(),
         "linestring" => vec![LINE],
         "polygon" => vec![POLYGON],
-        "multipoint" => vec!["MULTIPOINT((1 1),(0 0))"],
-        "multilinestring" => vec!["MULTILINESTRING((0 0,1 1))"],
-        "multipolygon" => vec!["MULTIPOLYGON(((0 0,1 0,1 1,0 0)))"],
-        "geomcollection" | "geometrycollection" => vec!["GEOMETRYCOLLECTION(POINT(1 1))"],
-        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON],
+        "multipoint" => vec![MULTIPOINT],
+        "multilinestring" => vec![MULTILINE],
+        "multipolygon" => vec![MULTIPOLYGON],
+        "geomcollection" | "geometrycollection" => vec![COLLECTION, MULTIPOINT, MULTILINE, MULTIPOLYGON],
+        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON, MULTIPOINT, COLLECTION],
         _ => return None,
     })
 }
@@ -1818,6 +1825,10 @@ mod tests {
         assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "label": "geometry" })), &point), None);
         assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 3857, "label": "geometry" })), &point).as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
         assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "subtype": "linestring", "label": "linestring" })), &point).as_deref(), Some("typed a Linestring holds a Point"));
+        // A GEOMCOLLECTION column keeps a MultiPoint as it is, so its type claims no shape.
+        let mut multipoint = 0u32.to_le_bytes().to_vec();
+        multipoint.extend([1, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 0, "label": "geomcollection" })), &My::Bytes(multipoint)), None);
     }
 
     #[test]

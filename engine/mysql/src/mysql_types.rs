@@ -29,19 +29,19 @@ pub(crate) fn enumeration(labels: Option<Vec<String>>) -> Type {
 }
 
 /// A spatial column's type as `information_schema.columns` declares it, which the prepare leaves
-/// out: the shape its `data_type` names (a `GEOMETRY` column holds any) and the SRID its `SRID`
-/// attribute fixes (`srs_id`), each of which MySQL holds every value the column stores to. None
-/// for a `data_type` that is no spatial type.
+/// out: the shape its `data_type` names and the SRID its `SRID` attribute fixes (`srs_id`), each
+/// of which MySQL holds every value the column stores to. A `GEOMETRY` column holds any shape, and
+/// so does a `GEOMCOLLECTION`, which stores a MultiPoint, a MultiLineString or a MultiPolygon as
+/// it is. None for a `data_type` that is no spatial type.
 pub(crate) fn spatial(data_type: &str, srid: Option<i64>) -> Option<Type> {
     let subtype = match data_type {
-        "geometry" => None,
+        "geometry" | "geomcollection" | "geometrycollection" => None,
         "point" => Some(GeometrySubtype::Point),
         "linestring" => Some(GeometrySubtype::Linestring),
         "polygon" => Some(GeometrySubtype::Polygon),
         "multipoint" => Some(GeometrySubtype::Multipoint),
         "multilinestring" => Some(GeometrySubtype::Multilinestring),
         "multipolygon" => Some(GeometrySubtype::Multipolygon),
-        "geomcollection" | "geometrycollection" => Some(GeometrySubtype::Geometrycollection),
         _ => return None,
     };
     Some(Type::new(Kind::Geometry(GeometryType { srid, subtype, ..GeometryType::default() })).named(data_type))
@@ -538,7 +538,7 @@ mod tests {
         };
         assert_eq!(geometry("point", Some(4326)), Some(("point".to_string(), Some(GeometrySubtype::Point), Some(4326))));
         assert_eq!(geometry("geometry", None), Some(("geometry".to_string(), None, None)));
-        assert_eq!(geometry("geomcollection", Some(0)), Some(("geomcollection".to_string(), Some(GeometrySubtype::Geometrycollection), Some(0))));
+        assert_eq!(geometry("geomcollection", Some(0)), Some(("geomcollection".to_string(), None, Some(0))));
         assert_eq!(geometry("multipolygon", None), Some(("multipolygon".to_string(), Some(GeometrySubtype::Multipolygon), None)));
         assert_eq!(geometry("varchar", None), None);
     }

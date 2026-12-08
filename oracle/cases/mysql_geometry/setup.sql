@@ -11,3 +11,9 @@ create table places (
   stops multipoint srid 4326,
   collected geomcollection srid 0
 );
+-- A view of a column clones its definition, and one of an expression lists the shape the expression
+-- declares, which its values need not have: ST_MakeEnvelope declares a polygon, and returns a point
+-- where its corners meet.
+create table corners (id int primary key, a point not null srid 0, b point not null srid 0);
+create view located as select id, loc from places;
+create view boxes as select id, st_makeenvelope(a, b) as box from corners;

@@ -603,9 +603,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = match (described, typed.types.get(name)) {
                 (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
-                // So is a spatial column's shape and SRID, which the prepare describes as any
-                // geometry, or as the bytes a geometry is sent as.
-                (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_) | TyKind::Bytes(_)) => column.clone(),
+                // So is a spatial column's shape and SRID, which the prepare describes as any geometry.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare

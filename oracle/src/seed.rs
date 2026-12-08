@@ -1141,18 +1141,23 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
     let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
     let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
     let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
+    // A shape the format names, or None for one it does not, as PostGIS's curves and surfaces,
+    // which only a type that claims no shape holds.
     let shape = match base {
-        1 => GeometrySubtype::Point,
-        2 => GeometrySubtype::Linestring,
-        3 => GeometrySubtype::Polygon,
-        4 => GeometrySubtype::Multipoint,
-        5 => GeometrySubtype::Multilinestring,
-        6 => GeometrySubtype::Multipolygon,
-        7 => GeometrySubtype::Geometrycollection,
-        _ => return Some(format!("holds a geometry of WKB type {code}, which is no shape")),
+        1 => Some(GeometrySubtype::Point),
+        2 => Some(GeometrySubtype::Linestring),
+        3 => Some(GeometrySubtype::Polygon),
+        4 => Some(GeometrySubtype::Multipoint),
+        5 => Some(GeometrySubtype::Multilinestring),
+        6 => Some(GeometrySubtype::Multipolygon),
+        7 => Some(GeometrySubtype::Geometrycollection),
+        _ => None,
     };
-    if geometry.subtype.is_some_and(|subtype| subtype != shape) {
-        return Some(format!("typed a {:?} holds a {shape:?}", geometry.subtype?));
+    if let Some(subtype) = geometry.subtype.filter(|subtype| shape != Some(*subtype)) {
+        return Some(match shape {
+            Some(shape) => format!("typed a {subtype:?} holds a {shape:?}"),
+            None => format!("typed a {subtype:?} holds a geometry of WKB type {base}"),
+        });
     }
     if geometry.srid.is_some_and(|typed| typed != i64::from(srid)) {
         return Some(format!("typed with SRID {} holds a geometry of SRID {srid}", geometry.srid?));
@@ -2489,6 +2494,10 @@ mod tests {
         assert_eq!(contradiction(&solid, point, false, ',').as_deref(), Some("typed Xyz holds a geometry of Xy coordinates"));
         // POINT(1 2) with no SRID, which PostGIS writes without the flag: SRID 0.
         assert_eq!(contradiction(&other, "0101000000000000000000F03F0000000000000040", false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 0"));
+        // An empty CIRCULARSTRING, a curve: a geometry that claims no shape holds it, and a point's does not.
+        let curve = "010800000000000000";
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "label": "public.geometry" }), curve, false, ','), None);
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a geometry of WKB type 8"));
     }
 
     fn column(category: &str, base: &str) -> Column {
