@@ -13116,7 +13116,7 @@ async fn history_pull_of_a_move_leaves_the_schema_it_left() {
     assert_eq!(p.locked(), [events, moved]);
     assert_has!(lock_text(&p), r"(?m)^schemas: \[app\]$");
     p.schema("create schema app;\ncreate table app.events (id integer primary key);");
-    assert_eq!(p.status().await, 0, "{}", p.peek());
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
     forget(&dev).await;
     forget(&prod.url).await;
 }
