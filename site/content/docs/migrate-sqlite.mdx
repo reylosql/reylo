@@ -160,7 +160,18 @@ create index orders_total_idx on orders (total_cents);
 
 Rebuilds also preserve hidden `rowid` values on tables without an `INTEGER PRIMARY KEY`. On `AUTOINCREMENT` tables, Reylo copies the table's `sqlite_sequence` counter so IDs never repeat.
 
-SQLite 3.54 and later refuse in-place changes to `rowid`, `_rowid_`, or `oid` columns. No setting allows them, so an older history holding one fails when Reylo replays it on a shadow database. Squash the history into one migration with `reylo migrate init` from a database at the current schema. Then run `reylo migrate history push` on each deployed database to record over its old history.
+SQLite 3.54 and later refuse in-place changes to `rowid`, `_rowid_`, or `oid` columns. No setting allows them, so an older history holding one fails when Reylo replays it on a shadow database. To squash that history, move `reylo/` aside and re-initialize from a database at the current schema:
+
+```bash
+# move reylo/ aside first; init refuses while schema.sql, migrations, or reylo.lock exist
+mv reylo reylo-old
+reylo migrate init --url <url>
+
+# record the new history on each other deployed database already at that schema
+reylo migrate history push --url <other-url>
+```
+
+The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own.
 
 ### Foreign keys and referencing tables
 
