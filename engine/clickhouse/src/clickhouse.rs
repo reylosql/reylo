@@ -785,12 +785,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
     let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
-    let (rows, tree, varying, typed_with) = match run {
+    let (rows, tree, varying, typed_with, tree_text) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
             Ok(rows) => {
                 let varying = vec![false; rows.len()];
-                (rows, tree, varying, parameters.columns(&first))
+                (rows, tree, varying, parameters.columns(&first), asked.sql.clone())
             }
             Err(e) => return refuse(vec![server_error(sql, &lexed, &parameters, &asked, DESCRIBE, &e)]),
         },
@@ -811,7 +811,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
             let text = parameters.text(body, &lexed, &parameters.columns(&ran.base));
             let tree = if text.sql == asked.sql { tree } else { host.query(&format!("{TREE}{}", text.sql), Vec::new(), Scope::Statement)? };
-            (ran.rows, tree, ran.varying, ran.typed_with)
+            (ran.rows, tree, ran.varying, ran.typed_with, text.sql)
         }
     };
     // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
@@ -836,8 +836,16 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
     };
     let mut states: Vec<Rows> = Vec::new();
+    // The tree with every table read as empty too, which may fold away the aggregate a CASE holds
+    // where a subquery finds no row: a row count both trees prove holds ([`crate::tree::Rows::and`]).
+    let mut empty_tree: Option<Rows> = None;
     if !tables.is_empty() {
-        match emptied(&tables.iter().collect::<Vec<_>>())? {
+        let all: Vec<&String> = tables.iter().collect();
+        let filters = all.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
+        let (described, tree) = (emptied(&all), host.query(&format!("{TREE}{tree_text} SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement));
+        let (described, tree) = (described?, tree?);
+        empty_tree = tree.ok();
+        match described {
             Ok(empty) => states.push(empty),
             // A read-only session takes no setting, and one a profile's constraint fixes no other.
             Err(e) if matches!(e.code.as_deref(), Some("164" | "452")) => return refuse(vec![whole(sql, format!("The type check describes the statement with every table read as empty, since a scalar subquery's type follows the rows a table holds, and ClickHouse refuses its session the setting that reads them so, additional_table_filters: connect it as a user that may change settings, as one with readonly = 2, which still writes nothing. ({})", message_of(&e).trim_end_matches('.')), 10, None)]),
@@ -909,7 +917,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
-    let proven = crate::tree::rows(&lines);
+    let proven = match &empty_tree {
+        Some(empty) => crate::tree::rows(&lines).and(crate::tree::rows(&node_lines(empty))),
+        None => crate::tree::rows(&lines),
+    };
     // The session's settings, each by its name: one the server does not list is not at its default.
     let session = settings.ok().unwrap_or_default();
     let value = |name: &str| session.iter().find(|row| row.first().and_then(as_str) == Some(name)).and_then(|row| row.get(1).and_then(as_str));
@@ -3033,6 +3044,21 @@ mod tests {
         let aggregate = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64\n  JOIN TREE\n    TABLE id: 3, table_name: app.users";
         let one = run("SELECT count() AS n FROM users", &server(&[("n", "UInt64")], aggregate));
         assert_eq!(one.cardinality, Cardinality::One);
+        // An aggregate a CASE holds, which the server folds away where a subquery finds no row: the
+        // tree with every table read as empty shows none, and no one row is proven.
+        let folded = aggregate.replace("function_type: aggregate", "function_type: ordinary");
+        let parse = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      IDENTIFIER id: 2, alias: n, identifier: x\n  JOIN TREE\n    IDENTIFIER id: 3, identifier: users";
+        let cased = run("SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM users) THEN 0 ELSE count() END AS n FROM users", &|sent| {
+            if sent.starts_with(PARSED) {
+                Ok(parse.lines().map(|line| vec![json!(line)]).collect())
+            } else if sent.starts_with(TREE) && sent.contains("additional_table_filters") {
+                Ok(folded.lines().map(|line| vec![json!(line)]).collect())
+            } else {
+                server(&[("n", "UInt64")], aggregate)(sent)
+            }
+        });
+        assert!(cased.diagnostics.is_empty(), "{:?}", cased.diagnostics);
+        assert_eq!(cased.cardinality, Cardinality::Many);
         let limited = format!("{}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64", aggregate.replace("function_type: aggregate", "function_type: ordinary"));
         assert_eq!(run("SELECT id AS n FROM users LIMIT 1", &server(&[("n", "UInt64")], &limited)).cardinality, Cardinality::AtMostOne);
         // A parameter as the limit is the caller's: the tree shows the value it was read with, and under it what that was folded from.

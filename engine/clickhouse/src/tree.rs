@@ -90,6 +90,14 @@ pub struct Rows {
     pub aggregate: bool,
 }
 
+impl Rows {
+    /// What two trees of one statement both prove: one with the tables' rows and one with every
+    /// table read as empty, where the server folds a subquery's answer in otherwise.
+    pub fn and(self, other: Rows) -> Rows {
+        Rows { at_most_one: self.at_most_one && other.at_most_one, one: self.one && other.one, aggregate: self.aggregate && other.aggregate }
+    }
+}
+
 /// What an item of a select list is, as the server parses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Item {

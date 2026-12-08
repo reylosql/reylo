@@ -1,0 +1,1 @@
+SELECT toDateTime('1970-01-02 00:00:00') AS c0, CASE WHEN NOT EXISTS (SELECT 'c' AS c0, 1 AS c1, CAST([] AS Array(Int32)) AS c2, {p2:String} AS c3 FROM v0_1326 AS a2) THEN 1.5 ELSE avg(1) END AS c1, toDateTime('2024-01-02 03:04:05') AS c2, 'a' AS c3 FROM v0_1326 AS a1 WHERE 2147483647 >= {p1:Nullable(Int64)}

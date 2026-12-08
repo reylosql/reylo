@@ -41,3 +41,8 @@ CREATE TABLE t2_780 (c0 Date) ENGINE = MergeTree ORDER BY c0;
 -- nested_bool_branch.sql (--generate clickhouse --seed 47272846803 --case 314): the statement's first values settle the CASE to a Bool, and another value reaches a branch that gives NULL.
 CREATE TABLE t0_314 (c0 Nullable(Int32)) ENGINE = MergeTree ORDER BY tuple();
 INSERT INTO t0_314 (c0) VALUES (2147483647), (-1), (NULL), (7);
+
+-- aggregate_branch.sql (--generate clickhouse --seed 47656091250 --case 1326): an EXISTS settles the CASE that holds the aggregate, which folds it away where the view holds no row, so the statement returns no row where its tables are empty.
+CREATE TABLE t0_1326 (c0 Nullable(Int32), c1 Decimal(18, 4), c2 Nullable(Float64), c3 Bool, c4 String DEFAULT '12') ENGINE = MergeTree ORDER BY c1;
+INSERT INTO t0_1326 (c0, c1, c2, c3, c4) VALUES (-1, toDecimal64('1.5', 4), 0.0, true, 'b,c');
+CREATE VIEW v0_1326 AS SELECT a1.c1 AS c0, 'a' AS c1 FROM t0_1326 AS a1;
