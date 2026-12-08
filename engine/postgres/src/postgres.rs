@@ -2583,6 +2583,8 @@ impl<'a> Engine<'a> {
         // as the catalog says.
         let repeated = parsed.is_some_and(|p| p.has_repeated_table) && !nullable_tables.is_empty();
         let hidden = grouping;
+        // Under the top SELECT's grouping sets, a column no set nulls keeps its provenance.
+        let grouping_nulled = if grouping && parsed.is_some() { infer::grouping_nulled(sql, trust) } else { None };
         // A set operation anywhere: provenance names the leftmost arm's column, which says
         // nothing about the other arms ([`own_provenance`]). Such a column stays nullable; one
         // read from a WITH query is settled from that query's own probe, whose arms are combined.
@@ -2616,7 +2618,7 @@ impl<'a> Engine<'a> {
             .zip(&own)
             .enumerate()
             .map(|(i, (col, own))| {
-                let degraded = hidden || !own;
+                let degraded = (hidden && grouping_nulled.as_ref().and_then(|n| n.get(i)).copied().unwrap_or(true)) || !own;
                 // A whole-row reference (attribute 0) of the relation whose row type the column is.
                 let own_row = col.table != 0 && col.attnum == 0 && !degraded && registry.get(col.oid).and_then(|t| t.relid) == Some(col.table);
                 let declared = || match view_columns.get(&col.table) {
@@ -2699,7 +2701,7 @@ impl<'a> Engine<'a> {
         // One `*` at most: its width is what the other targets leave of the result's columns.
         let stars = reads.iter().filter(|r| matches!(r, ItemRead::Star { .. } | ItemRead::TableStar)).count();
         let Some(width) = (count + stars).checked_sub(reads.len()).filter(|w| stars == 1 || (stars == 0 && *w == 0)) else { return Some(Vec::new()) };
-        let read = |i: usize| reads.iter().any(|r| matches!(r, ItemRead::Column { item, .. } | ItemRead::Bare { item, .. } | ItemRead::Star { item: Some(item) } if *item == i));
+        let read = |i: usize| reads.iter().any(|r| !matches!(r, ItemRead::Defaulted { .. }) && r.reads(i));
         let mut settled: HashMap<usize, Vec<ItemColumn>> = HashMap::new();
         let mut pending = false;
         for (i, query) in queries.iter().enumerate().filter(|(i, _)| read(*i)) {
@@ -2807,12 +2809,15 @@ impl<'a> Engine<'a> {
         if pending {
             return None;
         }
-        let answer = |item: usize, column: &ItemColumn| (queries[item].with.clone().filter(|_| queries[item].nulled), ItemColumn { nullable: column.nullable || (queries[item].with.is_none() && queries[item].nulled), ..column.clone() });
+        // An item an outer join nulls, but for a WHERE test strict in one of its columns that holds
+        // of NULL nowhere, its operands' types unread ([`witness_holds`]).
+        let nulled = |item: usize| queries[item].with.is_none() && queries[item].nulled && !queries[item].reduced.iter().any(|w| witness_holds(w, "", &[], trust));
+        let answer = |item: usize, column: &ItemColumn| (queries[item].with.clone().filter(|_| queries[item].nulled), ItemColumn { nullable: column.nullable || nulled(item), ..column.clone() });
         // A column the item did not settle, of an item an outer join nulls by its place: NULL
         // wherever the join finds no row, whatever it reads. By its provenance it may be a column
         // of a relation the join does not null, as a LATERAL subquery's that selects a column of
         // the table before it (`left join lateral (select o.customer …) x`).
-        let unsettled = |item: usize, name: &str| (queries[item].nulled && queries[item].with.is_none()).then(|| (None, ItemColumn { name: name.to_string(), nullable: true, document: None, values: None }));
+        let unsettled = |item: usize, name: &str| nulled(item).then(|| (None, ItemColumn { name: name.to_string(), nullable: true, document: None, values: None }));
         let mut out = Vec::with_capacity(count);
         for read in reads {
             match read {
@@ -2824,16 +2829,17 @@ impl<'a> Engine<'a> {
                         _ => unsettled(item, column.as_str()),
                     });
                 }
-                // A bare name is the item's where no table beside it has a column of the name,
-                // as the catalog says, and the functions beside it are the built-ins.
-                ItemRead::Bare { item, column, tables, builtins } => {
+                // A bare name is the one item's whose settled columns hold it, where no table beside
+                // it has a column of the name, as the catalog says, and the functions beside it are
+                // the built-ins. Unsettled, it is NULL wherever an outer join nulls any item it may be.
+                ItemRead::Bare { items, column, tables, builtins } => {
                     let by_name = self.columns_by_name.borrow();
                     let lacking = |t: &String| by_name.get(t).is_some_and(|columns| columns.values().all(|(name, _)| *name != column));
                     let resolved = tables.iter().all(lacking) && builtins.iter().all(|b| !trust.checked(b));
-                    let mut named = settled.get(&item).into_iter().flatten().filter(|c| c.name == column);
+                    let mut named = items.iter().flat_map(|item| settled.get(item).into_iter().flatten().filter(|c| c.name == column).map(move |c| (*item, c)));
                     out.push(match (resolved, named.next(), named.next()) {
-                        (true, Some(found), None) => Some(answer(item, found)),
-                        _ => unsettled(item, column.as_str()),
+                        (true, Some((item, found)), None) => Some(answer(item, found)),
+                        _ => items.iter().find_map(|item| unsettled(*item, column.as_str())),
                     });
                 }
                 // A WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
@@ -4719,6 +4725,12 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
     for (rel, keys) in from.partial_keys {
         into.partial_keys.entry(rel).or_insert(keys);
     }
+    for (rel, keys) in from.nulls_not_distinct {
+        into.nulls_not_distinct.entry(rel).or_insert(keys);
+    }
+    for (rel, checks) in from.checks {
+        into.checks.entry(rel).or_insert(checks);
+    }
     for (rel, types) in from.column_types {
         into.column_types.entry(rel).or_insert(types);
     }
@@ -4822,6 +4834,14 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
                     }
                 }
             }
+            // Each column part's CHECKs on it alone, as a JSON array of their texts.
+            let checks = row.get(6).and_then(Value::as_array).into_iter().flatten().map(|c| c.as_str().and_then(|c| serde_json::from_str::<Vec<String>>(c).ok()).unwrap_or_default());
+            for (part, checks) in parts.iter().zip(checks).filter(|(part, checks)| cardinality::expression(part).is_none() && !checks.is_empty()) {
+                catalog.checks.entry(rel.to_string()).or_default().entry(part.clone()).or_insert(checks);
+            }
+            if row.get(5).and_then(Value::as_bool).unwrap_or(false) {
+                catalog.nulls_not_distinct.entry(rel.to_string()).or_default().push(parts.clone());
+            }
             match row.get(3).and_then(as_str) {
                 Some(predicate) => catalog.partial_keys.entry(rel.to_string()).or_default().push((parts, predicate.to_string())),
                 None => catalog.unique_keys.entry(rel.to_string()).or_default().push(parts),
@@ -4875,26 +4895,33 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
 }
 
 /// For each result column that the top SELECT's target list, or a write's RETURNING list, writes
-/// as `alias.column`, or that `alias.*` expands to, where the alias is a table of the top FROM
-/// (a write's target among them, and its old and new rows by their names, nulled where the
-/// statement may not have the row): that table's name, and whether an outer join there nulls the
-/// alias (a WHERE that rules the NULLs out is not read, which leaves the column nullable).
-/// `width` is how many columns a table has, which `alias.*`
-/// expands to. Nothing where a bare `*`, or a star of an item `width` does not answer for, hides
-/// which target is which column, or the targets are not the columns.
+/// as `alias.column`, or that `alias.*` or a bare `*` expands to, where the alias is a table of the
+/// top FROM (a write's target among them, and its old and new rows by their names, nulled where
+/// the statement may not have the row): that table's name, and whether an outer join there nulls
+/// the alias (a WHERE that rules the NULLs out is not read, which leaves the column nullable).
+/// `width` is how many columns a table has, which `alias.*` expands to; a bare `*` is every FROM
+/// item's in turn, as Postgres expands it. Nothing where a star of an item `width` does not answer
+/// for hides which target is which column, or the targets are not the columns.
 fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize>) -> Vec<Option<(String, bool)>> {
     use syntax::postgres::protobuf::{JoinType, Node};
-    fn items(node: &Node, nulled: bool, ctes: &[String], out: &mut HashMap<String, Option<(String, bool)>>, qualified: &mut Vec<String>) {
+    /// `order` gets each item's reading in the order a bare `*` expands them, `None` for one it
+    /// does not count: a reading of no table, of a table named with its schema, or a join that
+    /// merges its sides' columns or hides them behind an alias.
+    fn items(node: &Node, nulled: bool, ctes: &[String], out: &mut HashMap<String, Option<(String, bool)>>, qualified: &mut Vec<String>, order: &mut Vec<Option<(String, bool)>>) {
         match node.node.as_ref() {
             Some(NodeEnum::RangeVar(rv)) => {
                 let alias = rv.alias.as_ref().map_or(rv.relname.clone(), |a| a.aliasname.clone());
                 let table = (!(rv.schemaname.is_empty() && ctes.contains(&rv.relname))).then(|| (rv.relname.clone(), nulled));
+                order.push(table.clone().filter(|_| rv.schemaname.is_empty()));
                 if !rv.schemaname.is_empty() {
                     qualified.push(alias.clone());
                 }
                 out.insert(alias, table);
             }
             Some(NodeEnum::JoinExpr(j)) => {
+                if j.is_natural || !j.using_clause.is_empty() || j.alias.is_some() {
+                    order.push(None);
+                }
                 // A join with an alias of its own hides the names inside it.
                 if j.alias.is_some() {
                     return;
@@ -4907,21 +4934,23 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
                 };
                 for (side, nulled) in [(j.larg.as_deref(), left), (j.rarg.as_deref(), right)] {
                     if let Some(side) = side {
-                        items(side, nulled, ctes, out, qualified);
+                        items(side, nulled, ctes, out, qualified, order);
                     }
                 }
             }
             Some(NodeEnum::RangeSubselect(r)) => {
+                order.push(None);
                 if let Some(a) = &r.alias {
                     out.insert(a.aliasname.clone(), None);
                 }
             }
             Some(NodeEnum::RangeFunction(f)) => {
+                order.push(None);
                 if let Some(a) = &f.alias {
                     out.insert(a.aliasname.clone(), None);
                 }
             }
-            _ => {}
+            _ => order.push(None),
         }
     }
     let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
@@ -4937,9 +4966,13 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
             _ => None,
         })
         .collect();
-    let (mut readings, mut qualified) = (HashMap::new(), Vec::new());
+    let (mut readings, mut qualified, mut order) = (HashMap::new(), Vec::new(), Vec::new());
     for item in &from {
-        items(item, false, &ctes, &mut readings, &mut qualified);
+        items(item, false, &ctes, &mut readings, &mut qualified, &mut order);
+    }
+    // A MERGE's RETURNING expands its source and its target in an order of its own.
+    if matches!(top, NodeEnum::MergeStmt(_)) {
+        order.push(None);
     }
     let mut out = Vec::with_capacity(count);
     for target in &targets {
@@ -4953,6 +4986,17 @@ fn aliased_columns(sql: &str, count: usize, width: &dyn Fn(&str) -> Option<usize
         // `(x).*` is as many columns as `x` has fields, which nothing here counts.
         if matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_))))) {
             return Vec::new();
+        }
+        let bare_star = rt.val.as_deref().is_some_and(jsonshape::is_star) && matches!(rt.val.as_deref().and_then(|v| v.node.as_ref()), Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1);
+        if bare_star {
+            // A bare `*` is every FROM item's columns in turn, a join's left side's then its
+            // right side's, and a write's target's first.
+            for reading in &order {
+                let Some((table, nulled)) = reading else { return Vec::new() };
+                let Some(n) = width(table) else { return Vec::new() };
+                out.extend(std::iter::repeat_n(Some((table.clone(), *nulled || missing)), n));
+            }
+            continue;
         }
         if rt.val.as_deref().is_some_and(jsonshape::is_star) {
             // `a.*` is every column of the table `a` is a reading of, in order, as `a.column` is one.
@@ -6369,7 +6413,11 @@ mod tests {
         assert_eq!(aliased_columns("select a.name, b.* from users a left join users b on b.id > a.id", 4, &width), [users(false), users(true), users(true), users(true)]);
         assert_eq!(aliased_columns("select a.*, b.* from users a full join users b on b.id = a.id", 6, &width), [users(true), users(true), users(true), users(true), users(true), users(true)]);
         // A bare star, a star of an item whose width is not known, and a count that does not add up say nothing.
-        assert!(aliased_columns("select * from users a left join users b on b.id > a.id", 6, &width).is_empty());
+        assert_eq!(aliased_columns("select * from users a left join users b on b.id > a.id", 6, &width), [users(false), users(false), users(false), users(true), users(true), users(true)]);
+        assert_eq!(aliased_columns("select b.name, * from users a right join users b on b.id > a.id", 7, &width), [users(false), users(true), users(true), users(true), users(false), users(false), users(false)]);
+        assert!(aliased_columns("select * from users a left join users b using (id)", 5, &width).is_empty());
+        assert!(aliased_columns("select * from users a, (select 1) b", 4, &width).is_empty());
+        assert!(aliased_columns("select * from other.users a left join users b on true", 6, &width).is_empty());
         assert!(aliased_columns("select p.*, a.name from users a left join posts p on p.user_id = a.id", 4, &width).is_empty());
         assert!(aliased_columns("select a.* from users a left join users b on b.id > a.id", 4, &width).is_empty());
         // `(x).*` counts as many columns as `x` has fields, and a table named with its schema may

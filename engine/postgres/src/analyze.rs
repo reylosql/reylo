@@ -96,8 +96,9 @@ pub struct Analysis {
     pub with_tables: Vec<(String, Vec<String>)>,
     pub has_repeated_table: bool,
     pub has_set_op: bool,
-    /// `GROUP BY ROLLUP`, `CUBE`, or `GROUPING SETS` anywhere: a grouping column is NULL in the
-    /// rows that aggregate over it, whatever the catalog says about the column.
+    /// `GROUP BY ROLLUP`, `CUBE`, or `GROUPING SETS` in the top SELECT: a grouping column is NULL
+    /// in the rows that aggregate over it, whatever the catalog says about the column. A nested
+    /// query's null the tables it reads instead ([`Analysis::nullable_tables`]).
     pub has_grouping_sets: bool,
     /// Whether a write stands below the top statement, in a WITH query: `statement` then names
     /// one of the statement's writes, not each.
@@ -172,6 +173,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     };
 
     let tree = serde_json::to_value(&parsed.protobuf).map_err(|e| AnalyzeError::Parse(e.to_string()))?;
+    let top_select = tree.pointer("/stmts/0/stmt/node/SelectStmt");
+    let has_grouping_sets = top_select.is_some_and(groups_by_sets);
 
     let mut kind = top_kind;
     let mut has_locking = false;
@@ -179,7 +182,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut has_outer_join = false;
     let mut has_set_op = false;
     let mut has_repeated_table = false;
-    let mut has_grouping_sets = false;
     let mut writes = 0usize;
     let mut nullable_tables: Vec<String> = Vec::new();
     let mut relnames: Vec<String> = Vec::new();
@@ -204,6 +206,17 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
 
     visit(&tree, &mut |key, node| match key {
         "SelectStmt" => {
+            // A query nested in the statement that groups by grouping sets has NULL in a key in
+            // the rows of a set that leaves it out, so it nulls the tables it reads by name, as an
+            // outer join nulls its side's, and its own columns are settled by its own probe. The
+            // top SELECT's own grouping sets are the statement's to settle.
+            if !top_select.is_some_and(|t| std::ptr::eq(t, node)) && groups_by_sets(node) {
+                for rel in node.get("from_clause").map(relnames_in).unwrap_or_default() {
+                    if !nullable_tables.contains(&rel) {
+                        nullable_tables.push(rel);
+                    }
+                }
+            }
             if node.get("locking_clause").and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
                 has_locking = true;
             }
@@ -213,7 +226,6 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                 }
             }
         }
-        "GroupingSet" => has_grouping_sets = true,
         // A write anywhere makes the statement a mutation, a data-modifying WITH under a SELECT
         // included: `kind` is what a caller routes and wraps in a transaction by. The rows such
         // a statement returns are still the outer SELECT's, which is what `statement` is for.
@@ -686,6 +698,12 @@ fn relations(tree: &protobuf::ParseResult) -> (Vec<String>, Vec<String>) {
     (read, written)
 }
 
+/// Whether a SELECT, as the parse tree's JSON writes it, groups by grouping sets: `ROLLUP`, `CUBE`
+/// or `GROUPING SETS` in its own GROUP BY.
+fn groups_by_sets(select: &Value) -> bool {
+    select.get("group_clause").and_then(Value::as_array).is_some_and(|items| items.iter().any(|i| i.pointer("/node/GroupingSet").is_some()))
+}
+
 fn relnames_in(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     visit(v, &mut |key, node| {
@@ -927,7 +945,9 @@ mod tests {
         let c = analyze("SELECT 1 UNION SELECT 2").unwrap();
         assert!(c.has_set_op);
         assert!(analyze("SELECT owner_id, count(*) FROM todos GROUP BY ROLLUP (owner_id)").unwrap().has_grouping_sets);
-        assert!(analyze("SELECT x FROM (SELECT a AS x FROM t GROUP BY CUBE (a)) s").unwrap().has_grouping_sets);
+        let nested = analyze("SELECT x FROM (SELECT a AS x FROM t GROUP BY CUBE (a)) s JOIN u ON true").unwrap();
+        assert!(!nested.has_grouping_sets);
+        assert_eq!(nested.nullable_tables, vec!["t".to_string()]);
         assert!(!analyze("SELECT owner_id, count(*) FROM todos GROUP BY owner_id").unwrap().has_grouping_sets);
         // A write in a WITH query stands below the statement's own, or below a SELECT.
         let nested = |sql: &str| analyze(sql).unwrap().nested_writes;

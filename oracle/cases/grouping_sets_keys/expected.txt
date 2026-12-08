@@ -1,0 +1,10 @@
+cte_rollup.sql: many () -> { n: int8, user_id: int4?, t: text(¬NUL)? }
+cube.sql: many () -> { initiator_id: int4?, model: text(¬NUL)? }
+derived_count.sql: many () -> { n: int8 }
+derived_join.sql: many () -> { n: int8, username: text(¬NUL), user_id: int4 }
+every_set.sql: many () -> { initiator_id: int4, n: int8 }
+plain_beside_rollup.sql: many () -> { initiator_id: int4, n: int8 }
+rollup.sql: many () -> { initiator_id: int4? }
+set_and_rollup.sql: many () -> { initiator_id: int4? }
+two_tables.sql: many () -> { initiator_id: int4? }
+with_empty.sql: many () -> { initiator_id: int4? }

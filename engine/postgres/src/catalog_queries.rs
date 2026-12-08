@@ -55,7 +55,7 @@ const EXTENSION_CALLS: [&str; 3] = ["VERSION_QUERY", "ANALYZE_QUERY", "ANSWER_QU
 /// polymorphic argument. A query that needs another adds it here once it is checked to be so:
 /// `unnest`, `array_agg`, `cardinality`, `array_length`, `to_jsonb` and the like take any type, and
 /// an overload of narrower types created in `pg_catalog` would be the closer match.
-const FUNCTIONS: [&str; 40] = [
+const FUNCTIONS: [&str; 42] = [
     "bit_or",
     "bool_or",
     "count",
@@ -66,6 +66,7 @@ const FUNCTIONS: [&str; 40] = [
     "has_schema_privilege",
     "int2out",
     "int4out",
+    "json_agg",
     "jsonb_in",
     "max",
     "md5",
@@ -93,6 +94,7 @@ const FUNCTIONS: [&str; 40] = [
     "textcat",
     "textin",
     "textout",
+    "to_jsonb",
     "to_number",
     "to_regclass",
     "to_regprocedure",
@@ -313,6 +315,8 @@ const UNFINGERPRINTED_FUNCTIONS: &[(&str, &str)] = &[
     ("pg_catalog.count", "an aggregate of the values read"),
     ("pg_catalog.generate_series", "a series of numbers"),
     ("pg_catalog.max", "an aggregate of the values read"),
+    ("pg_catalog.json_agg", "an aggregate of the values read"),
+    ("pg_catalog.to_jsonb", "an index's row as JSON, for the one column (`indnullsnotdistinct`) a server before 15 lacks, which pg_get_indexdef writes"),
     ("pg_catalog.replace", "a name quoted"),
     ("pg_catalog.textcat", "names joined"),
     ("pg_catalog.oidout", "an oid written as text"),

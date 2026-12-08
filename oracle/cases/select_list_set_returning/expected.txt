@@ -1,0 +1,4 @@
+elements_text.sql: many () -> { e: text(¬NUL)? }
+lockstep.sql: many () -> { g: int4?, k: text(¬NUL)? }
+object_keys.sql: many () -> { k: text(¬NUL) }
+split.sql: many () -> { p: text(¬NUL) }

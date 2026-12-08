@@ -1,0 +1,1 @@
+with cur as materialized (select id, tier as old_tier from tenant where id = :id::bigint for update), upd as (update tenant t set tier = 1 from cur where t.id = cur.id returning cur.old_tier, t.tier as new_tier) select old_tier, new_tier from upd

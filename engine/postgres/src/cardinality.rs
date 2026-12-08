@@ -106,6 +106,13 @@ pub struct Catalog {
     /// prints it. One bounds a read only where the WHERE restricts the relation to such rows by
     /// conjuncts of its own ([`From`]).
     pub partial_keys: std::collections::HashMap<String, Vec<(Vec<String>, String)>>,
+    /// Per relation, the keys among `unique_keys` and `partial_keys` whose index treats NULLs as
+    /// equal and whose parts `col IS NULL` pins as an equality does ([`UNIQUE_KEYS_QUERY`]).
+    pub nulls_not_distinct: std::collections::HashMap<String, Vec<Vec<String>>>,
+    /// Per relation and key column, the validated CHECKs on that column alone, as the server
+    /// prints them: one that equates a NOT NULL column with a constant holds every row to that
+    /// value, so the column is pinned with no conjunct ([`From::key_pinned`]).
+    pub checks: std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>,
     /// Per relation as named in `unique_keys`, the type oid of each of its columns (a domain's by
     /// its base type). A key column is equated by a value of a type its index's operator family
     /// compares without converting the column (see `equality_bounds`), and a column on the other
@@ -182,10 +189,11 @@ pub struct Catalog {
     /// name read there unqualified is that WITH query, never the table of the same name.
     pub enclosing_ctes: Vec<String>,
     /// Those WITH queries in the order they are in scope, so that a reference to one is read
-    /// through its statement: each name, its SELECT as the parser deparses it, the column names
-    /// its column list gives, if any, and how many of `enclosing_ctes` are in scope where it is
-    /// written, which its statement is read under. One the engine does not read (a recursive one, a
-    /// write, one that does not deparse) has no statement, and still hides an outer one of its name.
+    /// through its statement: each name, its statement (a SELECT, or an INSERT, UPDATE or DELETE)
+    /// as the parser deparses it, the column names its column list gives, if any, and how many of
+    /// `enclosing_ctes` are in scope where it is written, which its statement is read under. One the
+    /// engine does not read (a recursive one, a MERGE, one that does not deparse) has no statement,
+    /// and still hides an outer one of its name.
     /// The proof fills it in; a host leaves it empty.
     pub enclosing_bodies: Vec<(String, Option<String>, Vec<String>, usize)>,
     /// Whether the statement being proven is a subquery of another one, whose columns it may read
@@ -246,7 +254,7 @@ impl Catalog {
         for (at, cte) in with.into_iter().flat_map(|w| w.ctes.iter().take(upto.unwrap_or(usize::MAX))).enumerate() {
             let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() else { continue };
             let text = match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-                Some(NodeEnum::SelectStmt(body)) if !recursive => deparse_select(body),
+                Some(body @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) if !recursive => deparse_statement(body),
                 _ => None,
             };
             // Its statement sees the names before it.
@@ -258,8 +266,13 @@ impl Catalog {
 
 /// A SELECT as text, deparsed by the library that parsed it.
 fn deparse_select(select: &SelectStmt) -> Option<String> {
+    deparse_statement(&NodeEnum::SelectStmt(Box::new(select.clone())))
+}
+
+/// A statement as text, deparsed by the library that parsed it.
+fn deparse_statement(statement: &NodeEnum) -> Option<String> {
     let version = crate::stack::parse("SELECT 1").ok()?.protobuf.version;
-    let tree = protobuf::ParseResult { version, stmts: vec![protobuf::RawStmt { stmt: Some(Box::new(protobuf::Node { node: Some(NodeEnum::SelectStmt(Box::new(select.clone()))) })), stmt_location: 0, stmt_len: 0 }] };
+    let tree = protobuf::ParseResult { version, stmts: vec![protobuf::RawStmt { stmt: Some(Box::new(protobuf::Node { node: Some(statement.clone()) })), stmt_location: 0, stmt_len: 0 }] };
     crate::stack::deparse(&tree).ok()
 }
 
@@ -274,6 +287,23 @@ fn enclosing_body<T>(catalog: &Catalog, name: &str, f: impl FnOnce(&SelectStmt, 
     scoped.enclosing_bodies.truncate(at);
     scoped.enclosing_ctes.truncate(*names);
     view_select(text, |body| f(body, &scoped, columns))
+}
+
+/// Whether the WITH query of an enclosing statement named `name` returns one row at most, as
+/// [`with_query_at_most_one`] proves a WITH query read by the statement that declares it: the same
+/// statement, computed once, read under the catalog it is written in.
+fn enclosing_at_most_one(catalog: &Catalog, name: &str, dialect: Dialect, trust: &Trust) -> bool {
+    let Some(at) = catalog.enclosing_bodies.iter().rposition(|(n, _, _, _)| n == name) else { return false };
+    let (_, Some(text), _, names) = &catalog.enclosing_bodies[at] else { return false };
+    let mut scoped = catalog.clone();
+    scoped.enclosing_bodies.truncate(at);
+    scoped.enclosing_ctes.truncate(*names);
+    parsed_statement(text, |body| match body {
+        NodeEnum::SelectStmt(inner) => at_most_one_select(inner, dialect, trust, &scoped).is_ok(),
+        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => matches!(dml_node(body, trust, &scoped), Some(Ok(_))),
+        _ => false,
+    })
+    .unwrap_or(false)
 }
 
 /// The names declared by a statement's own WITH clause.
@@ -426,9 +456,14 @@ macro_rules! domain_collation {
 /// `$1` is `text[]` of relation names as the statement writes them (`users`, `archive.users`), `$2` how many:
 /// one row per unique index that bounds what a scan of that relation reads, `(the name, key
 /// parts, the type oid of each part that is an expression, the predicate of a partial index,
-/// how each part's collation is known)`: 0 for a column or a type with no collation, 2 for an
-/// expression of a domain the index compares under the domain's own nondeterministic collation, and 1
-/// for any other expression. A
+/// how each part's collation is known, whether `IS NULL` pins its parts, and per part the
+/// validated CHECKs on its column alone, as a JSON array of the texts the server prints)`: 0 for a column or a
+/// type with no collation, 2 for an expression of a domain the index compares under the domain's
+/// own nondeterministic collation, and 1 for any other expression. The last is true of an index
+/// `NULLS NOT DISTINCT` (PostgreSQL 15 and later, read from the row as JSON so that an older
+/// server answers the same query) whose parts are columns of a base, enum, range or multirange
+/// type: it holds one row of NULL in a part, which `IS NULL` admits alone, where a composite's
+/// `IS NULL` also admits a row of NULL fields, a value the index tells apart. A
 /// part is a column's name, or an expression as the server prints it, in parentheses:
 /// `(lower(email))`. The planner's own conditions (`relation_has_unique_index_ext`): the index is
 /// valid and immediate (a DEFERRABLE constraint lets duplicates stand inside a transaction that
@@ -474,6 +509,15 @@ pub const UNIQUE_KEYS_QUERY: &str = concat!(
         WHEN ",
     domain_collation!(),
     " THEN 2 ELSE 1 END ",
+    key_parts!(),
+    " ORDER BY k), \
+      coalesce((pg_catalog.to_jsonb(i) OPERATOR(pg_catalog.->>) 'indnullsnotdistinct'::pg_catalog.text)::pg_catalog.bool, false) AND NOT EXISTS (SELECT 1 ",
+    key_parts!(),
+    " JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
+        WHERE i.indkey[k] OPERATOR(pg_catalog.=) 0 OR NOT t.typtype OPERATOR(pg_catalog.=) ANY ('{b,e,r,m}'::pg_catalog.\"char\"[])), \
+      ARRAY(SELECT coalesce((SELECT pg_catalog.json_agg(pg_catalog.pg_get_expr(q.conbin, q.conrelid, true))::pg_catalog.text FROM pg_catalog.pg_constraint q \
+          WHERE q.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND q.convalidated AND q.conrelid OPERATOR(pg_catalog.=) i.indrelid \
+            AND i.indkey[k] OPERATOR(pg_catalog.<>) 0 AND q.conkey OPERATOR(pg_catalog.=) ARRAY[a.attnum]), '[]'::pg_catalog.text) ",
     key_parts!(),
     " ORDER BY k) \
     FROM (SELECT DISTINCT n.name FROM ",
@@ -1406,7 +1450,7 @@ impl<'a> From<'a> {
                     Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, inside(i)) || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Subquery(sub, lateral) => (!*lateral || rest()) && (at_most_one_select(sub, dialect, trust, inside(i)).is_ok() || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Function(f) => !constant && rest() && one_row_function(f, catalog).is_ok(),
-                    Source::Enclosing(_) => self.derived_pinned(i, &keys[i], &steady, constant, catalog),
+                    Source::Enclosing(name) => enclosing_at_most_one(catalog, name, dialect, trust) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     Source::Opaque => false,
                 };
                 if pinned {
@@ -1608,19 +1652,31 @@ impl<'a> From<'a> {
         };
         let full = catalog.unique_keys.get(&relation).into_iter().flatten().map(|key| (key, None));
         let partial = catalog.partial_keys.get(&relation).into_iter().flatten().map(|(key, predicate)| (key, Some(predicate.as_str())));
+        let nulls_equal = |key: &Vec<String>| catalog.nulls_not_distinct.get(&relation).is_some_and(|keys| keys.contains(key));
         full.chain(partial).any(|(key, predicate)| {
+            let is_null = nulls_equal(key);
             !key.is_empty()
-                && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.node, i, &relation, part, done, catalog)))
+                && key.iter().all(|part| {
+                    checked_constant(catalog, &relation, part) || self.conjuncts.iter().any(|c| usable(c) && (self.equates(c.node, i, &relation, part, done, catalog) || (is_null && self.tests_null(c.node, i, part))))
+                })
                 && predicate.is_none_or(|p| self.restricts(i, p))
         })
     }
 
+    /// Whether `node` is `column IS NULL` of this column of item `i`, which under an index that
+    /// treats NULLs as equal is one value of it.
+    fn tests_null(&self, node: &protobuf::Node, i: usize, column: &str) -> bool {
+        let Some(NodeEnum::NullTest(t)) = node.node.as_ref() else { return false };
+        t.nulltesttype == protobuf::NullTestType::IsNull as i32 && t.arg.as_deref().is_some_and(|arg| self.own(arg, &self.items[i].alias).as_deref() == Some(column))
+    }
+
     /// Whether the WHERE restricts item `i` to the rows a partial index's predicate admits: each
-    /// conjunct of the predicate is one of the WHERE's own top-level conjuncts, read with `i`'s
-    /// name, and `col IS NOT NULL` is also met by an equality on `col`, which no NULL passes. A
-    /// conjunct of an ON clause does not count: the index must bound the relation's rows before
-    /// any join, as the planner learned (bug #17975). A string literal the server prints with a
-    /// cast to text (`status = 'active'::text`) matches the same literal written without one.
+    /// conjunct of the predicate is one of the WHERE's own top-level conjuncts, or of the ON of an
+    /// inner join `i` is a side of, read with `i`'s name, and `col IS NOT NULL` is also met by an
+    /// equality on `col`, which no NULL passes. Every row of `i` an inner join keeps meets its ON,
+    /// where an outer join's ON only decides which rows it pairs. A string literal the server
+    /// prints with a cast to text (`status = 'active'::text`) matches the same literal written
+    /// without one.
     fn restricts(&self, i: usize, predicate: &str) -> bool {
         // A bare name in the WHERE may be a merged column, which is neither side's.
         if self.natural || !self.using.is_empty() {
@@ -1630,7 +1686,7 @@ impl<'a> From<'a> {
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
         let Some(wanted) = select.where_clause.as_deref() else { return false };
         let alias = &self.items[i].alias;
-        let have: Vec<Value> = self.conjuncts.iter().filter(|k| k.may_pin.is_none()).map(|k| normalized(k.node, alias)).collect();
+        let have: Vec<Value> = self.conjuncts.iter().filter(|k| k.may_pin.as_ref().is_none_or(|may| k.inner && may.contains(&i))).map(|k| normalized(k.node, alias)).collect();
         conjuncts_of(wanted).into_iter().all(|w| {
             let w = normalized(w, alias);
             have.contains(&w) || not_null_column(&w).is_some_and(|column| have.iter().any(|h| equates_column(h, &column)))
@@ -1666,12 +1722,7 @@ impl<'a> From<'a> {
             let proven = self.one_row_ins.get().is_some_and(|ins| ins.contains(&(node as *const protobuf::Node as usize)));
             return proven && is_part(test) && bounds(&scalar_of(sub));
         }
-        let Some(NodeEnum::AExpr(e)) = node.node.as_ref() else { return false };
-        if !is_equality(e) {
-            return false;
-        }
-        let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return false };
-        [(l, r), (r, l)].into_iter().any(|(side, value)| is_part(side) && bounds(value))
+        equated_sides(node).into_iter().any(|(side, value)| is_part(side) && bounds(value))
     }
 
     /// Whether `column = value` compares under the column's own collation, or one as strict. A
@@ -1776,15 +1827,12 @@ impl<'a> From<'a> {
             return false;
         }
         self.conjuncts.iter().filter(|k| k.may_pin.is_none()).any(|k| {
-            let Some(NodeEnum::AExpr(e)) = k.node.node.as_ref() else { return false };
-            let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return false };
-            is_equality(e)
-                && [(l, r), (r, l)].into_iter().any(|(side, value)| {
-                    self.own(side, &item.alias).as_deref() == Some(column)
-                        && self.reads(value, catalog).is_some_and(|read| read.is_empty())
-                        && equality_bounds(catalog, &relation, column, value, &|n| self.node_type(n, catalog))
-                        && self.keeps_collation(&relation, column, value, catalog)
-                })
+            equated_sides(k.node).into_iter().any(|(side, value)| {
+                self.own(side, &item.alias).as_deref() == Some(column)
+                    && self.reads(value, catalog).is_some_and(|read| read.is_empty())
+                    && equality_bounds(catalog, &relation, column, value, &|n| self.node_type(n, catalog))
+                    && self.keeps_collation(&relation, column, value, catalog)
+            })
         })
     }
 
@@ -1906,6 +1954,7 @@ impl<'a> From<'a> {
                     _ => None,
                 },
                 Source::Subquery(sub, _) => output_type(sub, &column, &self.ctes, catalog),
+                Source::Enclosing(_) => self.through(i, catalog, |body, scope, columns| inner_name(&column, body, columns).and_then(|inner| output_type(body, &inner, &scope.enclosing_ctes, scope))).flatten(),
                 _ => None,
             };
         }
@@ -3491,9 +3540,18 @@ fn inner_name(column: &str, body: &SelectStmt, columns: &[String]) -> Option<Str
 
 /// `f` of a view's defining SELECT, as `pg_get_viewdef` prints it; `None` where it does not parse
 /// as one SELECT. The definition's names resolve as they do in the statement, which the server
-/// prints them for. In an [`answering`] run, each text is parsed once and its tree kept to the
-/// run's end ([`Answers`]).
+/// prints them for.
 fn view_select<T>(definition: &str, f: impl FnOnce(&SelectStmt) -> T) -> Option<T> {
+    parsed_statement(definition, |statement| match statement {
+        NodeEnum::SelectStmt(select) => Some(f(select)),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// `f` of the one statement `text` parses as; `None` where it parses as none or several. In an
+/// [`answering`] run, each text is parsed once and its tree kept to the run's end ([`Answers`]).
+fn parsed_statement<T>(definition: &str, f: impl FnOnce(&NodeEnum) -> T) -> Option<T> {
     let kept = ANSWERS.with(|answers| answers.borrow().as_ref().map(|answers| answers.parsed.get(definition).cloned()));
     let parsed = match kept {
         Some(Some(parsed)) => parsed,
@@ -3510,10 +3568,7 @@ fn view_select<T>(definition: &str, f: impl FnOnce(&SelectStmt) -> T) -> Option<
         }
     };
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
-    match stmt.stmt.as_deref()?.node.as_ref()? {
-        NodeEnum::SelectStmt(select) => Some(f(select)),
-        _ => None,
-    }
+    Some(f(stmt.stmt.as_deref()?.node.as_ref()?))
 }
 
 /// Whether output column `name` of a SELECT certainly carries no nondeterministic collation.
@@ -4115,6 +4170,57 @@ fn mentions(node: &protobuf::Node, kind: &str) -> bool {
 
 /// Whether this is the equality operator itself, rather than `= ANY (…)`, `IS NOT DISTINCT FROM`,
 /// or an operator merely spelled with an equals sign.
+/// Whether a validated CHECK holds every row of `relation` to one value of `column`: it equates
+/// the column, NOT NULL, with an expression that reads no column and calls nothing volatile,
+/// under the column's own equality, as a WHERE's conjunct would pin it (`CHECK (id = 1)`,
+/// `CHECK (name = 'default')`). A CHECK passes NULL, which the NOT NULL rules out.
+fn checked_constant(catalog: &Catalog, relation: &str, column: &str) -> bool {
+    if !catalog.not_null.get(relation).is_some_and(|n| n.contains(column)) {
+        return false;
+    }
+    let Some(checks) = catalog.checks.get(relation).and_then(|c| c.get(column)) else { return false };
+    checks.iter().any(|check| {
+        let Ok(parsed) = crate::stack::parse(&format!("SELECT 1 WHERE {check}")) else { return false };
+        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
+        let Some(condition) = select.where_clause.as_deref() else { return false };
+        conjuncts_of(condition).into_iter().any(|conjunct| {
+            equated_sides(conjunct).into_iter().any(|(side, value)| {
+                matches!(side.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if matches!(c.fields.as_slice(), [f] if field_name(f) == Some(column)))
+                    && !mentions(value, "ColumnRef")
+                    && !mentions(value, "SubLink")
+                    && equality_bounds(catalog, relation, column, value, &|_| None)
+            })
+        })
+    })
+}
+
+/// The two sides of a conjunct that keeps only the rows where they are equal, each way round:
+/// `a = b`, and a test of a boolean that keeps only the rows where it is one value, `c` and
+/// `c IS TRUE` being `c = true`, and `NOT c` and `c IS FALSE` being `c = false`.
+fn equated_sides(node: &protobuf::Node) -> Vec<(&protobuf::Node, &protobuf::Node)> {
+    static BOOLEANS: std::sync::LazyLock<[protobuf::Node; 2]> = std::sync::LazyLock::new(|| {
+        [false, true].map(|boolval| protobuf::Node { node: Some(NodeEnum::AConst(protobuf::AConst { isnull: false, location: -1, val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean { boolval })) })) })
+    });
+    use protobuf::{BoolExprType, BoolTestType};
+    match node.node.as_ref() {
+        Some(NodeEnum::AExpr(e)) if is_equality(e) => match (e.lexpr.as_deref(), e.rexpr.as_deref()) {
+            (Some(l), Some(r)) => vec![(l, r), (r, l)],
+            _ => Vec::new(),
+        },
+        Some(NodeEnum::ColumnRef(_)) => vec![(node, &BOOLEANS[1])],
+        Some(NodeEnum::BoolExpr(b)) if b.boolop == BoolExprType::NotExpr as i32 => match b.args.as_slice() {
+            [c] if matches!(c.node, Some(NodeEnum::ColumnRef(_))) => vec![(c, &BOOLEANS[0])],
+            _ => Vec::new(),
+        },
+        Some(NodeEnum::BooleanTest(t)) if matches!(t.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::ColumnRef(_))) => match t.booltesttype {
+            k if k == BoolTestType::IsTrue as i32 => vec![(t.arg.as_deref().expect("matched above"), &BOOLEANS[1])],
+            k if k == BoolTestType::IsFalse as i32 => vec![(t.arg.as_deref().expect("matched above"), &BOOLEANS[0])],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 fn is_equality(e: &protobuf::AExpr) -> bool {
     e.kind == protobuf::AExprKind::AexprOp as i32 && e.name.last().and_then(field_name) == Some("=")
 }
@@ -4734,8 +4840,10 @@ mod tests {
         refused(at("select id from users where upper(email) = $1"), "does not equate", "another expression");
         refused(at("select id from posts where title = $1"), "where score IS NULL", "no predicate");
         refused(at("select id from posts where title = $1 and (score is null or id = 2)"), "does not equate", "the predicate under an OR");
-        // A predicate met only in a join's ON clause does not count.
-        refused(at("select p.id from users u join posts p on p.score is null where p.title = $1 and u.id = 1"), "of `p`", "the predicate in an ON");
+        // An inner join's ON keeps only the rows it holds of, as the WHERE does; an outer join's
+        // keeps the preserved side's other rows too.
+        assert_eq!(at("select p.id from users u join posts p on p.score is null where p.title = $1 and u.id = 1"), Ok(()));
+        refused(at("select p.id from users u right join posts p on p.score is null and u.id = 1 where p.title = $1"), "of `p`", "the predicate in an outer join's ON");
         // A write reads the same keys.
         assert!(matches!(dml("delete from posts where title = $1 and score is null returning id", &Trust::default(), &c), Some(Ok(_))));
         assert!(matches!(dml("delete from posts where title = $1 returning id", &Trust::default(), &c), Some(Err(_))));
@@ -5197,6 +5305,22 @@ mod tests {
         refused(one("SELECT ('{}'::jsonb).jsonb_object_keys AS k"), "set-returning function", "field notation");
         refused(one("SELECT count(*) AS n, t.jsonb_object_keys AS k FROM t"), "set-returning function", "a qualified name");
         assert!(one("SELECT ('{}'::jsonb).other AS k").is_ok());
+    }
+
+    #[test]
+    fn a_with_query_read_from_a_later_one_is_bounded_by_its_own_proof() {
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &stock());
+        assert_eq!(at("WITH x AS (SELECT id FROM users WHERE id = $1), e AS (SELECT x.id FROM x) SELECT id FROM e"), Ok(()));
+        assert_eq!(at("WITH cur AS (SELECT id FROM users WHERE id = $1), upd AS (UPDATE users t SET email = 'x' FROM cur WHERE t.id = cur.id RETURNING t.id) SELECT id FROM upd"), Ok(()));
+        assert_eq!(at("WITH cur AS MATERIALIZED (SELECT id FROM users WHERE id = $1), upd AS (UPDATE users t SET email = 'x' FROM cur WHERE t.id = cur.id RETURNING t.id) SELECT id FROM upd"), Ok(()));
+        assert_eq!(at("WITH cur AS (SELECT id FROM users WHERE id = $1 FOR UPDATE), upd AS (UPDATE users t SET email = 'x' FROM cur WHERE t.id = cur.id RETURNING t.id) SELECT id FROM upd"), Ok(()));
+        assert_eq!(at("WITH cur AS (SELECT id, email AS old FROM users WHERE id = $1::bigint), upd AS (UPDATE users t SET email = 'x' FROM cur WHERE t.id = cur.id RETURNING cur.old, t.email AS new) SELECT old, new FROM upd"), Ok(()));
+        assert_eq!(at("WITH i AS (INSERT INTO todos (id) VALUES ($1) RETURNING id), e AS (SELECT i.id FROM i) SELECT id FROM e"), Ok(()));
+        // A column of an enclosing WITH query has its statement's type, which the key's equality is checked under.
+        let mut typed = stock();
+        typed.column_types.insert("users".into(), [("id".to_string(), 20), ("email".to_string(), 25)].into_iter().collect());
+        assert_eq!(at_most_one("WITH cur AS (SELECT id FROM users WHERE id = $1::bigint), upd AS (UPDATE users t SET email = 'x' FROM cur WHERE t.id = cur.id RETURNING t.id) SELECT id FROM upd", Dialect::Postgres, &Trust::default(), &typed), Ok(()));
+        refused(at("WITH x AS (SELECT id FROM users LIMIT 2), e AS (SELECT x.id FROM x) SELECT id FROM e"), "", "two rows");
     }
 
     #[test]
