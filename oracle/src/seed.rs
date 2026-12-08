@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, DecimalType, DurationType, FloatType, JsonType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, JsonType, Kind, Size, TextType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -612,12 +612,11 @@ fn first_values<T: Clone + PartialEq>(pools: &[Vec<T>], null: &T) -> Vec<T> {
 pub(crate) enum Fill {
     /// It wrote a row: the NULLs were what was refused.
     Wrote,
-    /// It was refused a NULL at another column or constraint, the one refused before having
-    /// passed: the NULLs were what was refused.
-    Past,
     /// It wrote no row, or failed otherwise, or the timeout stopped it: it says nothing. A key the
     /// other values repeat refuses a run whatever the NULLs, and on a row of a write of many that
-    /// may come before the one refused, so it says nothing either.
+    /// may come before the one refused, so it says nothing either; and so does a refusal at
+    /// another column or constraint, which the database may check before the one refused before,
+    /// as a value of a row written before it.
     Nothing,
     /// It was refused at the same column or constraint all the same: the NULLs were not what was
     /// refused, as where they only chose which rows to write.
@@ -625,16 +624,18 @@ pub(crate) enum Fill {
 }
 
 /// Which try's values blame the NULLs: none once one is refused as before, else the first that
-/// wrote a row, else the first refused a NULL at another column or constraint.
+/// wrote a row.
 pub(crate) fn blamed_values(fills: &[Fill]) -> Option<usize> {
     if fills.contains(&Fill::Refused) {
         return None;
     }
-    fills.iter().position(|f| *f == Fill::Wrote).or_else(|| fills.iter().position(|f| *f == Fill::Past))
+    fills.iter().position(|f| *f == Fill::Wrote)
 }
 
 /// Whether the tries say nothing yet: then one more, every parameter given its pool's last value,
-/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all.
+/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all. It
+/// changes the other parameters too, so it counts only where those values with the NULLs kept are
+/// refused as before: otherwise the other values, not the NULLs, made the difference.
 pub(crate) fn try_fresh(fills: &[Fill]) -> bool {
     fills.iter().all(|f| *f == Fill::Nothing)
 }
@@ -775,10 +776,11 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             // with a NOT NULL or a CHECK violation, is a parameter typed nullable
                             // that may not be null. The NULLs are given each value of their pools
                             // in turn ([`Fill`]): they are to blame where none of those runs is
-                            // refused as before and one writes a row or is refused a NULL at another
-                            // column ([`blamed_values`]), and where all say nothing, by the run with
-                            // every parameter at a value no row holds ([`try_fresh`]). Then each
-                            // NULL that is refused alone, the others given those values, is named.
+                            // refused as before and one writes a row ([`blamed_values`]), and where
+                            // all say nothing, by the run with every parameter at a value no row
+                            // holds, where those values with the NULLs kept are refused as before
+                            // ([`try_fresh`]). Then each NULL that is refused alone, the others given
+                            // those values, is named.
                             if refuses_null(&e) {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).map(String::as_str) == Some("NULL") && params[i]["nullable"].as_bool().unwrap_or(false) && bound.pools.get(i).is_some_and(|pool| pool.iter().any(|v| v != "NULL"))).collect();
                                 let given = |i: usize| -> Vec<&String> { bound.pools[i].iter().filter(|v| *v != "NULL").collect() };
@@ -805,13 +807,24 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                     if nulls.is_empty() || k == widest && !try_fresh(&fills) {
                                         break;
                                     }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        let outcome = client.simple_query(&text_of(&control)).await;
+                                        client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        if !matches!(&outcome, Err(f) if refuses_null(f) && refusal_of(f) == before) {
+                                            break;
+                                        }
+                                    }
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
                                     let outcome = client.simple_query(&text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                     let fill = match outcome {
                                         Ok(messages) if messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::CommandComplete(n) if *n > 0)) => Fill::Wrote,
                                         Err(f) if refuses_null(&f) && refusal_of(&f) == before => Fill::Refused,
-                                        Err(f) if refuses_null(&f) => Fill::Past,
                                         _ => Fill::Nothing,
                                     };
                                     fills.push(fill);
@@ -1029,7 +1042,8 @@ fn one_key_repeats<'r>(key: &[Value], columns: &[Value], rows: impl Iterator<Ite
 /// kept to, a text longer or shorter than its size, a NaN or an infinity in a float or a decimal
 /// typed without one, a decimal of more digits than its precision and scale, a time, timestamp or
 /// interval finer than its tick or with a part its type leaves out, a bit string or a vector of
-/// another length, a NULL element in an array typed without one, its elements separated by
+/// another length, a geometry of another shape, SRID or coordinates than its type fixes
+/// ([`geometry_contradiction`]), a NULL element in an array typed without one, its elements separated by
 /// `delimiter`, or a null where JSON a statement built typed a value. A JSON `null` at the top is
 /// the column's null to the run time, so it contradicts a column typed non-null.
 pub(crate) fn contradiction(ty: &Value, text: &str, nullable: bool, delimiter: char) -> Option<String> {
@@ -1099,8 +1113,62 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
             let json: Value = serde_json::from_str(text).ok()?;
             json_contradiction(&ty, &json, "", upper_uuids)
         }
+        // PostGIS prints a geometry or a geography as the hex of its extended WKB.
+        Kind::Geometry(geometry) => geometry_contradiction(geometry, None, &unhex(text)?),
         _ => None,
     }
+}
+
+/// The bytes a text of hex digits spells, two digits a byte.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    (digits.len() % 2 == 0).then_some(())?;
+    digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
+}
+
+/// Why a geometry contradicts the shape, the SRID and the coordinates its type fixes, if it does,
+/// as its well-known binary says them: `wkb` from its byte order on, and `srid` the one a database
+/// writes apart from it, as MySQL writes four bytes before it. PostGIS's extended WKB marks Z, M
+/// and an SRID in its type's high bits, the SRID following the type and 0 where it is absent, and
+/// ISO's WKB adds 1000, 2000 or 3000 to the type for Z, M or both.
+pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>, wkb: &[u8]) -> Option<String> {
+    let little = *wkb.first()? == 1;
+    let word = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = wkb.get(at..at + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    };
+    let code = word(1)?;
+    let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
+    let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
+    let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
+    // A shape the format names, or None for one it does not, as PostGIS's curves and surfaces,
+    // which only a type that claims no shape holds.
+    let shape = match base {
+        1 => Some(GeometrySubtype::Point),
+        2 => Some(GeometrySubtype::Linestring),
+        3 => Some(GeometrySubtype::Polygon),
+        4 => Some(GeometrySubtype::Multipoint),
+        5 => Some(GeometrySubtype::Multilinestring),
+        6 => Some(GeometrySubtype::Multipolygon),
+        7 => Some(GeometrySubtype::Geometrycollection),
+        _ => None,
+    };
+    if let Some(subtype) = geometry.subtype.filter(|subtype| shape != Some(*subtype)) {
+        return Some(match shape {
+            Some(shape) => format!("typed a {subtype:?} holds a {shape:?}"),
+            None => format!("typed a {subtype:?} holds a geometry of WKB type {base}"),
+        });
+    }
+    if geometry.srid.is_some_and(|typed| typed != i64::from(srid)) {
+        return Some(format!("typed with SRID {} holds a geometry of SRID {srid}", geometry.srid?));
+    }
+    let coordinates = match (z, m) {
+        (false, false) => Coordinates::Xy,
+        (true, false) => Coordinates::Xyz,
+        (false, true) => Coordinates::Xym,
+        (true, true) => Coordinates::Xyzm,
+    };
+    geometry.coordinates.filter(|typed| *typed != coordinates).map(|typed| format!("typed {typed:?} holds a geometry of {coordinates:?} coordinates"))
 }
 
 /// Why a value is none of the values an enum lists, if it is not, as a value of the enum's type
@@ -1711,12 +1779,22 @@ impl SqliteDb for rusqlite::Connection {
         self.is_autocommit()
     }
 
+    // rusqlite's own progress handler takes the connection as `&mut`, and a run holds it shared,
+    // so the deadline is SQLite's handler itself, reading the thread's deadline as libSQL's does.
     fn set_deadline(&self, at: Option<Instant>) {
-        let _ = match at {
-            Some(at) => self.progress_handler(1000, Some(move || Instant::now() >= at)),
-            None => self.progress_handler(0, None::<fn() -> bool>),
-        };
+        DEADLINE.with(|deadline| deadline.set(at));
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.handle(), if at.is_some() { 1000 } else { 0 }, at.map(|_| past_deadline as unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int), std::ptr::null_mut()) };
     }
+}
+
+thread_local! {
+    /// When the run on this thread's SQLite connection is interrupted ([`SqliteDb::set_deadline`]).
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// SQLite's progress handler: nonzero, which interrupts the run, once the thread's deadline passed.
+unsafe extern "C" fn past_deadline(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+    DEADLINE.with(|deadline| deadline.get().is_some_and(|at| Instant::now() >= at)) as std::ffi::c_int
 }
 
 /// The rows of a statement that takes no parameters, or its error as text.
@@ -1810,8 +1888,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
     for (file, sql, analysis) in statements {
         if let Some(named) = db.column_names(analysis["rewritten"]["sql"].as_str().unwrap_or(sql)) {
             let declared: Vec<&str> = analysis["columns"].as_array().into_iter().flatten().map(|c| c["name"].as_str().unwrap_or("?")).collect();
-            // A statement the analysis refused declares none.
-            if !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
+            // A statement the analysis refused is no module's, whatever columns it lists.
+            let refused = analysis["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
+            if !refused && !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
                 problems.push(format!("{file}: columns are declared {declared:?} and run as {named:?}"));
             }
         }
@@ -2010,7 +2089,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         }
                                         Ok(()) if wrote => (Fill::Wrote, None),
                                         Err(f) if sqlite_refuses_null(&f) && f.to_string() == before => (Fill::Refused, Some(f.to_string())),
-                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Past, Some(f.to_string())),
+                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Nothing, Some(f.to_string())),
                                         _ => (Fill::Nothing, None),
                                     })
                                 };
@@ -2018,6 +2097,15 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 for k in 0..=widest {
                                     if nulls.is_empty() || k == widest && !try_fresh(&fills) {
                                         break;
+                                    }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        if probe(control)?.0 != Fill::Refused {
+                                            break;
+                                        }
                                     }
                                     let (fill, _) = probe(filled(None, k))?;
                                     fills.push(fill);
@@ -2403,6 +2491,24 @@ mod tests {
     use super::*;
     use rusqlite::types::Value::{Integer, Real};
     use serde_json::json;
+
+    #[test]
+    fn a_postgis_geometry_is_held_against_the_shape_srid_and_coordinates_its_typmod_fixes() {
+        // SRID=4326;POINT(1 2) as PostGIS prints it: the hex of its extended WKB.
+        let point = "0101000020E6100000000000000000F03F0000000000000040";
+        let typed = json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "coordinates": "xy", "label": "public.geometry" });
+        assert_eq!(contradiction(&typed, point, false, ','), None);
+        let other = json!({ "kind": "geometry", "srid": 3857, "label": "public.geometry" });
+        assert_eq!(contradiction(&other, point, false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        let solid = json!({ "kind": "geometry", "coordinates": "xyz", "label": "public.geometry" });
+        assert_eq!(contradiction(&solid, point, false, ',').as_deref(), Some("typed Xyz holds a geometry of Xy coordinates"));
+        // POINT(1 2) with no SRID, which PostGIS writes without the flag: SRID 0.
+        assert_eq!(contradiction(&other, "0101000000000000000000F03F0000000000000040", false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 0"));
+        // An empty CIRCULARSTRING, a curve: a geometry that claims no shape holds it, and a point's does not.
+        let curve = "010800000000000000";
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "label": "public.geometry" }), curve, false, ','), None);
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a geometry of WKB type 8"));
+    }
 
     fn column(category: &str, base: &str) -> Column {
         Column { name: "c".into(), ty: base.into(), category: category.into(), kind: "b".into(), base: base.into(), is_array: false, delimiter: ",".into(), labels: Vec::new(), generated: false }

@@ -49,7 +49,6 @@ export function BlogIndex({ posts, stars }: { posts: Post[]; stars?: number }) {
               <Link href={`${blogUrl}/${post.slug}`}>
                 <span className="bl-version">{post.release!.tag}</span>
                 <span className="bl-description">{post.description}</span>
-                <time dateTime={post.date}>{post.shown.replace(/, \d{4}$/, '')}</time>
               </Link>
             </li>
           ))}

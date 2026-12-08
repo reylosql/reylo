@@ -14,9 +14,11 @@
 //! number, such as `80400`): a line with a version alone skips the case on an older server, and a
 //! line `<file> <version>` skips that statement there, whose lines in the case's files are then not
 //! compared. Where a server of an older series answers a statement differently and the analysis is
-//! right for it, the case's `expected-<series>.txt` (`expected-14.txt`, `expected-8.0.txt`) stands
-//! in for its `expected.txt` on that series, as `unchecked-<series>.txt` and `errors-<series>.txt`
-//! do for the others; `--bless` writes the file a run is compared with. A MySQL case's `sql_mode`
+//! right for it, the case's `expected-<series>.txt` (`expected-14.txt`, `expected-8.0.txt`) holds
+//! that statement's line, which stands in for its line of `expected.txt` on that series, so a line
+//! blessed into `expected.txt` holds on every series that has no line of its own for the statement;
+//! `unchecked-<series>.txt` and `errors-<series>.txt` stand in whole for the others. `--bless` writes
+//! the file a run is compared with, on such a series only the lines that differ from `expected.txt`. A MySQL case's `sql_mode`
 //! file sets its sessions' `sql_mode`. A case whose `dialect` file says `clickhouse` runs in
 //! databases of its own on the ClickHouse server whose HTTP interface `--clickhouse-url` (or
 //! `ORACLE_CLICKHOUSE_URL`) names, a throwaway one too, which it refuses on ports 8123 and 8443;
@@ -422,10 +424,19 @@ impl On {
         self.series.as_ref().map(|series| case.join(format!("{name}-{series}.txt"))).filter(|path| path.is_file()).unwrap_or_else(|| case.join(format!("{name}.txt")))
     }
 
+    /// The case's `expected-<series>.txt` on this series, where it has one.
+    fn series_expected(&self, case: &Path) -> Option<PathBuf> {
+        self.series.as_ref().map(|series| case.join(format!("expected-{series}.txt"))).filter(|path| path.is_file())
+    }
+
     /// The text of the case's file `name` without the lines of the statements skipped here, or
-    /// None where the case has no such file.
+    /// None where the case has no such file: for `expected`, its `expected.txt` with the lines of
+    /// the series' own file in place of the same statements'.
     fn read(&self, case: &Path, name: &str) -> Option<String> {
-        let text = fs::read_to_string(self.path(case, name)).ok()?;
+        let text = match (name, self.series_expected(case)) {
+            ("expected", Some(series)) => overlay(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), &fs::read_to_string(series).ok()?),
+            _ => fs::read_to_string(self.path(case, name)).ok()?,
+        };
         if self.skipped.is_empty() {
             return Some(text);
         }
@@ -449,11 +460,40 @@ fn statements(case: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// Compare a case's lines with its `expected.txt`, or write them there under `--bless`.
+/// The statement a line of an `expected.txt` is the analysis of: its file's name.
+fn statement_of(line: &str) -> &str {
+    line.split_once(": ").map_or(line, |(file, _)| file)
+}
+
+/// `base`'s lines, each statement's replaced by its line in `over` where that has one, and each
+/// line of `over` whose statement `base` lacks before the first line whose statement sorts after
+/// it, as a run orders its statements by file name.
+fn overlay(base: &str, over: &str) -> String {
+    let over: Vec<&str> = over.lines().collect();
+    let base: Vec<&str> = base.lines().collect();
+    let mut out: Vec<&str> = base.iter().map(|line| *over.iter().find(|o| statement_of(o) == statement_of(line)).unwrap_or(line)).collect();
+    for extra in over.iter().filter(|o| !base.iter().any(|line| statement_of(line) == statement_of(o))) {
+        let at = out.iter().position(|line| statement_of(line) > statement_of(extra)).unwrap_or(out.len());
+        out.insert(at, extra);
+    }
+    out.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// The lines of `actual` that `base` does not hold as they are: what a series' own file keeps.
+fn differing(base: &str, actual: &[String]) -> String {
+    let base: Vec<&str> = base.lines().collect();
+    actual.iter().filter(|line| !base.contains(&line.as_str())).map(|line| format!("{line}\n")).collect()
+}
+
+/// Compare a case's lines with its `expected.txt`, or write them there under `--bless`: on a series
+/// with its own `expected-<series>.txt`, write there the lines that differ from `expected.txt`.
 fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
     let actual = lines.join("\n") + "\n";
     if bless {
-        fs::write(on.path(case, "expected"), &actual).expect("expected.txt is writable");
+        match on.series_expected(case) {
+            Some(series) => fs::write(series, differing(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), lines)).expect("the series' expected file is writable"),
+            None => fs::write(case.join("expected.txt"), &actual).expect("expected.txt is writable"),
+        }
         println!("{}: blessed {} statement(s)", case.display(), lines.len());
         return true;
     }
@@ -1202,6 +1242,22 @@ mod tests {
         assert_eq!(out.notes, ["one.sql: proven one, returned 0 rows with (): libSQL's own answer, which SQLite 3.51.3 does not give on the same rows"]);
     }
     use serde_json::json;
+
+    #[test]
+    fn a_series_file_holds_only_the_statements_it_answers_otherwise() {
+        let base = "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text? }\n";
+        // The series answers b.sql otherwise, and a.sql as expected.txt has it.
+        assert_eq!(overlay(base, "b.sql: many () -> { y: text }\n"), "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text }\n");
+        // A line blessed into expected.txt holds on the series where it has no line of its own.
+        assert_eq!(overlay("a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text? }\n", "b.sql: many () -> { y: text }\n"), "a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text }\n");
+        assert_eq!(overlay("", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\n");
+        // A statement the series alone has a line for, as after a bless on that series, sits where a run puts it.
+        assert_eq!(overlay("b.sql: many () -> { y: text? }\n", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text? }\n");
+        let actual = ["a.sql: one () -> { x: int }".to_string(), "b.sql: many () -> { y: text }".to_string()];
+        assert_eq!(differing(base, &actual), "b.sql: many () -> { y: text }\n");
+        assert_eq!(differing(base, &actual[..1]), "");
+        assert_eq!(overlay(base, &differing(base, &actual)), actual.join("\n") + "\n");
+    }
 
     #[test]
     fn min_version_names_only_statements() {

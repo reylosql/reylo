@@ -89,6 +89,9 @@ const CONVERSION_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE
 
 const DESCRIBE: &str = "DESCRIBE (\n";
 const TREE: &str = "EXPLAIN QUERY TREE\n";
+/// Asks the tree as the server resolves the statement, before its passes rewrite it: there an `if`
+/// whose condition the server knows still holds both its branches.
+const ANALYZED: &str = "EXPLAIN QUERY TREE\npasses = 1\n";
 /// Asks the tree the server builds of a SELECT before it reads any name: the statement as parsed.
 const PARSED: &str = "EXPLAIN QUERY TREE run_passes = 0\n";
 const PIPELINE: &str = "EXPLAIN PIPELINE\n";
@@ -785,12 +788,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
     let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
-    let (rows, tree, varying, typed_with) = match run {
+    let (rows, tree, varying, typed_with, tree_text) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
             Ok(rows) => {
                 let varying = vec![false; rows.len()];
-                (rows, tree, varying, parameters.columns(&first))
+                (rows, tree, varying, parameters.columns(&first), asked.sql.clone())
             }
             Err(e) => return refuse(vec![server_error(sql, &lexed, &parameters, &asked, DESCRIBE, &e)]),
         },
@@ -811,7 +814,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
             let text = parameters.text(body, &lexed, &parameters.columns(&ran.base));
             let tree = if text.sql == asked.sql { tree } else { host.query(&format!("{TREE}{}", text.sql), Vec::new(), Scope::Statement)? };
-            (ran.rows, tree, ran.varying, ran.typed_with)
+            (ran.rows, tree, ran.varying, ran.typed_with, text.sql)
         }
     };
     // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
@@ -835,6 +838,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
         let filters = names.iter().map(|table| format!("{}: '0'", types::quoted(table))).collect::<Vec<_>>().join(", ");
         own_columns(host.query(&format!("{DESCRIBE}{text}\n) SETTINGS additional_table_filters = {{{filters}}}"), Vec::new(), Scope::Statement))
     };
+    // ClickHouse's passes put the branch an `if` takes in its place where they know its condition,
+    // as a scalar subquery's answer, so the tree the statement runs as may hold an aggregate that
+    // a choice drops where a table holds other rows: the tree before the passes still holds the
+    // choice, and a row count both trees prove holds ([`crate::tree::Rows::and`]).
+    let analyzed = host.query(&format!("{ANALYZED}{tree_text}"), Vec::new(), Scope::Statement);
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {
@@ -909,7 +917,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
-    let proven = crate::tree::rows(&lines);
+    let proven = crate::tree::rows(&lines).and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
     // The session's settings, each by its name: one the server does not list is not at its default.
     let session = settings.ok().unwrap_or_default();
     let value = |name: &str| session.iter().find(|row| row.first().and_then(as_str) == Some(name)).and_then(|row| row.get(1).and_then(as_str));
@@ -3033,6 +3041,19 @@ mod tests {
         let aggregate = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64\n  JOIN TREE\n    TABLE id: 3, table_name: app.users";
         let one = run("SELECT count() AS n FROM users", &server(&[("n", "UInt64")], aggregate));
         assert_eq!(one.cardinality, Cardinality::One);
+        // An aggregate a CASE holds where a subquery decides it: the tree the statement runs as has
+        // the branch the subquery's answer takes, the aggregate, and the tree before the server's
+        // passes still has the choice, which another answer takes the other way.
+        let chosen = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8\n              EXPRESSION\n                FUNCTION id: 5, function_name: not, function_type: ordinary, result_type: UInt8\n            CONSTANT id: 6, constant_value: UInt64_0, constant_value_type: UInt8\n            FUNCTION id: 7, function_name: count, function_type: aggregate, result_type: UInt64\n  JOIN TREE\n    TABLE id: 8, table_name: app.users";
+        let cased = run("SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM users) THEN 0 ELSE count() END AS n FROM users", &|sent| {
+            if sent.starts_with(ANALYZED) {
+                Ok(chosen.lines().map(|line| vec![json!(line)]).collect())
+            } else {
+                server(&[("n", "UInt64")], aggregate)(sent)
+            }
+        });
+        assert!(cased.diagnostics.is_empty(), "{:?}", cased.diagnostics);
+        assert_eq!(cased.cardinality, Cardinality::Many);
         let limited = format!("{}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64", aggregate.replace("function_type: aggregate", "function_type: ordinary"));
         assert_eq!(run("SELECT id AS n FROM users LIMIT 1", &server(&[("n", "UInt64")], &limited)).cardinality, Cardinality::AtMostOne);
         // A parameter as the limit is the caller's: the tree shows the value it was read with, and under it what that was folded from.

@@ -240,7 +240,7 @@ Settings on a shared user profile apply to both connections too. At runtime, `.r
 
 Reylo infers how many rows a query returns from its aggregates and `LIMIT`:
 
-- **An aggregate without `GROUP BY`** returns exactly one row.
+- **An aggregate without `GROUP BY`** returns exactly one row. If a subquery can fold the only aggregate away inside `CASE` or `if`, it returns an array instead.
 - **A literal `LIMIT 1`** returns at most one row (`Row | null`).
 - **Everything else** returns an array (`Row[]`). ClickHouse does not enforce primary-key uniqueness, so add `LIMIT 1` for single-row lookups.
 

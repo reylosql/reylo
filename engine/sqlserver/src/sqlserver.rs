@@ -193,12 +193,14 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
     let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len());
+    // Each item's shape, in the column the item is: a `*` is the columns the others leave.
+    let shapes = crate::analysis::by_column(json_plan.columns.clone(), &crate::analysis::places(&json_plan.widths, described.len()), described.len(), None);
     let columns: Vec<Column> = described
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let nullable = c.nullable && !never_null.get(i).copied().unwrap_or(false);
-            match json_plan.columns.get(i).cloned().flatten() {
+            match shapes[i].clone() {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {
                     let (content, _) = crate::json::resolve(&shape, &json_described);

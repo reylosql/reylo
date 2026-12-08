@@ -1036,14 +1036,14 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         NodeEnum::SelectStmt(s) if grouped => Some(GroupingKeys::of(s)),
         _ => None,
     };
-    let starred = targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| is_star(v) || expands(v))));
+    let starred = targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
     let mut plan = Plan::default();
     for (position, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
         let Some(val) = rt.val.as_deref() else { continue };
         // `(row).*` is as many columns as the row's type has, none at all included, which the
         // rules do not count: a `*` whose columns the plan leaves to the describe.
-        if is_star(val) || expands(val) {
+        if spreads(val) {
             // Under grouping sets a `*` is the describe's, which the sets' keys degrade.
             let expanded = match (scope.as_ref().filter(|_| keys.is_none()), level.as_ref(), val.node.as_ref()) {
                 (Some(scope), Some(level), Some(NodeEnum::ColumnRef(c))) => star_columns(c, level).map(|columns| {
@@ -1097,24 +1097,26 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
 
 /// Per output column of a statement whose top SELECT groups by grouping sets, whether those sets
 /// may null it: it is or holds a key outside an aggregate ([`GroupingKeys::null`]). A column read
-/// as written that no set nulls keeps what its provenance says. `None` where a `*` hides which
-/// target is which column.
+/// as written that no set nulls keeps what its provenance says. Per target, which [`places`] puts
+/// in its column: a `*` may expand to a key, so it is nulled.
 pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
     let parsed = crate::stack::parse(sql).ok()?;
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return None };
     let keys = GroupingKeys::of(s);
+    // A GROUP BY position counts the columns a `*` expands to, which the targets' places do not.
+    let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
     s.target_list
         .iter()
         .enumerate()
         .map(|(position, target)| {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
             let val = rt.val.as_deref()?;
-            if is_star(val) || expands(val) {
-                return None;
+            if spreads(val) {
+                return Some(true);
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
             let name = crate::jsonshape::figured_name(rt);
-            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), false)), &tree))
+            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), starred)), &tree))
         })
         .collect()
 }
@@ -1225,7 +1227,7 @@ impl GroupingKeys {
         // expression the grouping sets leave alone, which costs precision only.
         // A position past a `*` is one of the columns it expands to, which no target here names: a
         // key that may be any of them.
-        let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| is_star(v) || expands(v))));
+        let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
         keys.constant |= starred && !keys.positions.is_empty();
         for (position, target) in s.target_list.iter().enumerate() {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -3585,6 +3587,33 @@ pub fn target_reads(sql: &str) -> Option<Vec<ItemRead>> {
     crate::stack::run(|| reads_here(sql)).map(|(reads, _)| reads)
 }
 
+/// How many result columns each target of `sql`'s select list, or of a write's RETURNING list, is:
+/// one, or `None` for a target that [`spreads`], as many as it expands to. `None` for a statement
+/// no list of its own gives the columns of: a set operation or a `VALUES`.
+pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
+        if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
+            return None;
+        }
+        let (targets, _, _) = top_context(top)?;
+        targets
+            .iter()
+            .map(|target| match target.node.as_ref() {
+                Some(NodeEnum::ResTarget(rt)) => Some((!rt.val.as_deref().is_some_and(spreads)).then_some(1)),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Each target's place among `sql`'s `count` result columns ([`crate::analysis::places`]), where only a target that
+/// is no `*` has a width the SQL alone says. Empty where [`target_widths`] has none.
+pub fn target_places(sql: &str, count: usize) -> Vec<Option<std::ops::Range<usize>>> {
+    target_widths(sql).map(|widths| crate::analysis::places(&widths, count)).unwrap_or_default()
+}
+
 fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let parsed = crate::stack::parse(sql).ok()?;
     let version = parsed.protobuf.version;
@@ -4059,8 +4088,8 @@ impl Around {
 }
 
 /// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
-/// statement's FROM, whose elements are that subquery's one column. `None` for a statement whose
-/// targets are not one per column: a `*`, or a set operation; and for one that groups by grouping
+/// statement's FROM, whose elements are that subquery's one column; [`places`] puts each in its
+/// column. `None` for a set operation or a `VALUES`, and for a statement that groups by grouping
 /// sets, which null the keys such a subquery may read, where a probe over the FROM never sees it.
 pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
     crate::stack::run(|| {
@@ -4077,8 +4106,7 @@ pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
             .map(|target| {
                 let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
                 match target.val.as_deref()?.node.as_ref()? {
-                    NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                    _ if expands(target.val.as_deref()?) => None,
+                    _ if spreads(target.val.as_deref()?) => Some(None),
                     NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => {
                         let text = s.subselect.as_deref().and_then(as_select).and_then(|sub| arm_text(version, sub, None));
                         let around = around.get_or_init(|| Around::of(version, &select.from_clause, select.with_clause.as_ref()));
@@ -4094,8 +4122,8 @@ pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
 /// Per target of the statement's select list, whether it is an array of distinct elements:
 /// `array_agg(DISTINCT x)` of the built-in, which keeps one of each set of values `x`'s equality
 /// finds equal, one NULL among them, bare or under `coalesce(…, '{}')` with no cast on the `'{}'`. A FILTER or an ORDER BY
-/// keeps the elements distinct. `None` where the list is not one the rules read: a set operation,
-/// a `VALUES` list, a `*` among it.
+/// keeps the elements distinct; [`places`] puts each in its column. `None` where the list is not one
+/// the rules read: a set operation or a `VALUES` list.
 pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
     fn distinct(node: &Node, trust: &Trust) -> bool {
         match node.node.as_ref() {
@@ -4119,11 +4147,7 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
         .map(|target| {
             let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
             let val = target.val.as_deref()?;
-            match val.node.as_ref()? {
-                NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                _ if expands(val) => None,
-                _ => Some(distinct(val, trust)),
-            }
+            Some(!spreads(val) && distinct(val, trust))
         })
         .collect()
 }
@@ -4131,7 +4155,8 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
 /// Per target of the statement's select list or RETURNING list, the RFC 9562 version of each UUID
 /// a target makes whole: 4 for `gen_random_uuid()` and `uuidv4()`, and 7 for `uuidv7()`, with or
 /// without its shift, each where only the built-in can answer the call. A UUID a statement reads, or
-/// one a default wrote, may be any. `None` where the list is not one the rules read, a `*` among it.
+/// one a default wrote, may be any; [`places`] puts each in its column. `None` where the list is not
+/// one the rules read.
 pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
     let parsed = crate::stack::parse(sql).ok()?;
     let targets = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
@@ -4147,10 +4172,8 @@ pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
         .map(|target| {
             let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
             Some(match target.val.as_deref()?.node.as_ref()? {
-                // A `*` expands to any number of columns, none at all included (`(x).*` of a type
-                // with no column), which leaves the targets and the columns out of line.
-                NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => return None,
-                _ if expands(target.val.as_deref()?) => return None,
+                // A `*` is any number of columns, none of them a UUID it makes.
+                _ if spreads(target.val.as_deref()?) => None,
                 NodeEnum::FuncCall(f) if !f.agg_star && !f.func_variadic && f.over.is_none() && f.agg_order.is_empty() && f.agg_filter.is_none() => {
                     let name = builtin_name(&f.funcname);
                     // A call of one argument over a row is that row's column of the name
@@ -4911,6 +4934,11 @@ fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Column
     let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
         let Some(NodeEnum::List(list)) = row.node.as_ref() else { return Plan::default() };
+        // `(row).*` is as many values as the row has fields, none at all included, which leaves
+        // the items and the columns out of line.
+        if list.items.iter().any(spreads) {
+            return Plan::default();
+        }
         rows.push(list.items.iter().map(|v| reader.read(v)).collect());
         lists.push(&list.items);
     }
@@ -5432,8 +5460,9 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
 }
 
 /// Whether a value is `*`, `x.*` or `(row).*`, which Postgres expands into as many values as it
-/// shows, none at all included.
-fn spreads(node: &Node) -> bool {
+/// shows, none at all included: a target of a select list, an entry of a VALUES row or a field of
+/// a row constructor.
+pub(crate) fn spreads(node: &Node) -> bool {
     is_star(node) || expands(node)
 }
 
@@ -5654,8 +5683,8 @@ mod tests {
         assert_eq!(uuid_versions("select gen_random_uuid() as a, uuidv4(), uuidv7(), pg_catalog.uuidv7('1 day'::interval), id from t", &trust), Some(vec![Some(4), Some(4), Some(7), Some(7), None]));
         // A RETURNING list, where the column a default wrote may hold any UUID.
         assert_eq!(uuid_versions("insert into t (name) values ('a') returning id, uuidv7() as made", &trust), Some(vec![None, Some(7)]));
-        // What the rules cannot line up with the columns, and an aggregate or a cast of one.
-        assert_eq!(uuid_versions("select * from t", &trust), None);
+        // A `*` makes no UUID, and an aggregate or a cast of one makes none whole.
+        assert_eq!(uuid_versions("select * from t", &trust), Some(vec![None]));
         // A call of one argument over a row is that row's column of the name.
         assert_eq!(uuid_versions("select uuidv7(t), uuidv7(t.created), uuidv7(now(1)), uuidv7(x + 1), uuidv7(interval '1 day'), uuidv7('1 day') from t", &trust), Some(vec![None, None, None, None, Some(7), Some(7)]));
         // A parameter is a shift only where the describe types it `interval`.
@@ -5663,7 +5692,7 @@ mod tests {
         assert_eq!(uuid_versions("select uuidv7($1)", &Trust { param_types: vec![16500], ..Trust::default() }), Some(vec![None]));
         assert_eq!(uuid_versions("select uuidv7($1)", &trust), Some(vec![None]));
         // A composite's `*` may expand to no column at all.
-        assert_eq!(uuid_versions("select (null::empty).*, uuidv7(), (w).* from w", &trust), None);
+        assert_eq!(uuid_versions("select (null::empty).*, uuidv7(), (w).* from w", &trust), Some(vec![None, Some(7), None]));
         assert_eq!(uuid_versions("select uuidv7() union all select uuidv7()", &trust), None);
         assert_eq!(uuid_versions("select min(uuidv7()), uuidv7()::text, coalesce(id, uuidv7()) from t", &trust), Some(vec![None, None, None]));
         // A name a user also defined proves nothing: pgcrypto's own `gen_random_uuid()` among them.

@@ -178,7 +178,7 @@
 
 .bl-releases a {
   display: grid;
-  grid-template-columns: 9.5rem minmax(0, 1fr) auto;
+  grid-template-columns: 9.5rem minmax(0, 1fr);
   gap: 1.75rem;
   align-items: baseline;
   padding: 1.625rem 0;
@@ -204,14 +204,7 @@
   color: var(--color-fd-foreground);
 }
 
-.bl-releases time {
-  font: 0.75rem var(--font-code);
-  letter-spacing: 0.06em;
-  white-space: nowrap;
-  color: var(--color-fd-muted-foreground);
-}
-
-/* Narrower, the card stacks, and a release's date goes under its version. */
+/* Narrower, the card stacks, and each release's summary sits under its version. */
 @media (max-width: 767px) {
   .bl-main {
     padding: 2.5rem 1.25rem 4rem;

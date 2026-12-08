@@ -713,7 +713,7 @@ fn a_column_reads_as_declared_in_every_hover_on_mysql() {
     client.open(&uri, "select 1\n");
     let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
     let rows = client.both_hovers(&uri, "items", &names);
-    agree(&rows, &[("pt", "the prepare names every spatial type GEOMETRY")]);
+    agree(&rows, &[]);
 
     let typo = "select nmae from items\n";
     client.change(&uri, 300, typo);

@@ -44,6 +44,10 @@ fn select(s: &SelectStmt) -> Option<Vec<Option<Vec<Literal>>>> {
         let mut columns: Option<Vec<Option<Vec<Literal>>>> = None;
         for row in &s.values_lists {
             let Some(N::List(row)) = row.node.as_ref() else { return None };
+            // `(row).*` stands for as many values as the row has fields, none at all included.
+            if row.items.iter().any(crate::infer::spreads) {
+                return None;
+            }
             let values: Vec<Option<Vec<Literal>>> = row.items.iter().map(expr).collect();
             columns = Some(match columns {
                 None => values,
@@ -62,12 +66,10 @@ fn targets(list: &[Node]) -> Option<Vec<Option<Vec<Literal>>>> {
         let Some(N::ResTarget(t)) = target.node.as_ref() else { return None };
         let value = t.val.as_deref()?;
         // A `*` stands for as many columns as its relation has.
-        let star = |fields: &[Node]| fields.iter().any(|f| matches!(f.node, Some(N::AStar(_))));
-        match value.node.as_ref() {
-            Some(N::ColumnRef(c)) if star(&c.fields) => return None,
-            Some(N::AIndirection(i)) if star(&i.indirection) => return None,
-            _ => out.push(expr(value)),
+        if crate::infer::spreads(value) {
+            return None;
         }
+        out.push(expr(value));
     }
     Some(out)
 }

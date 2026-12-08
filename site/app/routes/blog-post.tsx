@@ -1,21 +1,23 @@
 import { use, useMemo } from 'react';
 import type { Route } from 'darjeeling/route';
-import { DocsShell, type PageTree } from 'darjeeling/shell';
-import { Brand } from '@/components/brand';
-import site from '@/docs.config';
+import { ogCardHash } from 'darjeeling/page.server';
+import { BlogPostView } from '@/components/blog-post';
 import { getMDXComponents } from '@/components/mdx';
 import { blogUrl, posts } from '@/lib/blog';
 import { loadPost } from '@/lib/blog-content';
 import { blogMeta } from '@/lib/blog-meta';
-import { ogCardHash } from 'darjeeling/page.server';
-import { docsTitle, githubUrl, pageGroups, pageLinks, siteUrl } from '@/lib/layout.shared';
-import { source } from '@/lib/source';
+import { docsTitle, siteUrl } from '@/lib/layout.shared';
+import { fetchStars } from '@/lib/stars';
 
-/** Run at build time, when each post is rendered to a file (vite.config.ts): the post, without its content, which the component loads itself (lib/blog-content.ts), and its link preview (app/routes/blog-og.ts), whose URL carries a hash of what the card is drawn from. */
+/** Run at build time, when each post is rendered to a file (vite.config.ts): the post, without its content, which the component loads itself (lib/blog-content.ts), its link preview (app/routes/blog-og.ts), and the GitHub star count for the top bar. */
 export async function loader({ params }: Route.LoaderArgs) {
   const post = posts.find((p) => p.slug === params.slug);
   if (!post) throw new Response('Not found', { status: 404 });
-  return { post, tree: source.getPageTree(), image: `${siteUrl}/og/blog/${post.slug}.png?${await ogCardHash(post.title)}` };
+  return {
+    post,
+    image: `${siteUrl}/og/blog/${post.slug}.png?${await ogCardHash(post.title)}`,
+    stars: await fetchStars(),
+  };
 }
 
 export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
@@ -29,33 +31,14 @@ export default function BlogPost({ loaderData }: Route.ComponentProps<typeof loa
   return useMemo(() => <PostContent loaderData={loaderData} />, [loaderData]);
 }
 
-/** A post: Darjeeling's page, with the docs' page list on the left and its table of contents on the right, its date and a release's GitHub release under the title. */
+/** A post under the site's top bar and footer, with an author byline and right-hand table of contents. */
 function PostContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, 'loaderData'>) {
-  const { post, tree } = loaderData;
+  const { post, stars } = loaderData;
   const file = use(loadPost(post.path));
   const toc = file.toc.filter((item) => item.depth <= 3);
   return (
-    <DocsShell
-      tree={tree as PageTree}
-      title={post.title}
-      toc={toc.length < 2 ? [] : toc}
-      pages={{ groups: pageGroups, links: pageLinks, linksLabel: 'Links', current: blogUrl }}
-      pageTitle="Blog"
-      brand={<Brand />}
-      github={githubUrl}
-      star
-      footer={site.footer}
-    >
-      <p className="dk-subheader">
-        <time dateTime={post.date}>{post.shown}</time>
-        {post.release && (
-          <>
-            {' · '}
-            <a href={post.release.url}>{post.release.tag} on GitHub</a>
-          </>
-        )}
-      </p>
+    <BlogPostView post={post} toc={toc.length < 2 ? [] : toc} stars={stars}>
       <file.default components={getMDXComponents()} />
-    </DocsShell>
+    </BlogPostView>
   );
 }

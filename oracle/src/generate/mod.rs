@@ -183,6 +183,41 @@ impl Servers {
             }
         }
     }
+
+    /// Whether the dialect's server answers a connection made anew within some ten seconds, which
+    /// then stands in for the one a run lost: one that restarts, as after a crash a server in
+    /// recovery or under a restart policy does, answers again. A server that crashed on a
+    /// statement, or was stopped, answers none, and every case after it would fail before its
+    /// checks. SQLite runs in the oracle itself.
+    pub(super) async fn answers(&mut self, target: Target) -> bool {
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            if self.answers_now(target).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn answers_now(&mut self, target: Target) -> bool {
+        match target.dialect {
+            Dialect::Postgres => match self.url.clone() {
+                Some(url) => crate::connect_admin(&url).await.map(|connected| self.postgres = Some(connected)).is_ok(),
+                None => false,
+            },
+            Dialect::Sqlite => true,
+            Dialect::Mysql => match self.mysql_url.clone() {
+                Some(url) => crate::mysql::connect(&url).await.map(|connected| self.mysql = Some(connected)).is_ok(),
+                None => false,
+            },
+            Dialect::Clickhouse => match self.clickhouse_url.clone() {
+                Some(url) => crate::clickhouse::connect(&url).map(|connected| self.clickhouse = Some(connected)).is_ok(),
+                None => false,
+            },
+        }
+    }
 }
 
 /// A case directory in `oracle/cases/`'s layout: `setup.sql`, each statement, and the dialect.
@@ -382,6 +417,12 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
                 tally.failures += 1;
                 println!("FAILED {} {}: the run failed before its checks: {e}", target.name(), o.replay(k));
                 kept(o, k, "case", &setup, &statements, &format!("the run failed before its checks: {e}"));
+                // A server that no longer answers crashed on this case, or was stopped: every case
+                // after it would fail the same way, so none is drawn.
+                if !servers.answers(target).await {
+                    println!("stopped drawing: the server answers no connection since case {k}, which it may have crashed on");
+                    break;
+                }
                 continue;
             }
         };

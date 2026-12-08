@@ -10,9 +10,10 @@
 //   oid itself: a parser the app registered (globally, on a pool or a client) never applies to
 //   Reylo's query, and pg's own (an interval object, a lossy numeric[], an enum array as text)
 //   neither.
-// - PGlite takes a per-query `parsers` table, which it merges over the instance's: the table names
-//   the statement's own oids, learned from its earlier runs, since PGlite copies the whole table on
-//   every query (a table of every oid cost +70% on a one-row query).
+// - PGlite takes a per-query `parsers` table: the table names the statement's own oids, learned from
+//   its earlier runs, since PGlite before 0.6.3 copies the instance's whole table under it on every
+//   query (a table of every oid cost +70% on a one-row query); 0.6.3 and later read it a type at a
+//   time, where the small table costs nothing more.
 // - postgres.js from 4.2 takes a query's own parsers and leaves the app's `types` and `transform` out
 //   of it, so each value comes as the server's text. Before, `.raw()` hands over each value's bytes,
 //   past `types` and the value and column transforms. Reylo builds the rows with the module's column
@@ -713,8 +714,10 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   if (typeof pending?.raw !== "function") throw new TypeError("Reylo cannot read this client's results: its unsafe() returns no postgres.js query, whose raw() hands over the server's text.");
   // postgres.js 4.2 (told by its parsers, `takesOwnParsers`) cancels a query on its signal(): a
   // query not yet sent is never sent, and one running gets Postgres's cancel request once it is the
-  // connection's own, with no other caller's statement pipelined behind it. An earlier one has the
-  // signal checked before the statement is sent alone.
+  // connection's head. That request stops whatever the connection runs when it lands, so a statement
+  // another caller already pipelined behind this one can be stopped instead, and on 4.2 so can the
+  // next one sent after it (4.3 holds the connection until the request lands). An earlier version
+  // has the signal checked before the statement is sent alone.
   // A Postgres statement is atomic, so one that may write takes it too.
   const signal = typeof pending.signal === "function" && takesOwnParsers(pending) ? take?.(false) : undefined;
   if (signal !== undefined) pending.signal(signal);

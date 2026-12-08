@@ -447,6 +447,14 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         typed.labelled.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
     };
+    // A result column that is a spatial column itself has the shape and SRID its column declares.
+    let spatial_of = |c: &crate::api::MysqlColumn| -> Option<Type> {
+        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
+        if column.is_empty() || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        typed.spatial.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
+    };
     // The character set a result column's table column stores its values in, by the same origin.
     let charset_of = |c: &crate::api::MysqlColumn| -> Option<String> {
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
@@ -536,9 +544,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 ty
             };
             let (not_null, shape) = never_null[position];
-            let ty = match shape.map(|i| &proven.shaped[i]) {
+            let ty = match shape.and_then(|i| proven.shaped[i].as_ref()) {
                 // A JSON column takes the shape's type; any other keeps the server's.
-                Some((_, shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
+                Some((shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
                 Some(_) => ty,
                 None => match documents.get(position).cloned().flatten() {
                     Some(schema) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema).kind, ..ty },
@@ -549,6 +557,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = match (traced_labels.get(position).cloned().flatten(), labelled_of(c)) {
                 (Some(traced), _) => traced,
                 (None, Some(labelled)) if matches!(ty.label.as_deref(), Some("enum" | "set")) => labelled,
+                _ => ty,
+            };
+            // The prepare names a spatial column as any geometry.
+            let ty = match spatial_of(c) {
+                Some(declared) if matches!(ty.kind, TyKind::Geometry(_)) => declared,
                 _ => ty,
             };
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
@@ -590,6 +603,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = match (described, typed.types.get(name)) {
                 (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
+                // So is a spatial column's shape and SRID, which the prepare describes as any geometry.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare
@@ -819,8 +834,9 @@ struct Proven {
     flags: Vec<bool>,
     /// The columns the engine proves never NULL beyond the flags, by position.
     not_null: Vec<usize>,
-    /// The JSON shapes, by result column name: the type, and whether never NULL.
-    shaped: Vec<(String, Type, bool)>,
+    /// Per result column, the JSON shape its projection item builds: the type, and whether never
+    /// NULL.
+    shaped: Vec<Option<(Type, bool)>>,
     /// The columns that read a row where the query may have none to read ([`rowless`]), by
     /// position: NULL there, whatever the WHERE, the shapes and the probes say.
     rowless: Vec<usize>,
@@ -830,27 +846,23 @@ struct Proven {
 }
 
 impl Proven {
-    /// Per column: whether it is never NULL, and its shape, the first of its name that no column
-    /// before it took. A constructor never returns SQL NULL, whatever the server's flag says; an
-    /// aggregate over no rows does, unless guarded.
+    /// Per column: whether it is never NULL, and the column whose shape it takes, its own where it
+    /// has one. A constructor never returns SQL NULL, whatever the server's flag says; an aggregate
+    /// over no rows does, unless guarded.
     fn never_null(&self, columns: &[crate::api::MysqlColumn]) -> Vec<(bool, Option<usize>)> {
-        let mut used = vec![false; self.shaped.len()];
         columns
             .iter()
             .enumerate()
-            .map(|(position, c)| {
+            .map(|(position, _)| {
                 let flag = self.flags.get(position).copied().unwrap_or(false);
                 let not_null = flag || self.not_null.contains(&position);
                 // A column that reads a row the query may not have keeps the server's flag, where
                 // that holds, and nothing proven without the statement's aggregate.
                 let rowless = self.rowless.contains(&position);
                 let kept = flag && self.rowless_flagged;
-                match self.shaped.iter().enumerate().position(|(i, (name, _, _))| name == &c.name && !used[i]) {
-                    // The shape is taken all the same, so that a later column of the name takes its own.
-                    Some(i) => {
-                        used[i] = true;
-                        if rowless { (kept, None) } else { (not_null || self.shaped[i].2, Some(i)) }
-                    }
+                match self.shaped.get(position).and_then(Option::as_ref) {
+                    Some(_) if rowless => (kept, None),
+                    Some((_, non_null)) => (not_null || *non_null, Some(position)),
                     None => (if rowless { kept } else { not_null }, None),
                 }
             })
@@ -1012,14 +1024,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     let described = described.expect("a query described when nothing is pending");
     // What may reach each leaf: a placeholder in a document is the value it is given too.
     let flows: Vec<Vec<u8>> = plan.probes.iter().zip(&outcomes).map(|(probe, outcome)| outcome.as_ref().map(|d| probe_flow(&probe.sql, d, dialect)).unwrap_or_default()).collect();
-    let shaped = plan
-        .columns
-        .iter()
-        .map(|(name, shape)| {
-            let (ty, non_null) = resolve(shape, &outcomes, &plan, &flows, &documents, &unconverted, views, false);
-            (name.clone(), ty, non_null)
-        })
-        .collect();
+    // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
+    let widths: Vec<Option<usize>> = match q.body.as_ref() {
+        SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
+        _ => Vec::new(),
+    };
+    let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
+    for (target, shape) in &plan.columns {
+        if let Some(slot) = targets.get_mut(*target) {
+            *slot = Some(resolve(shape, &outcomes, &plan, &flows, &documents, &unconverted, views, false));
+        }
+    }
+    let count = described.columns.len();
+    let shaped = crate::analysis::by_column(targets, &crate::analysis::places(&widths, count), count, None);
     let read = read.unwrap_or_default();
     let hidden = hides_aggregate(written, &read, &mut Vec::new());
     let (rowless, rowless_flagged) = rowless(q, described.columns.len(), &read, hidden);

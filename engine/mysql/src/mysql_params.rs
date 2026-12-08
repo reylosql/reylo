@@ -35,11 +35,13 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 
 /// Each column's type of the named tables of the current schema, for [`typed`]: its
 /// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
-/// comment, empty for none (a view's column has its table column's), and its character set, NULL
-/// for a column that is no text. Each table is named as a column's origin in the prepare names it,
+/// comment, empty for none (a view's column has its table column's), its character set, NULL
+/// for a column that is no text, the SRID a spatial column's `SRID` attribute fixes, NULL for
+/// none, and whether its table is a view. Each table is named as a column's origin in the prepare names it,
 /// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW' from information_schema.columns c \
+    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The parameter each `?` of the rewritten text is, by where it stands as the parser counts:
@@ -139,6 +141,10 @@ pub(crate) struct Typed {
     /// Per `ENUM` and `SET` column of those tables, by table as the server names it and column in
     /// lower case, its type with the labels it declares, which the prepare does not give.
     pub labelled: HashMap<(String, String), crate::types::Type>,
+    /// Per spatial column of those tables, by table as the server names it and column in lower
+    /// case, its type with the shape and SRID it declares, which the prepare does not give
+    /// ([`crate::mysql_types::spatial`]).
+    pub spatial: HashMap<(String, String), crate::types::Type>,
     /// The character set each string column of those tables stores its values in, by table as the
     /// server names it and column in lower case ([`crate::mysql_types::character_set`]).
     pub charsets: HashMap<(String, String), String>,
@@ -179,18 +185,27 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         // members, each one of its labels, which the prepare types as text.
         let unsigned = if column_type.contains("unsigned") { 32 } else { 0 };
         let width = column_type.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse::<u32>().ok());
+        // A spatial column's shape and SRID, which the prepare describes as any geometry. A view's
+        // column is none: MySQL lists the shape an expression declares (`ST_MakeEnvelope` a
+        // polygon), which its values need not have.
+        let srid = row.get(7).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+        let view = row.get(8).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1"));
         let ty = match data_type.to_ascii_lowercase().as_str() {
             "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
             "tinyint" if column_type.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
             "bit" => Some(crate::mysql_types::bits(width)),
             "enum" => Some(crate::mysql_types::enumeration(labels)),
             "set" => Some(crate::mysql_types::set_of(labels)),
+            other if !view => crate::mysql_types::spatial(other, srid),
             _ => None,
         };
         if matches!(data_type.to_ascii_lowercase().as_str(), "enum" | "set") {
             if let Some(ty) = &ty {
                 out.labelled.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
             }
+        }
+        if let Some(ty) = ty.as_ref().filter(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_))) {
+            out.spatial.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
         }
         let comment = row.get(5).and_then(as_str).filter(|c| !c.is_empty()).map(String::from);
         if let Some(charset) = row.get(6).and_then(as_str).filter(|c| !c.is_empty()) {
@@ -221,14 +236,21 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     let mut written: HashMap<String, Option<(String, String)>> = HashMap::new();
     for (param, table, target) in filled(statement, names, Fill::Bare) {
         let known = columns.get_key_value(&table).or_else(|| columns.get_key_value(&server_name(&table)?));
-        let place = known.and_then(|(name, known)| {
+        let column = known.and_then(|(name, known)| {
             let column = match &target {
                 Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
                 Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
             };
-            // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
-            column.filter(|(_, ty, _, _)| ty.is_none()).map(|(column, _, _, _)| (name.clone(), column.clone()))
+            column.map(|column| (name, column))
         });
+        // A spatial column's shape and SRID reach a bare parameter the SELECT that feeds an INSERT
+        // writes to it as well, which MySQL types by its column as it does one in VALUES.
+        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_)))) {
+            let ty = Some(ty.clone());
+            found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
+        }
+        // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
+        let place = column.filter(|(_, (_, ty, _, _))| ty.is_none()).map(|(name, (column, _, _, _))| (name.clone(), column.clone()));
         written.entry(param).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
     }
     out.written = written.into_iter().filter_map(|(param, place)| place.map(|place| (param, place))).collect();

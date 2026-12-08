@@ -1,31 +1,39 @@
 ---
 title: Postgres
-description: SQL-first declarative migrations for Postgres, covering schema.sql diffing, non-blocking indexes and constraints, shadow-DB preflight checks, and programmatic WASM deploys.
+description: SQL-first Postgres migrations with concurrent indexes, strict checks, RLS policies, triggers, views, partitions, and shadow-DB dry runs.
 ---
 
-<p className="dk-subheader">SQL-first declarative migrations for Postgres</p>
+<p className="dk-subheader">SQL-first migrations for Postgres</p>
 
-[Reylo Migrate](/docs/migrate) diffs your Postgres `schema.sql` and writes non-blocking SQL migrations.
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+
+<MigrationsDiagram />
+
+What it handles for Postgres (see the [tool comparison](/docs/migrate/compare)):
+
+- **Concurrent indexes and non-blocking constraints.** Generates `CREATE INDEX CONCURRENTLY` and splits `NOT VALID` constraints across files. Deploy locks cap at 500 ms with automatic retries.
+- **Strict checks and live-row dry runs.** Prepends non-blocking pre-checks to catch bad rows before DDL runs. Dry runs check live rows and print copyable `SELECT` queries for violations.
+- **RLS, triggers, and views.** Tracks RLS policies, triggers, and views alongside materialized views and functions. Partitions, enums, and domains are diffed alongside exclusion constraints and extensions.
+- **Explicit drops, renames, and drift checks.** Refuses silent drops and lossy casts until named with `--drop` or `--rename`. Shadow checks catch schema drift before deploy.
+
+Supported setups:
 
 | | |
 | --- | --- |
+| Install | Standalone native binary; works with any language or stack, no Node required |
 | Postgres versions | 14 to 19 |
 | Connection | Direct Postgres URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), never a transaction pooler |
 | Shadow databases | `CREATE DATABASE` on your server (cached up to 32), or [`shadow_url`](/docs/configuration#shadow_url) |
-| Programmatic API | In-process WebAssembly via `pg` or postgres.js 4+, or CLI-backed `migrate()` |
 | Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
-| Query typing | Infer TypeScript types for `.sql` queries ([Postgres queries](/docs/postgres)) |
+| Programmatic API | Optional in-process WebAssembly `migrate(client)` for JS/TS (`pg` or postgres.js 4+), or CLI-backed `migrate()` |
+| Query typing | Optional TypeScript type inference for `.sql` queries ([Postgres queries](/docs/postgres)) |
 
 ## Quick start
 
-Install the `reylo` command:
+Install the `reylo` binary:
 
 ```bash tab="Homebrew"
 brew install reylosql/tap/reylo
-```
-
-```bash tab="npm"
-npm install --global reylo
 ```
 
 ```bash tab="curl"
@@ -41,9 +49,14 @@ scoop bucket add reylo https://github.com/reylosql/scoop-bucket
 scoop install reylo
 ```
 
-Initialize migrations from your Postgres database, or pass `--schema` to read specific schemas:
+```bash tab="npm"
+npm install --global reylo
+```
+
+Point `DATABASE_URL` at your development Postgres database, then initialize migrations from it:
 
 ```terminal
+$ export DATABASE_URL=postgres://localhost:5432/app
 $ reylo migrate init
 ✓ Initialized reylo/ from postgres://localhost:5432/app
   reylo/
@@ -53,7 +66,7 @@ $ reylo migrate init
   └── reylo.lock          the order the migrations run in
 ```
 
-Commit the `reylo/` directory to version control, or change its path with [`dir`](/docs/configuration#dir).
+Pass `--schema` to read specific schemas. Commit the `reylo/` directory to version control, or change its path with [`dir`](/docs/configuration#dir).
 
 Edit `reylo/schema.sql`:
 
@@ -71,7 +84,7 @@ Generate the next migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + added column users.bio
+  + column users.bio
 ```
 
 Edit the generated SQL directly whenever you need data backfills:
@@ -98,168 +111,9 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
-## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
-
-Declare your Postgres database in plain SQL. Reylo Migrate diffs and migrates these Postgres object kinds:
-
-| Category | Objects |
-| --- | --- |
-| Tables | Tables, columns, constraints, exclusion constraints, and partial or expression indexes |
-| Computed columns | Stored generated columns and identity columns |
-| Views | Views and materialized views |
-| Routines and triggers | Functions, procedures, aggregates, table triggers, and event triggers |
-| Types and sequences | Enums, domains, composite types, range types, collations, and sequences |
-| Partitioning | Declarative hash, range, and list partitions |
-| Access and metadata | Row level security policies, grants, default privileges, and comments |
-| Database objects | Extensions, publications, schemas, extended statistics, and rules |
-
-### Enums and domains
-
-Declare Postgres enums and domains in `schema.sql` alongside composite types, ranges, and collations:
-
-```sql
-create type mood as enum ('sad', 'ok', 'happy');
-create domain email as text check (value like '%@%');
-```
-
-### Generated and identity columns [#generated-columns]
-
-Use `generated always as identity` and `generated always as (…) stored` columns without workarounds:
-
-```sql
-create table line_items (
-  id bigint generated always as identity primary key,
-  price numeric not null,
-  qty integer not null,
-  total numeric generated always as (price * qty) stored
-);
-```
-
-### Exclusion constraints
-
-Combine extensions like `btree_gist` with range types and GiST exclusion constraints:
-
-```sql
-create extension btree_gist;
-
-create table bookings (
-  room integer not null,
-  during tstzrange not null,
-  exclude using gist (room with =, during with &&)
-);
-```
-
-### Partial and expression indexes [#partial-indexes]
-
-Every index tracks `where` predicates, functional expressions, and `include` columns:
-
-```sql
-create index users_unverified on users (created_at) where verified_at is null;
-create unique index users_email_lower on users (lower(email));
-```
-
-### Materialized views
-
-Define materialized views alongside their unique indexes:
-
-```sql
-create materialized view room_totals as
-  select room, sum(total) as total from bookings group by room;
-create unique index room_totals_room on room_totals (room);
-```
-
-### Functions and triggers
-
-Declare SQL and PL/pgSQL functions, procedures, and custom aggregates alongside table and event triggers:
-
-```sql
-create function touch() returns trigger language plpgsql as $$
-begin new.updated_at := now(); return new; end $$;
-
-create trigger users_touch before update on users
-  for each row execute function touch();
-```
-
-### Partitioned tables
-
-Declare `hash`, `range`, or `list` partitioned tables and their child partitions in SQL:
-
-```sql
-create table events (
-  id bigint generated always as identity,
-  occurred_at timestamptz not null,
-  primary key (id, occurred_at)
-) partition by range (occurred_at);
-
-create table events_2026 partition of events
-  for values from ('2026-01-01') to ('2027-01-01');
-```
-
-Reylo tracks attached partition indexes and partition-level trigger overrides alongside the parent table.
-
-Attaching a partition, or adding one beside a default partition, can read a whole partition. Postgres blocks reads and writes meanwhile. Reylo Migrate says so with a `!` line rather than refusing it.
-
-### Row level security
-
-Enable row level security and declare policies right beside your tables:
-
-```sql
-alter table documents enable row level security;
-create policy documents_own on documents
-  using (owner_id = current_setting('app.user_id')::integer);
-```
-
-Editing a policy in `schema.sql` writes a migration to replace it:
-
-```sql title="reylo/schema.sql"
-create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
-create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null); -- [!code ++]
-```
-
-Reylo emits the `drop policy` and `create policy` statements together:
-
-```sql title="reylo/migrations/20261106120000_writers_read.sql"
-drop policy docs_read on docs;
-create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null);
-```
-
-### Grants and comments
-
-Track object privileges, default privileges, and `comment on` descriptions:
-
-```sql
-grant select on room_totals to reporting;
-alter default privileges in schema public grant select on tables to reporting;
-comment on column users.verified_at is 'When they confirmed their email';
-```
-
-Roles belong to the Postgres server, so neither `schema.sql` nor a migration can create one. Create each role your grants name on a new server before deploying:
-
-```sql
-create role reporting nologin;
-```
-
-### Extensions and publications
-
-Manage extensions and logical replication publications in `schema.sql`:
-
-```sql
-create extension pg_trgm;
-create publication app_changes for table users, orders;
-```
-
-A few Postgres kinds are compared by name only or skipped, so write their changes by hand:
-
-| Handling | Postgres objects |
-| --- | --- |
-| Name only | Text search configurations and dictionaries, operators, operator classes, operator families, conversions, and user casts |
-| Not diffed | Security labels, text search parsers and templates, custom procedural languages, transforms, access methods, user mappings, and TimescaleDB hypertable metadata |
-
 ## Non-blocking migrations
 
 Reylo Migrate writes Postgres migrations to avoid long locks on live tables.
-
-An exclusion constraint or a deferrable key on an existing table needs `--blocking`. Postgres blocks writes while it builds its index.
 
 ### Concurrent indexes
 
@@ -280,7 +134,7 @@ Generate the migration:
 ```terminal
 $ reylo migrate new index_order_email
 ✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + added index orders_email on orders
+  + index orders_email on orders
 ```
 
 Reylo writes the concurrent build into its own migration file:
@@ -310,7 +164,7 @@ Write the migrations:
 $ reylo migrate new check_order_total
 ✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
 ✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + added constraint orders_total_check on orders
+  + constraint orders_total_check on orders
 ```
 
 The first migration runs a non-blocking row check before adding the constraint `not valid`. The second validates it without blocking writes:
@@ -336,6 +190,7 @@ How split constraints work on Postgres:
 - **Disabling the pre-check:** Pass `--no-strict-checks` or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks) to skip it, and pass `--strict-checks` to re-enable it. Reylo skips it automatically when the same file adds, renames, or retypes the column.
 - **Non-blocking `SET NOT NULL`:** Reylo adds a `NOT VALID` `IS NOT NULL` check first, validates it in the second migration, then sets `NOT NULL` and drops the check.
 - **Live JSON Schema and union checks:** Widen the check first and deploy readers accepting both shapes. Switch writers, backfill old rows, and tighten the check in a later migration.
+- **Constraints that need `--blocking`:** Exclusion constraints and primary keys on nullable columns block writes while reading existing rows, so `new` requires `--blocking`.
 
 ### Lock timeouts and retries
 
@@ -373,9 +228,9 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ changed column payments.amount
+  ~ column payments.amount
 
-  ! rewrites payments, copying every row while it blocks reads and writes to it
+  ! It rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
 Lossy type changes, such as `numeric(10, 2)` to `numeric(10, 0)` or `timestamptz` to `date`, also require `--drop`:
@@ -451,6 +306,163 @@ $ reylo migrate deploy
 
 Edited migrations and split histories are still refused, and `reylo migrate status` still exits 1.
 
+## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
+
+Declare your Postgres database in plain SQL. Reylo Migrate diffs and migrates these Postgres object kinds:
+
+| Category | Objects |
+| --- | --- |
+| Tables | Tables, columns, constraints, exclusion constraints, and partial or expression indexes |
+| Computed columns | Stored generated columns and identity columns |
+| Views | Views and materialized views |
+| Routines and triggers | Functions, procedures, aggregates, table triggers, and event triggers |
+| Types and sequences | Enums, domains, composite types, range types, collations, and sequences |
+| Partitioning | Declarative hash, range, and list partitions |
+| Access and metadata | Row level security policies, grants, default privileges, and comments |
+| Database objects | Extensions, publications, schemas, extended statistics, and rules |
+
+### Enums and domains
+
+Declare Postgres enums and domains in `schema.sql` alongside composite types, ranges, and collations:
+
+```sql
+create type mood as enum ('sad', 'ok', 'happy');
+create domain email as text check (value like '%@%');
+```
+
+### Generated and identity columns [#generated-columns]
+
+Use `generated always as identity` and `generated always as (…) stored` columns without workarounds:
+
+```sql
+create table line_items (
+  id bigint generated always as identity primary key,
+  price numeric not null,
+  qty integer not null,
+  total numeric generated always as (price * qty) stored
+);
+```
+
+Adding an identity to an existing column starts its sequence past existing rows. Where no index already leads with that column, finding the highest value reads every row under a lock. Reylo Migrate asks for `--blocking` then.
+
+### Exclusion constraints
+
+Combine extensions like `btree_gist` with range types and GiST exclusion constraints:
+
+```sql
+create extension btree_gist;
+
+create table bookings (
+  room integer not null,
+  during tstzrange not null,
+  exclude using gist (room with =, during with &&)
+);
+```
+
+### Partial and expression indexes [#partial-indexes]
+
+Every index tracks `where` predicates, functional expressions, and `include` columns:
+
+```sql
+create index users_unverified on users (created_at) where verified_at is null;
+create unique index users_email_lower on users (lower(email));
+```
+
+### Materialized views
+
+Define materialized views alongside their unique indexes:
+
+```sql
+create materialized view room_totals as
+  select room, sum(total) as total from bookings group by room;
+create unique index room_totals_room on room_totals (room);
+```
+
+### Functions and triggers
+
+Declare SQL and PL/pgSQL functions, procedures, and custom aggregates alongside table and event triggers:
+
+```sql
+create function touch() returns trigger language plpgsql as $$
+begin new.updated_at := now(); return new; end $$;
+
+create trigger users_touch before update on users
+  for each row execute function touch();
+```
+
+### Partitioned tables
+
+Declare `hash`, `range`, or `list` partitioned tables and their child partitions in SQL:
+
+```sql
+create table events (
+  id bigint generated always as identity,
+  occurred_at timestamptz not null,
+  primary key (id, occurred_at)
+) partition by range (occurred_at);
+
+create table events_2026 partition of events
+  for values from ('2026-01-01') to ('2027-01-01');
+```
+
+Reylo tracks attached partition indexes and partition-level trigger overrides alongside the parent table.
+
+### Row level security
+
+Enable row level security and declare policies right beside your tables:
+
+```sql
+alter table documents enable row level security;
+create policy documents_own on documents
+  using (owner_id = current_setting('app.user_id')::integer);
+```
+
+Editing a policy in `schema.sql` writes a migration to replace it:
+
+```sql title="reylo/schema.sql"
+create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
+create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null); -- [!code ++]
+```
+
+Reylo emits the `drop policy` and `create policy` statements together:
+
+```sql title="reylo/migrations/20261106120000_writers_read.sql"
+drop policy docs_read on docs;
+create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null);
+```
+
+### Grants and comments
+
+Track object privileges, default privileges, and `comment on` descriptions:
+
+```sql
+grant select on room_totals to reporting;
+alter default privileges in schema public grant select on tables to reporting;
+comment on column users.verified_at is 'When they confirmed their email';
+```
+
+Roles belong to the Postgres server, so neither `schema.sql` nor a migration can create one. Create each role your grants name on a new server before deploying:
+
+```sql
+create role reporting nologin;
+```
+
+### Extensions and publications
+
+Manage extensions and logical replication publications in `schema.sql`:
+
+```sql
+create extension pg_trgm;
+create publication app_changes for table users, orders;
+```
+
+A few Postgres kinds are compared by name only or skipped, so write their changes by hand:
+
+| Handling | Postgres objects |
+| --- | --- |
+| Name only | Text search configurations and dictionaries, operators, operator classes, operator families, conversions, and user casts |
+| Not diffed | Security labels, text search parsers and templates, custom procedural languages, transforms, access methods, user mappings, and TimescaleDB hypertable metadata |
+
 ## Shadow databases and configuration
 
 Reylo Migrate verifies migrations on throwaway Postgres shadow databases before touching production.
@@ -465,9 +477,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! checks every row of users while it blocks reads and writes to it
-      ! drops users.bio, which holds a value in 1403 rows on this database
-      ✗ fails on this database: 8 rows break users_plan_check
+      ! It checks every row of users while it blocks reads and writes to it
+      ! It drops users.bio, which holds a value in 1403 rows on this database
+      ✗ It fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 

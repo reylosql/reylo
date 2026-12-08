@@ -57,11 +57,14 @@ pub struct Key {
     pub absent: bool,
 }
 
-/// A statement's JSON: per result column, its shape where it builds one, and the probes that
-/// type their values.
+/// A statement's JSON: per item of its select list, its shape where it builds one, and the probes
+/// that type their values.
 #[derive(Debug, Default)]
 pub struct Plan {
     pub columns: Vec<Option<Json>>,
+    /// Per item, how many result columns it is: one, or `None` for a `*`, which is as many as it
+    /// expands to. [`crate::analysis::places`] puts each item's shape in the column it is.
+    pub widths: Vec<Option<usize>>,
     pub probes: Vec<String>,
 }
 
@@ -84,24 +87,21 @@ struct Builder {
     too_many: bool,
 }
 
-/// Reads the JSON a statement's result columns build. A statement with a `*` among its columns is
-/// left untyped, since its columns can't be matched to its items.
+/// Reads the JSON a statement's result columns build.
 pub fn plan(statement: &Statement) -> Plan {
     let Statement::Query(q) = statement else { return Plan::default() };
     let SetExpr::Select(select) = q.body.as_ref() else { return Plan::default() };
-    if select.projection.iter().any(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
-        return Plan::default();
-    }
+    let widths = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
     let mut b = Builder::default();
     let top = level(&select.from, &select.group_by, Vec::new());
     let mut top_probe = None;
     let columns: Vec<Option<Json>> = select.projection.iter().map(|item| item_expr(item).and_then(|e| b.shape(e, &top, &mut top_probe, true))).collect();
     if b.too_many || columns.iter().all(Option::is_none) {
-        return Plan { columns: vec![None; columns.len()], probes: Vec::new() };
+        return Plan { columns: vec![None; columns.len()], widths, probes: Vec::new() };
     }
     // A probe reads the statement's `with` queries as the statement does.
     let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
-    Plan { columns, probes: b.probes.iter().map(|(l, values)| format!("{with}{}", probe_sql(l, values))).collect() }
+    Plan { columns, widths, probes: b.probes.iter().map(|(l, values)| format!("{with}{}", probe_sql(l, values))).collect() }
 }
 
 fn item_expr(item: &SelectItem) -> Option<&Expr> {
@@ -466,8 +466,10 @@ mod tests {
         assert!(matches!(&p.columns[4], Some(Json::Tuple { skips_nulls: true, .. })));
         // Several objects with no array around them are no JSON document: the column stays text.
         assert_eq!(p.columns[5], None);
-        // A `*` leaves every column untyped.
-        assert!(planned("select *, (select id from t for json path) as j from t").columns.is_empty());
+        // A `*` is the columns the other items leave, so the item after it keeps its shape.
+        let starred = planned("select *, (select id from t for json path) as j from t");
+        assert_eq!(starred.widths, [None, Some(1)]);
+        assert!(matches!(starred.columns.as_slice(), [None, Some(Json::Array { .. })]));
     }
 
     #[test]
