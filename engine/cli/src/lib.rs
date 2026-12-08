@@ -770,7 +770,16 @@ pub fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, USAGE};
+
+    #[test]
+    fn every_help_fits_80_columns() {
+        for help in [USAGE, GENERATE_USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE] {
+            for line in help.lines() {
+                assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
+            }
+        }
+    }
 
     #[test]
     fn a_drop_list_splits_at_commas_outside_quoted_names() {
