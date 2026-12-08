@@ -12504,6 +12504,21 @@ async fn a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses(mut p: P)
     assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
     assert!(!ran.exists(), "{}", p.peek());
     assert_has!(p.output(), r"The schema changed since the lock was written");
+    // A database ahead of the files, as where the code was rolled back past a migration it ran, has
+    // schema.sql held to the checksum by the check itself, and the refusal is said once.
+    let lock = p.dir.join(reylo_migrate::lock::LOCK);
+    let before = std::fs::read_to_string(&lock).unwrap();
+    p.schema(&format!("create table a (id {int}); create table b (id {int});"));
+    p.file("20261027110000_b.sql", &format!("create table b (id {int});"));
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    std::fs::remove_file(p.dir.join("migrations/20261027110000_b.sql")).unwrap();
+    std::fs::write(&lock, before).unwrap();
+    p.schema(&format!("CREATE TABLE a (id {int});"));
+    p.output();
+    assert_eq!(dry_run_then(&mut p, &format!("touch '{}'", ran.display())).await, 1, "{}", p.peek());
+    assert!(!ran.exists(), "{}", p.peek());
+    let out = p.output();
+    assert_eq!(out.matches("The schema changed since the lock was written").count(), 1, "{out}");
 }
 
 /// A first deploy's SQLite file, which the dry run opens and removes, is the command's once it runs.
