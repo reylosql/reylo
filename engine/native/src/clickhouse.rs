@@ -329,9 +329,9 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
             // settings give is kept, and a user who may not change it (read-only, or held to a value
             // by a settings profile's constraint) keeps theirs: a request refused with it goes without.
             if number(1) != Some(1) && number(2).is_none_or(|seconds| seconds == 0 || seconds > LOCK_WAIT) {
-                server.set("lock_acquire_timeout", Some(&LOCK_WAIT.to_string()));
+                let before = server.set("lock_acquire_timeout", Some(&LOCK_WAIT.to_string()));
                 if !matches!(server.ask("SELECT 1"), Ok(Outcome::Rows(_))) {
-                    server.set("lock_acquire_timeout", None);
+                    server.set("lock_acquire_timeout", before.as_deref());
                 }
             }
             match too_old(&version) {

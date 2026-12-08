@@ -109,6 +109,15 @@ async fn futures<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> 
     outputs.into_iter().map(|output| output.expect("settled")).collect()
 }
 
+/// A plan that meets the lock fails as a lock, within the plan's bound of a second.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+async fn planned_at_the_lock(plan: impl Future<Output = Result<crate::scans::Planned, crate::Failure>>) {
+    let started = Instant::now();
+    let planned = within(Duration::from_secs(10), "a plan at the lock", plan).await;
+    assert!(matches!(planned, Err(crate::Failure::Locked(_))), "{planned:?}");
+    assert!(started.elapsed() < Duration::from_millis(2500), "the plan waited {:?}", started.elapsed());
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime")
 }
@@ -135,6 +144,14 @@ fn every_postgres_request_answers_a_lock_as_one() {
             async { holder.batch_execute("rollback").await.unwrap() },
         )
         .await;
+        // A command line's session (`reylo lint`): the plan of a statement analyzed before the lock
+        // meets it within a second, as a lock, and plans once the lock is gone.
+        let mut session = crate::postgres::Session::open(&url).await.expect("the test server");
+        let analysis = session.analyze(&analyzed(&table)).await.expect("analyzed");
+        holder.batch_execute(&format!("begin; lock table {table} in access exclusive mode")).await.unwrap();
+        planned_at_the_lock(session.scans(&analyzed(&table), &analysis)).await;
+        holder.batch_execute("rollback").await.unwrap();
+        session.scans(&analyzed(&table), &analysis).await.expect("planned once the lock is gone");
         setup.batch_execute(&format!("drop table {table}")).await.unwrap();
     });
 }
@@ -166,6 +183,13 @@ fn every_mysql_request_answers_a_lock_as_one() {
             async { holder.borrow_mut().query_drop("unlock tables").await.unwrap() },
         )
         .await;
+        // A command line's session (`reylo lint`), as on Postgres.
+        let mut session = crate::mysql::Session::open(&url).await.expect("the test server");
+        let analysis = session.analyze(&analyzed(&table)).await.expect("analyzed");
+        holder.borrow_mut().query_drop(format!("lock tables {table} write")).await.unwrap();
+        planned_at_the_lock(session.scans(&analysis)).await;
+        holder.borrow_mut().query_drop("unlock tables").await.unwrap();
+        session.scans(&analysis).await.expect("planned once the lock is gone");
         setup.query_drop(format!("drop database {database}")).await.unwrap();
     });
 }

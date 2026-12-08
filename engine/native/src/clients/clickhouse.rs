@@ -156,12 +156,13 @@ impl Server {
     }
 
     /// Every request after this carries the setting `name` as `value`, in place of any it carried,
-    /// or with no value, none.
-    pub fn set(&mut self, name: &str, value: Option<&str>) {
-        self.parameters.retain(|(n, _)| n != name);
+    /// or with no value, none; the value it carried before.
+    pub fn set(&mut self, name: &str, value: Option<&str>) -> Option<String> {
+        let before = self.parameters.iter().position(|(n, _)| n == name).map(|at| self.parameters.remove(at).1);
         if let Some(value) = value {
             self.parameters.push((name.to_string(), value.to_string()));
         }
+        before
     }
 
     /// The servers that answered since this was last called, by the name each answer carries in

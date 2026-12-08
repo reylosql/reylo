@@ -248,7 +248,7 @@ What `reylo lint` checks:
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 - **Locked tables.** Planning waits at most a second on a locked table. Locked statements are reported as not checked, and `reylo lint` exits with 1.
 
-The same note shows in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked, those omit the note and return your types within a second.
+The same note shows in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the note rather than wait more than a second.
 
 ## `reylo migrate`
 
