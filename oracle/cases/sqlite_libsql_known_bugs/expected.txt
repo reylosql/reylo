@@ -1,0 +1,1 @@
+sorted_generated.sql: many () -> { c0: float(11,52)? }

@@ -671,23 +671,29 @@ fn pg_message(e: &tokio_postgres::Error) -> String {
 
 /// A fresh SQLite file for the case, built by its `setup.sql`: its path and a connection to it.
 pub(crate) fn sqlite_case(case: &Path) -> Result<(PathBuf, rusqlite::Connection), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let file = std::env::temp_dir().join(format!("reylo-oracle-{name}.db"));
-    let _ = fs::remove_file(&file);
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    sqlite_file(case, &setup, "")
+}
+
+/// A fresh SQLite file for the case, built by `setup`, its name ending in `suffix`: its path and a
+/// connection to it.
+fn sqlite_file(case: &Path, setup: &str, suffix: &str) -> Result<(PathBuf, rusqlite::Connection), String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let file = std::env::temp_dir().join(format!("reylo-oracle-{name}{suffix}.db"));
+    let _ = fs::remove_file(&file);
     // A libSQL case's schema is made on libSQL, whose file the engine reads as the engine's program
     // reads one, with rusqlite's SQLite, and its statements run on libSQL (`check_sqlite_case`).
     // Each connection is closed before the next is opened: two SQLite libraries in one process do
     // not see each other's locks on a file.
     if case.join("libsql").exists() {
         let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
-        seed::SqliteDb::run_batch(&lib, &setup).map_err(|e| format!("setup.sql on libSQL {}: {e}", libsql::version()))?;
+        seed::SqliteDb::run_batch(&lib, setup).map_err(|e| format!("setup.sql on libSQL {}: {e}", libsql::version()))?;
         drop(lib);
         let db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
         return Ok((file, db));
     }
     let db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
-    db.execute_batch(&setup).map_err(|e| format!("setup.sql: {e}"))?;
+    db.execute_batch(setup).map_err(|e| format!("setup.sql: {e}"))?;
     Ok((file, db))
 }
 
@@ -852,39 +858,131 @@ pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<R
 /// The case's statements run over its seeded states, on libSQL for a libSQL case, with the
 /// engine's connection to the file closed first.
 ///
-/// libSQL is built on an older SQLite than the one the engine reads statements with, and answers
-/// some statements otherwise. Where libSQL contradicts the analysis, SQLite runs the case on the
-/// same file too, and a statement SQLite ran whole with no contradiction ([`libsql_own`]) has
-/// libSQL's own answer: a note.
+/// A problem a reference run over the same rows doesn't show is a note, not a failure: where the
+/// reference runs the statement whole and holds to the analysis, the difference is the database's
+/// own ([`upheld_by`]). libSQL is built on an older SQLite than the one the engine reads statements
+/// with, and answers some statements otherwise: where it contradicts the analysis, SQLite runs the
+/// case on the same file too ([`libsql_own`]). And a known bug of the release that ran the case is
+/// checked by the case's schema without the bug's trigger ([`KNOWN_BUGS`]).
 pub(crate) fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
-    if case.join("libsql").exists() {
+    let report = if case.join("libsql").exists() {
         drop(db);
         let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
         let report = seed::check_sqlite(&lib, analyzed, timeout_ms)?;
         drop(lib);
         if report.problems.is_empty() {
-            return Ok(report);
+            report
+        } else {
+            match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) {
+                Ok(sqlite) => libsql_own(report, &sqlite, rusqlite::version()),
+                Err(_) => report,
+            }
         }
-        return Ok(match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) {
-            Ok(sqlite) => libsql_own(report, &sqlite, rusqlite::version()),
-            Err(_) => report,
-        });
-    }
-    seed::check_sqlite(&db, analyzed, timeout_ms)
+    } else {
+        seed::check_sqlite(&db, analyzed, timeout_ms)?
+    };
+    Ok(known_bugs(case, report, analyzed, timeout_ms))
 }
 
 /// libSQL's report of a case, each problem of a statement that SQLite `version`, on the same
-/// rows, ran whole and found no problem with made a note: SQLite answers every value tried, with
-/// rows the analysis holds of or an error of its own, so the difference is libSQL's. A statement
-/// SQLite contradicts too, in any way, or did not run whole, as where a run timed out, keeps its
-/// problems, since nothing shows the analysis holds there.
-fn libsql_own(mut libsql: seed::Report, sqlite: &seed::Report, version: &str) -> seed::Report {
+/// rows, ran whole and found no problem with made a note ([`upheld_by`]).
+fn libsql_own(libsql: seed::Report, sqlite: &seed::Report, version: &str) -> seed::Report {
+    upheld_by(libsql, sqlite, &format!("libSQL's own answer, which SQLite {version} does not give on the same rows"))
+}
+
+/// `report`, each problem of a statement `reference` ran whole and found no problem with made a
+/// note saying `why`: the reference answers every value tried, with rows the analysis holds of or
+/// an error of its own, so the difference is the run's database's. A statement the reference
+/// contradicts too, in any way, or did not run whole, as where a run timed out, keeps its problems,
+/// since nothing shows the analysis holds there.
+fn upheld_by(mut report: seed::Report, reference: &seed::Report, why: &str) -> seed::Report {
     let statement = |problem: &str| problem.split_once(": ").map(|(statement, _)| statement.to_string());
-    let upheld = |file: &str| sqlite.ran_whole.iter().any(|f| f == file) && !sqlite.problems.iter().any(|p| statement(p).as_deref() == Some(file));
-    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut libsql.problems).into_iter().partition(|p| statement(p).is_some_and(|file| upheld(&file)));
-    libsql.problems = kept;
-    libsql.notes.extend(own.into_iter().map(|p| format!("{p}: libSQL's own answer, which SQLite {version} does not give on the same rows")));
-    libsql
+    let upheld = |file: &str| reference.ran_whole.iter().any(|f| f == file) && !reference.problems.iter().any(|p| statement(p).as_deref() == Some(file));
+    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| statement(p).is_some_and(|file| upheld(&file)));
+    report.problems = kept;
+    report.notes.extend(own.into_iter().map(|p| format!("{p}: {why}")));
+    report
+}
+
+/// A bug of a database engine's own releases that the generator's statements reach: what it does,
+/// its fix upstream, the newest release known to have it, and a change to a schema that takes away
+/// its trigger and keeps every value and type the statements read.
+struct KnownBug {
+    what: &'static str,
+    fix: &'static str,
+    through: &'static str,
+    /// What the change does, for the note.
+    changed: &'static str,
+    /// The schema without the trigger; None where it has none.
+    without: fn(&str) -> Option<String>,
+}
+
+/// The known bugs, kept here alone. A problem is the bug's where the case's statements, run again
+/// over the same rows on the schema without its trigger, hold to the analysis ([`upheld_by`]). That
+/// counts only on a release up to `through`, the SQLite release libSQL reports for libSQL, so a
+/// newer one counts the problem again: a release with the fix shows none, and one that still has
+/// the bug fails until its entry moves on.
+const KNOWN_BUGS: &[KnownBug] = &[KnownBug {
+    what: "a STRICT table's VIRTUAL generated REAL column comes back as an INTEGER where a sorter or an ephemeral table holds it",
+    fix: "https://sqlite.org/src/info/bfff7ff37ae6e01c",
+    through: "3.54.1",
+    changed: "its generated columns STORED",
+    without: virtual_stored,
+}];
+
+/// `report`, each problem a known bug of the release that ran the case explains made a note.
+fn known_bugs(case: &Path, mut report: seed::Report, analyzed: &[(String, String, Value)], timeout_ms: u64) -> seed::Report {
+    if report.problems.is_empty() {
+        return report;
+    }
+    let on_libsql = case.join("libsql").exists();
+    let (engine, version) = if on_libsql { ("libSQL", libsql::version()) } else { ("SQLite", rusqlite::version().to_string()) };
+    let Ok(setup) = fs::read_to_string(case.join("setup.sql")) else { return report };
+    for bug in KNOWN_BUGS.iter().filter(|bug| at_most(&version, bug.through)) {
+        let Some(without) = (bug.without)(&setup) else { continue };
+        let Ok(reference) = sqlite_reference(case, &without, on_libsql, analyzed, timeout_ms) else { continue };
+        report = upheld_by(report, &reference, &format!("{engine} {version}'s known bug, which the same rows with {} don't show: {} ({})", bug.changed, bug.what, bug.fix));
+    }
+    report
+}
+
+/// The case's statements over their seeded states on a schema of its own, `setup`, on the library
+/// that runs the case.
+fn sqlite_reference(case: &Path, setup: &str, on_libsql: bool, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
+    let (file, db) = sqlite_file(case, setup, "-reference")?;
+    let report = if on_libsql {
+        drop(db);
+        libsql::Connection::open(&file).map_err(|e| e.to_string()).and_then(|lib| seed::check_sqlite(&lib, analyzed, timeout_ms))
+    } else {
+        seed::check_sqlite(&db, analyzed, timeout_ms)
+    };
+    let _ = fs::remove_file(&file);
+    report
+}
+
+/// Whether a dotted release is the same as `through` or older.
+fn at_most(version: &str, through: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(version) <= parts(through)
+}
+
+/// A schema with each VIRTUAL generated column STORED, which holds the same value: the keyword
+/// after the column's expression, where `CREATE VIRTUAL TABLE` stays as it is. None where it has none.
+fn virtual_stored(setup: &str) -> Option<String> {
+    let lower = setup.to_ascii_lowercase();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let (mut out, mut last, mut from) = (String::with_capacity(setup.len()), 0, 0);
+    while let Some(at) = lower[from..].find("virtual").map(|i| i + from) {
+        let end = at + "virtual".len();
+        let bounded = (at == 0 || !word(lower.as_bytes()[at - 1])) && lower.as_bytes().get(end).is_none_or(|b| !word(*b));
+        if bounded && lower[..at].trim_end().ends_with(')') {
+            out.push_str(&setup[last..at]);
+            out.push_str("STORED");
+            last = end;
+        }
+        from = end;
+    }
+    (last > 0).then(|| out + &setup[last..])
 }
 
 pub(crate) fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
@@ -1200,6 +1298,15 @@ mod tests {
         let out = libsql_own(libsql, &sqlite, "3.51.3");
         assert_eq!(out.problems, ["count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"]);
         assert_eq!(out.notes, ["one.sql: proven one, returned 0 rows with (): libSQL's own answer, which SQLite 3.51.3 does not give on the same rows"]);
+    }
+
+    #[test]
+    fn a_known_bug_counts_up_to_its_newest_release_and_takes_only_its_trigger_away() {
+        assert!(at_most("3.54.1", "3.54.1") && at_most("3.45.1", "3.54.1") && at_most("3.9.0", "3.54.1"));
+        assert!(!at_most("3.54.2", "3.54.1") && !at_most("3.55.0", "3.54.1") && !at_most("4.0", "3.54.1"));
+        let setup = "CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) virtual, c2 REAL AS (c0) VIRTUAL) STRICT;\nCREATE VIRTUAL TABLE f USING fts5(body);\nCREATE TABLE t1 (virtual_note TEXT);";
+        assert_eq!(virtual_stored(setup).as_deref(), Some("CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) STORED, c2 REAL AS (c0) STORED) STRICT;\nCREATE VIRTUAL TABLE f USING fts5(body);\nCREATE TABLE t1 (virtual_note TEXT);"));
+        assert_eq!(virtual_stored("CREATE VIRTUAL TABLE f USING fts5(body);"), None);
     }
     use serde_json::json;
 
