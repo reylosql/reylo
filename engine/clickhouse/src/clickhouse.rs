@@ -1092,12 +1092,15 @@ fn as_it_runs(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, ask
     // ClickHouse folds into what the statement computes (a CASE that one settles takes its branch's
     // type), so a describe with values answers with types these keep ([`types::kept`]), and the
     // run time takes a result that comes back so. Where they do not keep the types the statement
-    // describes with its values, the types are those.
-    let unknown = if constants.is_empty() {
-        column.clone()
-    } else {
-        let choice = constants.iter().fold(parameters.columns(&base), |choice, &k| parameters.with(lexed, &choice, k, base[k]));
-        describe(&choice)?
+    // describes with its values, the types are those. The describe with each parameter a column
+    // is asked again with the values the statement describes with where it failed, since the first
+    // value of a parameter that stands as a constant, in an `IN` list, can be the one it fails with.
+    let unknown = match column {
+        Ok(_) => column.clone(),
+        Err(_) => {
+            let choice = constants.iter().fold(parameters.columns(&base), |choice, &k| parameters.with(lexed, &choice, k, base[k]));
+            describe(&choice)?
+        }
     };
     let typed: Rows = match unknown {
         Ok(unknown) if kept_by(&rows, &unknown) => unknown,
@@ -2769,6 +2772,24 @@ mod tests {
         let b = run(sql, &answering("String"));
         assert_eq!(b.diagnostics.len(), 1, "{:?}", b.diagnostics);
         assert!(b.diagnostics[0].message.starts_with("The result's types change with the value of {n:Float64}: column 1 (c) has the type UInt8 with "), "{}", b.diagnostics[0].message);
+    }
+
+    #[test]
+    fn a_column_is_typed_with_no_value_known_where_the_first_value_in_a_list_fails() {
+        // The first value of the parameter in the `IN` list fails, with a column and with a
+        // constant alike, and the second describes: with no value known, the CASE is an Int64.
+        let sql = "SELECT CASE WHEN {n:Float64} > 100 THEN 1 ELSE {big:Int64} END AS c FROM users WHERE id IN ({ids:UInt64})";
+        let a = run(sql, &|sent| match sent.strip_prefix(DESCRIBE) {
+            Some(text) if text.contains("IN (CAST(1, 'UInt64 /*reylo 2*/'))") => {
+                let code = if text.contains("materialize(") { "43" } else { "36" };
+                Err(error(&format!("Code: {code}. DB::Exception: No such id. (BAD_ARGUMENTS) (version 26.9)"), code))
+            }
+            Some(text) if text.contains("materialize(") => Ok(vec![vec![json!("c"), json!("Int64")]]),
+            Some(_) => Ok(vec![vec![json!("c"), json!("UInt8")]]),
+            None => server(&[], "QUERY id: 0")(sent),
+        });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns[0].described.as_deref(), Some("Int64"));
     }
 
     #[test]
