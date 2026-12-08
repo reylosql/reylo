@@ -498,7 +498,7 @@ migrate:
   schema: $(npx drizzle-kit export)
 ```
 
-Reylo treats the output of `migrate.schema` as your whole desired schema.
+Reylo treats the output of `migrate.schema` as your whole desired schema, so anything missing is planned as a drop.
 
 <Details summary="Keeping triggers, functions, or other --custom SQL">
 
