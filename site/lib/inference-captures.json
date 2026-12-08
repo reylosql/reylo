@@ -203,6 +203,42 @@
               "name": "users",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      },
+                      "posts": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "title": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "title"
+                          ],
+                          "additionalProperties": true
+                        }
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "email",
+                      "posts"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -214,7 +250,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: serde_json::Value }",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: String,\n    pub posts: Vec<UsersItemPostsItem>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct UsersItemPostsItem {\n    pub title: String,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -227,6 +263,28 @@
               "name": "users",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -247,7 +305,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: serde_json::Value }",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "Vec<{ id: i32 }>"
         }
       }
@@ -573,6 +631,26 @@
               "name": "posts",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "authorId": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "authorId",
+                      "title"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -592,7 +670,7 @@
           }
         },
         "rust": {
-          "params": "Query { posts: serde_json::Value }",
+          "params": "Query { posts: Json<Vec<PostsItem>> }\n\npub struct PostsItem {\n    pub authorId: String,\n    pub title: String,\n}",
           "returns": "Vec<{ id: uuid::Uuid }>"
         }
       }
@@ -663,6 +741,22 @@
               "name": "filters",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "email": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "admin",
+                        "member"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -727,7 +821,7 @@
           }
         },
         "rust": {
-          "params": "Query { filters: serde_json::Value }",
+          "params": "Query { filters: Json<Filters> }\n\npub struct Filters {\n    pub email: Option<String>,\n    pub role: Option<String>,\n}",
           "returns": "Vec<{ id: String, email: String, role: Role }>\n\npub enum Role {\n    Admin,\n    Member,\n}"
         }
       }
@@ -2415,6 +2509,19 @@
               "name": "filters",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "email": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -2475,7 +2582,7 @@
           }
         },
         "rust": {
-          "params": "Query { filters: serde_json::Value }",
+          "params": "Query { filters: Json<Filters> }\n\npub struct Filters {\n    pub email: Option<String>,\n    pub name: Option<String>,\n}",
           "returns": "Vec<{\n    id: String,\n    email: String,\n    name: Option<String>,\n}>"
         }
       }
@@ -2497,10 +2604,17 @@
                     "y": {
                       "type": "integer"
                     },
-                    "code": {
-                      "type": "string"
+                    "button": {
+                      "enum": [
+                        "left",
+                        "right"
+                      ]
                     }
                   },
+                  "required": [
+                    "x",
+                    "y"
+                  ],
                   "additionalProperties": true,
                   "$schema": "https://json-schema.org/draft/2020-12/schema"
                 },
@@ -2515,7 +2629,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -2528,6 +2642,54 @@
               "name": "events",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "click"
+                            ]
+                          },
+                          "x": {
+                            "type": "integer"
+                          },
+                          "y": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "key"
+                            ]
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    ]
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -2539,7 +2701,7 @@
           }
         },
         "rust": {
-          "params": "Query { events: serde_json::Value }",
+          "params": "Query { events: Json<Vec<serde_json::Value>> }",
           "returns": "u64"
         }
       }
@@ -2552,6 +2714,46 @@
               "name": "order",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "customer": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "sku": {
+                            "type": "string"
+                          },
+                          "qty": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "sku",
+                          "qty"
+                        ],
+                        "additionalProperties": true
+                      },
+                      "minItems": 1
+                    },
+                    "shipping": {
+                      "enum": [
+                        "standard",
+                        "express"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "customer",
+                    "items"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -2563,7 +2765,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: serde_json::Value }",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -2718,6 +2920,33 @@
               "name": "filters",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "q": {
+                      "type": "string"
+                    },
+                    "author_id": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "published",
+                        "draft",
+                        "all"
+                      ]
+                    },
+                    "sort": {
+                      "enum": [
+                        "newest",
+                        "oldest",
+                        "title"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             }
@@ -2769,7 +2998,7 @@
           }
         },
         "rust": {
-          "params": "Query { filters: serde_json::Value }",
+          "params": "Query { filters: Json<Filters> }\n\npub struct Filters {\n    pub q: Option<String>,\n    pub author_id: Option<i64>,\n    pub status: Option<String>,\n    pub sort: Option<String>,\n}",
           "returns": "Vec<{ id: i32, title: String, author: String }>"
         }
       }
@@ -2839,6 +3068,22 @@
               "name": "patch",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "email": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "jsonb"
               }
             },
@@ -2904,7 +3149,7 @@
           }
         },
         "rust": {
-          "params": "Query { patch: serde_json::Value, id: &'a str }",
+          "params": "Query { patch: Json<Patch>, id: &'a str }\n\npub struct Patch {\n    pub name: Option<String>,\n    pub email: Option<String>,\n}",
           "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    email: String,\n}>"
         }
       }
@@ -3424,6 +3669,28 @@
               "name": "users",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -3435,7 +3702,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: serde_json::Value }",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -4485,6 +4752,29 @@
               "name": "payload",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "x": {
+                      "type": "integer"
+                    },
+                    "y": {
+                      "type": "integer"
+                    },
+                    "button": {
+                      "enum": [
+                        "left",
+                        "right"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -4496,7 +4786,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: serde_json::Value }",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -4509,6 +4799,54 @@
               "name": "events",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "click"
+                            ]
+                          },
+                          "x": {
+                            "type": "integer"
+                          },
+                          "y": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "key"
+                            ]
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    ]
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -4520,7 +4858,7 @@
           }
         },
         "rust": {
-          "params": "Query { events: serde_json::Value }",
+          "params": "Query { events: Json<Vec<serde_json::Value>> }",
           "returns": "u64"
         }
       }
@@ -4533,6 +4871,46 @@
               "name": "order",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "customer": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "sku": {
+                            "type": "string"
+                          },
+                          "qty": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "sku",
+                          "qty"
+                        ],
+                        "additionalProperties": true
+                      },
+                      "minItems": 1
+                    },
+                    "shipping": {
+                      "enum": [
+                        "standard",
+                        "express"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "customer",
+                    "items"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -4544,7 +4922,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: serde_json::Value }",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -4600,6 +4978,33 @@
               "name": "filters",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "q": {
+                      "type": "string"
+                    },
+                    "author_id": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "published",
+                        "draft",
+                        "all"
+                      ]
+                    },
+                    "sort": {
+                      "enum": [
+                        "newest",
+                        "oldest",
+                        "title"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -4640,7 +5045,7 @@
           }
         },
         "rust": {
-          "params": "Query { filters: serde_json::Value }",
+          "params": "Query { filters: Json<Filters> }\n\npub struct Filters {\n    pub q: Option<String>,\n    pub author_id: Option<i64>,\n    pub status: Option<String>,\n    pub sort: Option<String>,\n}",
           "returns": "Vec<{ id: i32, title: String, author: String }>"
         }
       }
@@ -4743,6 +5148,13 @@
               "name": "ids",
               "type": {
                 "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
                 "label": "json"
               }
             }
@@ -4773,7 +5185,7 @@
           }
         },
         "rust": {
-          "params": "Query { ids: serde_json::Value }",
+          "params": "Query { ids: Json<Vec<i64>> }",
           "returns": "Vec<{ id: i32, name: String }>"
         }
       }
@@ -5031,7 +5443,30 @@
             {
               "name": "users",
               "type": {
-                "kind": "unknown"
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -5051,7 +5486,8 @@
           }
         },
         "rust": {
-          "error": "users may hold a value of any type: cast it in the statement, as `cast(users as integer)`"
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "returns": "Vec<{ id: i64 }>"
         }
       }
     },
@@ -5955,9 +6391,31 @@
             {
               "name": "payload",
               "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "x": {
+                      "type": "integer"
+                    },
+                    "y": {
+                      "type": "integer"
+                    },
+                    "button": {
+                      "enum": [
+                        "left",
+                        "right"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -5968,7 +6426,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: &'a str }",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -5980,7 +6438,56 @@
             {
               "name": "events",
               "type": {
-                "kind": "unknown"
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "click"
+                            ]
+                          },
+                          "x": {
+                            "type": "integer"
+                          },
+                          "y": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "x",
+                          "y"
+                        ],
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "key"
+                            ]
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    ]
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -5991,7 +6498,8 @@
           }
         },
         "rust": {
-          "error": "events may hold a value of any type: cast it in the statement, as `cast(events as integer)`"
+          "params": "Query { events: Json<Vec<serde_json::Value>> }",
+          "returns": "u64"
         }
       }
     },
@@ -6002,9 +6510,48 @@
             {
               "name": "order",
               "type": {
-                "kind": "text",
-                "encoding": "UTF-8",
-                "ill_formed": true
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "customer": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "sku": {
+                            "type": "string"
+                          },
+                          "qty": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "sku",
+                          "qty"
+                        ],
+                        "additionalProperties": true
+                      },
+                      "minItems": 1
+                    },
+                    "shipping": {
+                      "enum": [
+                        "standard",
+                        "express"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "customer",
+                    "items"
+                  ],
+                  "additionalProperties": true,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -6015,7 +6562,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: &'a str }",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
           "returns": "u64"
         }
       }
@@ -6069,7 +6616,35 @@
             {
               "name": "filters",
               "type": {
-                "kind": "unknown"
+                "kind": "json",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "q": {
+                      "type": "string"
+                    },
+                    "author_id": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "published",
+                        "draft",
+                        "all"
+                      ]
+                    },
+                    "sort": {
+                      "enum": [
+                        "newest",
+                        "oldest",
+                        "title"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -6107,7 +6682,8 @@
           }
         },
         "rust": {
-          "error": "filters may hold a value of any type: cast it in the statement, as `cast(filters as integer)`"
+          "params": "Query { filters: Json<Filters> }\n\npub struct Filters {\n    pub q: Option<String>,\n    pub author_id: Option<i64>,\n    pub status: Option<String>,\n    pub sort: Option<String>,\n}",
+          "returns": "Vec<{ id: i64, title: String, author: String }>"
         }
       }
     },
@@ -6254,7 +6830,15 @@
             {
               "name": "ids",
               "type": {
-                "kind": "unknown"
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
               }
             }
           ],
@@ -6283,7 +6867,8 @@
           }
         },
         "rust": {
-          "error": "ids may hold a value of any type: cast it in the statement, as `cast(ids as integer)`"
+          "params": "Query { ids: Json<Vec<i64>> }",
+          "returns": "Vec<{ id: i64, name: String }>"
         }
       }
     },
@@ -6483,7 +7068,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no ClickHouse driver"
         }
       }
     },
@@ -6537,7 +7122,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no ClickHouse driver"
         }
       }
     }
@@ -6585,7 +7170,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6628,7 +7213,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6682,7 +7267,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6762,7 +7347,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6822,7 +7407,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6882,7 +7467,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6915,7 +7500,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6962,7 +7547,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -6999,7 +7584,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7046,7 +7631,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7093,7 +7678,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7155,7 +7740,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7233,7 +7818,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7283,7 +7868,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7321,7 +7906,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7354,7 +7939,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7400,7 +7985,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7471,7 +8056,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7534,7 +8119,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7567,7 +8152,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7652,7 +8237,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7699,7 +8284,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7746,7 +8331,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7798,7 +8383,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7918,7 +8503,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     },
@@ -7977,7 +8562,7 @@
           }
         },
         "rust": {
-          "error": "The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver."
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
         }
       }
     }
