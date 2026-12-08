@@ -2485,8 +2485,8 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
         let (_, out) = p.check_every_way().await;
         assert_has!(&out, &format!(r"The migrations and \S+ disagree\n    {plan}\n"));
     }
-    // Introspect of one schema of several writes the publication that publishes its tables, and the
-    // schema of a table the publication leaves out, so that it replays.
+    // Introspect of one schema of several leaves out a publication of all tables, which is the
+    // database's where a project owns only some of its schemas, and reads no schema for it.
     p.schema(&published);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     p.exec("create schema other; create table other.x (id int); create schema third; create table third.y (id int); alter publication p set all tables except (table a, table other.x), all sequences").await;
@@ -2495,11 +2495,11 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
         Ok(Ok(text)) => text,
         other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
-    assert_eq!(said.first().map(String::as_str), Some("» Also reading other, referenced by a publication"), "{}", said.join("\n"));
-    assert!(has(&text, r"(?i)create publication p for all tables except \("), "{text}");
+    assert!(!said.iter().any(|l| l.contains("Also reading")), "{}", said.join("\n"));
+    assert!(!has(&text, r"(?i)create publication") && !text.contains("other.x"), "{text}");
     let q = P::new(p.d).await.unwrap();
     q.exec(&text).await;
-    assert_eq!(q.rows("select 1 from pg_publication_rel where prexcept").await.len(), 2);
+    assert_eq!(q.rows("select 1 from pg_publication").await.len(), 0);
 }
 
 /// A change `migrate new` split across two tables, an index on each in a file of its own: the files
@@ -13049,4 +13049,35 @@ async fn history_pull_on_a_shared_database_reads_the_projects_own_history() {
     for url in [&dev_a, &dev_b, &shared.url] {
         forget(url).await;
     }
+}
+
+/// On Postgres, `history pull` of a migration the lock lacks, beside one it keeps pending, writes a
+/// lock that keeps the schemas of both: those the history's migrations use, and the pending one's.
+#[tokio::test(flavor = "current_thread")]
+async fn history_pull_keeps_the_schemas_of_a_pending_migration() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(prod) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let (a, hotfix, billing) = ("20261201000000_app.sql", "20261202000000_hotfix.sql", "20261203000000_billing.sql");
+    p.schema("create schema app;\ncreate table app.t (id integer primary key);\ncreate table app.h (id integer primary key);");
+    p.file(a, "create schema app;\ncreate table app.t (id integer primary key);");
+    p.file(hotfix, "create table app.h (id integer primary key);");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // A branch without the hotfix, with a migration of its own that makes another schema.
+    std::fs::remove_file(p.dir.join("migrations").join(hotfix)).unwrap();
+    p.file(billing, "create schema billing;\ncreate table billing.x (id integer primary key);");
+    p.lock(&[a, billing]);
+    let path = p.dir.join(reylo_migrate::lock::LOCK);
+    let reylo_migrate::lock::State::Lock(mut l) = reylo_migrate::lock::read(&path) else { panic!("{}", lock_text(&p)) };
+    l.schemas = Some(vec!["app".to_string(), "billing".to_string()]);
+    reylo_migrate::lock::write(&path, &l).unwrap();
+    assert_eq!(p.run(async |o, log| reylo_migrate::history_pull(o, log).await).await, 0, "{}", p.peek());
+    assert!(p.dir.join("migrations").join(hotfix).exists(), "the hotfix wasn't written back");
+    assert_eq!(p.locked(), [a, hotfix, billing]);
+    assert_has!(lock_text(&p), r"(?m)^schemas: \[app, billing\]$");
+    forget(&dev).await;
+    forget(&prod.url).await;
 }

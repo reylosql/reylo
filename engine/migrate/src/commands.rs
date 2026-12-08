@@ -9660,9 +9660,19 @@ async fn history_pull_in(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     // A project with no lock keeps none: reylo migrate lock writes one.
     if !lock_free(opts) && before.as_ref().map(|l| &l.entries) != Some(&entries) {
         // What schema.sql was proven against went with the old chain's last line. The schemas the
-        // migrations use are those the history kept, else as the lock said, until `reylo migrate dev`
-        // reads them off their replay.
-        let schemas = kept.or_else(|| before.as_ref().and_then(|l| l.schemas.clone()));
+        // migrations use are those the history kept, which its migrations use, and those the lock
+        // said, which the ones it keeps pending use, until `reylo migrate dev` reads them off their
+        // replay.
+        let said = before.as_ref().and_then(|l| l.schemas.clone());
+        let schemas = match (kept, said) {
+            (Some(mut kept), Some(said)) => {
+                kept.extend(said);
+                kept.sort();
+                kept.dedup();
+                Some(kept)
+            }
+            (kept, said) => kept.or(said),
+        };
         let schema = before.filter(|l| l.entries.last() == entries.last()).and_then(|l| l.schema);
         lock::write(&opts.lock, &lock::Lock { schema, schemas, entries })?;
         log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));
@@ -12438,7 +12448,8 @@ async fn with_referenced(db: &mut Db, schemas: &[String], log: Log<'_>) -> Resul
 }
 
 /// The schemas the publications that publish a table of `named` name: those of the tables each
-/// lists or leaves out of all tables, and each whose tables it publishes.
+/// lists, and each whose tables it publishes. One of all tables is the database's where a project
+/// owns only some of its schemas ([`crate::catalog::pg_tool_publication`]), as --schema has it.
 #[cfg(feature = "cli")]
 async fn published_schemas(db: &mut Db, named: &[String]) -> Result<Vec<String>, Error> {
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
@@ -12448,7 +12459,7 @@ async fn published_schemas(db: &mut Db, named: &[String]) -> Result<Vec<String>,
         .rows(&format!(
             "with pub as (select p.oid as pub, o.ns from pg_publication p
                cross join lateral (select c.relnamespace as ns from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace cn on cn.oid = c.relnamespace where pr.prpubid = p.oid and {} {in_schema}) o
-               where {} and not ({} and p.pubname = {}) and not {})
+               where not p.puballtables and {} and not ({} and p.pubname = {}) and not {})
              select distinct n.nspname as name from pub join pg_namespace n on n.oid = pub.ns
              where {} and pub.pub in (select np.pub from pub np join pg_namespace m on m.oid = np.ns where m.nspname = any ({}))
              order by 1",
