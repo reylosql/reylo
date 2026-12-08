@@ -491,6 +491,8 @@ alter table orders validate constraint orders_total_check;
 
 The pre-check runs first under a read lock, rolling back bad rows before a `NOT VALID` check blocks unrelated updates. Reylo skips it when the same file adds, renames or retypes the column, or under `--no-strict-checks` and `migrate.strict_checks: false`. For live JSON Schema or union changes, widen the check first and deploy readers accepting both shapes. Switch writers to the new shape, backfill old rows and tighten the check in a later migration.
 
+On Postgres, an exclusion constraint or a deferrable key needs `--blocking` on an existing table. Postgres blocks writes while it reads every row to add either.
+
 On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)). On SQLite, constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
 
 ### Table rewrites
