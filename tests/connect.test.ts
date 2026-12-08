@@ -211,6 +211,19 @@ test("Postgres: an analysis waits on another session's lock for at most 10 s, or
     }
   };
   const c = await e.open(`${url}?options=-c%20lock_timeout%3D1s`);
+  const watch = await e.open(url);
+  // Each wait on a lock in this database while `analyzing` runs, by the session that waits and the statement it waits in: the server's word, which no runner's speed changes.
+  const waits = async (analyzing: Promise<unknown>) => {
+    let settled = false;
+    void analyzing.then(() => (settled = true), () => (settled = true));
+    const seen = new Map<string, number>();
+    while (!settled) {
+      const rows = (await watch.query("select pid, query_start::pg_catalog.text from pg_catalog.pg_stat_activity where datname OPERATOR(pg_catalog.=) pg_catalog.current_database() and wait_event_type OPERATOR(pg_catalog.=) 'Lock'", [])) as [unknown, string][];
+      for (const [pid, at] of rows) seen.set(`${pid} ${at}`, Number(pid));
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    return [...seen.values()];
+  };
   try {
     assert.equal(await setting(url), "10s");
     assert.equal(await setting(`${url}?options=-c%20lock_timeout%3D1min`), "10s");
@@ -222,18 +235,22 @@ test("Postgres: an analysis waits on another session's lock for at most 10 s, or
     // An alter table left open in another session holds the table's lock until its transaction ends.
     await sql.begin(async (tx: any) => {
       await tx.unsafe("alter table users add column email text");
-      await assert.rejects(c.analyze("select id, name from users where id = :id"), locked);
+      const first = c.analyze("select id, name from users where id = :id");
+      const [given] = await Promise.all([waits(first), assert.rejects(first, locked)]);
+      assert.equal(given.length, 1, `waited ${given.length} times`);
       // A statement that the engine describes more than once, for its JSON shape, waits out the lock once.
-      const started = Date.now();
-      await assert.rejects(c.analyze("select to_jsonb(u) as u from users u"), locked);
-      assert.ok(Date.now() - started < 1800, `waited ${Date.now() - started} ms`);
-      // The next statement waits behind none of those describes.
-      const next = Date.now();
+      const shaped = c.analyze("select to_jsonb(u) as u from users u");
+      const [waited] = await Promise.all([waits(shaped), assert.rejects(shaped, locked)]);
+      const own = waited.filter((pid) => !given.includes(pid));
+      assert.equal(own.length, 1, `waited ${own.length} times`);
+      // The next statement waits behind none of those describes: it answers on a session of its own while the lock is still held.
       assert.deepEqual((await c.analyze("select id from orders")).columns.map((col) => col.name), ["id"]);
-      assert.ok(Date.now() - next < 900, `waited ${Date.now() - next} ms`);
+      const session = Number(((await c.query("select pg_catalog.pg_backend_pid()", [])) as [[unknown]])[0][0]);
+      assert.ok(![...given, ...own].includes(session), `the next statement ran on session ${session}, which waited on the lock`);
     });
     assert.deepEqual((await c.analyze("select id, name from users where id = :id")).columns.map((col) => col.name), ["id", "name"]);
   } finally {
+    await watch.close();
     await c.close();
     await drop();
   }
