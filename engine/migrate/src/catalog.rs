@@ -11,62 +11,15 @@ use crate::sql::{tokenize, Token, TokenKind};
 use crate::{Dialect, Error};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const HISTORY_TABLE: &str = "__reylo_migrations";
-
-/// The history tables other migration tools keep, each left out as Reylo's own is: no catalog, diff,
-/// dump or wipe reads them. A project that moves to Reylo Migrate starts from its own schema, and a
-/// database that still holds its old tool's table, which that tool may go on reading until the move
-/// is done, matches the files. Each is known by a name no table of an application's takes, in any
-/// case, since a tool may write it in capitals (Liquibase's `DATABASECHANGELOG`) and MySQL keeps a
-/// name's case where its files do; a generic one (TypeORM's `migrations`) is not listed.
-pub const OTHER_HISTORY_TABLES: &[&str] = &[
-    // Prisma Migrate.
-    "_prisma_migrations",
-    // Drizzle Kit, on Postgres in a schema of its own, `drizzle`.
-    "__drizzle_migrations",
-    // Knex.
-    "knex_migrations",
-    "knex_migrations_lock",
-    // Kysely.
-    "kysely_migration",
-    "kysely_migration_lock",
-    // node-pg-migrate.
-    "pgmigrations",
-    // Sequelize.
-    "SequelizeMeta",
-    // MikroORM.
-    "mikro_orm_migrations",
-    // Rails, Ecto, golang-migrate and dbmate; `ar_internal_metadata` is Rails' own.
-    "schema_migrations",
-    "ar_internal_metadata",
-    // Flyway.
-    "flyway_schema_history",
-    // Liquibase.
-    "databasechangelog",
-    "databasechangeloglock",
-    // goose.
-    "goose_db_version",
-    // SQLx.
-    "_sqlx_migrations",
-    // Diesel.
-    "__diesel_schema_migrations",
-    // Alembic.
-    "alembic_version",
-    // Django.
-    "django_migrations",
-    // Entity Framework Core.
-    "__EFMigrationsHistory",
-    // Atlas, on Postgres in a schema of its own of the same name.
-    "atlas_schema_revisions",
-];
+pub use reylo_engine_core::history::{HISTORY_TABLE, OTHER_HISTORY_TABLES, RUN_TABLE};
 
 /// Every history table's name in lowercase as a SQL list: Reylo's own and other tools'.
 fn history_names() -> String {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
+    reylo_engine_core::history::tables().map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
 }
 
-/// A condition on a column of table names that holds for every name but a history table's,
-/// [`HISTORY_TABLE`] or one of [`OTHER_HISTORY_TABLES`], in any case. It reads alike in every
+/// A condition on a column of table names that holds for every name but a migration tool's
+/// ([`reylo_engine_core::history::tables`]), in any case. It reads alike in every
 /// dialect.
 pub(crate) fn not_history(column: &str) -> String {
     format!("lower({column}) not in ({})", history_names())
@@ -174,7 +127,7 @@ pub(crate) fn mysql_project_event() -> String {
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
 pub(crate) fn is_history(name: &str) -> bool {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
+    reylo_engine_core::history::is_history(name)
 }
 
 /// The tables a tool other than a migration tool makes in a Postgres database it works on, in any
@@ -616,6 +569,16 @@ fn children(lines: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether the line is one of the tables `names` names: the table, its columns, and what is on it.
+pub fn of_any(line: &str, names: &BTreeSet<String>) -> bool {
+    names.iter().any(|name| of_table(line, name))
+}
+
+/// The names of the child tables the lines hold, as [`children`] finds them.
+pub fn child_tables(lines: &[String]) -> BTreeSet<String> {
+    children(lines).into_iter().map(|(name, _)| name).collect()
+}
+
 /// The qualified name `text` opens with, as `format('%I.%I')` writes it: quoted parts keep their
 /// spaces, and a comma outside quotes ends it, as in a list of the tables a child inherits from.
 pub(crate) fn name_at(text: &str) -> &str {
@@ -652,7 +615,13 @@ fn of_table(line: &str, name: &str) -> bool {
     let first = name_at(rest);
     let column = first.strip_prefix(name).is_some_and(|tail| tail.starts_with('.'));
     match kind {
-        "table" | "constraint" | "policy" | "replica" | "owner" => first == name,
+        // A foreign key's copy for each partition of the table it references is that partition's,
+        // which it comes and goes with: `constraint <table> <key> for <partition> …`.
+        "constraint" => first == name || after_word(rest, " for ").is_some_and(|on| name_at(on) == name),
+        // A MySQL partition's own options, and its subpartitions': `partition options
+        // <table>.<partition> …` and `subpartition options <table>.<partition>.<subpartition> …`.
+        "partition" | "subpartition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).strip_prefix(name).is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))),
+        "table" | "policy" | "replica" | "owner" => first == name,
         "column" => column,
         "grant" | "comment" => first == name || column,
         "index" | "trigger" => after_word(rest, " ON ").is_some_and(|on| name_at(on.strip_prefix("ONLY ").unwrap_or(on)) == name),
@@ -730,13 +699,20 @@ pub fn without_missing_children(reference: &[String], live: &[String]) -> Vec<St
     reference.iter().filter(|l| !gone.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
-/// Whether the live database has what `reference` lists: comments, and children made or dropped at
-/// run time, aside.
-pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+/// A live database's catalog and `reference`, what files make, each as the other is compared with:
+/// with what is data aside on both sides, the children one has and the other lacks (made or
+/// dropped at run time), and comments. Every comparison of a live database with what its files make
+/// reads it through this, so that each command holds a database to one rule.
+pub fn comparable(live: &[String], reference: &[String]) -> (Vec<String>, Vec<String>) {
     let (live, reference) = grants_comparable(live, reference);
-    let live = &live[..];
-    let reference = without_missing_children(&reference, live);
-    without_comments(&without_extra_children(live, &reference)) == without_comments(&reference)
+    let reference = without_missing_children(&reference, &live);
+    (without_comments(&without_extra_children(&live, &reference)), without_comments(&reference))
+}
+
+/// Whether the live database has what `reference` lists, as [`comparable`] reads them.
+pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+    let (live, reference) = comparable(live, reference);
+    live == reference
 }
 
 /// The line of a MySQL catalog read by an account that may not read the privilege tables.
@@ -1681,7 +1657,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
     let index_def = index_def(dsql);
     for r in reads
         .rows(format!(
-            "select {index_def} as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
+            "select {index_def} as def, i.indisvalid or t.relkind = 'p' as valid, i.indisready as ready, i.indisclustered as clustered,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid
@@ -1692,6 +1668,9 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             pg_not_history("t")
         ))?
     {
+        // A partitioned table's index is valid once every partition has an index attached to it, so
+        // its validity is a fact about which partitions there are, which is data: it is read from
+        // each partition's own index, attached or not, and never from the partitioned table's.
         // A partition's index attached to its table's, as every partition's must be for that one to be valid.
         let attached = r.get("parent").map(|p| format!(" attached to {p}")).unwrap_or_default();
         // How closely the planner samples an expression column of it, where set.
@@ -2650,6 +2629,8 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
     let found = |re: &regex::Regex, line: &str| -> Vec<String> { re.captures_iter(line).map(|c| c[1].to_string()).collect() };
     let mut out = Vec::new();
     let mut body = true;
+    // The partition the subpartitions that follow belong to, whose options go with it.
+    let mut outer = String::new();
     for line in text.lines().skip(1) {
         let line = line.trim().trim_end_matches(',');
         if line.starts_with(')') {
@@ -2678,9 +2659,15 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
                 out.push(format!("partitioning options {table} {} {}", &c[1], &c[2]));
             }
             if let Some(c) = PARTITION.captures(line) {
+                let name = c[2].replace('`', "");
                 let limits = found(&LIMITS, line);
-                if !limits.is_empty() {
-                    out.push(format!("{} options {table}.{} {}", c[1].to_lowercase(), &c[2], limits.join(" ")));
+                if c[1].eq_ignore_ascii_case("PARTITION") {
+                    outer = name.clone();
+                    if !limits.is_empty() {
+                        out.push(format!("partition options {table}.{name} {}", limits.join(" ")));
+                    }
+                } else if !limits.is_empty() {
+                    out.push(format!("subpartition options {table}.{outer}.{name} {}", limits.join(" ")));
                 }
             }
         }

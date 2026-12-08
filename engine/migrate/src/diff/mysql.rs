@@ -874,6 +874,20 @@ fn default_from(attributes: &str, expression: &str) -> String {
     attributes.to_string()
 }
 
+/// `schema`'s tables with the partitions `other`'s table of the same name has, where both are
+/// partitioned: a MySQL table's partitions are part of it, made and dropped at run time as a
+/// Postgres partition is, which is data ([`super::with_children_of`]). A table that isn't a MySQL
+/// table's body is left as it is.
+pub(crate) fn with_partitions_of(schema: &mut Schema, other: &Schema) {
+    for (id, o) in schema.objects.iter_mut().filter(|(_, o)| o.kind == Some(Kind::Table)) {
+        let (Some(mut ours), Some(theirs)) = (Body::from_json(&o.def), other.objects.get(id).and_then(|t| Body::from_json(&t.def))) else { continue };
+        if !ours.partition.is_empty() && !theirs.partition.is_empty() && ours.partition != theirs.partition {
+            ours.partition = theirs.partition;
+            o.def = ours.to_json();
+        }
+    }
+}
+
 /// What follows the elements of a `create table` the server rendered: its options and partitioning.
 fn after_elements(text: &str) -> String {
     let text = open_version_comments(text);

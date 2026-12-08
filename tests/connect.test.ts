@@ -211,6 +211,8 @@ test("Postgres: an analysis waits on another session's lock for at most 10 s, or
     }
   };
   const c = await e.open(`${url}?options=-c%20lock_timeout%3D1s`);
+  // The session a request of `c` runs on: the server's word for which connection answered, which no runner's speed changes.
+  const session = async () => Number(((await c.query("select pg_catalog.pg_backend_pid()", [])) as [[unknown]])[0][0]);
   try {
     assert.equal(await setting(url), "10s");
     assert.equal(await setting(`${url}?options=-c%20lock_timeout%3D1min`), "10s");
@@ -222,15 +224,16 @@ test("Postgres: an analysis waits on another session's lock for at most 10 s, or
     // An alter table left open in another session holds the table's lock until its transaction ends.
     await sql.begin(async (tx: any) => {
       await tx.unsafe("alter table users add column email text");
+      const waited = await session();
       await assert.rejects(c.analyze("select id, name from users where id = :id"), locked);
-      // A statement that the engine describes more than once, for its JSON shape, waits out the lock once.
-      const started = Date.now();
+      // A lock timeout retires the session that waited, with any describe still queued behind the lock on it: the next request runs on a session of its own.
+      const shaped = await session();
+      assert.notEqual(shaped, waited);
+      // A statement that the engine describes more than once, for its JSON shape, stops at its first lock timeout too (the replay's own tests hold a round to that), and its session goes the same way.
       await assert.rejects(c.analyze("select to_jsonb(u) as u from users u"), locked);
-      assert.ok(Date.now() - started < 1800, `waited ${Date.now() - started} ms`);
-      // The next statement waits behind none of those describes.
-      const next = Date.now();
+      assert.notEqual(await session(), shaped);
+      // The next statement waits behind none of those describes: it answers while the lock is still held.
       assert.deepEqual((await c.analyze("select id from orders")).columns.map((col) => col.name), ["id"]);
-      assert.ok(Date.now() - next < 900, `waited ${Date.now() - next} ms`);
     });
     assert.deepEqual((await c.analyze("select id, name from users where id = :id")).columns.map((col) => col.name), ["id", "name"]);
   } finally {

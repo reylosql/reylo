@@ -1,6 +1,6 @@
 // The runtime query object behind `import query from "./file.sql"`.
 // Types come from the content mapper; values come from the runtime loader.
-import { compile, execute, refuseSync, signalOf, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
+import { committed, compile, execute, executeBatch, isSignal, refuseSync, signalOf, type BatchClient, type DriverClient, type ClientFor, type Dialect, type Inputs, type Marks, type QueryModule, type Runtime, type SyncClientFor } from "./execute.ts";
 import type { SqlMode } from "./engine-core.ts";
 import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
 import type { StandardTypedV1 } from "./standard.ts";
@@ -22,7 +22,7 @@ import { sqlserver } from "./decode-sqlserver.ts";
 import { listening, retypedOf, warnRetyped, type QueryTrace } from "./trace.ts";
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 
-export type { ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
+export type { BatchClient, ClickhouseClient, ClientFor, Dialect, Inputs, MysqlClient, PostgresClient, RunOptions, SqliteClient, SqlserverClient, SyncClientFor } from "./execute.ts";
 export type { QueryTrace } from "./trace.ts";
 export type { StandardQueryV1 } from "./standard-query.ts";
 export { checks } from "./checks.ts";
@@ -149,6 +149,46 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
+  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bind({ id: 1 }), …])`. */
+  bind(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
+}
+
+/** A query with its parameters bound (`.bind()`), which `batch()` runs. */
+export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialect> {
+  readonly query: Query<Params, Row, C, D>;
+  readonly params: Params;
+}
+
+/** Each bound query's result, as its `.run()` resolves to it, in the queries' order. */
+export type BatchResults<T extends readonly BoundQuery<any, any, Cardinality, Dialect>[]> = { -readonly [K in keyof T]: BatchResult<T[K]> };
+/** One bound query's result; a union of bound queries gives each one's own. */
+type BatchResult<B> = B extends BoundQuery<any, infer Row, infer C, Dialect> ? Materialize<Row, C> : never;
+
+/** What `batch()` reads of each query that `define` made, kept off the query object: its module, the naming of Reylo's errors about it, and its result from the batch's rows, published on the tracing channel as `.run()`'s is. */
+type Batched = { readonly module: QueryModule; named(error: unknown): unknown; result(client: unknown, params: Record<string, unknown>, rows: () => Promise<unknown[]>): Promise<unknown> };
+const batched = new WeakMap<object, Batched>();
+
+/**
+ * Runs the bound queries on Cloudflare D1 as one batch, which writes all of them or none, and
+ * resolves to each one's result as its `.run()` would. Each value is checked before anything is
+ * sent. A statement that fails rejects with D1's error, and nothing is written.
+ */
+export function batch<const T extends readonly BoundQuery<any, any, Cardinality, "sqlite">[]>(db: BatchClient, queries: T): Promise<BatchResults<T>> {
+  try {
+    const each = queries.map((bound) => {
+      const b = batched.get(bound?.query);
+      if (b === undefined) throw new TypeError("batch() takes queries with their parameters bound, as query.bind(params) returns them.");
+      return { b, params: bound.params as Record<string, unknown> };
+    });
+    // The batch is sent when the first query's result is read, inside its trace, as `.run()` sends its
+    // statement inside its own. An error before the commit fails the batch, so each query's trace
+    // reports it; each query's rows are read in its own.
+    let all: Promise<(() => Promise<unknown[]>)[]> | undefined;
+    const sent = () => (all ??= executeBatch(db, each.map(({ b, params }) => ({ query: b.module, params, named: b.named }))));
+    return Promise.all(each.map(({ b, params }, i) => b.result(db, params, () => sent().then((read) => read[i]!())))) as Promise<BatchResults<T>>;
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
@@ -344,7 +384,8 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
     },
     "~reylo": undefined as unknown as ReyloTypes<Params, Row, C>,
     run: ((client: ClientFor<D>, params?: Params, options?: RunOptions) => call(client, params, options)) as Query<Params, Row, C, D>["run"],
-    runSync: ((client: SyncClientFor<D>, params?: Params) => {
+    runSync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      argumentsOf(".runSync()", params, rest, false);
       const values = (params ?? {}) as Record<string, unknown>;
       const runOnce = () => {
         try {
@@ -369,7 +410,9 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
           throw error;
         },
       )) as Query<Params, Row, C, D>["try"],
-    trySync: ((client: SyncClientFor<D>, params?: Params) => {
+    trySync: ((client: SyncClientFor<D>, params?: Params, ...rest: unknown[]) => {
+      // A call made wrong is thrown, as `.runSync()` throws it, never returned as the database's error.
+      argumentsOf(".trySync()", params, rest, false);
       try {
         return { value: query.runSync(client, ...([params] as ParamsArg<Params>)) };
       } catch (error) {
@@ -378,21 +421,68 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) => (params?: Params) => call(client, params, undefined)) as Query<Params, Row, C, D>["with"],
+    with: ((client: ClientFor<D>) =>
+      (params?: Params, ...rest: unknown[]) => {
+        try {
+          argumentsOf("the function .with() returns", params, rest, false, true);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return run(client, params ?? ({} as Params), undefined);
+      }) as Query<Params, Row, C, D>["with"],
+    bind: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bind"],
   };
+  batched.set(query, {
+    module,
+    named,
+    result(client, params, rows) {
+      const read = (context?: QueryTrace) =>
+        rows().then((r) => {
+          try {
+            return materialize(retyped(r, context) as Row[]);
+          } catch (error) {
+            throw committed(named(error));
+          }
+        });
+      const tracing = listening();
+      if (!tracing) return read();
+      const context = trace(client, params, false);
+      return tracing.tracePromise(() => read(context), context);
+    },
+  });
   // `.run()`, `.try()` and the function `.with()` returns, `.run()` and `.try()` with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;
     try {
-      signal = signalOf(options);
-      // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
-      if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
-        throw new TypeError(`${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`);
-      }
+      signal = argumentsOf(".run()", params, [options], true);
     } catch (error) {
       return Promise.reject(error);
     }
     return run(client, params ?? ({} as Params), signal);
+  }
+  // What follows the client in every way to run the statement: the parameters, then the options,
+  // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
+  // parameters, rather than run a statement nothing can cancel as though it could be. The function
+  // `.with()` returns is also a callback (`inputs.map(q.with(db))`), so it refuses only an argument
+  // that carries a signal, and lets a caller's index and array through.
+  function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
+    const options = rest[0];
+    if (!takesOptions && rest.some((a) => (callback ? carriesSignal(a) : a !== undefined))) {
+      throw new TypeError(`${where}Only .run() and .try() take options after the parameters: ${method} takes the parameters alone.`);
+    }
+    const signal = takesOptions ? signalOf(options) : undefined;
+    // A signal among the parameters of a statement that takes none of that name was meant as an option, and would cancel nothing.
+    if (params !== null && typeof params === "object" && Object.hasOwn(params, "signal") && !def.params.includes("signal")) {
+      throw new TypeError(
+        takesOptions
+          ? `${where}The statement takes no parameter named signal: pass the signal in the options after the parameters, as .run(db, ${def.params.length ? "{ ... }" : "{}"}, { signal }).`
+          : `${where}The statement takes no parameter named signal, and ${method} takes no signal: only .run() and .try() do.`,
+      );
+    }
+    return signal;
+  }
+  function carriesSignal(a: unknown): boolean {
+    return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
   }
   // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
