@@ -22,14 +22,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
-pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver] [--allow-url-command]
+pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver]
+                 [--allow-url-command]
 
-Serves the language server for .sql files over standard input and output: syntax errors, the
-database's own diagnostics, hover with inferred types, completion from the schema and
-go-to-definition. Each file's project and database are found as reylo analyze finds them, from
-the file's directory. --dialect reads files as that dialect where no project names a database;
-those files get syntax errors and completion from their own text. Opening a file runs nothing a
-project wrote: --allow-url-command, in the editor's own settings, runs a $(command) in direct_url.";
+Serves the language server for .sql files over standard input and output: syntax
+errors, the database's own diagnostics, hover with inferred types, completion
+from the schema and go-to-definition. Each file's project and database are found
+as reylo analyze finds them, from the file's directory. --dialect reads files as
+that dialect where no project names a database; those files get syntax errors
+and completion from their own text. Opening a file runs nothing a project wrote:
+--allow-url-command, in the editor's own settings, runs a $(command) in
+direct_url.";
 
 /// How long the text stays still before it is analyzed on the database.
 const QUIET: Duration = Duration::from_millis(250);

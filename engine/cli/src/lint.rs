@@ -11,18 +11,21 @@ use reylo_migrate::commands::{clock, paint};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch] [--url <url>]
+pub const USAGE: &str = "Usage: reylo lint <file.sql | directory | 'glob' | -> ... [--watch]
+                  [--url <url>]
 
-Checks each statement against the database, printing each error as reylo analyze does. On
-Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN and reports filters or
-joins that read a whole table without an index. Nothing executes and no rows are needed, so a
-development database works.
+Checks each statement against the database, printing each error as reylo analyze
+does. On Postgres, MySQL, and SQLite, it also plans each statement with EXPLAIN
+and reports filters or joins that read a whole table without an index. Nothing
+executes and no rows are needed, so a development database works.
 
-Directories are searched for .sql files, quoted globs are expanded by Reylo, and - reads one
-statement from standard input. ClickHouse and SQL Server are checked for errors only.
+Directories are searched for .sql files, quoted globs are expanded by Reylo, and
+- reads one statement from standard input. ClickHouse and SQL Server are checked
+for errors only.
 
 Flags:
-  --watch                   Check again each time a file is saved, added, or removed
+  --watch                   Check again each time a file is saved, added, or
+                            removed
   --url <url>               Use this database instead of the project's
 
 Exit codes:

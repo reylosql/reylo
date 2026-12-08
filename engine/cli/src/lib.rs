@@ -53,7 +53,8 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, or a built-in generator
+  generate [generator]     Run generators from .reylo.yaml, or a built-in
+                           generator
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
   migrate <command>        Write, check and run migrations
@@ -69,50 +70,63 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...] [--url <url>]
-       reylo generate <typescript | rust-sqlx> [<file.sql | directory | 'glob'> ...] --out <file>
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...]
+                      [--url <url>]
+       reylo generate <typescript | rust-sqlx>
+                      [<file.sql | directory | 'glob'> ...] --out <file>
 
-Runs generators configured under `generators:` in .reylo.yaml, or a built-in generator.
+Runs generators configured under `generators:` in .reylo.yaml, or a built-in
+generator.
 
 Generators:
-  typescript                Each query as an export, with .run() and its types; runs from the
-                            reylo npm package, which the file imports
-  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query] writes them, for
-                            the crate's reylo dependency
+  typescript                Each query as an export, with .run() and its types;
+                            runs from the reylo npm package, which the file
+                            imports
+  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
+                            writes them, for the crate's reylo dependency
 
 Third-party generators (configured in .reylo.yaml):
   generators:
     zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
 
-With no generator name, `reylo generate` runs every generator declared under `generators:`.
-Passing paths or globs scopes the `queries` array to matching .sql files and sets `scoped: true`.
-Each generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying the
-database `schema` and analyzed `queries`, writes its own files, and replies with one JSON-RPC
-response line on stdout. Exits with 1 when any statement or generator fails.";
+With no generator name, `reylo generate` runs every generator declared under
+`generators:`. Passing paths or globs scopes the `queries` array to matching
+.sql files and sets `scoped: true`. Each generator receives a one-shot NDJSON
+JSON-RPC 2.0 `generate` request on stdin carrying the database `schema` and
+analyzed `queries`, writes its own files, and replies with one JSON-RPC response
+line on stdout. Exits with 1 when any statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
-Runs SQL as written, inline and from each --file (-f), in order, without recording it in the
-migrations' history. A statement that returns rows prints the first 50 as a table, and how many
-more. It runs on the project's database; --url names another.";
+Runs SQL as written, inline and from each --file (-f), in order, without
+recording it in the migrations' history. A statement that returns rows prints
+the first 50 as a table, and how many more. It runs on the project's database;
+--url names another.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
 Commands:
   init                     Start migrations from this database
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
-  new <name>               Write the next migration, from schema.sql or this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
-    --blocking             Allow a statement that blocks writes while it reads every row
-    --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, without running it here
-      -- <command>         Then run the command, such as your build, typed against that shadow
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
-  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -132,7 +146,8 @@ Commands:
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
   --url <url>              Use this database instead of direct_url
