@@ -504,7 +504,7 @@ $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
 ✓ Wrote reylo/migrations/20261104150000_invoices.sql
   ~ renamed table orders → invoices
   + added column invoices.paid_at
-  - dropped column orders.note
+  - dropped column invoices.note
 
   ! drops column invoices.note and its data
 ```

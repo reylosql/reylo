@@ -1814,8 +1814,11 @@ struct Steps<'a> {
 /// renames did, such as a view they dropped, stays listed.
 #[cfg(feature = "cli")]
 fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(String, String)], lost: &[String]) -> Vec<String> {
-    let (mut gone, mut came) = difference(steps.before, steps.after);
-    let mut out: Vec<String> = tables.iter().map(|(old, new)| renamed_line("table", &shown_name(old), &shown_name(new))).collect();
+    // A table moved to another schema is a move, and every line of it is read as the move left it.
+    let start = steps.moved.unwrap_or(steps.before);
+    let mut out: Vec<String> = moved_tables(steps).iter().map(|(old, new)| format!("  {} moved table {} → {}", paint("yellow", "~"), shown_name(old), shown_name(new))).collect();
+    let (mut gone, mut came) = difference(start, steps.after);
+    out.extend(tables.iter().map(|(old, new)| renamed_line("table", &shown_name(old), &shown_name(new))));
     // What the table renames replaced, each line before them with the line they left in its place.
     let mut moved_with: Vec<(String, String)> = Vec::new();
     if let Some(renamed) = steps.renamed {
@@ -1903,8 +1906,25 @@ fn summary_lines(steps: &Steps<'_>, tables: &[(String, String)], columns: &[(Str
         gone.retain(|g| !pairs.iter().any(|(p, _)| p == g));
         came.retain(|c| !pairs.iter().any(|(_, t)| t == c));
     }
-    out.extend(listed(&gone, &came, steps.before, steps.after, steps.dialect, lost, true));
+    // What changed in a renamed table besides its name is read under its new name, as the migration
+    // changes it: a column whose default changed too is changed, not dropped and added.
+    let gone: Vec<String> = gone.iter().map(|g| moved_with.iter().find(|(m, _)| m == g).map_or_else(|| g.clone(), |(_, c)| c.clone())).collect();
+    out.extend(listed(&gone, &came, start, steps.after, steps.dialect, lost, true));
     out
+}
+
+/// Each table `steps` moves to another schema, as `table <old>` and `table <new>`: the same name
+/// under another schema.
+#[cfg(feature = "cli")]
+fn moved_tables(steps: &Steps<'_>) -> Vec<(String, String)> {
+    let Some(moved) = steps.moved else { return vec![] };
+    let (gone, came) = difference(steps.before, moved);
+    let table = |line: &String| split_head(line).0.strip_prefix("table ").map(str::to_string);
+    let came: Vec<String> = came.iter().filter_map(table).collect();
+    gone.iter()
+        .filter_map(table)
+        .filter_map(|old| came.iter().find(|new| **new != old && crate::sql::last_written(new) == crate::sql::last_written(&old)).map(|new| (format!("table {old}"), format!("table {new}"))))
+        .collect()
 }
 
 /// `text` with the name `old` (a column's) written `new` wherever it stands whole.
@@ -2241,7 +2261,7 @@ fn marked(lines: &[&String], style: &str, mark: char, max: usize, grouped: &[Str
             continue;
         }
         shown += 1;
-        out.push(paint(style, &format!("  {mark} {}", if names { format!("{} {}", if mark == '+' { "added" } else { "dropped" }, named(line)) } else { line.clone() })));
+        out.push(paint(style, &format!("  {mark} {}", if names { verbed(mark, line) } else { line.clone() })));
         if let Some(table) = table_name(line, mysql).filter(|t| headed.contains(t) && !names) {
             out.extend(owned.iter().flatten().filter(|(t, _)| *t == table).map(|(_, own)| paint(style, &format!("      {own}"))));
         }
@@ -10079,6 +10099,15 @@ fn renamed_line(kind: &str, old: &str, new: &str) -> String {
     format!("  {} renamed {kind} {old} → {}", paint("yellow", "~"), crate::sql::last_written(new))
 }
 
+/// What a line added (`+`) or dropped (`-`) did, as `migrate new`'s summary says it: the object by
+/// its name after a verb, and an owner's privilege by what happened to it.
+fn verbed(mark: char, line: &str) -> String {
+    if let Some((object, privilege)) = line.strip_prefix("owner ").and_then(|rest| rest.rsplit_once(" lacks ")) {
+        return if mark == '+' { format!("revoked {privilege} from the owner of {object}") } else { format!("gave {privilege} back to the owner of {object}") };
+    }
+    format!("{} {}", if mark == '+' { "added" } else { "dropped" }, named(line))
+}
+
 /// A readable line's object, as `migrate new`'s summary names it, without its definition, the file
 /// holding that: `constraint products_price_check on products`, a rule by its name and not the
 /// keywords its statement opens with. A line that names no object of its own, a grant, is shown
@@ -14469,6 +14498,13 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn an_owner_s_privilege_reads_as_what_happened_to_it() {
+        assert_eq!(verbed('+', "owner g() lacks EXECUTE"), "revoked EXECUTE from the owner of g()");
+        assert_eq!(verbed('-', "owner g() lacks EXECUTE"), "gave EXECUTE back to the owner of g()");
+        assert_eq!(verbed('+', "table t"), "added table t");
+    }
+
     #[cfg(feature = "cli")]
     #[test]
     fn counts_each_change_a_mysql_file_makes_to_a_column() {
@@ -15126,7 +15162,7 @@ mod tests {
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &after };
         let tables = vec![("table public.orders".to_string(), "table public.invoices".to_string())];
         let columns = vec![("column public.invoices.title".to_string(), "column public.invoices.heading".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &columns, &[]), ["  ~ renamed table orders → invoices", "  ~ renamed column invoices.title → heading", "  + added column invoices.kind", "  - dropped column orders.kind"]);
+        assert_eq!(summary_lines(&steps, &tables, &columns, &[]), ["  ~ renamed table orders → invoices", "  ~ renamed column invoices.title → heading", "  ~ changed column invoices.kind"]);
         // A column named after another table keeps its identity, and a foreign key between two
         // renamed tables is left out.
         let before = lines(&["table public.alpha", "column public.alpha.alpha_code integer", "column public.alpha.beta_code integer"]);
@@ -15134,7 +15170,7 @@ mod tests {
         let after = lines(&["table public.beta", "column public.beta.beta_code integer"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &after };
         let tables = vec![("table public.alpha".to_string(), "table public.beta".to_string())];
-        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ renamed table alpha → beta", "  - dropped column alpha.alpha_code"]);
+        assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ renamed table alpha → beta", "  - dropped column beta.alpha_code"]);
         let before = lines(&["table public.orders", "table public.clients", "constraint public.orders fk_client FOREIGN KEY (client_id) REFERENCES public.clients(id)"]);
         let after = lines(&["table public.invoices", "table public.customers", "constraint public.invoices fk_client FOREIGN KEY (client_id) REFERENCES public.customers(id)"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&after), columns: None, after: &after };
@@ -15184,12 +15220,12 @@ mod tests {
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: None, renamed: Some(&renamed), columns: None, after: &renamed };
         let tables = vec![("table public.t_data".to_string(), "table public.data".to_string())];
         assert_eq!(summary_lines(&steps, &tables, &[], &[]), ["  ~ renamed table t_data → data", "  - dropped view data", "  - dropped view q"]);
-        // A table moved to another schema shows as the move's endpoints, never a line in between.
+        // A table moved to another schema is a move, and what changed in it besides is changed in place.
         let before = lines(&["table public.orders", "column public.orders.status text default 'orders'::text"]);
         let moved = lines(&["table archive.orders", "column archive.orders.status text default 'orders'::text"]);
         let after = lines(&["table archive.orders", "column archive.orders.status text default 'archived'::text"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: Some(&moved), renamed: None, columns: None, after: &after };
-        assert_eq!(summary_lines(&steps, &[], &[], &[]), ["  + added table archive.orders", "  - dropped table orders"]);
+        assert_eq!(summary_lines(&steps, &[], &[], &[]), ["  ~ moved table orders → archive.orders", "  ~ changed column archive.orders.status"]);
     }
 
     #[test]
