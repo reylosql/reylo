@@ -535,7 +535,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), async {
+    let result = rt.block_on(in_scope(&parsed, &opts, async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
@@ -669,7 +669,17 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     let mut log = print;
-    runtime().block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+    runtime().block_on(in_scope(&parsed, &opts, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+}
+
+/// Runs a command in its project's scope: what `migrate.exclude` leaves out of every read, and, where
+/// `--url` named the database, that name for each command it suggests that runs there.
+async fn in_scope<F: std::future::Future>(args: &Args, opts: &Options, f: F) -> F::Output {
+    let f = reylo_migrate::exclude::scope(opts.exclude.clone(), f);
+    match args.values.contains_key("url") {
+        true => reylo_migrate::named_url(f).await,
+        false => f.await,
+    }
 }
 
 fn engine_command(args: &[String]) -> i32 {

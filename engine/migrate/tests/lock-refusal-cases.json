@@ -1,0 +1,180 @@
+{
+  "about": "What every migration command refuses in a project's lock and migrations directory, as the command line prints it: each case's files, relative to the project's root, and the refusal's lines, its title first, `{reylo}` standing for the reader's own version. The bundler plugin's check (src/embedded-module.ts) and the Rust build's (rust/reylo-build/src/analysis.rs) print the same text, and the tests of all three read every case here, so none can drift from the others.",
+  "cases": [
+    {
+      "why": "The lock under its name before 0.8.0, alone.",
+      "files": {
+        "reylo/reylo-lock.yaml": "version: 1\nmigrations:\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "The lock still has its old name, reylo/reylo-lock.yaml",
+        "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.",
+        "  Rename it in git:",
+        "    git mv reylo/reylo-lock.yaml reylo/reylo.lock",
+        "  Rename it in jj:",
+        "    mv reylo/reylo-lock.yaml reylo/reylo.lock"
+      ]
+    },
+    {
+      "why": "The lock under its name before 0.8.0, beside the lock.",
+      "files": {
+        "reylo/reylo-lock.yaml": "version: 1\nmigrations:\n",
+        "reylo/reylo.lock": "version: 1\nmigrations:\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "Both reylo/reylo-lock.yaml and reylo/reylo.lock exist",
+        "  Reylo reads reylo/reylo.lock, and ignores reylo/reylo-lock.yaml, the lock's name before 0.8.0.",
+        "  Delete reylo/reylo-lock.yaml in git:",
+        "    git rm reylo/reylo-lock.yaml",
+        "  Delete reylo/reylo-lock.yaml in jj:",
+        "    rm reylo/reylo-lock.yaml"
+      ]
+    },
+    {
+      "why": "A file in the migrations directory that isn't a migration.",
+      "files": {
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/notes.txt": "to do\n"
+      },
+      "refusal": [
+        "A file in reylo/migrations isn't a migration: notes.txt",
+        "  Migrations in reylo/migrations are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _."
+      ]
+    },
+    {
+      "why": "A merge's conflict markers in the lock.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n<<<<<<< HEAD\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n=======\n  - name: 20260102000000_b.sql\n    checksum: 00000000\n>>>>>>> branch\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n"
+      },
+      "refusal": [
+        "The lock has a merge conflict",
+        "  Another branch added migrations too.",
+        "  Keep main's lines when merging main in with git:",
+        "    git checkout --theirs reylo/reylo.lock",
+        "  Keep main's lines when rebasing onto main with git:",
+        "    git checkout --ours reylo/reylo.lock",
+        "  Keep main's lines after jj rebase onto main:",
+        "    jj resolve --tool :ours reylo/reylo.lock",
+        "  Then run this branch's migrations after main's, locking them again:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "A lock that doesn't read as one.",
+      "files": {
+        "reylo/reylo.lock": "version: x\nmigrations:\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "Reylo can't read reylo/reylo.lock as a lock",
+        "  It doesn't parse: `version: x` isn't a lock's version.",
+        "  Write it again from a database that ran its migrations:",
+        "    reylo migrate history pull"
+      ]
+    },
+    {
+      "why": "A lock a newer Reylo wrote.",
+      "files": {
+        "reylo/reylo.lock": "version: 99\nmigrations:\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "A newer Reylo wrote reylo/reylo.lock",
+        "  Its format is version 99, and Reylo {reylo} reads up to version 1.",
+        "  Upgrade Reylo to read it."
+      ]
+    },
+    {
+      "why": "A locked migration whose file is gone.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n",
+        "reylo/migrations/.keep": ""
+      },
+      "refusal": [
+        "The lock lists 20260101000000_a.sql, which isn't in reylo/migrations",
+        "  Restore it from a database that ran it:",
+        "    reylo migrate history pull"
+      ]
+    },
+    {
+      "why": "A migration edited after it was locked.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 00000000\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "Migration 20260101000000_a.sql changed after it was locked",
+        "  A database that ran the old text refuses it: if one did, put the change in a new migration instead.",
+        "  If no database ran the old text, lock it as it now reads:",
+        "    reylo migrate dev",
+        "  If a database ran it, restore the text it ran:",
+        "    reylo migrate history pull"
+      ]
+    },
+    {
+      "why": "Lines merged out of their order: c was locked right after a, on another branch.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n  - name: 20260102000000_b.sql\n    checksum: e1bb7b90\n  - name: 20260103000000_c.sql\n    checksum: d06cb974\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n",
+        "reylo/migrations/20260103000000_c.sql": "create table c (id int);\n"
+      },
+      "refusal": [
+        "The lock was merged out of order at 20260103000000_c.sql",
+        "  It was locked right after 20260101000000_a.sql. Keep main's lines, in main's order, and delete this branch's.",
+        "  Then run this branch's migrations after main's, locking them again:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "A migration the lock doesn't list yet.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n"
+      },
+      "refusal": [
+        "The lock doesn't list 20260102000000_b.sql yet",
+        "  Run it in development to lock it:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "Several migrations the lock doesn't list yet.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n",
+        "reylo/migrations/20260103000000_c.sql": "create table c (id int);\n"
+      },
+      "refusal": [
+        "The lock doesn't list 2 migrations yet",
+        "    20260102000000_b.sql",
+        "    20260103000000_c.sql",
+        "  Run them in development to lock them:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "A schema.sql whose text isn't the one the lock's checksum is of.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nschema: 00000000\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/schema.sql": "create table a (id int);\n"
+      },
+      "refusal": [
+        "The schema changed since the lock was written",
+        "  The lock holds a checksum of reylo/schema.sql from when the migrations last matched it.",
+        "  If the schema changed, write and run a migration:",
+        "    reylo migrate new <name>",
+        "    reylo migrate dev",
+        "  If only formatting or comments changed, update the lock:",
+        "    reylo migrate dev"
+      ]
+    }
+  ]
+}

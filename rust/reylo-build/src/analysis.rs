@@ -277,16 +277,18 @@ fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
 
 /// Why a project whose files are in `home` (`shown` as its messages write it) can't have its
 /// migrations read: it holds the lock under its name before 0.8.0, `reylo-lock.yaml`, alone or
-/// beside `reylo.lock`, which `reylo migrate` refuses too. Read as no lock, it would run the
-/// migrations in name order.
+/// beside `reylo.lock`, which `reylo migrate` refuses too, in the same words
+/// (engine/migrate/tests/lock-refusal-cases.json). Read as no lock, it would run the migrations in
+/// name order.
 pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
     if !home.join("reylo-lock.yaml").is_file() {
         return None;
     }
+    let (was, is) = (format!("{shown}/reylo-lock.yaml"), format!("{shown}/reylo.lock"));
     Some(if home.join("reylo.lock").is_file() {
-        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock exist: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml, or rm {shown}/reylo-lock.yaml in jj")
+        format!("Both {was} and {is} exist\n  Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0.\n  Delete {was} in git:\n    git rm {was}\n  Delete {was} in jj:\n    rm {was}")
     } else {
-        format!("The lock still has its old name, {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock, or mv {shown}/reylo-lock.yaml {shown}/reylo.lock in jj")
+        format!("The lock still has its old name, {was}\n  Reylo ignores it under that name, and without a lock it would run the migrations in name order.\n  Rename it in git:\n    git mv {was} {is}\n  Rename it in jj:\n    mv {was} {is}")
     })
 }
 
@@ -968,18 +970,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Each case of the command line's lock refusals that holds the lock under its old name, which
+    /// this prints as `reylo migrate` does.
     #[test]
-    fn the_lock_under_its_old_name_is_refused_alone_or_beside_the_lock() {
-        let home = std::env::temp_dir().join(format!("reylo-build-old-lock-{}", std::process::id()));
+    fn the_lock_under_its_old_name_is_refused_as_reylo_migrate_refuses_it() {
+        let cases = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/migrate/tests/lock-refusal-cases.json")).expect("the shared cases");
+        let cases: serde_json::Value = serde_json::from_str(&cases).expect("valid cases");
+        let old: Vec<&serde_json::Value> = cases["cases"].as_array().expect("its cases").iter().filter(|c| c["files"].get("reylo/reylo-lock.yaml").is_some()).collect();
+        assert_eq!(old.len(), 2, "the old name alone, and beside the lock");
+        for (k, case) in old.into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!("reylo-build-old-lock-{}-{k}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for (path, text) in case["files"].as_object().expect("its files") {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
+                std::fs::write(path, text.as_str().expect("a file's text")).unwrap();
+            }
+            let refusal: Vec<&str> = case["refusal"].as_array().expect("its refusal").iter().map(|l| l.as_str().expect("a line")).collect();
+            assert_eq!(old_lock(&root.join("reylo"), "reylo"), Some(refusal.join("\n")), "{}", case["why"]);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let home = std::env::temp_dir().join(format!("reylo-build-no-old-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
-        std::fs::rename(home.join("reylo.lock"), home.join("reylo-lock.yaml")).unwrap();
-        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock still has its old name, reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock, or mv reylo/reylo-lock.yaml reylo/reylo.lock in jj"));
-        std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
-        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock exist: ") && e.ends_with("with git rm reylo/reylo-lock.yaml, or rm reylo/reylo-lock.yaml in jj")));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
