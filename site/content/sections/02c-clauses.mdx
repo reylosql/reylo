@@ -4,7 +4,7 @@ title: "Dynamic queries"
 
 ## Dynamic queries
 
-Filter, sort, page, and count a list query at run time with `.with()`. Values bind as parameters, and the database uses your indexes:
+Filter and sort a list query dynamically with `.with()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 // @hover: page $title
@@ -108,7 +108,7 @@ const rows = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-Choose a sort from a request through a fixed map of `sql` fragments, rather than interpolating request strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
+For user-chosen sorts, pick from a fixed map of `sql` fragments instead of interpolating raw strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -130,7 +130,7 @@ const rows = await userPosts
 
 ### Pagination
 
-Page with `limit()` and `offset()`:
+Page results with `limit()` and `offset()`:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -149,9 +149,9 @@ const rows = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-Both take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
+Both `limit()` and `offset()` take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
 
-To page by cursor, filter past the last row you returned and sort the same way. An index then serves each page directly:
+For cursor pagination, filter past the last returned key and sort on that column. An index on it serves each page without scanning and discarding earlier rows:
 
 ```ts twoslash dialect="postgres"
 // @hover: next
