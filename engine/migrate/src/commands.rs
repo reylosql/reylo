@@ -9667,10 +9667,13 @@ async fn history_pull_on(db: &mut Db, server: &mut Server, opts: &Options, log: 
                 let mut shadows = Shadows::new(server, &opts.url, &opts.root, &opts.cache, &sqls).await;
                 let lane = shadows.lane();
                 shadows.push(lane, chain.iter().map(|(name, sql)| Step::migration(name, sql)));
-                Ok::<_, Error>(match shadows.open(lane).await? {
-                    Ok(()) => crate::catalog::owned_schemas(shadows.db(lane)).await?,
-                    Err(_) => None,
-                })
+                let read = match shadows.open(lane).await {
+                    Ok(Ok(())) => crate::catalog::owned_schemas(shadows.db(lane)).await,
+                    Ok(Err(_)) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                shadows.finish().await;
+                read
             };
             if let Some(read) = crate::exclude::owning(Default::default(), Box::pin(read)).await? {
                 schemas = Some(read);
