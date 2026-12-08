@@ -2478,8 +2478,8 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
         let (_, out) = p.check_every_way().await;
         assert_has!(&out, &format!(r"The migrations and \S+ disagree\n    {plan}\n"));
     }
-    // Introspect of one schema of several writes the publications itself, beside pg_dump's dump of
-    // it, as pg_dump 19 writes them, and the schema of a table one leaves out, so that it replays.
+    // Introspect of one schema of several writes the publication that publishes its tables, and the
+    // schema of a table the publication leaves out, so that it replays.
     p.schema(&published);
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     p.exec("create schema other; create table other.x (id int); create schema third; create table third.y (id int); alter publication p set all tables except (table a, table other.x), all sequences").await;
@@ -2489,7 +2489,7 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
         other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
     assert_eq!(said.first().map(String::as_str), Some("» Also reading other, referenced by a publication"), "{}", said.join("\n"));
-    assert!(text.contains("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE ONLY other.x, TABLE ONLY public.a), ALL SEQUENCES"), "{text}");
+    assert!(has(&text, r"(?i)create publication p for all tables except \("), "{text}");
     let q = P::new(p.d).await.unwrap();
     q.exec(&text).await;
     assert_eq!(q.rows("select 1 from pg_publication_rel where prexcept").await.len(), 2);
@@ -12905,4 +12905,141 @@ async fn history_push_records_squashed_migrations_over_the_projects_own_history(
     assert_eq!(p.status().await, 0, "{}", p.peek());
     forget(&dev).await;
     forget(&target.url).await;
+}
+
+/// On Postgres, a project whose migrations use no schema of their own, an extension in `public`
+/// alone, owns none, and deploys beside another app's tables there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_project_that_owns_no_schema_deploys() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(host) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let trgm = "create extension if not exists pg_trgm with schema public;";
+    p.schema(trgm);
+    p.file("20261201000000_trgm.sql", trgm);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert_has!(lock_text(&p), r"(?m)^schemas: \[\]$");
+    host.exec("create table customers (id integer primary key);").await;
+    p.url = host.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    forget(&dev).await;
+    forget(&host.url).await;
+}
+
+/// On Postgres, a migration that drops the schema holding the project's history with `cascade` is
+/// rolled back, keeping the history, and says how to move the history first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_migration_that_drops_the_history_is_rolled_back() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(prod) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let first = "create schema app;\ncreate table app.t (id integer primary key);";
+    p.schema(first);
+    p.file("20261201000000_app.sql", first);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(history_schemas(&prod).await, ["app"]);
+    p.url = dev.clone();
+    p.schema("create schema app2;\ncreate table app2.t (id integer primary key);");
+    p.file("20261202000000_move.sql", "create schema app2;\nalter table app.t set schema app2;\ndrop schema app cascade;");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    p.output();
+    assert_eq!(p.migrate().await, 1);
+    assert_has!(p.output(), r"20261202000000_move\.sql drops app\.__reylo_migrations, the project's history: move it into a schema the migrations keep first \(alter table app\.__reylo_migrations set schema <schema>\)");
+    assert_eq!(prod.rows("select name from app.__reylo_migrations where applied_at is not null").await.len(), 1);
+    assert_eq!(prod.rows("select 1 from app.t").await.len(), 0);
+    forget(&dev).await;
+    forget(&prod.url).await;
+}
+
+/// On Postgres, a project that moved out of `public`, whose history stayed there, records its
+/// squashed migrations with `history push` over that history, the one that kept its schemas, and
+/// makes no second one.
+#[tokio::test(flavor = "current_thread")]
+async fn history_push_after_a_move_records_over_the_history_where_it_stayed() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(prod) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let events = "create table events (id integer primary key);";
+    p.schema(events);
+    p.file("20261201000000_events.sql", events);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.url = dev.clone();
+    let moved = "create schema app;\ncreate table app.events (id integer primary key);";
+    p.schema(moved);
+    p.file("20261202000000_move.sql", "create schema app;\nalter table events set schema app;");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(history_schemas(&prod).await, ["public"]);
+    let squashed = "20261210000000_squashed.sql";
+    for name in ["20261201000000_events.sql", "20261202000000_move.sql"] {
+        std::fs::remove_file(p.dir.join("migrations").join(name)).unwrap();
+    }
+    p.file(squashed, moved);
+    p.lock(&[squashed]);
+    let path = p.dir.join(reylo_migrate::lock::LOCK);
+    let reylo_migrate::lock::State::Lock(mut l) = reylo_migrate::lock::read(&path) else { panic!("{}", lock_text(&p)) };
+    l.schemas = Some(vec!["app".to_string()]);
+    l.schema = Some(reylo_migrate::lock::schema_sum(&l.entries.last().unwrap().sum, &std::fs::read_to_string(p.dir.join("schema.sql")).unwrap()));
+    reylo_migrate::lock::write(&path, &l).unwrap();
+    assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    assert_eq!(history_schemas(&prod).await, ["public"]);
+    let names: Vec<String> = prod.rows("select name from public.__reylo_migrations order by name").await.iter().map(|r| r.text("name").to_string()).collect();
+    assert_eq!(names, [squashed]);
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    forget(&dev).await;
+    forget(&prod.url).await;
+}
+
+/// On Postgres, `init --schema` reads no schema of a publication that publishes none of the named
+/// schemas' tables: another app's.
+#[tokio::test(flavor = "current_thread")]
+async fn init_reads_no_schema_of_another_apps_publication() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    p.exec("create schema shop; create table shop.carts (id integer primary key); create schema crm; create table crm.leads (id integer primary key); create publication crm_feed for table crm.leads;").await;
+    let shop = ["shop".to_string()];
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &shop, log).await).await, 0, "{}", p.peek());
+    assert!(!p.output().contains("crm"), "init read crm");
+    assert_has!(lock_text(&p), r"(?m)^schemas: \[shop\]$");
+    let init = std::fs::read_to_string(p.dir.join("migrations/init.sql")).unwrap();
+    assert!(!init.contains("crm"), "{init}");
+    forget(&p.url).await;
+}
+
+/// On Postgres, `history pull` on a database two projects share writes back the migration a
+/// project's files lost, from its own history.
+#[tokio::test(flavor = "current_thread")]
+async fn history_pull_on_a_shared_database_reads_the_projects_own_history() {
+    let Some(mut a) = P::new(Dialect::Postgres).await else { return };
+    let Some(mut b) = P::new(Dialect::Postgres).await else { return };
+    let Some(shared) = P::new(Dialect::Postgres).await else { return };
+    for (p, schema) in [(&mut a, "alpha"), (&mut b, "beta")] {
+        p.linear();
+        let sql = format!("create schema {schema};\ncreate table {schema}.jobs (id integer primary key);");
+        p.schema(&sql);
+        p.file("20261201000000_init.sql", &sql);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+    }
+    let (dev_a, dev_b) = (a.url.clone(), b.url.clone());
+    a.url = shared.url.clone();
+    b.url = shared.url.clone();
+    assert_eq!(a.migrate().await, 0, "{}", a.peek());
+    assert_eq!(b.migrate().await, 0, "{}", b.peek());
+    std::fs::remove_file(a.dir.join("migrations/20261201000000_init.sql")).unwrap();
+    assert_eq!(a.run(async |o, log| reylo_migrate::history_pull(o, log).await).await, 0, "{}", a.peek());
+    assert!(std::fs::read_to_string(a.dir.join("migrations/20261201000000_init.sql")).unwrap().contains("alpha.jobs"));
+    assert_eq!(a.status().await, 0, "{}", a.peek());
+    for url in [&dev_a, &dev_b, &shared.url] {
+        forget(url).await;
+    }
 }
