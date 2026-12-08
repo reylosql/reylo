@@ -326,9 +326,13 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
             // Waiting on a table's lock at most as long as a connection may take to open, as every
             // program does, so that a statement whose table a `TRUNCATE` or `DROP` waits on ends with
             // a message: the server's own 120 seconds outlast a request. A shorter wait the user's
-            // settings give is kept, and a read-only user, who may change no setting, keeps theirs.
+            // settings give is kept, and a user who may not change it (read-only, or held to a value
+            // by a settings profile's constraint) keeps theirs: a request refused with it goes without.
             if number(1) != Some(1) && number(2).is_none_or(|seconds| seconds == 0 || seconds > LOCK_WAIT) {
-                server.set("lock_acquire_timeout", &LOCK_WAIT.to_string());
+                server.set("lock_acquire_timeout", Some(&LOCK_WAIT.to_string()));
+                if !matches!(server.ask("SELECT 1"), Ok(Outcome::Rows(_))) {
+                    server.set("lock_acquire_timeout", None);
+                }
             }
             match too_old(&version) {
                 Some(message) => Err(json!({ "status": "error", "message": message })),

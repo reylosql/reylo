@@ -155,10 +155,13 @@ impl Server {
         Ok(Server { agent: ureq::Agent::new_with_config(config), endpoint: format!("{scheme}://{host}{pathname}/"), parameters, headers, tag, answered: Mutex::default() })
     }
 
-    /// Every request after this carries the setting `name` as `value`, in place of any it carried.
-    pub fn set(&mut self, name: &str, value: &str) {
+    /// Every request after this carries the setting `name` as `value`, in place of any it carried,
+    /// or with no value, none.
+    pub fn set(&mut self, name: &str, value: Option<&str>) {
         self.parameters.retain(|(n, _)| n != name);
-        self.parameters.push((name.to_string(), value.to_string()));
+        if let Some(value) = value {
+            self.parameters.push((name.to_string(), value.to_string()));
+        }
     }
 
     /// The servers that answered since this was last called, by the name each answer carries in

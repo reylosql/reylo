@@ -39,9 +39,10 @@ const LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '10s', fal
 const DISCONNECT_CHECK: &str = "select pg_catalog.set_config('client_connection_check_interval', '100ms', false) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'client_connection_check_interval' and setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0";
 
 /// What a plan runs under ([`Driven::plan`]): a `lock_timeout` of a second, for its transaction alone,
-/// where the server lists the setting. Long enough that a lock held for a moment (autovacuum's
-/// truncation of a table's empty end, which it gives up for any waiter) stops no plan.
-const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout'; ";
+/// where the server lists the setting, or the session's own where it is shorter. Long enough that a
+/// lock held for a moment (autovacuum's truncation of a table's empty end, which it gives up for any
+/// waiter) stops no plan.
+const PLAN_LOCK_WAIT: &str = "select pg_catalog.set_config('lock_timeout', '1s', true) from pg_catalog.pg_settings where name OPERATOR(pg_catalog.=) 'lock_timeout' and (setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 or setting::pg_catalog.int8 OPERATOR(pg_catalog.>) 1000); ";
 
 /// The URL parameters tokio-postgres reads itself. libpq's TLS settings are read here (`sslmode`,
 /// `sslrootcert`, `sslcert`, `sslkey`, `sslpassword`), and `ssl`, which node-postgres and
@@ -198,7 +199,8 @@ impl Driven {
             }
         };
         let Some(plan) = rows.iter().find_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()),
+            // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
             _ => None,
         }) else {
             return Ok(Default::default());
