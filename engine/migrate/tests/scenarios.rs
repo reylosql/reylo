@@ -4953,6 +4953,7 @@ on!(
     a_schemas_table_is_never_read_as_a_renamed_tables_column,
     new_writes_constraints_and_indexes_that_block_no_writes,
     strict_checks_precheck_existing_rows_before_adding_not_valid,
+    new_splits_a_named_not_null_and_says_where_a_partition_is_read,
     new_refuses_a_table_rewrite_until_blocking,
     deploy_waits_out_a_lock_another_session_holds,
     deploys_at_once_wait_out_a_concurrent_index_build,
@@ -8836,6 +8837,36 @@ mod adversarial {
         assert!(score_files[0].contains("add column score") && score_files[0].contains("add constraint users_score_pos check (score > 0) not valid"), "{}", score_files[0]);
         assert!(!score_files[0].contains("do $$"), "new column check should skip pre-check:\n{}", score_files[0]);
         assert!(score_files[1].contains("validate constraint users_score_pos"), "{}", score_files[1]);
+    }
+
+    pub async fn new_splits_a_named_not_null_and_says_where_a_partition_is_read(mut p: P) {
+        let v1 = "create table events (id int primary key, note text);\ncreate table logs (at int not null, msg text) partition by range (at);\ncreate table logs_rest partition of logs default;\ncreate table logs_old (at int not null, msg text);";
+        p.schema(v1);
+        p.file("20261027100000_base.sql", v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into events values (1, 'a'), (2, 'b'); insert into logs values (5, 'x'), (500, 'y'); insert into logs_old values (150, 'z')").await;
+        p.output();
+        // A not null of its own name is added not valid, and validated in the file after.
+        let v2 = v1.replace("note text)", "note text constraint events_note_named not null)");
+        p.schema(&v2);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "name_note", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        let files = written(&p, "name_note");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].contains("not valid") && files[1].contains("validate constraint events_note_named"), "{files:?}");
+        assert!(!out.contains("for a null in"), "{out}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        // A partition made beside a default partition, and a table attached as one: each read is
+        // said, and neither is refused.
+        let v3 = v2.replace("create table logs_old (at int not null, msg text);", "create table logs_old partition of logs for values from (100) to (200);\ncreate table logs_new partition of logs for values from (200) to (300);");
+        p.schema(&v3);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "partition_logs", &Default::default(), log).await).await, 0, "{}", p.peek());
+        let out = p.output();
+        assert!(out.contains("may check every row of logs_old against its partition bound"), "{out}");
+        assert!(out.contains("may check every row of logs_rest, the default partition"), "{out}");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select count(*)::text as n from logs").await[0].text("n"), "3");
     }
 
     pub async fn strict_checks_precheck_existing_rows_before_adding_not_valid(mut p: P) {
