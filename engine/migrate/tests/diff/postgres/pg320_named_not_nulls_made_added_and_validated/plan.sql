@@ -14,7 +14,7 @@ alter table h alter column a drop not null;
 alter table h add constraint h_a_named not null a no inherit;
 alter table k add constraint k_a_named not null a no inherit;
 alter table u add column b integer default 0 constraint b_required not null;
-alter table v add constraint a_not_null check (a is not null) not valid;
+alter table v add constraint a_not_null check (a is distinct from null) not valid;
 alter table v rename constraint v_a_old to v_a_new;
 alter table y add constraint y_id_named not null id;
 alter table y alter column id add generated always as identity;

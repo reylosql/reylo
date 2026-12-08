@@ -1138,7 +1138,8 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
     if (k..close).any(|j| sym(j, ";")) {
         return None;
     }
-    // Match `not (<expr>)` or `<col> is null` filling the entire WHERE clause up to `close`, so no
+    // Match `not (<expr>)`, `<col> is not distinct from null` or `<col> is null` (the form before
+    // it) filling the entire WHERE clause up to `close`, so no
     // trailing `for update`, `into`, or set operation can follow, while still allowing unreserved
     // Postgres keywords (`lock`, `copy`, `update`, ...) as column names and `timestamp with time
     // zone` inside check expressions.
@@ -1177,7 +1178,7 @@ pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
             return None;
         }
         Some(e.to_string())
-    } else if k + 3 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NULL") {
+    } else if (k + 3 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NULL")) || (k + 6 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NOT") && word(k + 3, "DISTINCT") && word(k + 4, "FROM") && word(k + 5, "NULL")) {
         None
     } else {
         return None;
@@ -1689,6 +1690,10 @@ mod tests {
         assert_eq!(parsed_nn.column.as_deref(), Some("phone"));
         assert_eq!(parsed_nn.expr, None);
         assert!(!changes_data(&split_statements(not_null, p)[0], p));
+        // As written now: a null datum, which a composite with a null field isn't.
+        let datum = not_null.replace("phone is null", "phone is not distinct from null");
+        assert_eq!(parse_check_precheck(&datum).and_then(|c| c.column).as_deref(), Some("phone"));
+        assert!(!changes_data(&split_statements(&datum, p)[0], p));
 
         for writes in [
             "do $$ begin update users set n = 1; end $$",

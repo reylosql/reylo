@@ -384,7 +384,7 @@ impl Precheck {
                 }
                 using.push(format!("table = {}", sql_string(&table_name)));
                 using.push(format!("column = {}", sql_string(column)));
-                (format!("{} is null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
+                (format!("{} is not distinct from null", quote_ident(column)), format!("existing rows in {} have null values in column \"{}\"", self.rel, column))
             }
         };
         // PL/pgSQL declares an implicit `FOUND` variable in every `do` block; when the check
@@ -664,7 +664,9 @@ fn shape(k: usize, statement: &str, tree: Option<&N>, tables: &BTreeMap<String, 
                 let from = if only { format!("only {rel}") } else { rel.clone() };
                 let precheck = Some(Precheck { table: table.clone(), from, rel: rel.clone(), columns: BTreeSet::from([cmd.name.clone()]), kind: PrecheckKind::NotNull { column: cmd.name.clone() } });
                 return Shape::Later(
-                    format!("alter table {rel} add constraint {check} check ({column} is not null) not valid"),
+                    // A null datum, as `set not null` reads it: a composite with a null field is
+                    // `is not null` false, but holds no null.
+                    format!("alter table {rel} add constraint {check} check ({column} is distinct from null) not valid"),
                     format!("alter table {rel} validate constraint {check}"),
                     vec![statement.trim_end().to_string(), format!("alter table {rel} drop constraint {check}")],
                     precheck,
@@ -1437,13 +1439,15 @@ pub fn file_texts(plan: &Plan, files: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// The column named by a `check (<col> is not null)` expression, if `expr` has that shape.
+/// The column named by a `check (<col> is not null)` or `check (<col> is distinct from null)`
+/// expression, if `expr` has one of those shapes.
 fn not_null_expr_column(expr: Option<&syntax::postgres::protobuf::Node>) -> Option<String> {
-    let N::NullTest(nt) = expr?.node.as_ref()? else { return None };
-    if nt.nulltesttype != syntax::postgres::protobuf::NullTestType::IsNotNull as i32 {
-        return None;
-    }
-    let N::ColumnRef(cr) = nt.arg.as_deref()?.node.as_ref()? else { return None };
+    let arg = match expr?.node.as_ref()? {
+        N::NullTest(nt) if nt.nulltesttype == syntax::postgres::protobuf::NullTestType::IsNotNull as i32 => nt.arg.as_deref()?,
+        N::AExpr(e) if e.kind == syntax::postgres::protobuf::AExprKind::AexprDistinct as i32 && matches!(e.rexpr.as_deref().and_then(|r| r.node.as_ref()), Some(N::AConst(c)) if c.isnull) => e.lexpr.as_deref()?,
+        _ => return None,
+    };
+    let N::ColumnRef(cr) = arg.node.as_ref()? else { return None };
     let [field] = cr.fields.as_slice() else { return None };
     match &field.node {
         Some(N::String(s)) => Some(s.sval.clone()),
@@ -2691,7 +2695,7 @@ fn with_option(statement: &str, option: &str) -> Option<(String, String)> {
 
 /// The check constraints that prove a column holds no null: (table, column) to (name, validated).
 async fn not_null_proofs(db: &mut Db) -> Result<BTreeMap<(String, String), (String, bool)>, Error> {
-    static PROOF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^CHECK \(\(?("(?:[^"]|"")+"|[a-z_][a-z0-9_$]*) IS NOT NULL\)?\)(?: NOT VALID)?$"#).expect("a valid pattern"));
+    static PROOF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^CHECK \(\(?("(?:[^"]|"")+"|[a-z_][a-z0-9_$]*) IS (?:NOT NULL|DISTINCT FROM NULL)\)?\)(?: NOT VALID)?$"#).expect("a valid pattern"));
     let rows = db.rows("select conrelid::regclass::text as t, conname as name, convalidated as valid, pg_get_constraintdef(oid) as def from pg_constraint where contype = 'c'").await?;
     let mut out = BTreeMap::new();
     for r in rows {
@@ -3585,8 +3589,8 @@ mod tests {
             files,
             vec![
                 vec![
-                    "do $$\nbegin\n  if exists (select 1 from users where email is null) then\n    raise exception 'existing rows in users have null values in column \"email\"'\n      using errcode = 'not_null_violation', table = 'users', column = 'email';\n  end if;\nend $$".to_string(),
-                    "alter table users add constraint email_not_null check (email is not null) not valid".to_string(),
+                    "do $$\nbegin\n  if exists (select 1 from users where email is not distinct from null) then\n    raise exception 'existing rows in users have null values in column \"email\"'\n      using errcode = 'not_null_violation', table = 'users', column = 'email';\n  end if;\nend $$".to_string(),
+                    "alter table users add constraint email_not_null check (email is distinct from null) not valid".to_string(),
                 ],
                 vec!["alter table users validate constraint email_not_null".to_string(), "alter table users alter column email set not null".to_string(), "alter table users drop constraint email_not_null".to_string()],
             ]
@@ -3595,7 +3599,7 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                vec!["alter table users add constraint email_not_null check (email is not null) not valid".to_string()],
+                vec!["alter table users add constraint email_not_null check (email is distinct from null) not valid".to_string()],
                 vec!["alter table users validate constraint email_not_null".to_string(), "alter table users alter column email set not null".to_string(), "alter table users drop constraint email_not_null".to_string()],
             ]
         );
@@ -3624,7 +3628,7 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                strings(&[PRE_R, "alter table v add constraint r_not_null check (r is not null) not valid"]),
+                strings(&[PRE_R, "alter table v add constraint r_not_null check (r is distinct from null) not valid"]),
                 strings(&["create unique index concurrently v_pkey on v (r)"]),
                 strings(&["alter table v validate constraint r_not_null", "alter table v alter column r set not null", "alter table v drop constraint r_not_null", "alter table v add constraint v_pkey primary key using index v_pkey"]),
             ]
@@ -3639,11 +3643,11 @@ mod tests {
         assert_eq!(lock_safe(&plan(&["alter table v no inherit p", "alter table v alter column r set not null", "alter table v inherit p"]), &existing(&["v", "p"])), None);
         // Another column's is still proven first, with its pre-check before any alter table.
         let files = lock_safe(&plan(&["alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v alter column s set not null"]), &existing(&["v"])).unwrap();
-        assert_eq!(files[0], strings(&[PRE_S, "alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v add constraint s_not_null check (s is not null) not valid"]));
+        assert_eq!(files[0], strings(&[PRE_S, "alter table v alter column r set not null", "alter table v alter column r add generated always as identity", "alter table v add constraint s_not_null check (s is distinct from null) not valid"]));
     }
 
-    const PRE_R: &str = "do $$\nbegin\n  if exists (select 1 from v where r is null) then\n    raise exception 'existing rows in v have null values in column \"r\"'\n      using errcode = 'not_null_violation', table = 'v', column = 'r';\n  end if;\nend $$";
-    const PRE_S: &str = "do $$\nbegin\n  if exists (select 1 from v where s is null) then\n    raise exception 'existing rows in v have null values in column \"s\"'\n      using errcode = 'not_null_violation', table = 'v', column = 's';\n  end if;\nend $$";
+    const PRE_R: &str = "do $$\nbegin\n  if exists (select 1 from v where r is not distinct from null) then\n    raise exception 'existing rows in v have null values in column \"r\"'\n      using errcode = 'not_null_violation', table = 'v', column = 'r';\n  end if;\nend $$";
+    const PRE_S: &str = "do $$\nbegin\n  if exists (select 1 from v where s is not distinct from null) then\n    raise exception 'existing rows in v have null values in column \"s\"'\n      using errcode = 'not_null_violation', table = 'v', column = 's';\n  end if;\nend $$";
 
     #[test]
     fn builds_indexes_concurrently_alone() {

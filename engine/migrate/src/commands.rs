@@ -5872,7 +5872,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
                     Some(c) => db.rows(&format!("select quote_ident({}) as q", crate::db::literal(c))).await.ok().and_then(|rows| rows.first().map(|r| r.text("q").to_string())),
                     None => None,
                 };
-                (column.as_ref().map(|c| format!("select * from {from} where {c} is null;")), false, column)
+                (column.as_ref().map(|c| format!("select * from {from} where {c} is not distinct from null;")), false, column)
             }
             None => (
                 precheck

@@ -2197,7 +2197,7 @@ async fn a_failed_migration_leaves_nothing(mut p: P) {
     // Postgres, the row that has no value is what failed it, so the way on is that row, which a
     // query lists.
     if p.d == Dialect::Postgres {
-        assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed on rows with nulls in a\.id\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from a where id is null;\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110000_b\.sql, change a\.id in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev$");
+        assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed on rows with nulls in a\.id\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  List the rows that break it:\n    select \* from a where id is not distinct from null;\n  Fix them here, then deploy again:\n    reylo migrate deploy\n  If the rows are right and only development ran 20261027110000_b\.sql, change a\.id in [^\n]*schema\.sql and delete it, then take it off development and write the replacement:\n    reylo migrate dev\n    reylo migrate new <name>\n    reylo migrate dev$");
     } else {
         assert_has!(p.output(), r"  ✗ 20261027110000_b\.sql  failed\n\n✗ The migration 20261027110000_b\.sql failed and was rolled back\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.\n  Fix the file, update the lock, then deploy again:\n    reylo migrate dev\n    reylo migrate deploy\n  If another database already ran it, write a new migration instead:\n    reylo migrate new <name>$");
     }
@@ -2425,7 +2425,7 @@ async fn rows_failures_on_postgres_say_only_what_they_know(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r#"    select \* from people where "order" is null;\n"#);
+    assert_has!(&out, r#"    select \* from people where "order" is not distinct from null;\n"#);
     assert_eq!(p.rows(&listed_query(&out)).await.len(), 4);
 }
 
@@ -2446,7 +2446,7 @@ async fn a_not_null_the_rows_break_is_named_by_its_column(mut p: P) {
     p.output();
     assert_eq!(p.migrate().await, 1, "{}", p.peek());
     let out = p.output();
-    assert_has!(&out, r"✗ The migration 20261027110001_nick_2\.sql failed on rows with nulls in people\.nick\n[\s\S]*    select \* from people where nick is null;\n[\s\S]*change people\.nick in ");
+    assert_has!(&out, r"✗ The migration 20261027110001_nick_2\.sql failed on rows with nulls in people\.nick\n[\s\S]*    select \* from people where nick is not distinct from null;\n[\s\S]*change people\.nick in ");
     assert_eq!(p.rows(&listed_query(&out)).await.iter().map(|r| r.text("id").to_string()).collect::<Vec<_>>(), ["1"]);
 }
 
@@ -8797,8 +8797,8 @@ mod adversarial {
         // Each constraint added without reading a row, preceded by a lock-free `do` pre-check,
         // each index built concurrently in a file of its own, and the constraints validated in the
         // last file, with the column made not null.
-        assert!(made[0].starts_with("do $$") && made[0].contains("select 1 from users where not (n > 0)") && made[0].contains("select 1 from users where n is null"), "{}", made[0]);
-        assert!(all.contains("check (n > 0) not valid") && all.contains("check (n is not null) not valid"), "{all}");
+        assert!(made[0].starts_with("do $$") && made[0].contains("select 1 from users where not (n > 0)") && made[0].contains("select 1 from users where n is not distinct from null"), "{}", made[0]);
+        assert!(all.contains("check (n > 0) not valid") && all.contains("check (n is distinct from null) not valid"), "{all}");
         let concurrent: Vec<&String> = made.iter().filter(|f| f.contains(" concurrently ")).collect();
         assert!(concurrent.len() == 2 && concurrent.iter().all(|f| statements(f) == 1), "{all}");
         assert!(all.contains("add constraint users_email_key unique using index users_email_key"), "{all}");
@@ -8885,16 +8885,16 @@ mod adversarial {
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.output();
 
-        // 3. SET NOT NULL on a column with a NULL row: fails File 1 cleanly with `where note is null;`.
+        // 3. SET NOT NULL on a column with a NULL row: fails File 1 cleanly with `where note is not distinct from null;`.
         p.schema("create table events (id int primary key, note text not null, score int constraint events_score_pos check (score >= 10));");
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "require_note", &Default::default(), log).await).await, 0, "{}", p.peek());
         p.output();
         let files = written(&p, "require_note");
         assert_eq!(files.len(), 2, "{files:?}");
-        assert!(files[0].starts_with("do $$") && files[0].contains("where note is null") && files[0].contains("not_null_violation"), "{}", files[0]);
+        assert!(files[0].starts_with("do $$") && files[0].contains("where note is not distinct from null") && files[0].contains("not_null_violation"), "{}", files[0]);
         assert_eq!(p.migrate().await, 1);
         let dep = p.output();
-        assert!(dep.contains("failed on rows with nulls in events.note") && dep.contains("select * from events where note is null;"), "{dep}");
+        assert!(dep.contains("failed on rows with nulls in events.note") && dep.contains("select * from events where note is not distinct from null;"), "{dep}");
         assert!(p.rows("select conname from pg_constraint where conrelid = 'events'::regclass and conname = 'note_not_null'").await.is_empty());
         p.exec("update events set score = 20 where id = 2").await;
         p.exec("update events set note = 'filled' where id = 2").await;
