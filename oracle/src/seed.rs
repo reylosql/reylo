@@ -1724,12 +1724,22 @@ impl SqliteDb for rusqlite::Connection {
         self.is_autocommit()
     }
 
+    // rusqlite's own progress handler takes the connection as `&mut`, and a run holds it shared,
+    // so the deadline is SQLite's handler itself, reading the thread's deadline as libSQL's does.
     fn set_deadline(&self, at: Option<Instant>) {
-        let _ = match at {
-            Some(at) => self.progress_handler(1000, Some(move || Instant::now() >= at)),
-            None => self.progress_handler(0, None::<fn() -> bool>),
-        };
+        DEADLINE.with(|deadline| deadline.set(at));
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.handle(), if at.is_some() { 1000 } else { 0 }, at.map(|_| past_deadline as unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int), std::ptr::null_mut()) };
     }
+}
+
+thread_local! {
+    /// When the run on this thread's SQLite connection is interrupted ([`SqliteDb::set_deadline`]).
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// SQLite's progress handler: nonzero, which interrupts the run, once the thread's deadline passed.
+unsafe extern "C" fn past_deadline(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+    DEADLINE.with(|deadline| deadline.get().is_some_and(|at| Instant::now() >= at)) as std::ffi::c_int
 }
 
 /// The rows of a statement that takes no parameters, or its error as text.

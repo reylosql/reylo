@@ -1374,7 +1374,8 @@ use Strict::{At, Every};
 /// NULL path as JSON's null in an array before 3.45; and on the Turso engine `json_set`,
 /// `json_insert`, `json_replace` and their `jsonb_` forms edit a NULL document, `json_remove`
 /// takes a NULL path as no edit, `jsonb_remove` edits a NULL document, and `jsonb(NULL)` is a
-/// blob (0.6.1 and 0.7.2).
+/// blob (0.6.1 and 0.7.2). `json_array_insert` and `jsonb_array_insert`, new in SQLite 3.54, were
+/// measured on no other.
 ///
 /// `nullif(a, NULL)` is `a`, `concat_ws` skips a NULL after its separator, `printf` and `format`
 /// write a NULL value as nothing, `json_pretty` reads a NULL indent as the default one, and
@@ -6720,6 +6721,7 @@ mod tests {
         const ELSEWHERE: &[(&str, usize, usize, Strict)] = &[
             ("json_valid", 1, 2, At(&[0])), ("json_extract", 3, 8, Every), ("jsonb", 1, 1, Every), ("json_remove", 2, 8, Every), ("jsonb_remove", 1, 8, Every),
             ("json_insert", 1, 9, At(&[0])), ("json_replace", 1, 9, At(&[0])), ("json_set", 1, 9, At(&[0])), ("jsonb_insert", 1, 9, At(&[0])), ("jsonb_replace", 1, 9, At(&[0])), ("jsonb_set", 1, 9, At(&[0])),
+            ("json_array_insert", 1, 9, At(&[0])), ("jsonb_array_insert", 1, 9, At(&[0])),
         ];
 
         /// `k` arguments from [`VALUES`]: every combination where there are at most 4,000, else

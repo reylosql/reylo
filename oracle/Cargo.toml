@@ -21,7 +21,7 @@ tokio-postgres = "0.7"
 # `COPY … FROM stdin` in Postgres's regression suite (`src/replay/postgres.rs`).
 bytes = "1"
 futures-util = "0.3"
-rusqlite = { version = "0.39", features = ["bundled", "column_decltype", "column_metadata", "hooks", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "column_decltype", "column_metadata", "hooks", "functions"] }
 # Pure Rust (`minimal-rust`: no TLS, flate2's Rust backend): its `Statement` carries the prepare's
 # column and parameter definitions whole, type code, flags and character set, as mysql2 reports them.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
