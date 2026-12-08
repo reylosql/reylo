@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, DecimalType, DurationType, FloatType, JsonType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, JsonType, Kind, Size, TextType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -1042,7 +1042,8 @@ fn one_key_repeats<'r>(key: &[Value], columns: &[Value], rows: impl Iterator<Ite
 /// kept to, a text longer or shorter than its size, a NaN or an infinity in a float or a decimal
 /// typed without one, a decimal of more digits than its precision and scale, a time, timestamp or
 /// interval finer than its tick or with a part its type leaves out, a bit string or a vector of
-/// another length, a NULL element in an array typed without one, its elements separated by
+/// another length, a geometry of another shape, SRID or coordinates than its type fixes
+/// ([`geometry_contradiction`]), a NULL element in an array typed without one, its elements separated by
 /// `delimiter`, or a null where JSON a statement built typed a value. A JSON `null` at the top is
 /// the column's null to the run time, so it contradicts a column typed non-null.
 pub(crate) fn contradiction(ty: &Value, text: &str, nullable: bool, delimiter: char) -> Option<String> {
@@ -1112,8 +1113,57 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
             let json: Value = serde_json::from_str(text).ok()?;
             json_contradiction(&ty, &json, "", upper_uuids)
         }
+        // PostGIS prints a geometry or a geography as the hex of its extended WKB.
+        Kind::Geometry(geometry) => geometry_contradiction(geometry, None, &unhex(text)?),
         _ => None,
     }
+}
+
+/// The bytes a text of hex digits spells, two digits a byte.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    (digits.len() % 2 == 0).then_some(())?;
+    digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
+}
+
+/// Why a geometry contradicts the shape, the SRID and the coordinates its type fixes, if it does,
+/// as its well-known binary says them: `wkb` from its byte order on, and `srid` the one a database
+/// writes apart from it, as MySQL writes four bytes before it. PostGIS's extended WKB marks Z, M
+/// and an SRID in its type's high bits, the SRID following the type and 0 where it is absent, and
+/// ISO's WKB adds 1000, 2000 or 3000 to the type for Z, M or both.
+pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>, wkb: &[u8]) -> Option<String> {
+    let little = *wkb.first()? == 1;
+    let word = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = wkb.get(at..at + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    };
+    let code = word(1)?;
+    let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
+    let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
+    let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
+    let shape = match base {
+        1 => GeometrySubtype::Point,
+        2 => GeometrySubtype::Linestring,
+        3 => GeometrySubtype::Polygon,
+        4 => GeometrySubtype::Multipoint,
+        5 => GeometrySubtype::Multilinestring,
+        6 => GeometrySubtype::Multipolygon,
+        7 => GeometrySubtype::Geometrycollection,
+        _ => return Some(format!("holds a geometry of WKB type {code}, which is no shape")),
+    };
+    if geometry.subtype.is_some_and(|subtype| subtype != shape) {
+        return Some(format!("typed a {:?} holds a {shape:?}", geometry.subtype?));
+    }
+    if geometry.srid.is_some_and(|typed| typed != i64::from(srid)) {
+        return Some(format!("typed with SRID {} holds a geometry of SRID {srid}", geometry.srid?));
+    }
+    let coordinates = match (z, m) {
+        (false, false) => Coordinates::Xy,
+        (true, false) => Coordinates::Xyz,
+        (false, true) => Coordinates::Xym,
+        (true, true) => Coordinates::Xyzm,
+    };
+    geometry.coordinates.filter(|typed| *typed != coordinates).map(|typed| format!("typed {typed:?} holds a geometry of {coordinates:?} coordinates"))
 }
 
 /// Why a value is none of the values an enum lists, if it is not, as a value of the enum's type
@@ -2426,6 +2476,20 @@ mod tests {
     use super::*;
     use rusqlite::types::Value::{Integer, Real};
     use serde_json::json;
+
+    #[test]
+    fn a_postgis_geometry_is_held_against_the_shape_srid_and_coordinates_its_typmod_fixes() {
+        // SRID=4326;POINT(1 2) as PostGIS prints it: the hex of its extended WKB.
+        let point = "0101000020E6100000000000000000F03F0000000000000040";
+        let typed = json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "coordinates": "xy", "label": "public.geometry" });
+        assert_eq!(contradiction(&typed, point, false, ','), None);
+        let other = json!({ "kind": "geometry", "srid": 3857, "label": "public.geometry" });
+        assert_eq!(contradiction(&other, point, false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        let solid = json!({ "kind": "geometry", "coordinates": "xyz", "label": "public.geometry" });
+        assert_eq!(contradiction(&solid, point, false, ',').as_deref(), Some("typed Xyz holds a geometry of Xy coordinates"));
+        // POINT(1 2) with no SRID, which PostGIS writes without the flag: SRID 0.
+        assert_eq!(contradiction(&other, "0101000000000000000000F03F0000000000000040", false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 0"));
+    }
 
     fn column(category: &str, base: &str) -> Column {
         Column { name: "c".into(), ty: base.into(), category: category.into(), kind: "b".into(), base: base.into(), is_array: false, delimiter: ",".into(), labels: Vec::new(), generated: false }

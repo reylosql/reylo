@@ -292,7 +292,7 @@ Some codecs need more of your project:
 - A decimal library, named by its package, comes from your own install beside the `.sql` file. For big.js, also install `@types/big.js`. Arithmetic in decimal.js rounds to 20 significant digits unless you raise its `precision`.
 - A Temporal codec needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
 - A vector is a `Float32Array`, or a `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
-- A geometry is typed by `@types/geojson`, which you install, with its SRID as `srid`. On Postgres, a parameter without an `srid` takes the column's.
+- A geometry is typed by `@types/geojson`, which you install, with its SRID as `srid`. A parameter without an `srid` takes the column's.
 - A network address is an `Address4` or `Address6` from your own install of ip-address.
 
 Sent as JSON, a typed array or an address is an object of its fields. Spread the array, or send the address's `.address`.

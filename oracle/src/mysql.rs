@@ -365,10 +365,12 @@ struct Column {
     length: u64,
     /// The fractional digits of a time's seconds.
     fraction: u32,
+    /// The SRID a spatial column's `SRID` attribute fixes.
+    srid: Option<u32>,
 }
 
 const COLUMNS_QUERY: &str = "select c.table_name, coalesce(t.engine, ''), c.column_name, c.data_type, c.column_type, c.extra, c.is_nullable = 'YES', \
-    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0) \
+    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0), c.srs_id \
     from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and t.table_type = 'BASE TABLE' order by t.create_time, c.table_name, c.ordinal_position";
 
@@ -376,9 +378,9 @@ const KEYS_QUERY: &str = "select table_name, index_name, column_name from inform
     where table_schema = database() and non_unique = 0 order by table_name, index_name, seq_in_index";
 
 async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
-    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32, Option<u32>)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
     let mut out: Vec<Table> = Vec::new();
-    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction) in rows {
+    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction, srid) in rows {
         let extra = extra.to_ascii_lowercase();
         let column = Column {
             name,
@@ -392,6 +394,7 @@ async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
             scale,
             length,
             fraction,
+            srid,
         };
         match out.last_mut() {
             Some(t) if t.name == table => t.columns.push(column),
@@ -590,10 +593,36 @@ fn pool(col: &Column, scenario: Scenario) -> Vec<String> {
                 }
             }
         }
-        "point" | "geometry" => push(&["ST_GeomFromText('POINT(1 1)')", "ST_GeomFromText('POINT(0 0)')"]),
+        // A value of each shape the column takes, under the SRID it fixes, which it refuses any other
+        // for: a GEOMETRY column takes every shape.
+        spatial if spatial_shapes(spatial).is_some() => {
+            let srid = col.srid.unwrap_or(0);
+            for shape in spatial_shapes(spatial).unwrap_or_default() {
+                out.push(format!("ST_GeomFromText('{shape}', {srid})"));
+            }
+        }
         _ => push(&["'1'", "'a'"]),
     }
     out
+}
+
+/// The values of each shape a spatial column of `data_type` takes, as well-known text, or None for
+/// a type that is no spatial type.
+fn spatial_shapes(data_type: &str) -> Option<Vec<&'static str>> {
+    const POINTS: [&str; 2] = ["POINT(1 1)", "POINT(0 0)"];
+    const LINE: &str = "LINESTRING(0 0,1 1)";
+    const POLYGON: &str = "POLYGON((0 0,1 0,1 1,0 0))";
+    Some(match data_type {
+        "point" => POINTS.to_vec(),
+        "linestring" => vec![LINE],
+        "polygon" => vec![POLYGON],
+        "multipoint" => vec!["MULTIPOINT((1 1),(0 0))"],
+        "multilinestring" => vec!["MULTILINESTRING((0 0,1 1))"],
+        "multipolygon" => vec!["MULTIPOLYGON(((0 0,1 0,1 1,0 0)))"],
+        "geomcollection" | "geometrycollection" => vec!["GEOMETRYCOLLECTION(POINT(1 1))"],
+        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON],
+        _ => return None,
+    })
 }
 
 /// A value of the column's type no pool holds, for a key column to take.
@@ -1441,7 +1470,8 @@ fn type_contradiction(ty: &Value, code: u8, charset: u16) -> Option<String> {
 /// none of the labels or the literals its type lists, a number or a day outside its type's bounds, text or
 /// bytes of another length than the size says (text counted in the unit the size names, in the
 /// session's UTF-8), a BIT of n bits in other than its (n + 7) / 8 bytes, a DECIMAL of more digits
-/// than its precision or scale, or a time finer than its tick. The text protocol sends each
+/// than its precision or scale, a time finer than its tick, or a geometry of another shape or
+/// SRID than its type fixes. The text protocol sends each
 /// value as its text, and the binary one a number as itself, a DATETIME, a TIMESTAMP or a TIME as
 /// its parts and anything else as bytes.
 fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
@@ -1479,6 +1509,11 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::Duration(DurationType { tick: Some(tick), .. }), My::Time(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
+        // MySQL sends a geometry as its SRID in four bytes, least significant first, then its WKB.
+        (Kind::Geometry(geometry), My::Bytes(bytes)) => {
+            let srid = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+            crate::seed::geometry_contradiction(geometry, Some(srid), bytes.get(4..)?)
+        }
         _ => None,
     }
 }
@@ -1768,6 +1803,21 @@ mod tests {
         // The NULL type carries no value, and an unknown type claims nothing.
         assert_eq!(type_contradiction(&bigint, 6, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "unknown" }), 8, 63), None);
+    }
+
+    #[test]
+    fn a_geometry_is_held_against_the_shape_and_srid_its_column_declares() {
+        let ty = |json: Value| serde_json::from_value::<Type>(json).unwrap();
+        // POINT(1 2) under SRID 4326: the SRID's four bytes, then its WKB, least significant first.
+        let mut point = 4326u32.to_le_bytes().to_vec();
+        point.extend([1, 1, 0, 0, 0]);
+        point.extend(1f64.to_le_bytes());
+        point.extend(2f64.to_le_bytes());
+        let point = My::Bytes(point);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "label": "point" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "label": "geometry" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 3857, "label": "geometry" })), &point).as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "subtype": "linestring", "label": "linestring" })), &point).as_deref(), Some("typed a Linestring holds a Point"));
     }
 
     #[test]

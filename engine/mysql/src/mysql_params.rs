@@ -35,11 +35,12 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 
 /// Each column's type of the named tables of the current schema, for [`typed`]: its
 /// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
-/// comment, empty for none (a view's column has its table column's), and its character set, NULL
-/// for a column that is no text. Each table is named as a column's origin in the prepare names it,
+/// comment, empty for none (a view's column has its table column's), its character set, NULL
+/// for a column that is no text, and the SRID a spatial column's `SRID` attribute fixes, NULL for
+/// none. Each table is named as a column's origin in the prepare names it,
 /// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id from information_schema.columns c \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The parameter each `?` of the rewritten text is, by where it stands as the parser counts:
@@ -139,6 +140,10 @@ pub(crate) struct Typed {
     /// Per `ENUM` and `SET` column of those tables, by table as the server names it and column in
     /// lower case, its type with the labels it declares, which the prepare does not give.
     pub labelled: HashMap<(String, String), crate::types::Type>,
+    /// Per spatial column of those tables, by table as the server names it and column in lower
+    /// case, its type with the shape and SRID it declares, which the prepare does not give
+    /// ([`crate::mysql_types::spatial`]).
+    pub spatial: HashMap<(String, String), crate::types::Type>,
     /// The character set each string column of those tables stores its values in, by table as the
     /// server names it and column in lower case ([`crate::mysql_types::character_set`]).
     pub charsets: HashMap<(String, String), String>,
@@ -179,18 +184,23 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         // members, each one of its labels, which the prepare types as text.
         let unsigned = if column_type.contains("unsigned") { 32 } else { 0 };
         let width = column_type.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse::<u32>().ok());
+        // A spatial column's shape and SRID, which the prepare describes as any geometry.
+        let srid = row.get(7).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
         let ty = match data_type.to_ascii_lowercase().as_str() {
             "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
             "tinyint" if column_type.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
             "bit" => Some(crate::mysql_types::bits(width)),
             "enum" => Some(crate::mysql_types::enumeration(labels)),
             "set" => Some(crate::mysql_types::set_of(labels)),
-            _ => None,
+            other => crate::mysql_types::spatial(other, srid),
         };
         if matches!(data_type.to_ascii_lowercase().as_str(), "enum" | "set") {
             if let Some(ty) = &ty {
                 out.labelled.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
             }
+        }
+        if let Some(ty) = ty.as_ref().filter(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_))) {
+            out.spatial.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
         }
         let comment = row.get(5).and_then(as_str).filter(|c| !c.is_empty()).map(String::from);
         if let Some(charset) = row.get(6).and_then(as_str).filter(|c| !c.is_empty()) {

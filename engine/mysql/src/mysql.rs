@@ -447,6 +447,14 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         typed.labelled.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
     };
+    // A result column that is a spatial column itself has the shape and SRID its column declares.
+    let spatial_of = |c: &crate::api::MysqlColumn| -> Option<Type> {
+        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
+        if column.is_empty() || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        typed.spatial.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
+    };
     // The character set a result column's table column stores its values in, by the same origin.
     let charset_of = |c: &crate::api::MysqlColumn| -> Option<String> {
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
@@ -551,6 +559,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 (None, Some(labelled)) if matches!(ty.label.as_deref(), Some("enum" | "set")) => labelled,
                 _ => ty,
             };
+            // The prepare names a spatial column as any geometry.
+            let ty = match spatial_of(c) {
+                Some(declared) if matches!(ty.kind, TyKind::Geometry(_)) => declared,
+                _ => ty,
+            };
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
             let ty = match literals.get(position) {
                 Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
@@ -590,6 +603,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = match (described, typed.types.get(name)) {
                 (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
+                // So is a spatial column's shape and SRID, which the prepare describes as any
+                // geometry, or as the bytes a geometry is sent as.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_) | TyKind::Bytes(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare

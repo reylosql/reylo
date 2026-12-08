@@ -53,10 +53,11 @@ fn query() -> String {
     let grantee = format!("if(grantee = {GRANTEE}, '', grantee)");
     let rows = [
         // Columns, with their full types (a length, a precision and scale, fractional seconds, a
-        // character set) and defaults, which a structured parameter's optional keys read.
+        // character set, a spatial column's SRID) and defaults, which a structured parameter's
+        // optional keys read.
         format!(
             "select {} as x from information_schema.columns where {}",
-            line("c", &[&within("table_schema"), "table_name", "column_name", "ordinal_position", "column_type", "coalesce(character_set_name, '')", "coalesce(collation_name, '')", "is_nullable", "column_key", "extra", "if(column_default is null, '', concat('=', column_default))", "coalesce(generation_expression, '')", "sha2(column_comment, 256)"]),
+            line("c", &[&within("table_schema"), "table_name", "column_name", "ordinal_position", "column_type", "coalesce(character_set_name, '')", "coalesce(collation_name, '')", "is_nullable", "column_key", "extra", "if(column_default is null, '', concat('=', column_default))", "coalesce(generation_expression, '')", "sha2(column_comment, 256)", "coalesce(srs_id, '')"]),
             own("table_schema")
         ),
         format!("select {} from information_schema.statistics where {}", line("s", &[&within("table_schema"), "table_name", "index_name", "non_unique", "seq_in_index", "coalesce(column_name, '')", "coalesce(expression, '')", "index_type", "is_visible"]), own("table_schema")),

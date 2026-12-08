@@ -778,23 +778,30 @@ test("Postgres: a vector is its typed array and a network address ip-address's c
   }
 });
 
-test("MySQL: a geometry is GeoJSON with its SRID, declared, built, run and bound back", { skip: mysqlLive }, async () => {
-  const own = await mysqlDatabase("reylo_codecs_geo", "create table shapes (id int primary key, g geometry not null srid 4326, l geometry); insert into shapes values (1, ST_GeomFromText('POINT(40.75 -73.98)', 4326), ST_GeomFromText('LINESTRING(0 0, 1 1)'));");
+test("MySQL: a geometry is GeoJSON with its SRID, typed by the shape and SRID its column declares, declared, built, run and bound back", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_codecs_geo", "create table shapes (id int primary key, g geometry not null srid 4326, l geometry, p point srid 4326); insert into shapes values (1, ST_GeomFromText('POINT(40.75 -73.98)', 4326), ST_GeomFromText('LINESTRING(0 0, 1 1)'), ST_GeomFromText('POINT(37.8 -122.4)', 4326));");
   try {
     const dir = codecProject(own.url, "    geometry: GeoJSON\n", "mysql2", ["@types/geojson"]);
-    const get = "select id, g, l from shapes where id = :id";
+    const get = "select id, g, l, p from shapes where id = :id";
     const { text, diagnostics } = (await transform(dir, { "get.sql": get }))["get.sql"]!;
     assert.deepEqual(diagnostics, []);
-    assert.match(text, /g: import\("geojson"\)\.Geometry & \{ srid: number \}; l: import\("geojson"\)\.Geometry & \{ srid: number \} \| null/);
+    // A POINT column's values are points, and the SRID it declares is each value's.
+    assert.match(text, /g: import\("geojson"\)\.Geometry & \{ srid: number \}; l: import\("geojson"\)\.Geometry & \{ srid: number \} \| null; p: import\("geojson"\)\.Point & \{ srid: number \} \| null/);
     const { query } = await codecModule(dir, "get", get);
     // A primary key's row, at most one.
-    const row = (await query.run(own.db, { id: 1 })) as unknown as { g: unknown; l: unknown };
+    const row = (await query.run(own.db, { id: 1 })) as unknown as { g: unknown; l: unknown; p: unknown };
     // MySQL keeps a geographic SRS's latitude first in its text and longitude first in its bytes, which GeoJSON's order is.
     assert.deepEqual(row.g, { type: "Point", coordinates: [-73.98, 40.75], srid: 4326 });
     assert.deepEqual(row.l, { type: "LineString", coordinates: [[0, 0], [1, 1]], srid: 0 });
+    assert.deepEqual(row.p, { type: "Point", coordinates: [-122.4, 37.8], srid: 4326 });
     const insert = (await codecModule(dir, "insert", "insert into shapes (id, g, l) values (:id, :g, :l)")).query;
     await insert.run(own.db, { id: 2, g: row.g, l: { type: "Polygon", coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } });
     assert.deepEqual(await own.rows("select ST_AsText(g) as g, ST_SRID(g) as s, ST_AsText(l) as l from shapes where id = 2"), [{ g: "POINT(40.75 -73.98)", s: 4326, l: "POLYGON((0 0,1 0,1 1,0 0))" }]);
+    // A parameter with no srid takes the SRID its column declares, which MySQL refuses any other for.
+    const add = "insert into shapes (id, g, p) values (:id, :g, :p)";
+    assert.match((await transform(dir, { "add.sql": add }))["add.sql"]!.text, /p: import\("geojson"\)\.Point & \{ srid\?: number \}/);
+    await (await codecModule(dir, "add", add)).query.run(own.db, { id: 3, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
+    assert.deepEqual(await own.rows("select ST_SRID(p) as s, ST_X(p) as lat, ST_Y(p) as lng from shapes where id = 3"), [{ s: 4326, lat: 37.8024, lng: -122.4058 }]);
     // Without @types/geojson the file says what to install.
     const bare = codecProject(own.url, "    geometry: GeoJSON\n", "mysql2", []);
     assert.deepEqual((await transform(bare, { "get.sql": get }))["get.sql"]!.diagnostics.map((d) => [d.messageText, d.code]), [["js.codecs.geometry is GeoJSON in the project file, whose types are @types/geojson's, and @types/geojson is not installed where this file can import it: install it (npm install --save-dev @types/geojson).", 11]]);
