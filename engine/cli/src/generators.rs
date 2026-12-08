@@ -10,6 +10,7 @@ use reylo_engine::project::{self, Project};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::config::Generator;
+use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
 use reylo_migrate::commands::paint;
 use serde::{Deserialize, Serialize};
