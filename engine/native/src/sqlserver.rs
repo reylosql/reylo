@@ -26,6 +26,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The error a server answers a refused login with.
 const LOGIN_FAILED: u32 = 18456;
 
+/// What every analysis connection runs once it opens: a `lock_timeout` as long as a connection may
+/// take to open, as the other programs' bound, so that a session holding a lock on a table a statement
+/// names (an `alter table` left open in another session's transaction) ends the analysis with a
+/// message rather than stalling the type check until its transaction ends. SQL Server's own waits
+/// forever.
+const LOCK_WAIT: &str = "set lock_timeout 10000";
+
 /// A connection to SQL Server, as the program and the migrations open one.
 pub type Conn = Client<Compat<TcpStream>>;
 
@@ -72,17 +79,33 @@ impl Connection {
             self.reopen().await?;
             result = answers::analyze(&mut self.client, sql, &mut self.answers).await;
         }
+        // Another session's lock: the database answers, and the next analysis asks again. A
+        // connection that went while the engine asked: the database cannot be reached.
         match result {
             Ok(analysis) => Ok(analysis),
-            // Another session's lock: the database answers, and the next analysis asks again.
-            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Locked => Err(crate::locked(&e.message)),
-            // The connection went while the engine asked: the database cannot be reached.
-            Err(ReplayError::Host(e)) if e.kind == HostErrorKind::Lost || self.lost().await => {
-                Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }))
+            Err(e) => {
+                let gone = matches!(&e, ReplayError::Host(h) if h.kind != HostErrorKind::Locked) && self.lost().await;
+                Err(crate::failed(&e, gone))
             }
-            Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
         }
     }
+
+    /// The first result set of a query a host runs itself (the schema's fingerprint), its values
+    /// bound as `@P1`, …, over the connection opened again once where the server dropped it; the
+    /// statement's error is an answer, and any other failure is the answer the program gives for it.
+    async fn rows(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>, crate::DbError>, Value> {
+        let mut result = answers::rows(&mut self.client, sql, params).await;
+        if matches!(&result, Err(e) if e.kind == HostErrorKind::Lost) && self.lost().await {
+            self.reopen().await?;
+            result = answers::rows(&mut self.client, sql, params).await;
+        }
+        result.map_err(|e| crate::failed(&ReplayError::Host(e), false))
+    }
+}
+
+/// The program's answer for what the server refused a host's query with.
+fn refused(e: &crate::DbError) -> Value {
+    json!({ "status": "error", "message": e.message, "code": e.code })
 }
 
 /// The statements of one command line's run, analyzed over one connection, which keeps the engine's
@@ -95,8 +118,9 @@ pub struct Session {
 
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
-        let (client, version) = connect(url).await.map_err(|answer| Failure::of(&answer))?;
-        Ok(Session { connection: Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup: None }, version })
+        let (mut client, version) = connect(url).await.map_err(|answer| Failure::of(&answer))?;
+        let setup = lock_wait(&mut client).await;
+        Ok(Session { connection: Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup }, version })
     }
 
     /// Drops the answers kept from earlier statements, for a caller that outlives a schema change.
@@ -118,19 +142,18 @@ impl Session {
 
     /// Runs a catalog query on this session and returns its rows as JSON values.
     pub async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
-        let mut result = answers::rows(&mut self.connection.client, sql, &[]).await;
-        if matches!(result, Err(ref e) if e.kind == HostErrorKind::Lost) && self.connection.lost().await {
-            self.connection.reopen().await.map_err(|answer| Failure::of(&answer))?;
-            result = answers::rows(&mut self.connection.client, sql, &[]).await;
-        }
-        match result {
+        match self.connection.rows(sql, &[]).await {
             Ok(Ok(rows)) => Ok(rows),
             Ok(Err(e)) => Err(Failure::Error(e.message)),
-            Err(e) if e.kind == HostErrorKind::Locked => Err(Failure::Locked(e.message)),
-            Err(e) if e.kind == HostErrorKind::Lost => Err(Failure::Unreachable(e.message)),
-            Err(e) => Err(Failure::Error(e.message)),
+            Err(answer) => Err(Failure::of(&answer)),
         }
     }
+}
+
+/// Runs [`LOCK_WAIT`] on a connection that analyzes, and keeps it as what a connection that
+/// replaces it runs, where the server took it.
+async fn lock_wait(client: &mut Conn) -> Option<String> {
+    batch(client, LOCK_WAIT).await.ok().map(|()| LOCK_WAIT.to_string())
 }
 
 /// Runs statements that return nothing, as a session's settings.
@@ -169,22 +192,23 @@ impl Program for Sqlserver {
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
-        let op = request["op"].as_str()?;
+        let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
-            "open" => {
+            crate::Op::Open => {
                 let url = request["url"].as_str().unwrap_or_default();
                 match connect(url).await {
-                    Ok((client, version)) => {
+                    Ok((mut client, version)) => {
+                        let setup = lock_wait(&mut client).await;
                         self.next += 1;
-                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup: None });
+                        self.connections.insert(self.next, Connection { client, url: url.to_string(), answers: AnswerCache::until_cleared(), setup });
                         json!({ "status": "opened", "conn": self.next, "version": version })
                     }
                     Err(failure) => failure,
                 }
             }
-            "run" => match self.connections.get_mut(&id) {
+            crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql).await {
                     Ok(analysis) => json!({ "status": "analysis", "analysis": analysis }),
@@ -192,48 +216,39 @@ impl Program for Sqlserver {
                 },
             },
             // A query the host runs itself (the schema's fingerprint), its values bound as `@P1`, …
-            "query" => match self.connections.get_mut(&id) {
+            crate::Op::Query => match self.connections.get_mut(&id) {
                 None => closed(id),
-                Some(c) => {
-                    let params = request["params"].as_array().cloned().unwrap_or_default();
-                    let mut result = answers::rows(&mut c.client, sql, &params).await;
-                    if result.is_err() && c.lost().await {
-                        if let Err(failure) = c.reopen().await {
-                            return Some(failure);
-                        }
-                        result = answers::rows(&mut c.client, sql, &params).await;
-                    }
-                    match result {
-                        Ok(Ok(rows)) => json!({ "status": "rows", "rows": rows }),
-                        Ok(Err(e)) => json!({ "status": "error", "message": e.message, "code": e.code }),
-                        Err(e) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
-                    }
-                }
+                Some(c) => match c.rows(sql, &request["params"].as_array().cloned().unwrap_or_default()).await {
+                    Ok(Ok(rows)) => json!({ "status": "rows", "rows": rows }),
+                    Ok(Err(e)) => refused(&e),
+                    Err(failure) => failure,
+                },
             },
             // The schema's fingerprint, as every host reads it ([`schema`]).
-            "schema" => match self.connections.get_mut(&id) {
+            crate::Op::Schema => match self.connections.get_mut(&id) {
                 None => closed(id),
-                Some(c) => match answers::rows(&mut c.client, crate::engines::sqlserver::schema_fingerprint::QUERY, &[]).await {
+                Some(c) => match c.rows(crate::engines::sqlserver::schema_fingerprint::QUERY, &[]).await {
                     Ok(Ok(rows)) => crate::Schema::of(&rows, None).answer(),
-                    Ok(Err(e)) => json!({ "status": "error", "message": e.message, "code": e.code }),
-                    Err(e) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
+                    Ok(Err(e)) => refused(&e),
+                    Err(failure) => failure,
                 },
             },
             // The schema changed: what the engine was told about the old one is stale.
-            "forget" => match self.connections.get_mut(&id) {
+            crate::Op::Forget => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     c.answers.clear();
                     json!({ "status": "ok" })
                 }
             },
-            "close" => {
+            crate::Op::Close => {
                 if let Some(c) = self.connections.remove(&id) {
                     let _ = c.client.close().await;
                 }
                 json!({ "status": "ok" })
             }
-            _ => return None,
+            // Postgres's alone.
+            crate::Op::Describe => return None,
         })
     }
 }

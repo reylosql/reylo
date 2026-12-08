@@ -69,7 +69,7 @@ Generate the migration from your schema diff:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio
+  + added column users.bio
 ```
 
 Edit the generated SQL file directly whenever you also need data backfills:
@@ -254,9 +254,9 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ column payments.amount
+  ~ changed column payments.amount
 
-  ! It rewrites payments, copying every row while it blocks writes to it
+  ! rewrites payments, copying every row while it blocks writes to it
 ```
 
 For large tables, add a new column and backfill it in batches. Swap the columns in a later migration.
@@ -314,7 +314,7 @@ Removing a partition deletes its rows and is refused until `--drop` names it ([D
 ```terminal
 $ reylo migrate new drop_2026 --drop measurements.p2026
 ✓ Wrote reylo/migrations/20261104154000_drop_2026.sql
-  ! Drops the partition measurements.p2026 and its rows
+  ! drops partition measurements.p2026 and its rows
 ```
 
 ### Interrupted deploys and executable comments
@@ -344,9 +344,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! It blocks writes to users while it reads every row
-      ! It drops users.bio, which holds a value in 1403 rows on this database
-      ✗ It fails on this database: 8 rows break users_plan_check
+      ! blocks writes to users while it reads every row
+      ! drops users.bio, which holds a value in 1403 rows on this database
+      ✗ fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan in ('free','pro'));
 

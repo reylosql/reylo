@@ -5,12 +5,11 @@
 //! analyzed `QueryEntry[]` (with RTD `StatementDescriptor` on every query), writes its own files
 //! directly relative to the project root, and replies with one JSON-RPC 2.0 response line.
 
-use crate::analyze::{reported, untyped_params, Session};
+use crate::analyze::{check, failed_at, reported, Session};
 use reylo_engine::project::{self, Project};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::config::Generator;
-use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
 use reylo_migrate::commands::paint;
 use serde::{Deserialize, Serialize};
@@ -219,13 +218,6 @@ async fn run_all(
     };
 
     let dialect_version = DialectVersion { name: dialect.to_string(), version: session.version().to_string() };
-    let engine_dialect = match dialect {
-        "postgres" => Dialect::Postgres,
-        "mysql" => Dialect::Mysql,
-        "clickhouse" => Dialect::Clickhouse,
-        "sqlserver" => Dialect::Sqlserver,
-        _ => Dialect::Sqlite,
-    };
 
     // 1. Analyze every query first; abort before invoking generators if any query fails.
     let mut queries = Vec::with_capacity(sql_paths.len());
@@ -240,30 +232,22 @@ async fn run_all(
                 continue;
             }
         };
-        match session.analyze(&raw).await {
-            Ok(analysis) => {
-                let mut descriptor = analysis.descriptor(&raw, dialect_version.clone());
-                if project.strict_params() && analysis.diagnostics.is_empty() {
-                    descriptor.diagnostics.extend(untyped_params(&raw, &analysis, engine_dialect, project));
-                }
-                if !descriptor.diagnostics.is_empty() {
-                    for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
-                        eprintln!("{line}");
-                    }
-                    has_errors = true;
-                    continue;
-                }
-                queries.push(QueryEntry { file: rel, raw, descriptor });
-            }
-            Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => {
-                eprintln!("reylo generate: {rel}: {failure}");
+        // A statement's diagnostics are those `reylo analyze` reports, with its untyped parameters.
+        let descriptor = match check(&mut session, &raw, &dialect_version, dialect, project).await {
+            Ok((descriptor, _)) => descriptor,
+            Err(failure) => {
+                eprintln!("reylo generate: {}", failed_at(Some(&rel), &failure));
                 return 2;
             }
-            Err(Failure::Locked(message) | Failure::Error(message)) => {
-                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
-                has_errors = true;
+        };
+        if !descriptor.diagnostics.is_empty() {
+            for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
+                eprintln!("{line}");
             }
+            has_errors = true;
+            continue;
         }
+        queries.push(QueryEntry { file: rel, raw, descriptor });
     }
     if has_errors {
         return 1;

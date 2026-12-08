@@ -166,8 +166,7 @@ impl Connection {
         }
         match analyzed {
             Ok(analysis) => Ok((analysis, judged)),
-            Err(ReplayError::Host(e)) if e.kind == crate::HostErrorKind::Lost => Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() })),
-            Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
+            Err(e) => Err(crate::failed(&e, false)),
         }
     }
 }
@@ -255,11 +254,11 @@ impl Program for Clickhouse {
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
-        let op = request["op"].as_str()?;
+        let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
-            "open" => match connect(request["url"].as_str().unwrap_or_default()) {
+            crate::Op::Open => match connect(request["url"].as_str().unwrap_or_default()) {
                 Ok((server, version)) => {
                     self.next += 1;
                     self.connections.insert(self.next, Connection::new(server, version.clone()));
@@ -267,7 +266,7 @@ impl Program for Clickhouse {
                 }
                 Err(failure) => failure,
             },
-            "run" => match self.connections.get_mut(&id) {
+            crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql, request["label"].as_str()) {
                     Ok((analysis, None)) => json!({ "status": "analysis", "analysis": analysis }),
@@ -277,7 +276,7 @@ impl Program for Clickhouse {
             },
             // A query the host runs itself (a host's own catalog query), its rows as the server's JSON
             // writes them.
-            "query" => match self.connections.get(&id) {
+            crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
                 Some(c) => match c.server.ask(sql) {
                     Ok(Outcome::Rows(rows)) => json!({ "status": "rows", "rows": rows }),
@@ -286,7 +285,7 @@ impl Program for Clickhouse {
                 },
             },
             // The schema's fingerprint ([`crate::engines::clickhouse::schema_fingerprint`]).
-            "schema" => match self.connections.get_mut(&id) {
+            crate::Op::Schema => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.schema() {
                     Ok(schema) => schema.answer(),
@@ -294,18 +293,19 @@ impl Program for Clickhouse {
                 },
             },
             // The schema changed: what the engine was told about the old one is stale.
-            "forget" => match self.connections.get_mut(&id) {
+            crate::Op::Forget => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     c.clear();
                     json!({ "status": "ok" })
                 }
             },
-            "close" => {
+            crate::Op::Close => {
                 self.connections.remove(&id);
                 json!({ "status": "ok" })
             }
-            _ => return None,
+            // Postgres's alone.
+            crate::Op::Describe => return None,
         })
     }
 }
@@ -316,10 +316,24 @@ fn closed(id: u64) -> Value {
 
 /// The server a URL names, once it has answered as that login, and its `version()`.
 fn connect(url: &str) -> Result<(Server, String), Value> {
-    let server = Server::of(url).map_err(|message| json!({ "status": "error", "message": message }))?;
-    match server.ask("SELECT version()") {
+    let mut server = Server::of(url).map_err(|message| json!({ "status": "error", "message": message }))?;
+    match server.ask("SELECT version(), toUInt8(getSetting('readonly')), toUInt64(getSetting('lock_acquire_timeout'))") {
         Ok(Outcome::Rows(rows)) => {
-            let version = rows.first().and_then(|row| row.first()).and_then(Value::as_str).unwrap_or_default().to_string();
+            let row = rows.first().cloned().unwrap_or_default();
+            let version = row.first().and_then(Value::as_str).unwrap_or_default().to_string();
+            // A number as the server's JSON writes it: a 64-bit one in quotes.
+            let number = |at: usize| row.get(at).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            // Waiting on a table's lock at most as long as a connection may take to open, as every
+            // program does, so that a statement whose table a `TRUNCATE` or `DROP` waits on ends with
+            // a message: the server's own 120 seconds outlast a request. A shorter wait the user's
+            // settings give is kept, and a user who may not change it (read-only, or held to a value
+            // by a settings profile's constraint) keeps theirs: a request refused with it goes without.
+            if number(1) != Some(1) && number(2).is_none_or(|seconds| seconds == 0 || seconds > LOCK_WAIT) {
+                let before = server.set("lock_acquire_timeout", Some(&LOCK_WAIT.to_string()));
+                if !matches!(server.ask("SELECT 1"), Ok(Outcome::Rows(_))) {
+                    server.set("lock_acquire_timeout", before.as_deref());
+                }
+            }
             match too_old(&version) {
                 Some(message) => Err(json!({ "status": "error", "message": message })),
                 None => Ok((server, version)),
@@ -329,6 +343,9 @@ fn connect(url: &str) -> Result<(Server, String), Value> {
         Err(e) => Err(json!({ "status": "unreachable", "message": e })),
     }
 }
+
+/// How many seconds a request waits on a table's lock ([`connect`]).
+const LOCK_WAIT: u64 = 10;
 
 /// The first release Reylo types statements on: since 25.11 the HTTP interface answers an error
 /// with the error alone, whatever format was asked for, and marks one that ends a result after
@@ -347,6 +364,8 @@ fn too_old(version: &str) -> Option<String> {
 fn failure(server: &Server, outcome: Outcome) -> Value {
     match outcome {
         Outcome::Refused { message, code, status } if status == 401 || status == 403 || code.as_deref().is_some_and(|c| REFUSED.contains(&c)) => json!({ "status": "refused", "message": message, "code": code }),
+        // A table's lock, answered as on every request ([`answers::lock`]).
+        Outcome::Refused { code, .. } if answers::lock(code.as_deref()).is_some() => crate::failed(&ReplayError::Host(answers::lock(code.as_deref()).expect("matched")), false),
         Outcome::Refused { message, code, .. } => json!({ "status": "error", "message": message, "code": code }),
         Outcome::Foreign(what) => json!({ "status": "error", "message": format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not: the URL is the one an app gives @clickhouse/client, after clickhouse+, as clickhouse+http://localhost:8123", server.place()) }),
         Outcome::Rows(_) | Outcome::Typed(..) => json!({ "status": "error", "message": "the server answered with rows where none were asked for" }),

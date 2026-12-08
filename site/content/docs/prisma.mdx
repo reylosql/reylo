@@ -367,8 +367,8 @@ Reylo Migrate splits the migration in two so neither blocks writes while validat
 $ reylo migrate new tags_not_null
 ✓ Wrote reylo/migrations/20261126053029_tags_not_null.sql
 ✓ Wrote reylo/migrations/20261126053030_tags_not_null_2.sql
-  ~ column users.tags
-  + constraint users_tags_no_nulls on users
+  ~ changed column users.tags
+  + added constraint users_tags_no_nulls on users
 ```
 
 ## Migrations
