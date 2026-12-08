@@ -1,12 +1,13 @@
 ---
-title: "Filtering and sorting"
+title: "Dynamic queries"
 ---
 
-## Filtering and sorting
+## Dynamic queries
 
-Filter and sort a list query at run time with `.with()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
+Filter, sort, page, and count a list query at run time with `.with()`. Values bind as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
+// @hover: page $title
 declare const db: import("postgres").Sql;
 declare const search: string | undefined;
 // ---cut---
@@ -31,11 +32,31 @@ where user_id = :user_id
 
 Calling `.with()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too. These helpers are in preview and may change in a future release.
 
+<Accordions>
+<Accordion title="Generated SQL" id="dynamic-queries-sql">
+
+Reylo wraps your statement unchanged inside an outer query:
+
+```sql
+select * from (
+  select id, title, published_at from posts where user_id = $1
+) reylo_query
+where (reylo_query."title" ilike $2)
+order by reylo_query."published_at" desc nulls last
+limit $3
+```
+
+Filters and sorts sit directly in the outer query. Postgres, MySQL, and SQLite flatten that wrapper into your statement so the planner uses your indexes. With `count()`, Reylo wraps the query as `select count(*) from (…) reylo_query where …`.
+
+</Accordion>
+</Accordions>
+
 ### Filters
 
 Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:
 
 ```ts twoslash dialect="postgres"
+// @hover: rows
 declare const db: import("postgres").Sql;
 declare const since: string | undefined;
 // ---cut---
@@ -55,6 +76,7 @@ Multiple `where` filters join with `and`, each wrapped in parentheses so an `or`
 Use the `sql` tag for reusable or dynamic fragments. Nesting a `sql` fragment inside `where` or `orderBy` inlines its SQL:
 
 ```ts twoslash dialect="postgres"
+// @hover: rows
 declare const db: import("postgres").Sql;
 // ---cut---
 import { sql, where } from "reylo";
@@ -67,62 +89,33 @@ const rows = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-### Sort order and pagination
+### Sorting
 
-Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag, then page with `limit()` and `offset()`. Multiple `orderBy` sorts apply in the order given:
+Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multiple `orderBy` sorts apply in the order given:
 
 ```ts twoslash dialect="postgres"
+// @hover: rows
 declare const db: import("postgres").Sql;
 // ---cut---
-import { limit, offset, orderBy } from "reylo";
+import { orderBy } from "reylo";
 import userPosts from "./user_posts.sql";
 
-const page = await userPosts
+const rows = await userPosts
   .with(
     orderBy`${userPosts.$published_at} desc nulls last`,
     orderBy`${userPosts.$id} asc`,
-    limit(20),
-    offset(40),
   )
   .run(db, { user_id: 3 });
 ```
 
-Both `limit()` and `offset()` take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
-
-### Row counts
-
-Pass `count()` last to count the rows your filters keep. Calling `.run()` resolves to a `number`:
+Choose a sort from a request through a fixed map of `sql` fragments, rather than interpolating request strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
 
 ```ts twoslash dialect="postgres"
+// @hover: rows
 declare const db: import("postgres").Sql;
-declare const search: string | undefined;
+declare const input: { sort?: "newest" | "title" };
 // ---cut---
-import { count, limit, orderBy, where } from "reylo";
-import userPosts from "./user_posts.sql";
-
-let posts = userPosts;
-if (search !== undefined) {
-  posts = posts.with(where`${userPosts.$title} ilike ${`%${search}%`}`);
-}
-
-const page = await posts
-  .with(orderBy`${userPosts.$published_at} desc`, limit(20))
-  .run(db, { user_id: 3 });
-const total = await posts.with(count()).run(db, { user_id: 3 });
-//    ^?
-```
-
-Any `orderBy` sort is dropped when counting, since order never changes a count. Passing `limit()` or `offset()` with `count()` throws. A count query has no `$` columns.
-
-### Untrusted input
-
-Choose dynamic sorts from a fixed map of `sql` fragments rather than interpolating request strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
-
-```ts twoslash dialect="postgres"
-declare const db: import("postgres").Sql;
-declare const input: { search?: string; sort?: "newest" | "title"; page?: number };
-// ---cut---
-import { limit, offset, orderBy, sql, where } from "reylo";
+import { orderBy, sql } from "reylo";
 import userPosts from "./user_posts.sql";
 
 const sorts = {
@@ -130,36 +123,74 @@ const sorts = {
   title: sql`${userPosts.$title} asc`,
 };
 
-let posts = userPosts;
-if (input.search) {
-  posts = posts.with(where`${userPosts.$title} ilike ${`%${input.search}%`}`);
-}
+const rows = await userPosts
+  .with(orderBy`${sorts[input.sort ?? "newest"]}`)
+  .run(db, { user_id: 3 });
+```
 
-const rows = await posts
+### Pagination
+
+Page with `limit()` and `offset()`:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+declare const input: { page?: number };
+// ---cut---
+import { limit, offset, orderBy } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const rows = await userPosts
   .with(
-    orderBy`${sorts[input.sort ?? "newest"]}`,
+    orderBy`${userPosts.$id} desc`,
     limit(20),
     offset(((input.page ?? 1) - 1) * 20),
   )
   .run(db, { user_id: 3 });
 ```
 
-### Generated SQL
+Both take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
 
-Reylo wraps your statement unchanged inside an outer query:
+To page by cursor, filter past the last row you returned and sort the same way. An index then serves each page directly:
 
-```sql
-select * from (
-  select id, title, published_at from posts where user_id = $1
-) reylo_query
-where (reylo_query."title" ilike $2)
-order by reylo_query."published_at" desc nulls last
-limit $3
+```ts twoslash dialect="postgres"
+// @hover: next
+declare const db: import("postgres").Sql;
+declare const lastId: number;
+// ---cut---
+import { limit, orderBy, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const next = await userPosts
+  .with(where`${userPosts.$id} < ${lastId}`, orderBy`${userPosts.$id} desc`, limit(20))
+  .run(db, { user_id: 3 });
 ```
 
-Filters and sorts sit directly in the outer query. Postgres, MySQL, and SQLite flatten that wrapper into your statement so the planner uses your indexes. With `count()`, Reylo wraps the query as `select count(*) from (…) reylo_query where …`.
+### Row counts
 
-### Query rules
+Pass `count()` last to count the rows your filters keep. Calling `.run()` resolves to a `number`:
+
+```ts twoslash dialect="postgres"
+// @hover: total
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { count, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+let posts = userPosts;
+if (search !== undefined) {
+  posts = posts.with(where`${userPosts.$title} ilike ${`%${search}%`}`);
+}
+
+const total = await posts.with(count()).run(db, { user_id: 3 });
+//    ^?
+```
+
+Any `orderBy` sort is dropped when counting, since order never changes a count. Passing `limit()` or `offset()` with `count()` throws. A count query has no `$` columns.
+
+<Accordions>
+<Accordion title="Query rules" id="dynamic-queries-rules">
 
 A query using `.with()` clauses must follow these rules:
 
@@ -169,3 +200,6 @@ A query using `.with()` clauses must follow these rules:
 - **Matching query columns.** Columns in a filter or sort must belong to that query. Passing another query's column that this one lacks is a type error.
 - **Clause order.** Pass filters and sorts in any order before `limit()` or `offset()`. Place `count()` last, with no `limit()` or `offset()`.
 - **Postgres, MySQL, and SQLite.** ClickHouse is not supported.
+
+</Accordion>
+</Accordions>
