@@ -55,6 +55,14 @@ fn fold(name: &str) -> String {
 /// rebuilds its table.
 const ROWID_NAMES: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
+/// The names a rebuild reads a table's rowid by and writes it by: one no column of the old table
+/// takes, and one no column of the new takes. None where either takes all three, and no copy can
+/// keep the rowid.
+fn rowid_names(old: &[String], new: &[String]) -> Option<(&'static str, &'static str)> {
+    let free = |names: &[String]| ROWID_NAMES.into_iter().find(|n| !names.iter().any(|c| c == n));
+    Some((free(old)?, free(new)?))
+}
+
 /// A name as a statement writes it: bare where it can be, else in double quotes.
 fn quote(name: &str) -> String {
     let bare = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -916,6 +924,12 @@ impl Shape {
         self.new_parts.iter().filter_map(|p| Some((p.tokens[0].text.clone(), self.filled_from.get(p.column.as_deref()?)?.clone()))).collect()
     }
 
+    /// The names a rebuild reads its rowid by and writes it by ([`rowid_names`]).
+    fn rowid(&self) -> Option<(&'static str, &'static str)> {
+        let names = |columns: &[(String, String)]| columns.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
+        rowid_names(&names(&self.old_columns), &names(&self.new_columns))
+    }
+
     /// Every column either side names.
     fn named(&self) -> Vec<String> {
         self.old_columns.iter().chain(self.new_columns.iter()).map(|(c, _)| c.clone()).collect()
@@ -935,7 +949,7 @@ impl Shape {
 
     /// The full-text indexes the change leaves stale.
     fn reindexed(&self, schemas: Option<&(Schema, Schema)>) -> Vec<String> {
-        reindexed(&self.a, &self.b, &self.renamed, &self.old_parts, &self.new_parts, &self.named(), self.reshaped, schemas)
+        reindexed(&self.a, &self.b, &self.renamed, &self.old_parts, &self.new_parts, self.rowid(), self.reshaped, schemas)
     }
 }
 
@@ -1227,7 +1241,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     going.sort();
     let mut out: Vec<String> = going.into_iter().rev().map(|(_, drop)| drop).collect();
     out.extend(std::iter::once(&s).chain(changed()).flat_map(Shape::warnings));
-    let (copied, named) = (s.copied(), s.named());
+    let copied = s.copied();
     let texts: Vec<String> = std::iter::once(target.clone()).chain(carried.iter().map(|(text, ..)| text.clone())).collect();
     // A name no object of the schema has, nor one of `used`: `base`, else `base` and a number.
     let free = |base: String, used: &BTreeSet<String>| -> String {
@@ -1322,15 +1336,13 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         // made `as select` names a read of the rowid `rowid` whatever name read it, and a column
         // read from another by that other's name.
         let mut reads: Vec<String> = Vec::new();
-        let lists = std::iter::once((&copied, &named, s.sources())).chain(carried.iter().map(|(_, copied, named, own)| (copied, named, own.as_ref().map(Shape::sources).unwrap_or_default())));
-        for (((x, y), text), (copied, names, sources)) in family.iter().zip(&texts).zip(lists) {
+        let lists = std::iter::once((&copied, s.rowid(), s.sources())).chain(carried.iter().map(|(_, copied, named, own)| (copied, own.as_ref().map_or_else(|| rowid_names(named, named), Shape::rowid), own.as_ref().map(Shape::sources).unwrap_or_default())));
+        for (((x, y), text), (copied, rowid, sources)) in family.iter().zip(&texts).zip(lists) {
             let mut kept = copied.clone();
             let mut read: Vec<String> = copied.iter().map(|c| sources.get(c).map_or_else(|| c.clone(), |from| format!("{from} as {c}"))).collect();
-            if x.bare_rowid && y.bare_rowid {
-                if let Some(rowid) = ROWID_NAMES.into_iter().find(|n| !names.iter().any(|c| c == n)) {
-                    kept.insert(0, rowid.to_string());
-                    read.insert(0, if rowid == "rowid" { rowid.to_string() } else { format!("{rowid} as {rowid}") });
-                }
+            if let Some((from, into)) = rowid.filter(|_| x.bare_rowid && y.bare_rowid) {
+                kept.insert(0, into.to_string());
+                read.insert(0, if (from, into) == ("rowid", "rowid") { into.to_string() } else { format!("{from} as {into}") });
             }
             members.push((x.name.clone(), kept.join(", "), text.clone(), x.autoincrement && y.autoincrement));
             reads.push(read.join(", "));
@@ -1437,9 +1449,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         out.push(rewrite(create, &tokens, |k, _| if k == name { Some(quote(&scratch)) } else if k == table { Some(on.clone()) } else { None }));
         passing.push(scratch);
     }
-    copy_rows(&mut out, a, b, &scratches[&fold(&a.name)].0, copied, &named, &s.sources());
+    copy_rows(&mut out, a, b, &scratches[&fold(&a.name)].0, copied, s.rowid(), &s.sources());
     for ((x, y), (_, copied, named, own)) in family[1..].iter().zip(&carried) {
-        copy_rows(&mut out, x, y, &scratches[&fold(&x.name)].0, copied.clone(), named, &own.as_ref().map(Shape::sources).unwrap_or_default());
+        copy_rows(&mut out, x, y, &scratches[&fold(&x.name)].0, copied.clone(), own.as_ref().map_or_else(|| rowid_names(named, named), Shape::rowid), &own.as_ref().map(Shape::sources).unwrap_or_default());
     }
     // Children first, so that no drop has a row left to fire an action on.
     for &k in &drops {
@@ -1529,7 +1541,7 @@ fn external_content(tokens: &[Token]) -> Option<(String, Vec<String>, String)> {
 /// changes, as the view's rows are not read here. Each runs once the plan's renames are done, and
 /// not at all where the plan makes the index again (`finish`).
 #[allow(clippy::too_many_arguments)]
-fn reindexed(a: &Info, b: &Info, renamed: &BTreeMap<String, String>, old_parts: &[Part], new_parts: &[Part], named: &[String], reshaped: bool, schemas: Option<&(Schema, Schema)>) -> Vec<String> {
+fn reindexed(a: &Info, b: &Info, renamed: &BTreeMap<String, String>, old_parts: &[Part], new_parts: &[Part], rowid: Option<(&str, &str)>, reshaped: bool, schemas: Option<&(Schema, Schema)>) -> Vec<String> {
     let Some((from, to)) = schemas else { return Vec::new() };
     let table = fold(&a.name);
     let old_name = |c: &str| renamed.get(c).cloned().unwrap_or_else(|| c.to_string());
@@ -1553,7 +1565,7 @@ fn reindexed(a: &Info, b: &Info, renamed: &BTreeMap<String, String>, old_parts: 
             (false, false) if ROWID_NAMES.contains(&key) => {
                 // The rowid is copied where neither table has a column that is it, and is the
                 // column that is it, copied, where both have that one.
-                let copied = a.bare_rowid && b.bare_rowid && ROWID_NAMES.into_iter().any(|n| !named.iter().any(|c| c == n));
+                let copied = a.bare_rowid && b.bare_rowid && rowid.is_some();
                 let aliased = b.alias.as_deref().is_some_and(|c| a.alias.as_deref() == Some(old_name(c).as_str()));
                 copied || aliased
             }
@@ -1964,14 +1976,14 @@ fn defers(from: &Schema, to: &Schema, id: &str, decided: Renamed) -> bool {
 }
 
 /// What copies a table's rows into its rebuild, named `scratch`: the columns `copied` names, each
-/// from the column `sources` names for it where there is one, its rowid where no column is it, and
-/// AUTOINCREMENT's counter, which can be past every row's key.
-fn copy_rows(out: &mut Vec<String>, a: &Info, b: &Info, scratch: &str, mut copied: Vec<String>, named: &[String], sources: &BTreeMap<String, String>) {
+/// from the column `sources` names for it where there is one, its rowid by the names `rowid` reads
+/// and writes it by ([`rowid_names`]), and AUTOINCREMENT's counter, which can be past every row's key.
+fn copy_rows(out: &mut Vec<String>, a: &Info, b: &Info, scratch: &str, mut copied: Vec<String>, rowid: Option<(&str, &str)>, sources: &BTreeMap<String, String>) {
     let (table, quoted) = (quote(&a.name), quote(scratch));
-    if a.bare_rowid && b.bare_rowid {
-        if let Some(rowid) = ROWID_NAMES.into_iter().find(|n| !named.iter().any(|c| c == n)) {
-            copied.insert(0, rowid.to_string());
-        }
+    let mut sources = sources.clone();
+    if let Some((from, into)) = rowid.filter(|_| a.bare_rowid && b.bare_rowid) {
+        copied.insert(0, into.to_string());
+        sources.insert(into.to_string(), from.to_string());
     }
     if !copied.is_empty() {
         let read = copied.iter().map(|c| sources.get(c).unwrap_or(c).as_str()).collect::<Vec<_>>().join(", ");

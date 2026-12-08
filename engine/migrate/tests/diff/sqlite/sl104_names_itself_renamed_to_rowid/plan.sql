@@ -1,4 +1,4 @@
-create table reylo_aside_notes as select _rowid_ as _rowid_, lookup as rowid, body from notes;
+create table reylo_aside_notes as select rowid as _rowid_, lookup as rowid, body from notes;
 drop table notes;
 create table notes (rowid integer, body text check ("notes".body <> ''));
 insert into notes (_rowid_, rowid, body) select _rowid_, rowid, body from reylo_aside_notes;
