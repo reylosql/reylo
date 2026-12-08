@@ -207,13 +207,13 @@ $ reylo migrate deploy --dry-run
 ✓ This database matches its migrations
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
-    · 20261208083213_drop_name.sql
-      ! It drops app.repos.name, which holds no value on this database
-      ✗ It drops app.repos.name, which view acme.recent depends on, so the deploy would fail
+    · 20261208093945_drop_name.sql
+      ! drops app.repos.name, which holds no value on this database
+      ✗ drops app.repos.name, which view acme.recent depends on, so the deploy would fail
 
 ✗ The deploy would reach objects its migrations didn't make
   Change them so they no longer depend on what it drops, then try again:
-    reylo migrate deploy --dry-run
+    reylo migrate deploy --dry-run --url <url>
 ```
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
