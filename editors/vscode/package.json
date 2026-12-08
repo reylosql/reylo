@@ -3,7 +3,7 @@
   "displayName": "Reylo",
   "description": "SQL errors, inferred types, completion and go-to-definition from your database",
   "version": "0.0.1",
-  "publisher": "reylosql",
+  "publisher": "reylo",
   "license": "MIT",
   "repository": {
     "type": "git",
