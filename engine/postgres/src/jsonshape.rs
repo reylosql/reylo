@@ -2713,7 +2713,7 @@ mod tests {
     fn a_lateral_subquery_is_read_in_its_own_context_and_the_items_left_of_it() {
         let p = shapes("SELECT u.id, x.items FROM users u LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('sku', p.sku)) AS items FROM products p WHERE p.org_id = u.org_id) x ON true");
         assert_eq!(p.columns.len(), 1);
-        assert_eq!(p.columns[0].0, "items");
+        assert_eq!(p.columns[0].0, 1, "the second target");
         // On the nullable side of a LEFT JOIN, the whole value may be NULL.
         assert!(matches!(&p.columns[0].1, Shape::Array { non_null: false, .. }));
         assert_eq!(p.probes[0].sql, "SELECT p.sku AS a0 FROM products p WHERE p.org_id = u.org_id");
@@ -2741,17 +2741,26 @@ mod tests {
         assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE jsonb_build_object('a', 1) END AS o FROM t"), None));
         assert!(matches!(first("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) ELSE '{}' END AS o FROM t"), None));
         // A CASE whose ELSE builds goes by the constructor's name, one whose ELSE is NULL by `case`.
-        assert_eq!(shapes("SELECT CASE WHEN id > 1 THEN NULL ELSE jsonb_build_object('a', 1) END FROM t").columns[0].0, "jsonb_build_object");
-        assert_eq!(shapes("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) END FROM t").columns[0].0, "case");
+        assert_eq!(first_name("SELECT CASE WHEN id > 1 THEN NULL ELSE jsonb_build_object('a', 1) END FROM t").as_deref(), Some("jsonb_build_object"));
+        assert_eq!(first_name("SELECT CASE WHEN id > 1 THEN jsonb_build_object('a', 1) END FROM t").as_deref(), Some("case"));
+    }
+
+    /// The name Postgres gives the first target of `sql`, as [`target_name`] reads it.
+    fn first_name(sql: &str) -> Option<String> {
+        let parsed = crate::stack::parse(sql).unwrap();
+        let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts[0].stmt.as_deref().and_then(|n| n.node.as_ref()) else { panic!("{sql}") };
+        let Some(NodeEnum::ResTarget(rt)) = s.target_list[0].node.as_ref() else { panic!("{sql}") };
+        target_name(rt)
     }
 
     #[test]
     fn a_target_without_an_alias_goes_by_the_name_postgres_gives_it() {
-        let names = |sql: &str| shapes(sql).columns.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-        assert_eq!(names("SELECT jsonb_build_object('k', 1)::jsonb FROM team"), vec!["jsonb_build_object"]);
-        assert_eq!(names("SELECT coalesce(jsonb_agg(id), '[]')::json FROM team"), vec!["coalesce"]);
-        assert_eq!(names("SELECT (SELECT jsonb_agg(id) AS ids FROM team)::jsonb"), vec!["ids"]);
-        assert_eq!(names("SELECT (SELECT jsonb_agg(id) FROM team)"), vec!["jsonb_agg"]);
+        assert_eq!(first_name("SELECT jsonb_build_object('k', 1)::jsonb FROM team").as_deref(), Some("jsonb_build_object"));
+        assert_eq!(first_name("SELECT coalesce(jsonb_agg(id), '[]')::json FROM team").as_deref(), Some("coalesce"));
+        assert_eq!(first_name("SELECT (SELECT jsonb_agg(id) AS ids FROM team)::jsonb").as_deref(), Some("ids"));
+        assert_eq!(first_name("SELECT (SELECT jsonb_agg(id) FROM team)").as_deref(), Some("jsonb_agg"));
+        assert_eq!(first_name("SELECT jsonb_build_object('a', t.id) FROM todos t").as_deref(), Some("jsonb_build_object"));
+        assert_eq!(first_name("SELECT coalesce(jsonb_agg(t.id), '[]'::jsonb) FROM todos t").as_deref(), Some("coalesce"));
     }
 
     #[test]
@@ -2762,12 +2771,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unaliased_constructor_takes_the_name_postgres_gives_it() {
-        assert_eq!(shapes("SELECT jsonb_build_object('a', t.id) FROM todos t").columns[0].0, "jsonb_build_object");
-        assert_eq!(
-            shapes("SELECT coalesce(jsonb_agg(t.id), '[]'::jsonb) FROM todos t").columns.first().map(|c| c.0.as_str()),
-            Some("coalesce")
-        );
+    fn an_unaliased_constructor_has_its_shape_at_its_place() {
+        assert_eq!(shapes("SELECT t.*, jsonb_build_object('a', t.id) FROM todos t").columns[0].0, 1);
     }
 
     #[test]

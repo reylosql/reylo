@@ -17,6 +17,6 @@ with_object.sql: many () -> { post: jsonb { id: int8, title: text(¬NUL) } }
 with_param.sql: many (p: text(¬NUL)) -> { j: jsonb { id: int8, p: text(¬NUL)? } }
 with_probe_budget.sql: many () -> { a: jsonb { posts: ({ id: int8, title: text(¬NUL) })[]? }, b1: jsonb { id: int8 }?, b2: jsonb { id: int8 }?, b3: jsonb { id: int8 }?, b4: jsonb { id: int8 }?, b5: jsonb { id: int8 }?, b6: jsonb { id: int8 }? }
 with_renamed.sql: many () -> { j: jsonb { id: int8 } }
-with_star.sql: many () -> { j: jsonb }
+with_star.sql: many () -> { j: jsonb { id: int8 } }
 with_ungrouped_agg.sql: one () -> { titles: jsonb text(¬NUL)[]? }
 with_union.sql: many () -> { j: jsonb }
