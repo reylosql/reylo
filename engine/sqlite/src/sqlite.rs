@@ -440,14 +440,17 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
 /// gives it, and a row keyed by it changes from run to run. A name of a number past 4 beside a
 /// column of its own name, or of another number of it, is refused, where neither the statement nor
 /// the schema writes it: a name either writes, as an alias `"09:30"` beside `"09:00"` or a column
-/// a `create table … as` stored, is the same each time.
+/// a `create table … as` stored, is the same each time. SQLite finds two names the same as it
+/// compares names, with ASCII's letters in either case, and a name is written bare or in quotes
+/// that double a quote it holds.
 fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
     let numbered = |name: &str| name.rsplit_once(':').and_then(|(base, n)| (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (base.to_string(), n.parse::<u64>().unwrap_or(u64::MAX))));
     let mut found = Vec::new();
     for (i, column) in analysis.columns.iter().enumerate() {
         let Some((base, _)) = numbered(&column.name).filter(|&(_, n)| n > 4) else { continue };
-        let beside = analysis.columns.iter().enumerate().any(|(k, other)| k != i && (other.name == base || numbered(&other.name).is_some_and(|(b, _)| b == base)));
-        let written = sql.contains(column.name.as_str()) || ddl.iter().any(|d| d.contains(column.name.as_str()));
+        let beside = analysis.columns.iter().enumerate().any(|(k, other)| k != i && (other.name.eq_ignore_ascii_case(&base) || numbered(&other.name).is_some_and(|(b, _)| b.eq_ignore_ascii_case(&base))));
+        let spellings: Vec<String> = std::iter::once(column.name.clone()).chain(['"', '`', '\''].map(|q| column.name.replace(q, &format!("{q}{q}")))).collect();
+        let written = std::iter::once(sql).chain(ddl.iter().map(String::as_str)).any(|text| spellings.iter().any(|name| text.contains(name.as_str())));
         if beside && !written {
             let message = format!("Column {} is one of several columns named {base}, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema or prepares the statement, so its name differs from run to run. Give the columns names of their own with `as` where the view, subquery or WITH query makes them.", i + 1);
             found.push(crate::analysis::diag(message, 0, sql.trim_end().len(), crate::analysis::UNNAMED_COLUMN));
@@ -5596,14 +5599,14 @@ mod tests {
             "create view v0 as select * from t0 a1 join t0 a2 on a1.c0 = a2.c0 join t0 a3 on a1.c0 = a3.c0",
             "create view v1 as select * from v0 a4 join v0 a6 on a4.c0 = a6.c0",
         ];
-        let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
-        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
-        let host = Host::new(&answers);
-        let sql = "select * from v1";
-        let a = analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered");
+        let a = over(&ddl, "select * from v1");
         assert!(a.columns.is_empty(), "{:?}", a.columns);
         assert_eq!(a.diagnostics.len(), 1, "{:?}", a.diagnostics);
         assert!(a.diagnostics[0].message.starts_with("Column 6 is one of several columns named c0, "), "{}", a.diagnostics[0].message);
+        // SQLite finds `ID` the same name as `id`, and draws the sixth's number all the same.
+        let a = over(&[], "select * from (select 1 as id, 2 as id, 3 as id, 4 as id, 5 as id, 6 as ID)");
+        assert!(a.columns.is_empty(), "{:?}", a.columns);
+        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of several columns named ID, "), "{}", a.diagnostics[0].message);
     }
 
     #[test]
@@ -5612,17 +5615,23 @@ mod tests {
         let a = analyzed("select 1 as \"09:00\", 2 as \"09:30\", 3 as \"09:45\"");
         assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
         assert_eq!(a.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["09:00", "09:30", "09:45"]);
+        // A name written in quotes doubles a quote it holds.
+        let a = over(&["create table slots (\"a\"\"b:00\" text, \"a\"\"b:30\" text)"], "select * from slots");
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a\"b:00", "a\"b:30"]);
     }
 
-    /// The whole path, schema query included, as the host drives it.
-    fn analyzed(sql: &str) -> Analysis {
-        let ddl = [
-            "create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)",
-        ];
+    /// The whole path over a schema of the test's own.
+    fn over(ddl: &[&str], sql: &str) -> Analysis {
         let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
         let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
         let host = Host::new(&answers);
         analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered")
+    }
+
+    /// The whole path, schema query included, as the host drives it.
+    fn analyzed(sql: &str) -> Analysis {
+        over(&["create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)"], sql)
     }
 
     /// What a SQLite with none of the optional families lists, as [`FUNCTIONS_QUERY`]'s rows: the
