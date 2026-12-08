@@ -1586,7 +1586,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
             where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {}
               and not exists (select 1 from pg_depend e where e.classid = 'pg_type'::regclass and e.objid = c.reltype and e.deptype = 'e')",
-            identity_options("a"),
+            identity_options("a", false),
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
@@ -2091,14 +2091,17 @@ pub(crate) fn statistics_def(def: &str) -> String {
     format!("{head} ON {} FROM {tail}", items.join(", "))
 }
 
-pub(crate) fn identity_options(att: &str) -> String {
+/// An identity column's sequence options, each one that differs from its default: SQL that gives
+/// them as one string for the column `att`. Where `cache_always`, the cache is written even at its
+/// default of 1, since Aurora DSQL makes an identity only with an explicit cache.
+pub(crate) fn identity_options(att: &str, cache_always: bool) -> String {
     format!(
         "(select nullif(concat_ws(' ',
             case when s.seqstart <> case when s.seqincrement > 0 then s.seqmin else s.seqmax end then 'start with ' || s.seqstart end,
             case when s.seqincrement <> 1 then 'increment by ' || s.seqincrement end,
             case when s.seqmin <> case when s.seqincrement > 0 then 1 else case s.seqtypid when 'int2'::regtype then -32768 when 'int4'::regtype then -2147483648 else -9223372036854775808 end end then 'minvalue ' || s.seqmin end,
             case when s.seqmax <> case when s.seqincrement < 0 then -1 else case s.seqtypid when 'int2'::regtype then 32767 when 'int4'::regtype then 2147483647 else 9223372036854775807 end end then 'maxvalue ' || s.seqmax end,
-            case when s.seqcache <> 1 then 'cache ' || s.seqcache end,
+            case when s.seqcache <> 1 or {cache_always} then 'cache ' || s.seqcache end,
             case when s.seqcycle then 'cycle' end), '')
           from pg_depend d join pg_sequence s on s.seqrelid = d.objid
           where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = {att}.attrelid and d.refobjsubid = {att}.attnum and d.deptype = 'i')"

@@ -813,7 +813,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             order by a.attrelid, a.attnum",
             // Postgres 18 records a column's NOT NULL as a constraint, which may be kept from the
             // table's children (NO INHERIT).
-            crate::catalog::identity_options("a"),
+            crate::catalog::identity_options("a", db.is_dsql()),
             if version >= 180000 {
                 "coalesce((select co.connoinherit from pg_constraint co where co.conrelid = a.attrelid and co.contype = 'n' and co.conkey = array[a.attnum]), false) as noinherit,
                   (select format('%I', co.conname) from pg_constraint co where co.conrelid = a.attrelid and co.contype = 'n' and co.conkey = array[a.attnum]) as nn_name,
