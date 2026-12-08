@@ -171,7 +171,7 @@ reylo migrate init --url <url>
 reylo migrate history push --url <other-url>
 ```
 
-The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own.
+The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own. A deployed database may run it at the next deploy, so skip existing rows. For example, `insert or ignore` skips a row whose unique key is taken.
 
 ### Foreign keys and referencing tables
 
