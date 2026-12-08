@@ -1536,7 +1536,8 @@ pub(crate) fn select_text(version: i32, items: &[Node], from: &[Node], filter: O
 /// Per target of `sql`'s select list, or of a write's RETURNING list ([`top_context`]), that is a
 /// `*`, `x.*` or `(row).*` ([`crate::infer::spreads`]): the statement selecting it alone over the
 /// statement's FROM, whose describe has as many columns as it expands to. `None` for every other
-/// target. A RETURNING list's old and new rows are read as the target relation's.
+/// target, and for one that reads a placeholder. A RETURNING list's old and new rows are read as
+/// the target relation's.
 pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
     crate::stack::run(|| {
         let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
@@ -1552,7 +1553,9 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
             .iter()
             .map(|target| {
                 let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
-                let val = rt.val.as_deref().filter(|v| crate::infer::spreads(v))?;
+                // A placeholder the probe writes as an untyped NULL may resolve another overload of
+                // a call, of another width (`(f($1)).*`): such a `*`'s width is left unknown.
+                let val = rt.val.as_deref().filter(|v| crate::infer::spreads(v) && !contains_param(*v))?;
                 let val = rows.as_ref().map_or_else(|| val.clone(), |rows| rows.returned(val).0);
                 select_text(version, &[val], &from, None, with.as_ref())
             })
@@ -2768,6 +2771,12 @@ mod tests {
         assert!(shapes("SELECT jsonb_build_object('a', t.id) AS x FROM todos t UNION ALL SELECT jsonb_build_object('a', t.id) FROM todos t")
             .columns
             .is_empty());
+    }
+
+    #[test]
+    fn a_star_is_probed_alone_over_the_statements_from_unless_it_reads_a_placeholder() {
+        let probes = star_probes("SELECT $1::int AS seed, (f($1)).*, t.*, jsonb_build_object('x', 1) AS j FROM t WHERE t.id = $2");
+        assert_eq!(probes, [None, None, Some("SELECT t.* FROM t".to_string()), None]);
     }
 
     #[test]
