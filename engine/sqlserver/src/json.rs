@@ -466,7 +466,7 @@ mod tests {
         assert!(matches!(&p.columns[4], Some(Json::Tuple { skips_nulls: true, .. })));
         // Several objects with no array around them are no JSON document: the column stays text.
         assert_eq!(p.columns[5], None);
-        // A `*` leaves every column untyped.
+        // A `*` is the columns the other items leave, so the item after it keeps its shape.
         let starred = planned("select *, (select id from t for json path) as j from t");
         assert_eq!(starred.widths, [None, Some(1)]);
         assert!(matches!(starred.columns.as_slice(), [None, Some(Json::Array { .. })]));

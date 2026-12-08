@@ -53,7 +53,6 @@ use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand, Shared};
 use crate::returning::Rows;
-pub use reylo_engine_core::analysis::{by_column, places};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node, ParseResult, RawStmt, SelectStmt};
 use std::collections::{HashMap, HashSet};
 
@@ -3508,10 +3507,10 @@ pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
     })
 }
 
-/// Each target's place among `sql`'s `count` result columns ([`places`]), where only a target that
+/// Each target's place among `sql`'s `count` result columns ([`crate::analysis::places`]), where only a target that
 /// is no `*` has a width the SQL alone says. Empty where [`target_widths`] has none.
 pub fn target_places(sql: &str, count: usize) -> Vec<Option<std::ops::Range<usize>>> {
-    target_widths(sql).map(|widths| places(&widths, count)).unwrap_or_default()
+    target_widths(sql).map(|widths| crate::analysis::places(&widths, count)).unwrap_or_default()
 }
 
 fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
@@ -4815,6 +4814,11 @@ fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Column
     let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
         let Some(NodeEnum::List(list)) = row.node.as_ref() else { return Plan::default() };
+        // `(row).*` is as many values as the row has fields, none at all included, which leaves
+        // the items and the columns out of line.
+        if list.items.iter().any(spreads) {
+            return Plan::default();
+        }
         rows.push(list.items.iter().map(|v| reader.read(v)).collect());
         lists.push(&list.items);
     }
@@ -5559,7 +5563,7 @@ mod tests {
         assert_eq!(uuid_versions("select gen_random_uuid() as a, uuidv4(), uuidv7(), pg_catalog.uuidv7('1 day'::interval), id from t", &trust), Some(vec![Some(4), Some(4), Some(7), Some(7), None]));
         // A RETURNING list, where the column a default wrote may hold any UUID.
         assert_eq!(uuid_versions("insert into t (name) values ('a') returning id, uuidv7() as made", &trust), Some(vec![None, Some(7)]));
-        // What the rules cannot line up with the columns, and an aggregate or a cast of one.
+        // A `*` makes no UUID, and an aggregate or a cast of one makes none whole.
         assert_eq!(uuid_versions("select * from t", &trust), Some(vec![None]));
         // A call of one argument over a row is that row's column of the name.
         assert_eq!(uuid_versions("select uuidv7(t), uuidv7(t.created), uuidv7(now(1)), uuidv7(x + 1), uuidv7(interval '1 day'), uuidv7('1 day') from t", &trust), Some(vec![None, None, None, None, Some(7), Some(7)]));

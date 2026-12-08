@@ -1,1 +1,1 @@
-values ((null::empty).*, 'a', (row('b', 'c')::pair).*)
+values ((null::empty).*, 'a', (row(null, 'c')::pair).*)

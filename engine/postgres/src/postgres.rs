@@ -1716,7 +1716,7 @@ impl<'a> Engine<'a> {
                 *slot = Some(shape);
             }
         }
-        let shapes = infer::by_column(targets, &places, described.len(), None);
+        let shapes = crate::analysis::by_column(targets, &places, described.len(), None);
         let open = shapes.iter().any(Option::is_none);
         let built = if open { self.built(sql, described, trust, columns, params, MAX_ITEM_DEPTH)? } else { vec![None; described.len()] };
         let mut shape_oids = Vec::new();
@@ -1766,6 +1766,12 @@ impl<'a> Engine<'a> {
     fn prewarm_shapes(&self, sql: &str, trust: Option<&Trust>, columns: Option<&Columns>) {
         for probe in &jsonshape::probes_ahead(sql) {
             self.prewarm(&probe.sql);
+        }
+        // The widths of several `*`s, which place the columns' shapes ([`Engine::places`]).
+        if infer::target_widths(sql).is_some_and(|widths| widths.iter().filter(|w| w.is_none()).count() > 1) {
+            for probe in jsonshape::star_probes(sql).iter().flatten() {
+                self.prewarm(probe);
+            }
         }
         if let (true, Some(trust), Some(columns)) = (self.pinned.get(), trust, columns) {
             self.prewarmed.borrow_mut().insert(sql.to_string());
@@ -1901,7 +1907,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Where each target of `sql`'s select list, or of a write's RETURNING list, lies among its
-    /// `count` result columns ([`infer::places`]). One `*` is what the other targets leave; of
+    /// `count` result columns ([`crate::analysis::places`]). One `*` is what the other targets leave; of
     /// several, each is as wide as the server describes it alone over the statement's FROM
     /// ([`jsonshape::star_probes`]). Empty where the statement has no such list.
     fn places(&self, sql: &str, count: usize, trust: &Trust) -> Lazy<Vec<Option<std::ops::Range<usize>>>> {
@@ -1919,7 +1925,7 @@ impl<'a> Engine<'a> {
                 return None;
             }
         }
-        Some(infer::places(&widths, count))
+        Some(crate::analysis::places(&widths, count))
     }
 
     /// Whether a type is a row, or an array of rows, as opposed to anything else a probe's column holds.
@@ -2153,7 +2159,7 @@ impl<'a> Engine<'a> {
         // A UUID a target makes whole has the version of the function that made it (`uuidv7()`).
         if let Some(versions) = infer::uuid_versions(sql, trust) {
             let count = described.columns.len();
-            for (col, version) in described.columns.iter_mut().zip(infer::by_column(versions, &infer::target_places(sql, count), count, None)) {
+            for (col, version) in described.columns.iter_mut().zip(crate::analysis::by_column(versions, &infer::target_places(sql, count), count, None)) {
                 if let (Some(version), crate::pgtypes::oid::UUID) = (version, col.type_oid) {
                     col.facts.version = Some(version);
                     col.facts.version_not_null = true;
@@ -2508,7 +2514,7 @@ impl<'a> Engine<'a> {
             return;
         }
         let count = described.columns.len();
-        let targets = infer::by_column(std::mem::take(&mut rows.targets), &infer::target_places(sql, count), count, None);
+        let targets = crate::analysis::by_column(std::mem::take(&mut rows.targets), &infer::target_places(sql, count), count, None);
         let columns = self.columns_by_name.borrow();
         let relations = self.relations.borrow();
         let registry = self.registry.borrow();
@@ -2612,7 +2618,7 @@ impl<'a> Engine<'a> {
         let repeated = parsed.is_some_and(|p| p.has_repeated_table) && !nullable_tables.is_empty();
         let hidden = grouping;
         // Under the top SELECT's grouping sets, a column no set nulls keeps its provenance.
-        let grouping_nulled = if grouping && parsed.is_some() { infer::grouping_nulled(sql, trust).map(|n| infer::by_column(n, &infer::target_places(sql, raw.columns.len()), raw.columns.len(), true)) } else { None };
+        let grouping_nulled = if grouping && parsed.is_some() { infer::grouping_nulled(sql, trust).map(|n| crate::analysis::by_column(n, &infer::target_places(sql, raw.columns.len()), raw.columns.len(), true)) } else { None };
         // A set operation anywhere: provenance names the leftmost arm's column, which says
         // nothing about the other arms ([`own_provenance`]). Such a column stays nullable; one
         // read from a WITH query is settled from that query's own probe, whose arms are combined.
@@ -3051,7 +3057,7 @@ impl<'a> Engine<'a> {
         if let Some(distinct) = infer::distinct_arrays(sql, trust).filter(|d| d.contains(&true)) {
             let count = described.columns.len();
             let places = self.places(sql, count, trust)?;
-            for (col, distinct) in described.columns.iter_mut().zip(infer::by_column(distinct, &places, count, false)) {
+            for (col, distinct) in described.columns.iter_mut().zip(crate::analysis::by_column(distinct, &places, count, false)) {
                 col.distinct_items |= distinct;
             }
         }
@@ -3148,7 +3154,7 @@ impl<'a> Engine<'a> {
         // the subquery's own analysis says so of them.
         if plan.set_op.is_none() {
             let subqueries = match infer::array_subqueries(sql).filter(|s| s.iter().any(Option::is_some)) {
-                Some(s) => infer::by_column(s, &self.places(sql, described.columns.len(), trust)?, described.columns.len(), None),
+                Some(s) => crate::analysis::by_column(s, &self.places(sql, described.columns.len(), trust)?, described.columns.len(), None),
                 None => Vec::new(),
             };
             let mut pending = false;
@@ -3557,13 +3563,13 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
         None => return vec![false; count],
         Some(_) => {}
     }
-    // Each target's columns by its place ([`infer::places`]): one `*` is what the others leave, and
+    // Each target's columns by its place ([`crate::analysis::places`]): one `*` is what the others leave, and
     // a column of none, as between two of them, owns nothing.
     let star = |r: &infer::ItemRead| matches!(r, infer::ItemRead::Star { .. } | infer::ItemRead::TableStar);
     let Some(reads) = infer::target_reads(sql) else { return vec![false; count] };
     let widths: Vec<Option<usize>> = reads.iter().map(|r| (!star(r)).then_some(1)).collect();
     let mut out = vec![false; count];
-    for (read, place) in reads.iter().zip(infer::places(&widths, count)) {
+    for (read, place) in reads.iter().zip(crate::analysis::places(&widths, count)) {
         if let (Some(place), infer::ItemRead::TableStar | infer::ItemRead::Table) = (place, read) {
             out[place].fill(true);
         }

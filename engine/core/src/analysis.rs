@@ -178,8 +178,8 @@ fn placed_columns(columns: usize, targets: Option<&[ResultTarget]>) -> Vec<Optio
 /// columns each is (`None` where that is unknown, as for a `*`): a target of unknown width takes
 /// what the others leave, so the targets before the first such one are counted from the start and
 /// those after the last from the end, and one between two of them has no place. No target has one
-/// where the widths and `count` disagree. Every dialect matches what it says of a target to the
-/// column the target is by this, never by a name, which two columns may share.
+/// where the widths and `count` disagree. What an analysis says of a target goes to its column by
+/// this, never by a name, which two columns may share.
 pub fn places(widths: &[Option<usize>], count: usize) -> Vec<Option<std::ops::Range<usize>>> {
     let mut out = vec![None; widths.len()];
     let known: usize = widths.iter().flatten().sum();
@@ -205,9 +205,9 @@ pub fn places(widths: &[Option<usize>], count: usize) -> Vec<Option<std::ops::Ra
     out
 }
 
-/// One value per target, put in the column the target is by its place ([`places`]): every other
-/// column, those a `*` expands to among them, gets `default`, and so does every column where the
-/// values are not one per place.
+/// One value per target, put in the column the target is where its place ([`places`]) is one
+/// column: every other column gets `default`, and so does every column where the values are not
+/// one per place. A `*` of one column takes its target's value, so a caller gives a `*` `default`.
 pub fn by_column<T: Clone>(values: Vec<T>, places: &[Option<std::ops::Range<usize>>], count: usize, default: T) -> Vec<T> {
     let mut out = vec![default; count];
     if values.len() != places.len() {
