@@ -9,7 +9,7 @@ create table places (
   shape geometry srid 4326,
   anything geometry,
   stops multipoint srid 4326,
-  lines multilinestring srid 3857,
+  paths multilinestring srid 3857,
   regions multipolygon,
   collected geomcollection srid 0
 );
