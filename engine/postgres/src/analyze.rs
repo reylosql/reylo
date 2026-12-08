@@ -71,6 +71,11 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
+    /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
+    /// data-modifying WITH included: it reaches the rows of the relation's children of plain
+    /// inheritance too. An INSERT, its ON CONFLICT's SET included, puts its rows in the relation
+    /// itself, and through partitioning in a partition, never in such a child.
+    pub inherited_fills: Vec<(i32, String, Filled)>,
     /// Whether RETURNING produces rows (for defaulting `returns`).
     pub has_returning: bool,
     /// Nullability degradation triggers: an outer join anywhere, a repeated table, a set op.
@@ -187,6 +192,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut changes_keys = false;
     let mut filled: Vec<(i32, String, Filled)> = Vec::new();
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
+    let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
 
     let outer_joins = [
@@ -248,7 +254,8 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
             } else {
                 relnames.push(relname.to_string());
             }
-            let mut set = |targets: Option<&Value>| {
+            // `reaching`: the write reaches the rows of the relation's children of plain inheritance.
+            let mut set = |targets: Option<&Value>, reaching: bool| {
                 for target in targets.and_then(|t| t.as_array()).into_iter().flatten() {
                     let Some(rt) = target.get("node").and_then(|n| n.get("ResTarget")) else { continue };
                     // `SET (a, b) = ($1, $2)` is a target per column, each the `colno`th element
@@ -259,16 +266,20 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     };
                     if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
                         filled.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        if reaching {
+                            inherited_fills.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        }
                         if val.and_then(bare_param_number).is_some() {
                             bare.push((n, relation.to_string(), Filled::Name(name.to_string())));
                         }
                     }
                 }
             };
+            let inherited = node.get("relation").and_then(|r| r.get("inh")).and_then(Value::as_bool) != Some(false);
             match key {
-                "UpdateStmt" => set(node.get("target_list")),
+                "UpdateStmt" => set(node.get("target_list"), inherited),
                 "InsertStmt" => {
-                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")));
+                    set(node.get("on_conflict_clause").and_then(|o| o.get("target_list")), false);
                     let columns: Vec<&str> = node
                         .get("cols")
                         .and_then(|c| c.as_array())
@@ -469,6 +480,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         filled,
         bare,
         selected,
+        inherited_fills,
         has_returning,
         has_outer_join,
         nullable_tables,

@@ -705,6 +705,50 @@ fn parent_of(o: &Object) -> Option<String> {
     o.extra.iter().find_map(|l| l.strip_prefix("partition of ").or_else(|| l.strip_prefix("inherits ")).map(|p| format!("table {}", first(p))))
 }
 
+/// `current`, what files make, and `target`, a live database, each as the other is compared with,
+/// as [`crate::catalog::comparable`] reads them: without the children one has and the other lacks,
+/// made or dropped at run time, which are data, and with the target's partitioned indexes as valid
+/// as `current` has them, since an index on a partitioned table is valid once every partition has
+/// one attached to it, which on a live database is a fact about the partitions it made.
+pub fn comparable(current: &mut Schema, target: &mut Schema) {
+    without_extra_children(target, current);
+    without_extra_children(current, target);
+    let validity = |def: &str| def.split_once(postgres::PARTITIONED_INVALID).map_or(def.len(), |(head, _)| head.len());
+    for (id, theirs) in target.objects.iter_mut().filter(|(_, o)| o.kind == Some(Kind::Index)) {
+        let Some(ours) = current.objects.get(id) else { continue };
+        if ours.def[..validity(&ours.def)] == theirs.def[..validity(&theirs.def)] && ours.def != theirs.def {
+            theirs.def = ours.def.clone();
+            theirs.create = ours.create.clone();
+            theirs.after = ours.after.clone();
+        }
+    }
+}
+
+/// `schema` with the children (partitions and inheriting children, at any depth, and a MySQL
+/// table's partitions) that `other` has of the tables both have, and none that `other` lacks, each
+/// with what it owns: a replay given a
+/// live database's children, which are data, so that what runs on it meets the partitions that
+/// database has rather than those the migrations made.
+pub fn with_children_of(schema: &Schema, other: &Schema) -> Schema {
+    let mut out = Schema { live: false, ..schema.clone() };
+    without_extra_children(&mut out, other);
+    let mut came: Vec<String> = Vec::new();
+    loop {
+        let more: Vec<String> = other.objects.values().filter(|o| o.kind == Some(Kind::Table) && !out.objects.contains_key(&o.id) && !came.contains(&o.id) && parent_of(o).is_some_and(|p| out.objects.contains_key(&p) || came.contains(&p))).map(|o| o.id.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        came.extend(more);
+    }
+    for id in &came {
+        for o in with_owned(other, id) {
+            out.objects.insert(o.to_string(), other.objects[o].clone());
+        }
+    }
+    mysql::with_partitions_of(&mut out, other);
+    out
+}
+
 /// `schema` without its partitions (and inheriting children) of a table `reference` has that
 /// `reference` lacks, and what they own: children made at run time, which are data.
 pub fn without_extra_children(schema: &mut Schema, reference: &Schema) {

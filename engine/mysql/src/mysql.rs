@@ -572,7 +572,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         // The author's placeholder may take in the `::type` written on it.
         let written = sql[at.start..at.end].split("::").next().unwrap_or_default().trim_end();
-        let message = format!("MySQL types {written} from the NULL beside it, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).");
+        let message = format!("MySQL types {written} from the NULL beside it, or the one a CASE with no ELSE gives, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).");
         diagnostics.push(Diagnostic { message, start: at.start, length: written.len().max(1), code: 6, server_code: None });
     }
     // The first `?` a name binds carries the server's type for it.
@@ -2856,35 +2856,111 @@ fn error_name(code: u16) -> Option<&'static str> {
 /// (`greatest(null, ?)`, `coalesce(?, null, 1)`, `if(c, ?, null)`): the server gives such a
 /// parameter NULL's own type, a binary string, as it gives one compared with a binary column, and
 /// no field of the prepare tells the two apart. The server does: prepared again with each NULL a
-/// `CAST(NULL AS CHAR)` ([`nulls_as_text`]), such a parameter turns to text, where one a binary
-/// column, a cast or a binary literal types stays binary. A statement with no binary string
-/// parameter or no NULL asks nothing more, and one whose second prepare fails keeps its types.
+/// `NULLIF('', '')` ([`nulls_written`]), a NULL of text that takes the collation beside it as a
+/// string literal does (`CAST(NULL AS CHAR)` brings one of its own, which a comparison with a
+/// column of another refuses), such a parameter turns to text, where one a binary column, a cast or
+/// a binary literal types stays binary. A statement with no binary string parameter or column, or
+/// no NULL, asks nothing more, and one whose second prepare fails keeps its types.
+///
+/// The NULL a CASE with no ELSE gives where no WHEN holds types what holds it too, though not the
+/// parameter beside it: `min(case when c then ? end)` prepares its parameter as text and its column
+/// as a binary string, which the binary protocol returns and the text protocol does not. Each such
+/// CASE is asked alone ([`implied_elses`]): where its NULL, written as `ELSE NULLIF('', '')`, turns a
+/// binary column to text, the parameters that NULL written as `ELSE NULL` types as a binary string,
+/// and the text one as text, are the ones it types. A CASE whose NULL types no column, as one the
+/// server types as text, leaves its parameters as they are.
 fn typed_by_null(sql: &str, raw: &MysqlDescribe, dialect: &SessionDialect, host: &Host) -> Lazy<HashSet<usize>> {
-    let binary = |p: &crate::api::MysqlParam| p.charset == 63 && matches!(p.r#type, 15 | 249..=254);
-    if !raw.params.iter().any(binary) {
+    let binary = |code: u32, charset: u32| charset == 63 && matches!(code, 15 | 249..=254);
+    if raw.params.is_empty() {
         return Some(HashSet::new());
     }
-    let Some(probe) = nulls_as_text(sql, dialect.options()) else { return Some(HashSet::new()) };
-    Some(match host.describe(&probe)? {
-        Ok(d) if d.params.len() == raw.params.len() => raw.params.iter().zip(&d.params).enumerate().filter(|(_, (was, now))| binary(was) && !binary(now)).map(|(i, _)| i).collect(),
-        _ => HashSet::new(),
-    })
+    let options = dialect.options();
+    // The parameters a NULL types as a binary string in `typed` and as text in `text`.
+    let typed_by = |typed: &MysqlDescribe, text: &MysqlDescribe| -> HashSet<usize> {
+        if typed.params.len() != raw.params.len() || text.params.len() != raw.params.len() {
+            return HashSet::new();
+        }
+        typed.params.iter().zip(&text.params).enumerate().filter(|(_, (was, now))| binary(was.r#type, was.charset) && !binary(now.r#type, now.charset)).map(|(i, _)| i).collect()
+    };
+    // A NULL the statement writes, every one at once; and each CASE's implied NULL as text, every
+    // such CASE in the same round.
+    let written = raw.params.iter().any(|p| binary(p.r#type, p.charset)).then(|| nulls_written(sql, options, TEXT_NULL)).flatten().map(|probe| host.describe(&probe));
+    let ends = if raw.columns.iter().any(|c| binary(c.r#type, c.charset)) { implied_elses(sql, options) } else { Vec::new() };
+    let texts: Vec<_> = ends.iter().map(|&at| host.describe(&with_else(sql, at, TEXT_NULL))).collect();
+    let mut out = match written {
+        Some(answer) => answer?.map(|text| typed_by(raw, &text)).unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    let texts: Vec<_> = texts.into_iter().collect::<Option<Vec<_>>>()?;
+    // The CASEs whose NULL as text turns a binary column to text, each with that prepare.
+    let typing: Vec<(usize, MysqlDescribe)> = ends
+        .iter()
+        .zip(texts)
+        .filter_map(|(&at, text)| text.ok().filter(|t| t.columns.len() == raw.columns.len() && raw.columns.iter().zip(&t.columns).any(|(was, now)| binary(was.r#type, was.charset) && !binary(now.r#type, now.charset))).map(|t| (at, t)))
+        .collect();
+    let nulls: Vec<_> = typing.iter().map(|(at, _)| host.describe(&with_else(sql, *at, "NULL"))).collect();
+    for ((_, text), null) in typing.iter().zip(nulls.into_iter().collect::<Option<Vec<_>>>()?) {
+        if let Ok(null) = null {
+            out.extend(typed_by(&null, text));
+        }
+    }
+    Some(out)
 }
 
-/// `sql` with each NULL that is a value written `CAST(NULL AS CHAR)`, or `None` where it has none:
-/// not the NULL of `IS NULL` or `IS NOT NULL`, nor of `NULL ON EMPTY` and `NULL ON ERROR`.
-fn nulls_as_text(sql: &str, options: syntax::mysql::Options) -> Option<String> {
-    let (lexemes, _, _) = syntax::mysql::scan::lexemes(sql, options);
-    let word = |i: Option<usize>, w: &str| i.and_then(|i| lexemes.get(i)).is_some_and(|l| sql[l.start as usize..l.end as usize].eq_ignore_ascii_case(w));
+/// A NULL of text with no collation of its own ([`typed_by_null`]).
+const TEXT_NULL: &str = "NULLIF('', '')";
+
+/// `sql` with `ELSE value` written before the END at `at`.
+fn with_else(sql: &str, at: usize, value: &str) -> String {
+    format!("{}ELSE {value} {}", &sql[..at], &sql[at..])
+}
+
+/// The spans of `sql`'s lexemes.
+fn spans(sql: &str, options: syntax::mysql::Options) -> Vec<(usize, usize)> {
+    syntax::mysql::scan::lexemes(sql, options).0.iter().map(|l| (l.start as usize, l.end as usize)).collect()
+}
+
+/// Whether the lexeme at `i` is the keyword `w`, which a `.` before it makes a name instead
+/// (`e.end`, `t.null`).
+fn keyword(sql: &str, spans: &[(usize, usize)], i: Option<usize>, w: &str) -> bool {
+    let text = |i: usize| spans.get(i).map(|&(start, end)| &sql[start..end]);
+    i.is_some_and(|i| text(i).is_some_and(|t| t.eq_ignore_ascii_case(w)) && (i == 0 || text(i - 1) != Some(".")))
+}
+
+/// Where the END of each CASE of `sql` that has no ELSE stands, as an offset into it.
+fn implied_elses(sql: &str, options: syntax::mysql::Options) -> Vec<usize> {
+    let spans = spans(sql, options);
+    let word = |i: usize, w: &str| keyword(sql, &spans, Some(i), w);
+    // Per CASE open around the lexeme, whether it has its ELSE.
+    let (mut cases, mut out): (Vec<bool>, Vec<usize>) = (Vec::new(), Vec::new());
+    for (i, &(start, _)) in spans.iter().enumerate() {
+        if word(i, "case") {
+            cases.push(false);
+        } else if word(i, "else") {
+            if let Some(has) = cases.last_mut() {
+                *has = true;
+            }
+        } else if word(i, "end") && cases.pop() == Some(false) {
+            out.push(start);
+        }
+    }
+    out
+}
+
+/// `sql` with each NULL that is a value written `null`, or `None` where it has none: not the NULL
+/// of `IS NULL` or `IS NOT NULL`, nor of `NULL ON EMPTY` and `NULL ON ERROR`.
+fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Option<String> {
+    let spans = spans(sql, options);
+    let word = |i: Option<usize>, w: &str| keyword(sql, &spans, i, w);
     let (mut out, mut from) = (String::with_capacity(sql.len() + 64), None);
-    for (i, l) in lexemes.iter().enumerate() {
+    for (i, &(start, end)) in spans.iter().enumerate() {
         let (before, after) = (|k: usize| i.checked_sub(k), Some(i + 1));
         if !word(Some(i), "null") || word(before(1), "is") || (word(before(1), "not") && word(before(2), "is")) || word(after, "on") {
             continue;
         }
-        out.push_str(&sql[from.unwrap_or(0)..l.start as usize]);
-        out.push_str("CAST(NULL AS CHAR)");
-        from = Some(l.end as usize);
+        out.push_str(&sql[from.unwrap_or(0)..start]);
+        out.push_str(null);
+        from = Some(end);
     }
     let from = from?;
     out.push_str(&sql[from..]);
@@ -4017,14 +4093,35 @@ mod tests {
     #[test]
     fn a_null_value_is_written_as_text_for_the_second_prepare() {
         let o = syntax::mysql::Options::default();
+        let nulls_as_text = |sql: &str, o| nulls_written(sql, o, TEXT_NULL);
         assert_eq!(
             nulls_as_text("select greatest(null, ?), coalesce(?, NULL, 1) from t where a is null and b is not null and c <=> null", o).as_deref(),
-            Some("select greatest(CAST(NULL AS CHAR), ?), coalesce(?, CAST(NULL AS CHAR), 1) from t where a is null and b is not null and c <=> CAST(NULL AS CHAR)")
+            Some("select greatest(NULLIF('', ''), ?), coalesce(?, NULLIF('', ''), 1) from t where a is null and b is not null and c <=> NULLIF('', '')")
         );
         // Not a NULL in a string, a name or a comment, nor a function named for it, nor NULL ON EMPTY.
         assert_eq!(nulls_as_text("select 'null', `null`, isnull(?), ifnull(?, 1), x from json_table(?, '$[*]' columns (x int path '$' null on empty)) j -- null", o), None);
         let quoted = syntax::mysql::Options { ansi_quotes: true, ..o };
         assert_eq!(nulls_as_text("select \"null\" from t", quoted), None);
+        // A name a `.` qualifies is no keyword.
+        assert_eq!(nulls_as_text("select greatest(null, ?), t.null from t", o).as_deref(), Some("select greatest(NULLIF('', ''), ?), t.null from t"));
+    }
+
+    #[test]
+    fn a_case_with_no_else_has_its_null_written_before_its_end() {
+        let o = syntax::mysql::Options::default();
+        // A CASE with no ELSE gives NULL where no WHEN holds, a nested one too; one with an ELSE,
+        // or whose ELSE or END is a name a `.` qualifies, gives none of its own.
+        let sql = "select min(case when a then ? end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else end, `end` from t e";
+        let written: Vec<String> = implied_elses(sql, o).into_iter().map(|at| with_else(sql, at, "NULL")).collect();
+        assert_eq!(
+            written,
+            [
+                "select min(case when a then ? ELSE NULL end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else end, `end` from t e",
+                "select min(case when a then ? end), case b when 1 then case when c then 2 ELSE NULL end else 3 end, case when e.end < 1 then e.else end, `end` from t e",
+                "select min(case when a then ? end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else ELSE NULL end, `end` from t e",
+            ]
+        );
+        assert!(implied_elses("select case when a then ? else null end from t", o).is_empty());
     }
 
     #[test]

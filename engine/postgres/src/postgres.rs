@@ -14,7 +14,7 @@ use crate::api::{Analysis, Column, DbError, Diagnostic, Param, RawDescribe, Scop
 use crate::cardinality::{self, Catalog};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
-use crate::infer::{self, Trust};
+use crate::infer::{self, Coercion, Trust};
 use crate::jsonshape;
 use crate::levels::Columns;
 use crate::lex::{self, Lexed, Rewritten, Target};
@@ -164,16 +164,26 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       WHERE c.oid OPERATOR(pg_catalog.=) ANY (SELECT r.oid FROM rels r) \
       UNION SELECT d.attrelid, d.attnum, t.oid FROM domains d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.oid \
         JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) b.typbasetype AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
-    tree(root, rel) AS (SELECT r.oid, r.oid FROM rels r UNION SELECT t.root, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel), \
-    generated(root, expressions) AS MATERIALIZED (SELECT r.oid, ARRAY(SELECT DISTINCT pg_catalog.pg_get_expr(e.adbin, e.adrelid, true) FROM tree t \
+    tree(root, rel, routed) AS (SELECT r.oid, r.oid, true FROM rels r \
+      UNION SELECT t.root, i.inhrelid, t.routed AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" FROM tree t \
+        JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.rel), \
+    generated(root, name, not_null, checks, domains, expression, routed) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
+        d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
+          UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+          SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull), \
+        ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
+          WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) d.attrelid AND d.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) ",
+    $enforced,
+    "), \
+        ARRAY(WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
+          UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+          SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM types y \
+          JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) y.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\"), \
+        pg_catalog.pg_get_expr(e.adbin, e.adrelid, true), t.routed FROM tree t \
         JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
         JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
           AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
-        JOIN pg_catalog.pg_attrdef e ON e.adrelid OPERATOR(pg_catalog.=) d.attrelid AND e.adnum OPERATOR(pg_catalog.=) d.attnum \
-        WHERE t.root OPERATOR(pg_catalog.=) r.oid AND (d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
-          UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
-          SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull))) \
-      FROM (SELECT DISTINCT r.oid FROM rels r) r) \
+        JOIN pg_catalog.pg_attrdef e ON e.adrelid OPERATOR(pg_catalog.=) d.attrelid AND e.adnum OPERATOR(pg_catalog.=) d.attnum) \
     SELECT r.name, a.attnum::pg_catalog.int4, a.attname::pg_catalog.text, \
       a.attnotnull OR c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]) OR EXISTS (SELECT 1 FROM domains d JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) d.oid \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum AND t.typnotnull), \
@@ -185,23 +195,25 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
-      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), \
-      CASE WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute m WHERE m.attrelid OPERATOR(pg_catalog.=) c.oid AND m.attnum OPERATOR(pg_catalog.>) 0 \
-          AND m.attnum OPERATOR(pg_catalog.<) a.attnum AND NOT m.attisdropped) \
-        THEN (SELECT g.expressions FROM generated g WHERE g.root OPERATOR(pg_catalog.=) c.oid) END \
+      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), NULL::pg_catalog.text, NULL::pg_catalog.bool \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
-      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
+      JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+    UNION ALL SELECT r.name, NULL::pg_catalog.int4, g.name, g.not_null, g.checks, g.domains, false, g.expression, g.routed \
+    FROM rels r JOIN generated g ON g.root OPERATOR(pg_catalog.=) r.oid"
 ) } }
 /// Whether each column of the named relations refuses null, for a parameter written to it
 /// ([`Engine::nullable_params`]): `(relation, attnum, column, whether its NOT NULL or a domain of
 /// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
-/// read the column, the CHECKs of every domain of its type, whether the relation is a view, and the
-/// expressions of the NOT NULL generated columns of every relation a write to it may put a row in,
-/// on the relation's first column's row alone)`, each CHECK and expression as the server prints it.
-/// A CHECK refuses null where it tests the column `IS NOT NULL` among its conjuncts
-/// ([`refuses_null`]); a NOT VALID one still checks every row written. A NOT NULL generated column
-/// refuses null in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
+/// read the column, the CHECKs of every domain of its type, whether the relation is a view, and
+/// none, twice)`; and beside them a row of the same for each generated column of every relation a
+/// write to it may put a row in, with no attnum, never a view, then its expression and whether an
+/// INSERT can put a row there: the relation itself, and a partition, which an INSERT's rows are
+/// routed to, but not a child of plain inheritance, which only an UPDATE reaches; each CHECK and
+/// expression as the server prints it. A CHECK
+/// refuses null where it tests the column `IS NOT NULL` among its conjuncts ([`refuses_null`]); a
+/// NOT VALID one still checks every row written. A generated column that refuses null, by any of
+/// these, refuses it in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
 /// read from every relation a write to the relation may put a row in: the relation and each of its
 /// partitions and children, as each one computes its columns, since a partition may compute one by
 /// another expression than its parent's (`x + 1` under a parent's `coalesce(x, 0)`) and a child may
@@ -324,8 +336,16 @@ pub const RELATION_COLUMNS_QUERY: &str = concat!(
 ///   composite type's, has an attribute of, or that names an OUT, INOUT or TABLE parameter of some
 ///   function, a column of the rows it returns: such a call over such a row is that column.
 /// - `type`: a function name a user's type also has.
-/// - `cast`: a built-in type a cast may target and keep its argument's nullability: no user's
-///   type has its name and no user's cast function targets it.
+/// - `cast`: a type a cast may target and keep its argument's nullability, with its oid: a
+///   built-in one, or a type of a user's, an array type included, that no other type has the name
+///   of; no user's type has a built-in one's name, and no user's cast function targets it. A
+///   domain, with the oid of the type its cast converts to: the ultimate base type, domains over
+///   domains resolved, or that base's element type, domains resolved, where the base is an array.
+///   Where the base is an array the row also names that array type, the cast converting each
+///   element, as a cast to an array type does. Listed where each of those types is one of these,
+///   by the same tests of its name and its casts, a domain having no cast of its own. An array
+///   type's row names itself as that array and its element type, domains resolved, as the type its
+///   cast converts each element to, however the cast spells it (`int4[]` or `_int4`).
 /// - `cast from`: a built-in type no user's type has the name of, but a user's cast function
 ///   targets, with its oid and the built-in types that function's source is the base type of: a
 ///   cast to it from any other built-in type is a built-in one.
@@ -472,10 +492,26 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{2283,2277,2776,3500,3831,4537,2276,2249,2287}'::pg_catalog.oid[])))) \
     UNION ALL SELECT 'type', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
     WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
-    UNION ALL SELECT 'cast', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
-    WHERE t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
-    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname) \
-    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+    UNION ALL SELECT 'cast', t.typname::pg_catalog.text, \
+    CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN (SELECT CASE WHEN a.t IS NOT NULL THEN ARRAY[a.t::pg_catalog.int8] END FROM bases s LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) s.b WHERE s.t OPERATOR(pg_catalog.=) t.oid) \
+    ELSE (SELECT ARRAY[a.t::pg_catalog.int8] FROM arrays a WHERE a.t OPERATOR(pg_catalog.=) t.oid) END, \
+    t.oid::pg_catalog.int8, \
+    CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN (SELECT coalesce(a.e, s.b)::pg_catalog.int8 FROM bases s LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) s.b WHERE s.t OPERATOR(pg_catalog.=) t.oid) \
+    ELSE (SELECT a.e::pg_catalog.int8 FROM arrays a WHERE a.t OPERATOR(pg_catalog.=) t.oid) END FROM pg_catalog.pg_type t \
+    WHERE ((t.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND t.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND u.typname OPERATOR(pg_catalog.=) t.typname)) \
+    OR (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typtype OPERATOR(pg_catalog.=) ANY ('{b,c,e,m,r}'::pg_catalog.\"char\"[]) \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.<>) t.oid AND u.typname OPERATOR(pg_catalog.=) t.typname)) \
+    OR (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.<>) t.oid AND u.typname OPERATOR(pg_catalog.=) t.typname) \
+    AND EXISTS (SELECT 1 FROM bases s JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) s.b LEFT JOIN arrays a ON a.t OPERATOR(pg_catalog.=) b.oid JOIN pg_catalog.pg_type c ON c.oid OPERATOR(pg_catalog.=) coalesce(a.e, b.oid) WHERE s.t OPERATOR(pg_catalog.=) t.oid \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.<>) b.oid AND u.typname OPERATOR(pg_catalog.=) b.typname) \
+    AND (b.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid OR b.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid) \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND k.casttarget OPERATOR(pg_catalog.=) b.oid AND k.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type u WHERE u.oid OPERATOR(pg_catalog.<>) c.oid AND u.typname OPERATOR(pg_catalog.=) c.typname) \
+    AND (c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid OR c.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid) \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND k.casttarget OPERATOR(pg_catalog.=) c.oid AND k.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")))) \
+    AND (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")) \
     UNION ALL SELECT 'cast from', t.typname::pg_catalog.text, \
     ARRAY(SELECT DISTINCT s.s::pg_catalog.int8 FROM pg_catalog.pg_cast c JOIN sources s ON s.b OPERATOR(pg_catalog.=) c.castsource \
     WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\"), t.oid::pg_catalog.int8, NULL \
@@ -721,11 +757,39 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
     let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
     match rows {
         Ok(rows) => {
+            // A domain's row names by oid the type its cast converts to, and the array type where
+            // that cast converts each element; those types' own rows name them.
+            let cast_names: HashMap<u32, &str> = rows.iter().filter(|row| row.first().and_then(as_str) == Some("cast")).filter_map(|row| Some((row.get(3).and_then(as_u32)?, row.get(1).and_then(as_str)?))).collect();
             for row in &rows {
                 match row.first().and_then(as_str) {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
-                            trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                            if let Some(oid) = row.get(3).and_then(as_u32) {
+                                trust.cast_oids.insert(name.to_string(), oid);
+                            }
+                            match row.get(4).and_then(as_u32) {
+                                Some(oid) => {
+                                    if let Some(to) = cast_names.get(&oid).copied() {
+                                        let array = row.get(2).and_then(Value::as_array).and_then(|array| array.first()).and_then(as_u32);
+                                        // An array type names itself: a cast to it may target it,
+                                        // and converts each element to its element type.
+                                        if array.is_some() && array == row.get(3).and_then(as_u32) {
+                                            trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                                        }
+                                        let coercion = match array {
+                                            Some(array) => cast_names.get(&array).map(|array| Coercion::Elements { to: to.to_string(), array: array.to_string() }),
+                                            None if row.get(2).is_none_or(Value::is_null) => Some(Coercion::Value { to: to.to_string() }),
+                                            None => None,
+                                        };
+                                        if let Some(coercion) = coercion {
+                                            trust.coercions.insert(name.to_string(), coercion);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                                }
+                            }
                         }
                     }
                     Some(JSONB_CASTS_RAISE) => trust.jsonb_casts_raise = true,
@@ -1536,20 +1600,29 @@ impl<'a> Engine<'a> {
         // A view's column may refuse null, by its table or a rule or trigger behind it, but need
         // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
         let mut views: HashSet<String> = HashSet::new();
-        // Per relation, each column's attribute by name, and the expressions of the NOT NULL
-        // generated columns of the relation and of each partition and child of it.
+        // Per relation, each column's attribute by name, and the expressions of the generated
+        // columns that refuse null of the relation and of each partition and child of it.
         let mut attnums: HashMap<(String, String), i32> = HashMap::new();
         let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut inherited: HashMap<String, HashSet<String>> = HashMap::new();
         for row in refusing.unwrap_or_default() {
+            // A generated column of the relation or of a partition or child of it, whose expression
+            // counts where the column refuses null as any column does: for every write where an
+            // INSERT can put a row there, and else for the writes that reach a child of plain
+            // inheritance alone ([`analyze::Analysis::inherited_fills`]).
+            if let (Some(relation), Some(Value::Null), Some(column), Some(not_null), Some(expression)) = (row.first().and_then(as_str), row.get(1), row.get(2).and_then(as_str), row.get(3).and_then(as_bool), row.get(7).and_then(as_str)) {
+                if refused(column, not_null, row.get(4), row.get(5)) {
+                    let routed = row.get(8).and_then(as_bool) != Some(false);
+                    (if routed { &mut generated } else { &mut inherited }).entry(relation.to_string()).or_default().insert(expression.to_string());
+                }
+                continue;
+            }
             let (Some(relation), Some(attnum), Some(column), Some(not_null)) = (row.first().and_then(as_str), row.get(1).and_then(as_u32), row.get(2).and_then(as_str), row.get(3).and_then(as_bool)) else { continue };
             if row.get(6).and_then(as_bool) == Some(true) {
                 views.insert(relation.to_string());
             }
-            let checked = row.get(4).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, column));
-            let domain = row.get(5).and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, "value"));
-            refuses.insert((relation.to_string(), attnum as i32), not_null || checked || domain);
+            refuses.insert((relation.to_string(), attnum as i32), refused(column, not_null, row.get(4), row.get(5)));
             attnums.insert((relation.to_string(), column.to_string()), attnum as i32);
-            generated.entry(relation.to_string()).or_default().extend(row.get(7).and_then(as_strings).unwrap_or_default().iter().map(|e| e.to_string()));
         }
         for (relation, expressions) in &generated {
             for column in refused_by_generated(expressions, &trust) {
@@ -1558,20 +1631,30 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // The columns only a child of plain inheritance refuses null in, for the writes that reach it.
+        let mut by_children: HashSet<(String, i32)> = HashSet::new();
+        for (relation, expressions) in &inherited {
+            for column in refused_by_generated(expressions, &trust) {
+                if let Some(&attnum) = attnums.get(&(relation.clone(), column)) {
+                    by_children.insert((relation.clone(), attnum));
+                }
+            }
+        }
         let columns = self.columns_by_name.borrow();
         // The column `column` of `relation` names, and whether it refuses null; a column the
         // refusals do not name keeps its NOT NULL alone.
-        let column_of = |relation: &String, column: &analyze::Filled| {
+        let column_of = |n: i32, relation: &String, column: &analyze::Filled| {
             let known = columns.get(relation)?;
             let (attnum, (name, not_null)) = match column {
                 analyze::Filled::Name(name) => known.iter().find(|(_, (c, _))| c == name),
                 analyze::Filled::Position(i) => known.iter().nth(*i),
             }?;
-            Some((name.clone(), refuses.get(&(relation.clone(), *attnum)).copied().unwrap_or(*not_null)))
+            let reaches = by_children.contains(&(relation.clone(), *attnum)) && parsed.inherited_fills.iter().any(|(m, r, c)| *m == n && r == relation && c == column);
+            Some((name.clone(), reaches || refuses.get(&(relation.clone(), *attnum)).copied().unwrap_or(*not_null)))
         };
         let mut fills: HashMap<i32, bool> = HashMap::new();
         for (n, relation, column) in &parsed.bare {
-            if let Some((_, refused)) = column_of(relation, column) {
+            if let Some((_, refused)) = column_of(*n, relation, column) {
                 *fills.entry(*n).or_insert(true) &= !refused;
             }
         }
@@ -1580,7 +1663,7 @@ impl<'a> Engine<'a> {
             if views.contains(relation) {
                 continue;
             }
-            if let Some((name, true)) = column_of(relation, column) {
+            if let Some((name, true)) = column_of(*n, relation, column) {
                 out.refused.push((*n, relation.clone(), name));
             }
         }
@@ -2986,7 +3069,13 @@ impl<'a> Engine<'a> {
                     },
                     _ => None,
                 };
-                // A type the registry has not read may be an array, whose elements say nothing.
+                // The types the rules name are read before they are asked which are arrays: one
+                // the registry has not read may be an array, whose elements say nothing.
+                let mut named = Vec::new();
+                for claim in claims.iter().flatten() {
+                    infer::named_types(claim, leaves.as_deref(), &mut named);
+                }
+                self.types(&named)?;
                 let registry = self.registry.borrow();
                 let is_array = |o: u32| registry.get(registry.resolve_domain(o)).is_none_or(|t| t.kind == crate::pgtypes::TypeKind::Array);
                 // Elements nest only where their type is read: one not read says nothing.
@@ -3728,7 +3817,17 @@ fn refuses_null(text: &str, column: &str) -> bool {
     target.val.as_deref().is_some_and(|v| conjunct(v, column))
 }
 
-/// The columns NOT NULL generated columns refuse null in, of their expressions: those an
+/// Whether a column refuses null: by its NOT NULL or a domain's declared NOT NULL (`not_null`), by
+/// an enforced CHECK that tests it `IS NOT NULL` (`checks`), or by a CHECK of a domain of its type
+/// that tests `VALUE IS NOT NULL` (`domains`), each a list of CHECKs as the server prints them
+/// ([`refuses_null`]). The one judgment for a column a parameter is written to and for a generated
+/// column, whose refusal reaches the columns it reads ([`refused_by_generated`]).
+fn refused(column: &str, not_null: bool, checks: Option<&Value>, domains: Option<&Value>) -> bool {
+    let any = |checks: Option<&Value>, name: &str| checks.and_then(as_strings).unwrap_or_default().iter().any(|check| refuses_null(check, name));
+    not_null || any(checks, column) || any(domains, "value")
+}
+
+/// The columns generated columns that refuse null refuse it in, of their expressions: those an
 /// expression is NULL for wherever they are NULL ([`infer::nulls_with`]). A column it reads
 /// otherwise, as through `coalesce`, may be NULL, and so may one whose claim rests on a call a
 /// user's operator or function may stand in for ([`Trust::call_checked`]). No generated column
