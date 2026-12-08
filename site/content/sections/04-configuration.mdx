@@ -218,19 +218,65 @@ js:
 
 Each family covers these types:
 
-| Family | Postgres | MySQL | SQLite | ClickHouse | SQL Server |
-| --- | --- | --- | --- | --- | --- |
-| `decimal` | `numeric`, `money` | `DECIMAL` | | `Decimal` | `decimal`, `numeric`, `money`, `smallmoney` |
-| `bytes` | `bytea` | `BINARY`, `VARBINARY`, `BLOB` | `BLOB` | | `binary`, `varbinary`, `image`, `rowversion` |
-| `date` | `date` | `DATE` | | `Date`, `Date32` | `date` |
-| `time` | `time` | | | | `time` |
-| `datetime` | `timestamp` | `DATETIME`, `TIMESTAMP` | | | `datetime2`, `datetime`, `smalldatetime` |
-| `instant` | `timestamptz` | | | `DateTime`, `DateTime64` | |
-| `duration` | `interval` | `TIME` | | | |
-| `set` | | `SET` | | | |
-| `vector` | pgvector's `vector`, `halfvec` | `VECTOR` | | | |
-| `geometry` | PostGIS's `geometry`, `geography` | `GEOMETRY` | | | |
-| `inet` | `inet`, `cidr` | | | | |
+<DialectTabs>
+<Dialect value="Postgres">
+
+| Family | Types |
+| --- | --- |
+| `decimal` | `numeric`, `money` |
+| `bytes` | `bytea` |
+| `date` | `date` |
+| `time` | `time` |
+| `datetime` | `timestamp` |
+| `instant` | `timestamptz` |
+| `duration` | `interval` |
+| `vector` | pgvector's `vector`, `halfvec` |
+| `geometry` | PostGIS's `geometry`, `geography` |
+| `inet` | `inet`, `cidr` |
+
+</Dialect>
+<Dialect value="MySQL">
+
+| Family | Types |
+| --- | --- |
+| `decimal` | `DECIMAL` |
+| `bytes` | `BINARY`, `VARBINARY`, `BLOB` |
+| `date` | `DATE` |
+| `datetime` | `DATETIME`, `TIMESTAMP` |
+| `duration` | `TIME` |
+| `set` | `SET` |
+| `vector` | `VECTOR` |
+| `geometry` | `GEOMETRY` |
+
+</Dialect>
+<Dialect value="SQLite">
+
+| Family | Types |
+| --- | --- |
+| `bytes` | `BLOB` |
+
+</Dialect>
+<Dialect value="ClickHouse">
+
+| Family | Types |
+| --- | --- |
+| `decimal` | `Decimal` |
+| `date` | `Date`, `Date32` |
+| `instant` | `DateTime`, `DateTime64` |
+
+</Dialect>
+<Dialect value="SQL Server">
+
+| Family | Types |
+| --- | --- |
+| `decimal` | `decimal`, `numeric`, `money`, `smallmoney` |
+| `bytes` | `binary`, `varbinary`, `image`, `rowversion` |
+| `date` | `date` |
+| `time` | `time` |
+| `datetime` | `datetime2`, `datetime`, `smalldatetime` |
+
+</Dialect>
+</DialectTabs>
 
 A codec refuses a value its type can't hold, and the error names the column:
 
