@@ -9608,19 +9608,16 @@ async fn history_pull_in(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
         Err(code) => return Ok(code),
     };
     swept_note(&server, swept, log);
-    let d = db.dialect();
-    let result = history_as_it_stands(&mut db, &mut server, opts).await;
-    // The schemas the history's last run kept, which the migrations it ran use.
-    let kept = match (&result, crate::exclude::owned().store.is_some()) {
-        (Ok(_), true) => match found_history(&mut db).await? {
-            Some(history) => stored_owned(&mut db, &history).await?.filter(|kept| !kept.is_empty()),
-            None => None,
-        },
-        _ => None,
-    };
+    let result = history_pull_on(&mut db, &mut server, opts, log).await;
     db.close().await;
     server.close().await;
-    let (history, problems) = result?;
+    result
+}
+
+#[cfg(feature = "cli")]
+async fn history_pull_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
+    let d = db.dialect();
+    let (history, problems) = history_as_it_stands(db, server, opts).await?;
     if !problems.is_empty() {
         return Ok(refuse(&problems, log));
     }
@@ -9650,29 +9647,36 @@ async fn history_pull_in(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
         lock::State::Lock(l) => Some(l),
         _ => None,
     };
-    let mut texts: Vec<(String, String)> = ran.iter().map(|r| (r.name.clone(), normalized(&r.sql))).collect();
+    // The chain it writes: what ran, then what the lock keeps pending, each as its file has it.
+    let mut chain: Vec<(String, String)> = ran.iter().map(|r| (r.name.clone(), r.sql.clone())).collect();
     for e in before.iter().flat_map(|l| &l.entries) {
         if let Some(f) = files.iter().find(|f| f.name == e.name && !ran.iter().any(|r| r.name == f.name)) {
-            texts.push((f.name.clone(), normalized(&f.sql)));
+            chain.push((f.name.clone(), f.sql.clone()));
         }
     }
+    let texts: Vec<(String, String)> = chain.iter().map(|(n, sql)| (n.clone(), normalized(sql))).collect();
     let entries = lock::chain(texts.iter().map(|(n, t)| (n.as_str(), t.as_str())));
     // A project with no lock keeps none: reylo migrate lock writes one.
     if !lock_free(opts) && before.as_ref().map(|l| &l.entries) != Some(&entries) {
-        // What schema.sql was proven against went with the old chain's last line. The schemas the
-        // migrations use are those the history kept, which its migrations use, and those the lock
-        // said, which the ones it keeps pending use, until `reylo migrate dev` reads them off their
-        // replay.
-        let said = before.as_ref().and_then(|l| l.schemas.clone());
-        let schemas = match (kept, said) {
-            (Some(mut kept), Some(said)) => {
-                kept.extend(said);
-                kept.sort();
-                kept.dedup();
-                Some(kept)
+        // The schemas the chain's migrations use, read off its replay as `reylo migrate lock` reads
+        // them, whatever this command owns; what the lock said where the replay fails.
+        let mut schemas = before.as_ref().and_then(|l| l.schemas.clone());
+        if d == Dialect::Postgres && !db.is_dsql() {
+            let sqls: Vec<&str> = chain.iter().map(|(_, sql)| sql.as_str()).collect();
+            let read = async {
+                let mut shadows = Shadows::new(server, &opts.url, &opts.root, &opts.cache, &sqls).await;
+                let lane = shadows.lane();
+                shadows.push(lane, chain.iter().map(|(name, sql)| Step::migration(name, sql)));
+                Ok::<_, Error>(match shadows.open(lane).await? {
+                    Ok(()) => crate::catalog::owned_schemas(shadows.db(lane)).await?,
+                    Err(_) => None,
+                })
+            };
+            if let Some(read) = crate::exclude::owning(Default::default(), Box::pin(read)).await? {
+                schemas = Some(read);
             }
-            (kept, said) => kept.or(said),
-        };
+        }
+        // What schema.sql was proven against went with the old chain's last line.
         let schema = before.filter(|l| l.entries.last() == entries.last()).and_then(|l| l.schema);
         lock::write(&opts.lock, &lock::Lock { schema, schemas, entries })?;
         log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));

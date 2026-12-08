@@ -13081,3 +13081,42 @@ async fn history_pull_keeps_the_schemas_of_a_pending_migration() {
     forget(&dev).await;
     forget(&prod.url).await;
 }
+
+/// On Postgres, `history pull` of a move out of `public` into an older checkout writes a lock that
+/// owns the schema the moved project uses alone, though another app has since made a table in
+/// `public`.
+#[tokio::test(flavor = "current_thread")]
+async fn history_pull_of_a_move_leaves_the_schema_it_left() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(prod) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let (events, moved) = ("20261201000000_events.sql", "20261202000000_move.sql");
+    p.schema("create table events (id integer primary key);");
+    p.file(events, "create table events (id integer primary key);");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.url = dev.clone();
+    p.schema("create schema app;\ncreate table app.events (id integer primary key);");
+    p.file(moved, "create schema app;\nalter table events set schema app;");
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // An older checkout, from before the move.
+    std::fs::remove_file(p.dir.join("migrations").join(moved)).unwrap();
+    p.schema("create table events (id integer primary key);");
+    p.lock(&[events]);
+    let path = p.dir.join(reylo_migrate::lock::LOCK);
+    let reylo_migrate::lock::State::Lock(mut l) = reylo_migrate::lock::read(&path) else { panic!("{}", lock_text(&p)) };
+    l.schemas = Some(vec!["public".to_string()]);
+    reylo_migrate::lock::write(&path, &l).unwrap();
+    prod.exec("create table public.unrelated (id integer);").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::history_pull(o, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.locked(), [events, moved]);
+    assert_has!(lock_text(&p), r"(?m)^schemas: \[app\]$");
+    p.schema("create schema app;\ncreate table app.events (id integer primary key);");
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    forget(&dev).await;
+    forget(&prod.url).await;
+}
