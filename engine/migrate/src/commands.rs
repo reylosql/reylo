@@ -262,7 +262,7 @@ async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
 async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, Error> {
     crate::exclude::check(&opts.exclude, db.dialect()).map_err(Error::new)?;
     let owned = match opts.lock_state() {
-        lock::State::Lock(l) if db.dialect() == Dialect::Postgres => owned_on(db, &l, false).await?,
+        lock::State::Lock(l) if db.dialect() == Dialect::Postgres => owned_on(db, &l).await?,
         _ => Default::default(),
     };
     // Boxed, so that a host's own stack holds none of the run.
@@ -1037,25 +1037,18 @@ async fn joining_problem(db: &mut Db) -> Result<Option<Problem>, Error> {
 /// project, on any other dialect, and on Aurora DSQL.
 #[cfg(feature = "cli")]
 async fn owned_for(opts: &Options) -> Result<crate::exclude::Owned, Error> {
-    owned_to(opts, false).await
-}
-
-/// [`owned_for`], for `history push` and `history pull` where `repair`, which may take the project's
-/// history by the schemas it kept ([`owned_on`]).
-#[cfg(feature = "cli")]
-async fn owned_to(opts: &Options, repair: bool) -> Result<crate::exclude::Owned, Error> {
     let lock::State::Lock(l) = opts.lock_state() else { return Ok(Default::default()) };
     if l.schemas.is_none() {
         return Ok(Default::default());
     }
     let mut db = Db::open(opts).await?;
-    let owned = owned_on(&mut db, &l, repair).await;
+    let owned = owned_on(&mut db, &l).await;
     db.close().await;
     owned
 }
 
 /// [`owned_for`], on `db`, for the project whose lock is `l`.
-async fn owned_on(db: &mut Db, l: &lock::Lock, repair: bool) -> Result<crate::exclude::Owned, Error> {
+async fn owned_on(db: &mut Db, l: &lock::Lock) -> Result<crate::exclude::Owned, Error> {
     let Some(schemas) = l.schemas.clone() else { return Ok(Default::default()) };
     if db.dialect() != Dialect::Postgres || db.is_dsql() {
         return Ok(Default::default());
@@ -1064,11 +1057,10 @@ async fn owned_on(db: &mut Db, l: &lock::Lock, repair: bool) -> Result<crate::ex
     let owned = crate::exclude::Owned { store: Some(schemas.clone()), first: first.clone(), ..Default::default() };
     let mut ours = histories_beginning(db, first.as_deref()).await?;
     let by_first = !ours.is_empty();
-    // `history push` and `history pull`, which mend what ties the files to a history, also take one
-    // that doesn't begin with the project's first migration, wherever it is, where it is the one that
-    // kept any of the lock's schemas: the project's own from before its migrations were squashed into
-    // new ones, or from before its first file was edited.
-    if ours.is_empty() && repair {
+    // Else the one history, wherever it is, that kept any of the lock's schemas: the project's own
+    // from before its first file was edited or deleted, or its migrations were squashed into new
+    // ones.
+    if ours.is_empty() {
         ours = histories_keeping(db, &schemas).await?;
     }
     // The schemas the database's last run left the project, which its fingerprint was read in: the
@@ -1154,8 +1146,7 @@ async fn histories_beginning(db: &mut Db, first: Option<&str>) -> Result<Vec<(St
 async fn store_fingerprint(db: &mut Db, name: &str) -> Result<(), Error> {
     let (lines, value) = stored_schema(db).await?;
     set_fingerprint(db, name, &value).await?;
-    store_catalog(db, name, &lines).await?;
-    store_owned(db, name, crate::exclude::owned().store.as_deref()).await
+    store_catalog(db, name, &lines).await
 }
 
 /// The catalog a run leaves the database's history to compare with, and its fingerprint: read in the
@@ -1225,9 +1216,13 @@ async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> 
     Ok(format!("{reader}:{version}:{}", crate::cache::hex(&digest.finish())))
 }
 
+/// Stores `value` on `name`'s row, a fingerprint read in the schemas the running command stores
+/// ([`crate::exclude::Owned::store`]), with those schemas: the two are of one reading, whichever
+/// command writes them.
 async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Error> {
     let history = history_table(db).await?;
-    db.exec_with(&format!("update {history} set fingerprint = {} where name = {}", db.param(1), db.param(2)), &[&value, &name]).await
+    db.exec_with(&format!("update {history} set fingerprint = {} where name = {}", db.param(1), db.param(2)), &[&value, &name]).await?;
+    store_owned(db, name, crate::exclude::owned().store.as_deref()).await
 }
 
 /// What a run holds while it lasts, from [`lock`] to [`release`].
@@ -9223,7 +9218,7 @@ pub async fn history_push(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
 #[cfg(feature = "cli")]
 async fn history_push_as(opts: &Options, init: bool, log: Log<'_>) -> Result<i32, Error> {
     // What it records is the lock's migrations, which its replay is held to in the lock's schemas.
-    let owned = owned_to(opts, true).await?;
+    let owned = owned_for(opts).await?;
     let owned = crate::exclude::Owned { check: owned.store.clone(), ..owned };
     crate::exclude::owning(owned, Box::pin(history_push_as_in(opts, init, log))).await
 }
@@ -9541,7 +9536,6 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     }
     if let Some(last) = recorded.last() {
         store_catalog(db, &last.name, &lines).await?;
-        store_owned(db, &last.name, crate::exclude::owned().store.as_deref()).await?;
     }
     let added: Vec<&Migration> = recorded.iter().filter(|f| !before.iter().any(|r| r.applied && r.name == f.name && same_statements(&r.sql, &f.sql, d))).collect();
     let taken: Vec<&HistoryRow> = before.iter().filter(|r| !recorded.iter().any(|f| f.name == r.name && same_statements(&r.sql, &f.sql, d))).collect();
@@ -9591,7 +9585,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
 #[cfg(feature = "cli")]
 pub async fn history_pull(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     // It reads the project's history in the schemas it kept, where the lock records them.
-    let owned = owned_to(opts, true).await?;
+    let owned = owned_for(opts).await?;
     crate::exclude::owning(owned, Box::pin(history_pull_in(opts, log))).await
 }
 
