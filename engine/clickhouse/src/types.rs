@@ -421,6 +421,14 @@ fn decimal_digits(t: &Named) -> Option<(u32, u32)> {
 /// - any value in a `Dynamic`, which holds each as the type it has;
 /// - an array, a tuple or a map whose elements are each kept, a tuple's names the column's own
 ///   where both name them.
+///
+/// It is also what a result's column may come back as. A statement's types are the ones it has
+/// with no value known ([`crate::clickhouse`]), and ClickHouse folds a value it knows as the
+/// statement runs into what it computes: a CASE that a constant or a parameter's value settles
+/// takes its branch's type, and a scalar subquery that finds a row its answer's. The type it then
+/// returns is one the statement's own keeps, and the run time takes such a result in the type the
+/// analysis read (src/clickhouse-types.ts holds the same relation). `kept.json` lists the cases,
+/// and both are held to it.
 pub fn kept(from: &Named, column: &Named) -> bool {
     keeps(&plain(column), &plain(from))
 }
@@ -443,17 +451,6 @@ pub fn or_null(t: &Named) -> Option<Named> {
         ("LowCardinality", [Arg::Type(inner)]) => Some(wrap("LowCardinality", or_null(inner)?)),
         ("Array" | "Map" | "Tuple" | "Nested" | "Point" | "Ring" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon" | "Geometry" | "Variant" | "Dynamic" | "JSON" | "Object" | "AggregateFunction" | "SimpleAggregateFunction" | "LowCardinality" | "Nullable", _) => None,
         _ => Some(wrap("Nullable", t.clone())),
-    }
-}
-
-/// `t` without the `Nullable` it is, inside a `LowCardinality` or not: the type a column typed `t`
-/// comes back as where what the type check read as NULL is a value ([`or_null`]). `None` where `t`
-/// is no `Nullable`.
-pub fn without_null(t: &Named) -> Option<Named> {
-    match (t.name.as_str(), t.args.as_slice()) {
-        ("Nullable", [Arg::Type(inner)]) => Some(inner.clone()),
-        ("LowCardinality", [Arg::Type(inner)]) => Some(Named { name: "LowCardinality".into(), args: vec![Arg::Type(without_null(inner)?)] }),
-        _ => None,
     }
 }
 
@@ -764,107 +761,19 @@ mod tests {
 
     #[test]
     fn a_column_keeps_its_own_type_and_what_is_known_to_lose_nothing() {
-        let kept = |from: &str, to: &str| super::kept(&parse(from).unwrap(), &parse(to).unwrap());
-        let held: &[(&str, &[&str])] = &[
-            // The column's own type, under the names that change no value, and a time zone aside.
-            ("UInt8", &["UInt8", "LowCardinality(UInt8)", "Nullable(UInt8)", "LowCardinality(Nullable(UInt8))", "SimpleAggregateFunction(max, UInt8)"]),
-            ("String", &["String", "LowCardinality(String)", "Nullable(String)"]),
-            ("Nullable(String)", &["Nullable(String)", "LowCardinality(Nullable(String))"]),
-            ("DateTime", &["DateTime('UTC')"]),
-            ("DateTime64(3, 'UTC')", &["DateTime64(3)", "DateTime64(3, 'Europe/Berlin')", "DateTime64(6)", "DateTime64(8, 'UTC')"]),
-            ("DateTime64(9)", &["DateTime64(9, 'UTC')"]),
-            ("Decimal(9, 2)", &["Decimal32(2)"]),
-            ("Tuple(Float64, Float64)", &["Point"]),
-            ("Array(Tuple(a UInt8, b String))", &["Nested(a UInt8, b String)"]),
-            ("FixedString(2)", &["FixedString(2)"]),
-            ("JSON", &["JSON"]),
-            // A whole number where the column holds its whole range, a float in a wider one, and a decimal with room either side of the point.
-            ("UInt8", &["UInt16", "UInt64", "UInt256", "Int16", "Int64"]),
-            ("Int8", &["Int16", "Int256"]),
-            ("BFloat16", &["Float32", "Float64"]),
-            ("Float32", &["Float64"]),
-            ("Decimal(9, 2)", &["Decimal(18, 2)", "Decimal(18, 4)", "Decimal64(4)"]),
-            // A decimal of as many digits after the point, in a storage as wide: what a sum of the column's own type is.
-            ("Decimal(18, 2)", &["Decimal(12, 2)", "Decimal64(2)"]),
-            ("Decimal(9, 2)", &["Decimal(5, 2)"]),
-            // A whole number in a decimal with the digits for its furthest value.
-            ("UInt8", &["Decimal(9, 0)", "Decimal(5, 2)"]),
-            ("UInt32", &["Decimal(18, 4)", "Decimal(12, 2)"]),
-            ("Int64", &["Decimal(38, 2)", "Decimal(19, 0)"]),
-            ("UInt64", &["Decimal(38, 18)"]),
-            // Any value in a Dynamic, and a NULL or an empty array of no type where one of a type goes.
-            ("UInt64", &["Dynamic", "Dynamic(max_types=8)"]),
-            ("Nullable(String)", &["Dynamic"]),
-            ("Array(Tuple(UInt8, String))", &["Dynamic", "Array(Dynamic)"]),
-            ("Nullable(Nothing)", &["Nullable(String)", "Variant(UInt64, String)"]),
-            ("Array(Nothing)", &["Array(String)", "Array(Nullable(UInt8))"]),
-            // A whole number in a float that holds each of its values exactly.
-            ("UInt8", &["BFloat16", "Float32", "Float64"]),
-            ("Int16", &["Float32", "Float64"]),
-            ("UInt32", &["Float64", "Nullable(Float64)"]),
-            ("Int32", &["Float64"]),
-            // True and false in a whole number, a second in a finer clock, a day in the wider calendar.
-            ("Bool", &["UInt8", "Int8", "UInt64", "Nullable(UInt8)"]),
-            ("DateTime", &["DateTime64(3)", "DateTime64(3, 'UTC')", "DateTime64(0)", "DateTime64(9)"]),
-            ("DateTime('Asia/Tokyo')", &["DateTime64(3, 'UTC')"]),
-            ("Date", &["Date32", "Nullable(Date32)"]),
-            // An enum whose labels the column has, each at its number.
-            ("Enum8('a' = 1)", &["Enum8('a' = 1, 'b' = 2)", "Enum16('a' = 1, 'b' = 2)"]),
-            // A member's own type in a Variant, and a NULL.
-            ("UInt64", &["Variant(UInt64, String)", "Variant(String, LowCardinality(UInt64))"]),
-            ("Nullable(UInt64)", &["Variant(UInt64, String)"]),
-            ("String", &["Variant(String)"]),
-            ("Array(String)", &["Array(Variant(String))"]),
-            // Elements kept each in its place, and a tuple's names where both sides name them.
-            ("Array(UInt8)", &["Array(UInt64)", "Array(Nullable(UInt8))"]),
-            ("Tuple(a UInt8, b String)", &["Tuple(a UInt16, b String)", "Tuple(UInt8, String)"]),
-            ("Tuple(UInt8, String)", &["Tuple(a UInt8, b String)"]),
-            ("Map(String, UInt8)", &["Map(LowCardinality(String), Nullable(UInt8))"]),
-        ];
-        for (from, columns) in held {
-            for to in *columns {
-                assert!(kept(from, to), "{from} into {to}");
-            }
-        }
-        // None of these is kept. ClickHouse 26.9 writes most of them with no error, and the column
-        // holds another value: a number wrapped, cut or rounded, a text read as what the column
-        // makes of it, a NULL become a default, an instant's digits or its years lost, a tuple's
-        // members moved. The rest it refuses only as the statement runs, or keeps by a rule that is
-        // not written down here.
-        let changed: &[(&str, &[&str])] = &[
-            ("UInt64", &["UInt8", "Int64", "Float64", "Bool", "Date", "DateTime", "DateTime64(3)", "IPv4", "Time", "Variant(UInt8, String)", "String", "Decimal(18, 0)", "Decimal(38, 20)"]),
-            ("Int8", &["UInt8", "UInt64"]),
-            ("UInt8", &["Int8", "Bool", "Date", "Variant(UInt64, String)", "Decimal(4, 2)"]),
-            ("UInt16", &["BFloat16"]),
-            ("UInt32", &["Float32", "Decimal(9, 0)", "Decimal(12, 4)"]),
-            ("Int64", &["Float64", "Decimal(18, 0)"]),
-            ("Nullable(Nothing)", &["String", "UInt8"]),
-            ("Float64", &["Float32", "Int32", "Decimal(9, 2)"]),
-            ("Decimal(18, 4)", &["Decimal(18, 2)", "Decimal(9, 4)", "Decimal(12, 2)", "Float64"]),
-            ("Decimal(38, 2)", &["Decimal(18, 2)", "Decimal(12, 2)"]),
-            // A text in a Variant of more than text is stored as the member its text reads as: 123 as a number.
-            ("String", &["UInt8", "Date", "Array(UInt8)", "Enum8('a' = 1, 'b' = 2)", "FixedString(2)", "UUID", "JSON", "Variant(UInt8, Date)", "Variant(UInt64, String)"]),
-            ("Nullable(String)", &["Variant(UInt64, String)"]),
-            ("Array(String)", &["Array(Variant(String, Date))"]),
-            ("Nullable(UInt8)", &["UInt8", "UInt64"]),
-            ("Bool", &["Date", "Float64", "String"]),
-            ("Date", &["BFloat16", "UInt16", "DateTime", "DateTime64(3)"]),
-            ("Date32", &["Date", "DateTime64(9)"]),
-            ("DateTime", &["Date", "Date32"]),
-            ("DateTime64(6)", &["DateTime64(3)", "DateTime64(9)", "DateTime"]),
-            ("Enum8('a' = 1)", &["Enum8('a' = 2)", "Enum8('b' = 1)", "UInt8"]),
-            ("Enum16('a' = 1000)", &["UInt8"]),
-            ("IPv6", &["IPv4"]),
-            ("FixedString(2)", &["FixedString(4)", "String"]),
-            ("JSON", &["JSON(max_dynamic_paths = 8)"]),
-            ("Array(Array(Float64))", &["Array(Array(Float32))"]),
-            ("Array(Nullable(UInt8))", &["Array(UInt8)"]),
-            ("Tuple(a UInt8, b UInt8)", &["Tuple(b UInt8, a UInt8)", "Tuple(a UInt8)"]),
-            ("Map(String, UInt64)", &["Map(String, UInt8)"]),
-        ];
-        for (from, columns) in changed {
-            for to in *columns {
-                assert!(!kept(from, to), "{from} into {to}");
+        // The cases, each group with why, are shared with the run time's own copy of the relation
+        // (src/clickhouse-types.ts), which tests/clickhouse.test.ts holds to the same file.
+        let table: serde_json::Value = serde_json::from_str(include_str!("../kept.json")).unwrap();
+        let kept = |from: &str, to: &str| super::kept(&parse(from).expect(from), &parse(to).expect(to));
+        for (list, expected) in [("kept", true), ("changed", false)] {
+            for group in table[list].as_array().unwrap() {
+                for pair in group["pairs"].as_array().unwrap() {
+                    let from = pair[0].as_str().unwrap();
+                    for to in pair[1].as_array().unwrap() {
+                        let to = to.as_str().unwrap();
+                        assert_eq!(kept(from, to), expected, "{from} into {to}");
+                    }
+                }
             }
         }
     }
@@ -980,10 +889,8 @@ mod tests {
     #[test]
     fn a_type_takes_null_inside_a_nullable_where_one_may_hold_it() {
         let or = |t: &str| or_null(&parse(t).unwrap()).map(|t| t.to_string());
-        let without = |t: &str| without_null(&parse(t).unwrap()).map(|t| t.to_string());
         assert_eq!(or("String").as_deref(), Some("Nullable(String)"));
         assert_eq!(or("LowCardinality(String)").as_deref(), Some("LowCardinality(Nullable(String))"));
         assert_eq!((or("Nullable(UInt8)"), or("Array(UInt8)"), or("Tuple(UInt8)"), or("Point"), or("Map(String, UInt8)"), or("Dynamic")), (None, None, None, None, None, None));
-        assert_eq!((without("Nullable(String)").as_deref(), without("LowCardinality(Nullable(String))").as_deref(), without("String")), (Some("String"), Some("LowCardinality(String)"), None));
     }
 }

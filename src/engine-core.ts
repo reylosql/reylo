@@ -62,8 +62,8 @@ export type Analysis = {
   /** `cast`: a `::type` written on MySQL or SQLite, which the run time checks a value against (src/rows.ts). `members`: a structured parameter's column list as written, by field. `delimiter`: what separates an array's elements in its text, where it is not a comma. */
   /** `comment`: the comment the database keeps on the column a parameter is written to (or, on MySQL, compared with), and on the table column a result column reads as it is; the declaration prints it as the field's doc comment. */
   params: { name: string; type: EngineType; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
-  /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/decode-clickhouse.ts). `folded`: the column is computed from a scalar subquery the server folded in, so where that type is a `Nullable` a result may carry it without the `Nullable`. */
-  columns: { name: string; type: EngineType; nullable?: boolean; comment?: string; delimiter?: string; described?: string; folded?: true }[];
+  /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/decode-clickhouse.ts). */
+  columns: { name: string; type: EngineType; nullable?: boolean; comment?: string; delimiter?: string; described?: string }[];
   cardinality: "one" | "at_most_one" | "many" | "none";
   /** What running the statement may do, an upper bound (spec/index.ts, `Capabilities`); absent where nothing is said. */
   capabilities?: import("../spec/index.ts").Capabilities;
@@ -97,7 +97,12 @@ export type Analysis = {
   errors?: Record<string, Record<string, string[]>>;
   /** Whether the statement is certain to write nothing. */
   readOnly?: boolean;
+  /** By output column, where the statement writes its name, for an editor (src/intellisense.ts; engine/core/src/reading.rs, `places`). */
+  places?: Places;
 };
+
+/** By output column, where the statement writes its name as UTF-8 byte offsets of it: its alias, or the column it reads as it is (`u.email`); null where no name written there is the column's. */
+export type Places = ({ at: [start: number, end: number] } | null)[];
 
 /** How a MySQL session reads text, by its `sql_mode` (engine/core/src/lex.rs, `MysqlText`): a backslash in a string escapes the character after it unless the mode has NO_BACKSLASH_ESCAPES, and a double-quoted word is a string unless it has ANSI_QUOTES. */
 export type SqlMode = { readonly backslashEscapes: boolean; readonly ansiQuotes: boolean };

@@ -53,6 +53,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
 
 /// What the seeding of one case found.
+#[derive(Default)]
 pub struct Report {
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
@@ -62,6 +63,10 @@ pub struct Report {
     /// The statements whose every run on a seeded state failed, each with its first error: only
     /// the empty state, which reads no row, checked them.
     pub empty_only: Vec<(String, String)>,
+    /// The statements every run of which ended, with rows or with an error of the database's own,
+    /// none stopped by the timeout, and that returned rows on a seeded state: each value tried, on
+    /// every state, has the database's answer.
+    pub ran_whole: Vec<String>,
 }
 
 /// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
@@ -133,7 +138,11 @@ impl Tally {
 pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], timeout_ms: u64, mut problems: Vec<String>, mut notes: Vec<String>) -> Report {
     let mut unchecked = Vec::new();
     let mut empty_only = Vec::new();
+    let mut ran_whole = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
+        if tally.refused.is_none() && tally.timed_out == 0 && tally.ran > tally.ran_empty {
+            ran_whole.push(file.clone());
+        }
         let runs = tally.ran + tally.timed_out + tally.failed;
         let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
         if let Some(why) = &tally.refused {
@@ -149,7 +158,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked, empty_only }
+    Report { problems, notes, unchecked, empty_only, ran_whole }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,

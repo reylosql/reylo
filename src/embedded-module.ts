@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { anyEngine, MissingEngine, type Engine } from "./engine.ts";
+import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
@@ -123,7 +123,8 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
       // An entry as written up to 0.8.2: its name and its checksum, split by a space.
       const line = scalar(first);
       const space = line.indexOf(" ");
-      if (space < 0 || more.length) return { error: `"${line}" is a migration's name and its checksum` };
+      // The command line reads the entry from its first line, where it says it doesn't parse.
+      if (space < 0 || more.length) return { error: `its line ${at} doesn't parse: "${line}" is a migration's name and its checksum` };
       entries.push({ name: line.slice(0, space).trim(), sum: line.slice(space + 1).trim() });
       continue;
     }
@@ -132,8 +133,9 @@ export function readLock(text: string): { schema?: string; entries: LockEntry[] 
       const kv = pair(field);
       if (!kv) return { error: `its line ${line} doesn't parse` };
       const key = kv[0] === "name" ? "name" : kv[0] === "checksum" ? "sum" : undefined;
-      if (!key) return { error: `its line ${line} has \`${kv[0]}\`, which an entry doesn't have` };
-      if (entry[key] !== undefined) return { error: `its line ${line} gives \`${kv[0]}\` a second time` };
+      // An entry's key is placed, as the command line places it, at the entry's first line.
+      if (!key) return { error: `its line ${at} has \`${kv[0]}\`, which an entry doesn't have` };
+      if (entry[key] !== undefined) return { error: `its line ${at} gives \`${kv[0]}\` a second time` };
       entry[key] = scalar(kv[1]);
     }
     if (!entry.name) return { error: `the entry at its line ${at} has no name` };
@@ -176,6 +178,18 @@ function declaredBeside(project: { root: string; file: string | undefined; schem
   return `${file} sets migrate.schema, and ${shown(schemaPath)} is here too: the schema is declared in one place, so delete ${shown(schemaPath)}, or take migrate.schema out of ${file}`;
 }
 
+/** A path as one word of a shell command, quoted where a shell would split or read it, as `reylo migrate` writes one (`shell_word` in engine/migrate/src/commands.rs). */
+function shellWord(path: string): string {
+  if (/^[A-Za-z0-9_.$\/-]*$/.test(path)) return path;
+  if (process.platform === "win32") return `"${path.replace(/"/g, '\\"')}"`;
+  return `'${path.replace(/'/g, "'\\''")}'`;
+}
+
+/** A refusal as `reylo migrate` prints it, uncoloured: its title, then each line under it. */
+function refusal(title: string, ...lines: string[]): string {
+  return [title, ...lines].join("\n");
+}
+
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
 export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read (as in
@@ -196,49 +210,67 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   const both = declaredBeside(project, schemaPath);
   if (both !== undefined) return { error: both, watched };
   if (!existsSync(migrationsDir)) return { watched };
+  // Each refusal reads as `reylo migrate` prints it, which engine/migrate/tests/lock-refusal-cases.json holds both to.
+  const was = `${shown}/reylo-lock.yaml`;
+  const is = `${shown}/reylo.lock`;
   if (existsSync(oldPath)) {
-    const error = existsSync(lockPath) ? `Both ${shown}/reylo-lock.yaml and ${shown}/reylo.lock exist: ${shown}/reylo.lock is the lock, and ${shown}/reylo-lock.yaml its name before 0.8.0, so keep ${shown}/reylo.lock and delete the other, with git rm ${shown}/reylo-lock.yaml, or rm ${shown}/reylo-lock.yaml in jj` : `The lock still has its old name, ${shown}/reylo-lock.yaml: rename it to ${shown}/reylo.lock, with git mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock, or mv ${shown}/reylo-lock.yaml ${shown}/reylo.lock in jj`;
+    const error = existsSync(lockPath)
+      ? refusal(`Both ${was} and ${is} exist`, `  Reylo reads ${is}, and ignores ${was}, the lock's name before 0.8.0.`, `  Delete ${was} in git:`, `    git rm ${shellWord(was)}`, `  Delete ${was} in jj:`, `    rm ${shellWord(was)}`)
+      : refusal(`The lock still has its old name, ${was}`, "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.", "  Rename it in git:", `    git mv ${shellWord(was)} ${shellWord(is)}`, "  Rename it in jj:", `    mv ${shellWord(was)} ${shellWord(is)}`);
     return { error, watched };
   }
-  // Every other entry but a hidden one is refused, lock or not (`stray_problem`).
+  // Every other entry but a hidden one is refused, lock or not (`stray_problem`); a `.sql` file's rename is left to `reylo migrate`, which names the time to give it.
   const files = readdirSync(migrationsDir).filter((f) => !f.startsWith("."));
-  const strays = files.filter((f) => !MIGRATION.test(f));
+  const strays = files.filter((f) => !MIGRATION.test(f)).sort();
   if (strays.length) {
-    return { error: `${strays.length === 1 ? "Not a migration" : "Not migrations"}: ${strays.join(", ")}, in ${shown}/migrations, where a file is init.sql or <YYYYMMDDHHMMSS>_<name>.sql, the name in a-z, 0-9 and _`, watched };
+    const title = strays.length === 1 ? `A file in ${shown}/migrations isn't a migration: ${strays[0]}` : `Files in ${shown}/migrations that aren't migrations: ${strays.join(", ")}`;
+    return { error: refusal(title, `  Migrations in ${shown}/migrations are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _.`), watched };
   }
   const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : compareNames(a, b)));
   let names: string[];
   if (existsSync(lockPath)) {
     const lock = readFileSync(lockPath, "utf8");
+    const dev = "    reylo migrate dev";
     // Two branches that each added a migration leave a merge's conflict markers in the lock.
-    if (CONFLICT.test(lock)) return { error: `The lock has a merge conflict, in ${shown}/reylo.lock: keep main's lines, then run reylo migrate dev, which adds this branch's migrations back`, watched };
+    if (CONFLICT.test(lock)) {
+      const keep = (lead: string, command: string) => [`  Keep main's lines ${lead}:`, `    ${command} ${shellWord(is)}`];
+      return { error: refusal("The lock has a merge conflict", "  Another branch added migrations too.", ...keep("when merging main in with git", "git checkout --theirs"), ...keep("when rebasing onto main with git", "git checkout --ours"), ...keep("after jj rebase onto main", "jj resolve --tool :ours"), "  Then run this branch's migrations after main's, locking them again:", dev), watched };
+    }
     const read = readLock(lock);
-    if ("newer" in read) return { error: `A newer Reylo wrote ${shown}/reylo.lock: it is a lock of version ${read.newer}, and this reylo reads version ${LOCK_VERSION} and older, so upgrade reylo to read it`, watched };
-    if ("error" in read) return { error: `Reylo can't read ${shown}/reylo.lock as a lock, since ${read.error}: write it again from a database that ran its migrations, with reylo migrate history pull`, watched };
+    if ("newer" in read) return { error: refusal(`A newer Reylo wrote ${is}`, `  Its format is version ${read.newer}, and Reylo ${REYLO_VERSION} reads up to version ${LOCK_VERSION}.`, "  Upgrade Reylo to read it."), watched };
+    if ("error" in read) {
+      const line = /line (\d+)/.exec(read.error);
+      return { error: refusal(`Reylo can't read ${is} as a lock`, line ? `  Its line ${line[1]} doesn't parse.` : `  It doesn't parse: ${read.error}.`, "  Write it again from a database that ran its migrations:", "    reylo migrate history pull"), watched };
+    }
     const { entries } = read;
     names = entries.map((e) => e.name);
     // Only a name among the migrations read above is one (`links` in engine/migrate/src/commands.rs).
-    const missing = names.filter((n) => !migrations.includes(n));
-    if (missing.length) return { error: `The lock lists ${missing.join(", ")}, which ${shown}/migrations doesn't have: write it back from a database that ran it, with reylo migrate history pull`, watched };
+    const missing = names.find((n) => !migrations.includes(n));
+    if (missing !== undefined) return { error: refusal(`The lock lists ${missing}, which isn't in ${shown}/migrations`, "  Restore it from a database that ran it:", "    reylo migrate history pull"), watched };
     // Each entry's checksum chains its file's text to the entry before it (`links` in engine/migrate/src/commands.rs).
     for (const [k, e] of entries.entries()) {
       const sql = readFileSync(join(migrationsDir, e.name), "utf8");
       const prev = k === 0 ? "" : entries[k - 1]!.sum;
       if (lockChecksum(prev, e.name, sql) === e.sum) continue;
-      const moved = ["", ...entries.slice(0, Math.max(k - 1, 0)).map((p) => p.sum)].some((sum) => sum !== prev && lockChecksum(sum, e.name, sql) === e.sum);
-      const error = moved ? `The lock was merged out of order at ${e.name}: keep main's lines, in main's order, then run reylo migrate dev, which adds this branch's migrations back` : `Migration ${shown}/migrations/${e.name} changed after it was locked: a database that ran the old text refuses it, so put the change in a new migration, or, if no database ran it, lock it as it now reads with reylo migrate dev`;
+      // Chained after an earlier entry, or as the first: moved there from another branch's lock.
+      const parents: [string | undefined, string][] = [[undefined, ""], ...entries.slice(0, Math.max(k - 1, 0)).map((p): [string, string] => [p.name, p.sum])];
+      const moved = parents.find(([, sum]) => sum !== prev && lockChecksum(sum, e.name, sql) === e.sum);
+      const error = moved
+        ? refusal(`The lock was merged out of order at ${e.name}`, `  It was locked ${moved[0] === undefined ? "first" : `right after ${moved[0]}`}. Keep main's lines, in main's order, and delete this branch's.`, "  Then run this branch's migrations after main's, locking them again:", dev)
+        : refusal(`Migration ${e.name} changed after it was locked`, "  A database that ran the old text refuses it: if one did, put the change in a new migration instead.", "  If no database ran the old text, lock it as it now reads:", dev, "  If a database ran it, restore the text it ran:", "    reylo migrate history pull");
       return { error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
     // A migration the lock doesn't list yet is a draft, which only development runs (`lock_problems`).
     const drafts = migrations.filter((n) => !names.includes(n));
     if (drafts.length) {
-      const error = drafts.length === 1 ? `The lock doesn't list ${shown}/migrations/${drafts[0]} yet: run it in development to lock it, with reylo migrate dev` : `The lock doesn't list ${drafts.length} migrations yet, ${drafts.join(", ")}: run them in development to lock them, with reylo migrate dev`;
+      const error = drafts.length === 1 ? refusal(`The lock doesn't list ${drafts[0]} yet`, "  Run it in development to lock it:", dev) : refusal(`The lock doesn't list ${drafts.length} migrations yet`, ...drafts.map((d) => `    ${d}`), "  Run them in development to lock them:", dev);
       return { error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
     }
     // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
     const schemaSum = read.schema;
     if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readFileSync(schemaPath, "utf8")) !== schemaSum) {
-      return { error: `The schema changed since the lock was written, in ${shown}/schema.sql: if the schema changed, write and run a migration with reylo migrate new <name> and reylo migrate dev; if only formatting or comments changed, update the lock with reylo migrate dev`, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+      const error = refusal("The schema changed since the lock was written", `  The lock holds a checksum of ${shown}/schema.sql from when the migrations last matched it.`, "  If the schema changed, write and run a migration:", "    reylo migrate new <name>", dev, "  If only formatting or comments changed, update the lock:", dev);
+      return { error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
   } else {
     names = migrations;

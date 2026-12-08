@@ -191,9 +191,10 @@ pub struct Column {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
     /// Whether the column is computed from a scalar subquery the server folded in as it described the
-    /// statement, so its type follows the rows the subquery found: where `described` is a
-    /// `Nullable`, a result where the subquery finds a row carries it without the `Nullable`, and
-    /// the run time takes that type too, for such a column alone.
+    /// statement, so its type follows the rows the subquery found: `described` is the type it has
+    /// where the subquery finds none, a `Nullable` where one holds it, and a result where it finds
+    /// one carries a type `described` keeps (engine/clickhouse/src/types.rs, `kept`), or, where
+    /// the answer changes the type past nullability, one it does not: a documented limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded: bool,
 }
@@ -298,6 +299,32 @@ pub struct Analysis {
     /// Never on the wire, where the capabilities say it.
     #[serde(skip)]
     pub does: Option<crate::errors::Does>,
+    /// By output column, where the statement writes its name ([`crate::reading::places`]), for an
+    /// editor; none where the reading finds no name that is the column's.
+    #[serde(skip_serializing_if = "no_places")]
+    pub places: Vec<Option<Place>>,
+}
+
+/// What every analysis of `sql` carries beside what its database's engine read: the prose of the
+/// comment above the statement, and where the statement writes each column's name.
+pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
+    analysis.comment = crate::comment::prose(sql, dialect);
+    #[cfg(feature = "reading")]
+    {
+        let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
+        analysis.places = crate::reading::places(sql, dialect, &names, analysis.sql_mode.as_ref());
+    }
+}
+
+fn no_places(places: &[Option<Place>]) -> bool {
+    places.iter().all(Option::is_none)
+}
+
+/// Where the statement writes an output column's name, as UTF-8 byte offsets of it: its alias, or
+/// the column it reads as it is (`u.email`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Place {
+    pub at: (usize, usize),
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {
@@ -395,7 +422,7 @@ fn call_here<D: Database>(request: &str) -> String {
                 D::unbundle(&mut answers);
                 match D::round(&sql, &answers) {
                     Response::Analysis { mut analysis } => {
-                        analysis.comment = crate::comment::prose(&sql, D::DIALECT);
+                        finish(&mut analysis, &sql, D::DIALECT);
                         Response::Analysis { analysis }
                     }
                     other => other,

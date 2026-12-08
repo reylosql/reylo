@@ -299,7 +299,7 @@ Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in p
 
 ## `migrate.strict_checks`
 
-On Postgres, `reylo migrate new` prepends a lock-free pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
+On Postgres, `reylo migrate new` prepends a non-blocking pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
 
 ```yaml title=".reylo.yaml"
 migrate:

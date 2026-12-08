@@ -1,8 +1,7 @@
 //! What a project's `migrate.exclude` names (engine/core's [`Exclude`]): the objects every read of a
 //! database leaves out, as it leaves out a migration tool's history. A command runs inside [`scope`]
-//! with the project's lists, and every read takes them from there: on Postgres, each session Reylo
-//! opens is given them as settings ([`SETTINGS`]), which the catalog's queries read, so that a target
-//! and its shadows read alike; on MySQL and SQLite, the queries are written with them.
+//! with the project's lists, and every read takes them from there: each query is written with them,
+//! so that a target and its shadows read alike.
 
 use crate::Dialect;
 use reylo_engine_core::config::Exclude;
@@ -75,15 +74,10 @@ impl Owned {
             *h = Some(oid);
         }
     }
-
-    /// The statement that gives a Postgres session `schemas` as the ones it reads ([`pg_owned_setting`]).
-    pub(crate) fn session(&self, schemas: Option<&[String]>) -> String {
-        pg_owned_setting(schemas)
-    }
 }
 
-/// Runs `f` with `owned` as the schemas the project owns ([`Owned`]): every Postgres session it opens
-/// reads `owned.check` alone.
+/// Runs `f` with `owned` as the schemas the project owns ([`Owned`]): every Postgres read it writes
+/// reads `owned.check` alone, its target's and its shadows' alike.
 pub(crate) async fn owning<F: std::future::Future>(owned: Owned, f: F) -> F::Output {
     OWNED.scope(Arc::new(owned), f).await
 }
@@ -93,36 +87,27 @@ pub(crate) fn owned() -> Arc<Owned> {
     OWNED.try_with(Arc::clone).unwrap_or_default()
 }
 
-/// The Postgres session setting that carries the schemas a session reads, one per line, each line
-/// ended, so that owning none (one line feed) differs from the whole database (nothing).
-pub(crate) const OWNED_SETTING: &str = "reylo.owned_schemas";
-
-/// The statement that gives a Postgres session `schemas` as the ones it reads ([`OWNED_SETTING`]).
-pub(crate) fn pg_owned_setting(schemas: Option<&[String]>) -> String {
-    let value: String = match schemas {
-        None => String::new(),
-        Some([]) => "\n".to_string(),
-        Some(l) => l.iter().map(|s| format!("{s}\n")).collect(),
-    };
-    format!("select set_config('{OWNED_SETTING}', {}, false)", crate::db::literal(&value))
-}
-
-/// A condition that holds where the session reads the whole database: no [`OWNED_SETTING`]. Where it
-/// reads only the schemas a project owns, what belongs to no schema (a foreign server and its wrapper,
-/// a user mapping, a language, a transform, an access method) is the database's, as an extension
-/// outside them is: the project's objects may need it, and its migrations make it where missing, but
-/// nothing of it is compared or dropped.
+/// A condition that holds where the running command reads the whole database ([`owned`]), written
+/// into the query, as the project's lists are ([`pg_named`]). Where it reads only the schemas a
+/// project owns, what belongs to no schema (a foreign server and its wrapper, a user mapping, a
+/// language, a transform, an access method) is the database's, as an extension outside them is: the
+/// project's objects may need it, and its migrations make it where missing, but nothing of it is
+/// compared or dropped.
 pub(crate) fn pg_whole_database() -> String {
-    format!("(coalesce(current_setting('{OWNED_SETTING}', true), '') = '')")
+    if owned().check.is_none() { "true" } else { "false" }.to_string()
 }
 
-/// A condition that holds where the schema named by `nspname`, an expression, is none the session's
-/// owned schemas name ([`OWNED_SETTING`]): the database's, which every read leaves out.
+/// A condition that holds where the schema named by `nspname`, an expression, is none the running
+/// command owns ([`owned`]): the database's, which every read leaves out.
 pub(crate) fn pg_unowned(nspname: &str) -> String {
-    format!(r"(coalesce(current_setting('{OWNED_SETTING}', true), '') <> '' and {nspname} <> all (string_to_array(current_setting('{OWNED_SETTING}', true), E'\n')))")
+    match owned().check.as_deref() {
+        None => "false".to_string(),
+        Some([]) => "true".to_string(),
+        Some(schemas) => format!("({nspname} not in ({}))", schemas.iter().map(|s| crate::db::literal(s)).collect::<Vec<_>>().join(", ")),
+    }
 }
 
-/// A condition that holds, where the session owns only some schemas, for the trigger `tg` (a
+/// A condition that holds, where the running command owns only some schemas, for the trigger `tg` (a
 /// `pg_trigger` row) on a table of a platform's own schemas, `n` (its `pg_namespace` row), that is the
 /// project's. No app owns the platform's tables (Supabase's `auth.users`), so a trigger on one is the
 /// project's where the function it runs is, and, where the project owns `public`, the schema the
@@ -162,9 +147,9 @@ pub(crate) fn pg_platform_policy(po: &str, n: &str) -> String {
     )
 }
 
-/// Whether the session's owned schemas name `public`.
+/// Whether the running command owns `public`.
 fn owns_public() -> String {
-    format!(r"('public' = any (string_to_array(current_setting('{OWNED_SETTING}', true), E'\n')))")
+    owned().check.as_ref().is_some_and(|schemas| schemas.iter().any(|s| s == "public")).to_string()
 }
 
 /// Whether the schema `pn` (a `pg_namespace` row) is another app's: none the session owns, nor a
@@ -190,38 +175,17 @@ pub(crate) fn current() -> Arc<Exclude> {
     CURRENT.try_with(Arc::clone).unwrap_or_default()
 }
 
-/// The Postgres session settings that carry each list, each a pattern per line ([`like`]).
-pub(crate) const SETTINGS: [(&str, &str); 7] = [
-    ("schemas", "reylo.exclude_schemas"),
-    ("tables", "reylo.exclude_tables"),
-    ("triggers", "reylo.exclude_triggers"),
-    ("functions", "reylo.exclude_functions"),
-    ("procedures", "reylo.exclude_procedures"),
-    ("publications", "reylo.exclude_publications"),
-    ("event_triggers", "reylo.exclude_event_triggers"),
-];
-
-/// The statement that gives a Postgres session `exclude`'s lists: those it holds, or, where `every`,
-/// all of them, an empty one taking off what an earlier run left on a session. None where it would
-/// set nothing.
-pub(crate) fn pg_settings(exclude: &Exclude, every: bool) -> Option<String> {
-    let lists = exclude.lists();
-    let set: Vec<String> = SETTINGS
-        .iter()
-        .filter_map(|(key, setting)| {
-            let list = lists.iter().find(|(k, _)| k == key)?.1;
-            let value = list.iter().map(|p| like(p)).collect::<Vec<_>>().join("\n");
-            (every || !list.is_empty()).then(|| format!("set_config({}, {}, false)", crate::db::literal(setting), crate::db::literal(&value)))
-        })
-        .collect();
-    (!set.is_empty()).then(|| format!("select {}", set.join(", ")))
-}
-
-/// A condition that holds where `name`, an expression, matches one of the patterns the Postgres
-/// session setting of `key` carries.
+/// A condition that holds where `name`, an expression, matches one of the patterns the project's
+/// list `key` holds ([`like`]), written into the query: Aurora DSQL has no session setting to carry
+/// them, and the one text serves every Postgres. Where the list is empty, it never holds.
 pub(crate) fn pg_named(key: &str, name: &str) -> String {
-    let setting = SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or_default();
-    format!(r"({name} like any (string_to_array(coalesce(current_setting('{setting}', true), ''), E'\n')))")
+    let current = current();
+    let list = current.lists().into_iter().find(|(k, _)| *k == key).map(|(_, list)| list).unwrap_or_default();
+    if list.is_empty() {
+        return "false".into();
+    }
+    let patterns: Vec<String> = list.iter().map(|p| format!("E'{}'", like(p).replace('\\', "\\\\").replace('\'', "''"))).collect();
+    format!("({name} like any (array[{}]))", patterns.join(", "))
 }
 
 /// The partitions that the project's lists have every read of a Postgres session leave out without a
@@ -397,6 +361,15 @@ mod tests {
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
         assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_list_is_written_into_the_condition_it_names() {
+        assert_eq!(pg_named("schemas", "r"), "false");
+        let exclude = Exclude { schemas: vec!["app_*".into(), "o'k_x".into()], ..Exclude::default() };
+        let condition = scope(exclude, async { pg_named("schemas", "r") }).await;
+        assert_eq!(condition, r"(r like any (array[E'app\\_%', E'o''k\\_x']))");
+        assert_eq!(scope(Exclude { tables: vec!["t".into()], ..Exclude::default() }, async { pg_named("schemas", "r") }).await, "false");
     }
 
     #[test]

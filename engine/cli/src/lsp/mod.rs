@@ -7,7 +7,7 @@
 mod declared;
 pub(crate) mod reading;
 
-use crate::analyze::{untyped_params, Session};
+use crate::analyze::Session;
 use reading::{catalog_key, created_tables, for_grammar, items, key, output_column, scopes, select_list, tokens, Class, Created, Lines, Named, Scopes, Source, SourceKind, Tok, RESERVED};
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
@@ -22,14 +22,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use syntax::Dialect;
 
-pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver] [--allow-url-command]
+pub const USAGE: &str = "Usage: reylo lsp [--dialect postgres | mysql | sqlite | sqlserver]
+                 [--allow-url-command]
 
-Serves the language server for .sql files over standard input and output: syntax errors, the
-database's own diagnostics, hover with inferred types, completion from the schema and
-go-to-definition. Each file's project and database are found as reylo analyze finds them, from
-the file's directory. --dialect reads files as that dialect where no project names a database;
-those files get syntax errors and completion from their own text. Opening a file runs nothing a
-project wrote: --allow-url-command, in the editor's own settings, runs a $(command) in direct_url.";
+Serves the language server for .sql files over standard input and output: syntax
+errors, the database's own diagnostics, hover with inferred types, completion
+from the schema and go-to-definition. Each file's project and database are found
+as reylo analyze finds them, from the file's directory. --dialect reads files as
+that dialect where no project names a database; those files get syntax errors
+and completion from their own text. Opening a file runs nothing a project wrote:
+--allow-url-command, in the editor's own settings, runs a $(command) in
+direct_url.";
 
 /// How long the text stays still before it is analyzed on the database.
 const QUIET: Duration = Duration::from_millis(250);
@@ -405,17 +408,7 @@ impl Analyzer {
         let lines = Lines::new(&text);
         let (analysis, found) = match result {
             Ok(Ok(analysis)) => {
-                let mut diagnostics = analysis.descriptor(&text, version).diagnostics;
-                if let Some(project) = place.project.as_ref().filter(|p| p.strict_params() && analysis.diagnostics.is_empty()) {
-                    let dialect = match name {
-                        "postgres" => reylo_engine_core::dialect::Dialect::Postgres,
-                        "mysql" => reylo_engine_core::dialect::Dialect::Mysql,
-                        "clickhouse" => reylo_engine_core::dialect::Dialect::Clickhouse,
-                        "sqlserver" => reylo_engine_core::dialect::Dialect::Sqlserver,
-                        _ => reylo_engine_core::dialect::Dialect::Sqlite,
-                    };
-                    diagnostics.extend(untyped_params(&text, &analysis, dialect, project));
-                }
+                let diagnostics = crate::analyze::descriptor(&text, &analysis, version, name, place.project.as_deref()).diagnostics;
                 let mut found: Vec<Value> = diagnostics.iter().map(|d| diagnostic(&text, &lines, byte_of(&text, d.start), byte_of(&text, d.end), &d.message, d.code.as_deref())).collect();
                 // A table the statement reads whole, where an index could narrow the read, is a
                 // warning on the table's name. A plan that fails or runs out of time says nothing.

@@ -64,7 +64,7 @@ Write the migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio
+  + added column users.bio
 ```
 
 The generated migration is plain SQL. Edit it directly to add data migrations:
@@ -90,6 +90,16 @@ Applying to postgres://db.example.com/app
   ✓ 20261104140347_add_bio.sql  applied · 12 ms
 ✓ Applied 1 migration
 ```
+
+## Dialects
+
+Each supported [dialect](/docs/migrate/dialects) has its own guide for SQL objects, locking behavior, and programmatic deploys:
+
+| Database | Highlights |
+| --- | --- |
+| [Postgres](/docs/migrate/postgres) | Concurrent indexes, split constraints, RLS, partitions, and `pg` or postgres.js deploys |
+| [MySQL](/docs/migrate/mysql) | Table-copy guards, strict-mode deploys, triggers, routines, events, and `mysql2` deploys |
+| [SQLite](/docs/migrate/sqlite) | Foreign-key-safe table rebuilds, `STRICT` tables, in-process deploys, Turso, D1, and Durable Objects |
 
 A coding agent can set it up for you:
 

@@ -24,19 +24,26 @@ Usage: reylo migrate <command> [flags]
 
 Commands:
   init                     Start migrations from this database
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
-  new <name>               Write the next migration, from schema.sql or this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
     --drop <names>         Allow dropping these tables, columns or partitions
     --rename <old>=<new>   Mark a table or column as renamed
-    --blocking             Allow a statement that blocks writes while it reads every row
-    --no-strict-checks     Skip the pre-check before split Postgres check constraints
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lock
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
     --dry-run              Try it on a shadow database, without running it here
-      -- <command>         Then run the command, such as your build, typed against that shadow
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
-  release                  Free this database from an interrupted run (Aurora DSQL, Turso Cloud)
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
@@ -144,8 +151,8 @@ Writes the next migration, from your change to `schema.sql`.
 - It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
 - With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
 - Edit the file freely, and add any data changes.
-- On Postgres, new constraints and indexes never block writes, and a table rewrite needs `--blocking`. A statement gives up a busy lock after half a second, and its migration runs again from the start.
-- On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a lock-free row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
+- On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a primary key on a nullable column, need `--blocking`. So does a table rewrite. A statement gives up a busy lock after half a second, and its migration runs again from the start.
+- On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
 - On Postgres, a changed index or key is built beside the old one, then takes its place.
 - On Postgres, a new enum value the change also uses gets a migration of its own, before its first use. Postgres can't use a value in the transaction that adds it.
 - On MySQL, a change that copies its table while it blocks writes needs `--blocking`. That's most column type changes, a removed enum value and a table partitioned anew.
@@ -294,9 +301,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! It checks every row of users while it blocks reads and writes to it
-      ! It drops users.bio, which holds a value in 1403 rows on this database
-      ✗ It fails on this database: 8 rows break users_plan_check
+      ! checks every row of users while it blocks reads and writes to it
+      ! drops users.bio, which holds a value in 1403 rows on this database
+      ✗ fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 
@@ -319,10 +326,10 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 3 pending migrations:
     · 20261126062650_retire_team_plan.sql
-      ! It writes to users, which can't be tried on the 1520 rows it holds on this database
+      ! writes to users, which can't be tried on the 1520 rows it holds on this database
     · 20261126062651_plan_check.sql
     · 20261126062652_plan_check_2.sql
-      ! It holds rows to users_plan_check, which can't be checked here: 20261126062650_retire_team_plan.sql changes those rows first; 8 rows break it as they stand
+      ! holds rows to users_plan_check, which can't be checked here: 20261126062650_retire_team_plan.sql changes those rows first; 8 rows break it as they stand
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 ```
@@ -341,8 +348,8 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tried the pending migration on a shadow database:
     · 20261202120000_short_codes.sql
-      ! It rewrites products, copying every row while it blocks reads and writes to it
-      ! It converts products.code from character varying(10) to character varying(5), which can't be tried here: 1403 rows hold a value in it on this database, and a value the new type can't hold fails the deploy
+      ! rewrites products, copying every row while it blocks reads and writes to it
+      ! converts products.code from character varying(10) to character varying(5), which can't be tried here: 1403 rows hold a value in it on this database, and a value the new type can't hold fails the deploy
 ```
 
 To type your build against the schema the deploy leaves, put it after `--`. It runs on the dry run's shadow database, which is dropped when it exits:
@@ -518,7 +525,8 @@ Commands:
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
   --url <url>              Use this database instead of direct_url
