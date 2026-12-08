@@ -65,7 +65,7 @@ Projects can now register custom code generators under [`generators`](https://re
 ```yaml title=".reylo.yaml"
 generators:
   zod:
-    command: [bun, scripts/gen-zod.ts]
+    command: [node, scripts/gen-zod.ts]
     options:
       out: src/zod.ts
 ```

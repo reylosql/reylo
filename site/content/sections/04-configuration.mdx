@@ -305,7 +305,7 @@ Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-gene
 
 ```yaml title=".reylo.yaml"
 generators:
-  zod: [bun, scripts/gen-zod.ts]
+  zod: [node, scripts/gen-zod.ts]
 ```
 
 Use the object form to pass free-form `options` to the generator:
@@ -313,7 +313,7 @@ Use the object form to pass free-form `options` to the generator:
 ```yaml title=".reylo.yaml"
 generators:
   zod:
-    command: [bun, scripts/gen-zod.ts]
+    command: [node, scripts/gen-zod.ts]
     options:
       out: src/zod.ts
 ```
