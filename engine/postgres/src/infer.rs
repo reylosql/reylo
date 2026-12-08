@@ -1099,6 +1099,8 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
     let parsed = crate::stack::parse(sql).ok()?;
     let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return None };
     let keys = GroupingKeys::of(s);
+    // A GROUP BY position counts the columns a `*` expands to, which the targets' places do not.
+    let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
     s.target_list
         .iter()
         .enumerate()
@@ -1109,7 +1111,7 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
                 return Some(true);
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-            Some(keys.holds(&tree, trust, true) || keys.is_key(Some((position, rt.name.as_str(), false)), &tree))
+            Some(keys.holds(&tree, trust, true) || keys.is_key(Some((position, rt.name.as_str(), starred)), &tree))
         })
         .collect()
 }

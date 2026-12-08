@@ -3048,9 +3048,9 @@ impl<'a> Engine<'a> {
     /// only ever becomes non-null here, and a probe that cannot be described proves nothing.
     fn refine(&self, sql: &str, described: &mut DescribedStatement, trust: &Trust) -> Lazy<()> {
         // An array a DISTINCT aggregate builds holds no two equal elements, whatever the probes say.
-        let places = self.places(sql, described.columns.len(), trust)?;
-        if let Some(distinct) = infer::distinct_arrays(sql, trust) {
+        if let Some(distinct) = infer::distinct_arrays(sql, trust).filter(|d| d.contains(&true)) {
             let count = described.columns.len();
+            let places = self.places(sql, count, trust)?;
             for (col, distinct) in described.columns.iter_mut().zip(infer::by_column(distinct, &places, count, false)) {
                 col.distinct_items |= distinct;
             }
@@ -3147,7 +3147,10 @@ impl<'a> Engine<'a> {
         // rows of an array of more dimensions, whose elements are the arrays' own: non-null where
         // the subquery's own analysis says so of them.
         if plan.set_op.is_none() {
-            let subqueries = infer::array_subqueries(sql).map(|s| infer::by_column(s, &places, described.columns.len(), None)).unwrap_or_default();
+            let subqueries = match infer::array_subqueries(sql).filter(|s| s.iter().any(Option::is_some)) {
+                Some(s) => infer::by_column(s, &self.places(sql, described.columns.len(), trust)?, described.columns.len(), None),
+                None => Vec::new(),
+            };
             let mut pending = false;
             for (col, subquery) in described.columns.iter_mut().zip(&subqueries) {
                 let Some(subquery) = subquery else { continue };

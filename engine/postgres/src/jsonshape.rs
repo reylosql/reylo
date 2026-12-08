@@ -1543,6 +1543,10 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
         let version = parsed.protobuf.version;
         let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return Vec::new() };
         let Some((targets, from, with)) = top_context(top) else { return Vec::new() };
+        // A write whose target goes by a WITH query's name: the probe would read the query.
+        if target_named_by_with(top, with.as_ref()) {
+            return Vec::new();
+        }
         let rows = Rows::of(top);
         targets
             .iter()
