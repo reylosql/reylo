@@ -369,11 +369,18 @@ function sameTypescript(root: string, name: string, content: string, module: str
 export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
-  const server = rpc("the language server", child, (method, params: any) => (method === "workspace/configuration" ? params.items.map(() => settings) : null), "result");
+  const server = rpc("the language server", child, { answer: (method, params: any) => (method === "workspace/configuration" ? params.items.map(() => settings) : null), errors: "result" });
+  // The child ends whatever shutdown does, and one that has already failed a request is ended without
+  // a shutdown that would only fail too, in place of the failure that says why.
   const close = async () => {
-    await server.request("shutdown", undefined);
-    server.notify("exit", undefined);
-    await server.end();
+    try {
+      if (!server.failed()) {
+        await server.request("shutdown", undefined);
+        server.notify("exit", undefined);
+      }
+    } finally {
+      await server.end();
+    }
   };
   return { request: server.request, notify: server.notify, close };
 }
@@ -381,18 +388,26 @@ export function languageServer(root: string, settings: object | null = null) {
 /**
  * A JSON-RPC client over a child's stdio with LSP framing, which answers the child's own requests
  * with `answer`, and gives an error the child answers as the request's failure, or with `errors` at
- * "result" as its result, which a language server's error leaves undefined. A request the child leaves unanswered fails rather than waits: when the child exits
- * first, and when no answer comes within two minutes, either way naming the method and the last of
+ * "result" as its result, which a language server's error leaves undefined. A request the child
+ * leaves unanswered fails rather than waits: when the child exits first, and when no answer comes within `timeout` ms, either way naming the method and the last of
  * what the child wrote on stderr, so a test that loses its server fails with the reason instead of
  * holding the run until its job's timeout.
  */
-function rpc(name: string, child: ChildProcessWithoutNullStreams, answer: (method: string, params: unknown) => unknown = () => null, errors: "reject" | "result" = "reject") {
+export function rpc(
+  name: string,
+  child: ChildProcessWithoutNullStreams,
+  { answer = () => null, errors = "reject", timeout = 120_000 }: { answer?: (method: string, params: unknown) => unknown; errors?: "reject" | "result"; timeout?: number } = {},
+) {
   const pending = new Map<number, { method: string; resolve: (result: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {
     stderr = (stderr + chunk.toString("utf8")).slice(-4000);
   });
-  const failure = (what: string) => new Error(`${name} ${what}${stderr.trim() ? `; its stderr ended:\n${stderr.trim()}` : ""}`);
+  let failed = false;
+  const failure = (what: string) => {
+    failed = true;
+    return new Error(`${name} ${what}${stderr.trim() ? `; its stderr ended:\n${stderr.trim()}` : ""}`);
+  };
   const settle = (id: number, outcome: (entry: { resolve: (result: any) => void; reject: (error: Error) => void }) => void) => {
     const entry = pending.get(id);
     if (!entry) return;
@@ -401,7 +416,8 @@ function rpc(name: string, child: ChildProcessWithoutNullStreams, answer: (metho
     outcome(entry);
   };
   let exited = false;
-  child.once("exit", (code, signal) => {
+  // "close" rather than "exit", so that what the child wrote on stderr has all been read.
+  child.once("close", (code, signal) => {
     exited = true;
     for (const [id, { method }] of pending) settle(id, ({ reject }) => reject(failure(`exited (${signal ?? `code ${code}`}) before it answered ${method}`)));
   });
@@ -429,18 +445,18 @@ function rpc(name: string, child: ChildProcessWithoutNullStreams, answer: (metho
     new Promise<any>((resolve, reject) => {
       if (exited) return reject(failure(`had exited before ${method} was sent`));
       const sent = ++id;
-      const timer = setTimeout(() => settle(sent, ({ reject }) => reject(failure(`answered no ${method} within two minutes`))), 120_000);
+      const timer = setTimeout(() => settle(sent, ({ reject }) => reject(failure(`answered no ${method} within ${timeout} ms`))), timeout);
       pending.set(sent, { method, resolve, reject, timer });
       write({ id: sent, method, params });
     });
   const notify = (method: string, params: unknown) => write({ method, params });
-  // Ends the child: its stdin closed, and killed if it hasn't exited within ten seconds.
+  // Ends the child: its stdin closed, and killed if it hasn't exited within ten seconds, or `timeout` where that is shorter.
   const end = async () => {
     child.stdin.end();
     if (exited) return;
-    const kill = setTimeout(() => child.kill(), 10_000);
-    await new Promise((resolve) => child.once("exit", resolve));
+    const kill = setTimeout(() => child.kill(), Math.min(timeout, 10_000));
+    await new Promise((resolve) => child.once("close", resolve));
     clearTimeout(kill);
   };
-  return { request, notify, end };
+  return { request, notify, end, failed: () => failed };
 }
