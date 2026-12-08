@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
-import { DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
 import { decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, type QueryModule } from "./run.ts";
@@ -58,6 +58,34 @@ test("each family reaches the values that hold its kind, on every database, and 
   const onLite = (t: EngineType) => leafCodec(t, "sqlite", every);
   assert.deepEqual(["DATE", "datetime", "TIMESTAMP", "TIME", "DATETIME(6)"].map((n) => onLite(declared(n))), [undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual([onLite(lite("numeric")), onLite(lite("bool")), onLite(lite("int8")), onLite(lite("blob")), onLite(lite("integer"))], [undefined, undefined, undefined, "bytes:string", undefined]);
+  // ClickHouse's DateTime is an instant, which it gives in UTC; a FixedString and an address are text.
+  const onCh = (t: object) => leafCodec(t as EngineType, "clickhouse", every);
+  const ch: Record<string, object> = {
+    Decimal: { kind: "decimal", precision: 19, min_scale: 4, max_scale: 4, label: "Decimal" },
+    Date: { kind: "date", min: "1970-01-01", max: "2149-06-06", label: "Date" },
+    Date32: { kind: "date", min: "1900-01-01", max: "2299-12-31", label: "Date32" },
+    DateTime: { kind: "instant", tick: "1", min: "1970-01-01T00:00:00Z", max: "2106-02-07T06:28:15Z", label: "DateTime" },
+    DateTime64: { kind: "instant", tick: "1/1000", label: "DateTime64" },
+    Int64: { kind: "integer", bits: 64, label: "Int64" },
+    FixedString: { kind: "text", encoding: "UTF-8", ill_formed: true, size: { unit: "byte", exact: 4 }, label: "FixedString" },
+    IPv4: { kind: "text", format: "ipv4", label: "IPv4" },
+  };
+  assert.deepEqual(Object.values(ch).map(onCh), ["decimal:number", "date", "date", "instant", "instant", undefined, undefined, undefined]);
+  // SQL Server's datetime2 and its kin are wall-clock times; a datetimeoffset keeps its offset, which a Temporal.Instant would lose.
+  const onSs = (t: object) => leafCodec(t as EngineType, "sqlserver", every);
+  const ss: Record<string, object> = {
+    decimal: { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" },
+    money: { kind: "decimal", precision: 19, min_scale: 4, max_scale: 4, min: "-922337203685477.5808", max: "922337203685477.5807", label: "money" },
+    varbinary: { kind: "bytes", size: { max: 8 }, label: "varbinary" },
+    rowversion: { kind: "bytes", size: { exact: 8 }, label: "rowversion" },
+    date: { kind: "date", label: "date" },
+    time: { kind: "time", tick: "1/1000", label: "time" },
+    datetime2: { kind: "datetime", tick: "1/1000", label: "datetime2" },
+    datetimeoffset: { kind: "zoned_datetime", tick: "1/10000000", offset_only: true, label: "datetimeoffset" },
+    bigint: { kind: "integer", bits: 64, label: "bigint" },
+    uniqueidentifier: { kind: "uuid", label: "uniqueidentifier" },
+  };
+  assert.deepEqual(Object.values(ss).map(onSs), ["decimal:number", "decimal:number", "bytes:string", "bytes:string", "date", "time", "datetime", undefined, undefined, undefined]);
   // A family left out, or set to its default, gives no codec.
   assert.equal(leafCodec(pg("bytea"), "postgres", {}), undefined);
   assert.equal(leafCodec(pg("timestamptz"), "postgres", { instant: "string" }), undefined);
@@ -694,6 +722,7 @@ function codecProject(url: string, codecs: string, driver: string, install: stri
   writeFileSync(join(dir, ".env"), `DATABASE_URL=${url}\n`);
   writeFileSync(join(dir, ".reylo.yaml"), `js:\n  codecs:\n${codecs}`);
   mkdirSync(join(dir, "node_modules", "@types"), { recursive: true });
+  mkdirSync(dirname(join(dir, "node_modules", driver)), { recursive: true });
   symlinkSync(join(DRIVERS, driver), join(dir, "node_modules", driver));
   for (const name of install) symlinkSync(join(ROOT, "node_modules", name), join(dir, "node_modules", name));
   return dir;
@@ -767,6 +796,56 @@ test("MySQL: a geometry is GeoJSON with its SRID, declared, built, run and bound
     // Without @types/geojson the file says what to install.
     const bare = codecProject(own.url, "    geometry: GeoJSON\n", "mysql2", []);
     assert.deepEqual((await transform(bare, { "get.sql": get }))["get.sql"]!.diagnostics.map((d) => [d.messageText, d.code]), [["js.codecs.geometry is GeoJSON in the project file, whose types are @types/geojson's, and @types/geojson is not installed where this file can import it: install it (npm install --save-dev @types/geojson).", 11]]);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
+test("ClickHouse: a decimal, a date and an instant take their codecs, declared, built, run and bound back", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  const own = await clickhouseDatabase("reylo_codecs_ch", "CREATE TABLE events (id UInt32, price Decimal(10, 2), day Date, at DateTime64(3, 'UTC')) ENGINE = MergeTree ORDER BY id;\nINSERT INTO events VALUES (1, 12.34, '2026-10-20', '2026-10-20 08:00:00.123')");
+  try {
+    const dir = codecProject(own.url, "    decimal: number\n    date: Temporal.PlainDate\n    instant: Temporal.Instant\n", "@clickhouse/client", []);
+    const get = "SELECT price, day, at FROM events WHERE id = {id:UInt32} LIMIT 1";
+    const { text, diagnostics } = (await transform(dir, { "get.sql": get }))["get.sql"]!;
+    assert.deepEqual(diagnostics, []);
+    assert.match(text, /price: number; day: Temporal\.PlainDate; at: Temporal\.Instant/);
+    const { query } = await codecModule(dir, "get", get);
+    const row = (await query.run(own.client, { id: 1 })) as unknown as { price: number; day: unknown; at: unknown };
+    assert.equal(row.price, 12.34);
+    assert.ok(row.day instanceof Temporal.PlainDate && row.at instanceof Temporal.Instant);
+    assert.deepEqual([String(row.day), String(row.at)], ["2026-10-20", "2026-10-20T08:00:00.123Z"]);
+    const insert = (await codecModule(dir, "insert", "INSERT INTO events (id, price, day, at) VALUES ({id:UInt32}, {price:Decimal(10, 2)}, {day:Date}, {at:DateTime64(3, 'UTC')})")).query;
+    await insert.run(own.client, { id: 2, price: 0.5, day: Temporal.PlainDate.from("2026-12-08"), at: Temporal.Instant.from("2026-12-08T10:00:00.5Z") });
+    const stored = await (await own.client.query({ query: "SELECT toString(price) AS price, toString(day) AS day, toString(at) AS at FROM events WHERE id = 2", format: "JSONEachRow" })).json();
+    assert.deepEqual(stored, [{ price: "0.5", day: "2026-12-08", at: "2026-12-08 10:00:00.500" }]);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
+test("SQL Server: bytes, a date, a time and a datetime take their codecs, declared, built, run and bound back", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const own = await sqlserverDatabase("reylo_codecs_ss", "create table events (id int primary key, raw varbinary(8) not null, day date not null, starts time(3) not null, at datetime2(3) not null, amount decimal(10, 2) not null); insert into events values (1, 0x00ff, '2026-10-20', '10:00:00.123', '2026-10-20T10:00:00.123', 12.34);");
+  try {
+    const dir = codecProject(own.url, "    decimal: number\n    bytes: string\n    date: Temporal.PlainDate\n    time: Temporal.PlainTime\n    datetime: Temporal.PlainDateTime\n", "mssql", []);
+    // A decimal's run needs tedious's decimalAsString (tests/sqlserver.test.ts), so its codec is checked in the declaration alone.
+    const typed = (await transform(dir, { "typed.sql": "select amount from events where id = :id" }))["typed.sql"]!;
+    assert.deepEqual(typed.diagnostics, []);
+    assert.match(typed.text, /amount: number/);
+    const get = "select raw, day, starts, at from events where id = :id";
+    const { text, diagnostics } = (await transform(dir, { "get.sql": get }))["get.sql"]!;
+    assert.deepEqual(diagnostics, []);
+    assert.match(text, /raw: string; day: Temporal\.PlainDate; starts: Temporal\.PlainTime; at: Temporal\.PlainDateTime/);
+    const { query } = await codecModule(dir, "get", get);
+    // A primary key's row, at most one.
+    const row = (await query.run(own.pool, { id: 1 })) as unknown as { raw: unknown; day: unknown; starts: unknown; at: unknown };
+    assert.ok(row.day instanceof Temporal.PlainDate && row.starts instanceof Temporal.PlainTime && row.at instanceof Temporal.PlainDateTime);
+    assert.deepEqual([row.raw, String(row.day), String(row.starts), String(row.at)], ["AP8=", "2026-10-20", "10:00:00.123", "2026-10-20T10:00:00.123"]);
+    const insert = (await codecModule(dir, "insert", "insert into events (id, raw, day, starts, at, amount) values (:id, :raw, :day, :starts, :at, 1)")).query;
+    await insert.run(own.pool, { id: 2, raw: "AP8=", day: Temporal.PlainDate.from("2026-12-08"), starts: Temporal.PlainTime.from("23:59:59.5"), at: Temporal.PlainDateTime.from("2026-12-08T23:59:59.5") });
+    const stored = await own.pool.request().query("select count(*) as n from events where id = 2 and raw = 0x00ff and day = '2026-12-08' and starts = '23:59:59.5' and at = '2026-12-08T23:59:59.5'");
+    assert.equal(stored.recordset[0].n, 1);
   } finally {
     for (const session of Session.opened()) await session.close();
     await own.drop();
