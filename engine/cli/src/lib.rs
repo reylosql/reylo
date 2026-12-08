@@ -50,7 +50,7 @@ Commands:
     --url <url>            Use this database instead of the project's
     --format <format>      json (the default), yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
-  lint <paths>             Check each statement for errors and missing indexes
+  lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
   generate [generator]     Run generators from .reylo.yaml, or a built-in generator

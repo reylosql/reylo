@@ -30,7 +30,7 @@ tar = "0.4"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
 
 [dev-dependencies]
 serde_yaml = "0.9"

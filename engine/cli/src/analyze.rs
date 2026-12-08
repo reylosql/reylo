@@ -232,9 +232,10 @@ impl Target {
             eprintln!("reylo {command}: {notice}");
         }
         let mut inputs: Vec<Input> = sql.map(|sql| Input { file: None, path: None, sql }).into_iter().collect();
-        inputs.extend(files(paths, &cwd)?);
+        let (found, ignored) = files(paths, &cwd)?;
+        inputs.extend(found);
         if inputs.is_empty() {
-            return Err(reylo_build::files::none_found(paths, &[], &cwd));
+            return Err(reylo_build::files::none_found(paths, &ignored, &cwd));
         }
         let given = url.is_some();
         let (url, source) = match url.map(|url| Ok(Some((url, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
@@ -435,7 +436,12 @@ fn engine_dialect(dialect: &str) -> Dialect {
 
 /// A failure that stops the run, with the file it was met in.
 pub(crate) fn failed(input: &Input, failure: &Failure) -> String {
-    match &input.file {
+    failed_at(input.file.as_deref(), failure)
+}
+
+/// A failure that stops the run, with the file it was met in, where there is one.
+pub(crate) fn failed_at(file: Option<&str>, failure: &Failure) -> String {
+    match file {
         Some(file) => format!("{file}: {failure}"),
         None => failure.to_string(),
     }
@@ -509,18 +515,15 @@ fn untyped_params(sql: &str, analysis: &Analysis, dialect: Dialect, project: &Pr
         .collect()
 }
 
-/// The statements `paths` name, read from the working directory `cwd`. None found is an error that
-/// names the files a directory's search left out because git ignores them.
-pub(crate) fn files(paths: &[String], cwd: &Path) -> Result<Vec<Input>, String> {
+/// The statements `paths` name, read from the working directory `cwd`, and the files a directory's
+/// search left out because git ignores them, which a message saying none was found names.
+pub(crate) fn files(paths: &[String], cwd: &Path) -> Result<(Vec<Input>, Vec<PathBuf>), String> {
     let mut inputs = Vec::new();
     let mut ignored = Vec::new();
     for path in paths {
         inputs.extend(read_inputs(path, cwd, &mut ignored)?);
     }
-    if inputs.is_empty() && !paths.is_empty() {
-        return Err(reylo_build::files::none_found(paths, &ignored, cwd));
-    }
-    Ok(inputs)
+    Ok((inputs, ignored))
 }
 
 /// The statements a path names: a file's text, every `.sql` file under a directory, or standard

@@ -54,7 +54,7 @@ Commands:
 <Rust>
     --format rust          Print each statement's Rust module for sqlx
 </Rust>
-  lint <paths>             Check each statement for errors and missing indexes
+  lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
   generate [generator]     Run generators from .reylo.yaml, or a built-in generator
@@ -210,7 +210,21 @@ q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves it
 
 ## `reylo lint`
 
-Plans each statement with `EXPLAIN` and reports filters or joins that scan a table without an index. Nothing executes and no rows are needed, so a dev database works:
+Checks every `.sql` statement against your dev database for errors and missing indexes. Nothing executes and no rows are needed:
+
+```terminal
+$ reylo lint queries
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+queries/post.sql:3:25: operator does not exist: text = integer (42883)
+  join users u on u.email = p.author_id
+                          ^
+
+✗ Errors in 2 of 3 statements
+```
+
+It also plans each statement with `EXPLAIN` to catch unindexed filters and joins on Postgres, MySQL, and SQLite:
 
 ```terminal
 $ reylo lint q
@@ -228,27 +242,46 @@ After adding indexes on `calls (status)` and `workspaces (name)`:
 
 ```terminal
 $ reylo lint q
-✓ An index can serve every filter and join in 4 statements
+✓ No errors or missing indexes in 4 statements
 ```
 
-Pass files, directories or quoted globs, or `-` for standard input. Pass `--url` to target another database:
+Pass `--watch` to check again when a `.sql` file is saved, added, or removed:
+
+```terminal
+$ reylo lint queries --watch
+Watching queries (checks on save, Ctrl-C to stop)
+
+06:39:15
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+
+✗ Errors in 1 of 3 statements
+
+06:39:19
+✓ No errors or missing indexes in 3 statements
+```
+
+Pass files, directories, or quoted globs. Use `-` for standard input, and `--url` to target another database:
 
 ```sh
 reylo lint q/calls_by_status.sql
 reylo lint q
 reylo lint 'q/**/*.sql'
 reylo lint - < q/calls_by_status.sql
+reylo lint q --watch
 ```
 
-The command exits with 0 when an index can serve every filter and join. It exits with 1 on any finding or SQL error, and 2 if the database or files cannot be read.
+The command exits with 0 when every statement is clean. It exits with 1 on any error or missing index, and 2 if the database or input cannot be read.
 
 What `reylo lint` checks:
 
-- **Filters and joins.** Reports unindexed filters (on Postgres and SQLite, including expressions like `lower(name) = :name`) and unindexed join columns. A query that asks for every row of a table, and an `order by` sort, are not reported.
-- **Dialects.** Supports Postgres, MySQL, and SQLite. ClickHouse is skipped because its sort key is its index and full-part reads are normal there. SQL Server is skipped while it's in preview.
+- **Errors.** Checks every statement against the database, including untyped parameters, using the same diagnostics as `reylo analyze`.
+- **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Queries asking for every row and `order by` sorts aren't reported.
+- **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite. ClickHouse and SQL Server check errors only.
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 
-The same note shows in your editor hover and `reylo generate typescript` doc comments, without failing the type check.
+Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check.
 
 ## `reylo migrate`
 
