@@ -50,6 +50,11 @@ fn fold(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// The names a table's rowid goes by, each folded. A column may take one, and SQLite (from 3.54)
+/// adds, drops and renames no such column in place, nor renames one to such a name: a change to it
+/// rebuilds its table.
+const ROWID_NAMES: [&str; 3] = ["rowid", "_rowid_", "oid"];
+
 /// A name as a statement writes it: bare where it can be, else in double quotes.
 fn quote(name: &str) -> String {
     let bare = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -423,7 +428,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
                         // filled is made as it was written.
                         let has: BTreeSet<String> = db.rows(&format!("select name from pragma_table_xinfo({})", literal(table))).await?.iter().map(|r| fold(r.text("name"))).collect();
                         let rowid = relation.starts_with("table ") && list.get(table).is_some_and(|o| o.text("wr") != "1");
-                        let keyed = has.contains(key) || (matches!(key.as_str(), "rowid" | "oid" | "_rowid_") && rowid);
+                        let keyed = has.contains(key) || (ROWID_NAMES.contains(&key.as_str()) && rowid);
                         if keyed && read_columns.iter().all(|c| has.contains(c)) {
                             create.push(rebuild(name));
                         }
@@ -472,6 +477,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
                     // Another part that names it (a check, a key, a generated column) keeps it.
                     let named = table_parts.iter().enumerate().any(|(j, q)| j != k && mentions(&q.tokens).contains(c));
                     let droppable = !has("PRIMARY") && !has("UNIQUE") && !has("REFERENCES") && !named;
+                    let (addable, droppable) = (addable && !ROWID_NAMES.contains(&c.as_str()), droppable && !ROWID_NAMES.contains(&c.as_str()));
                     let mut flags = String::new();
                     for (flag, on) in [('a', addable), ('d', droppable), ('g', generated), ('n', not_null && !filled && !(alias && has("PRIMARY")))] {
                         if on {
@@ -835,6 +841,11 @@ impl Alterer for SqliteAlterer {
 
     fn rename(&self, from: &Object, to: &Object) -> Option<Vec<String>> {
         let (table, old, new) = (from.extra.first()?, from.extra.get(1)?, to.extra.get(1)?);
+        // The table's rebuild makes the column under its new name and fills it from the old one.
+        let rowid_named = |written: &str| tokenize(written, Dialect::Sqlite).first().is_some_and(|t| ROWID_NAMES.contains(&fold(&unquote(t)).as_str()));
+        if rowid_named(old) || rowid_named(new) {
+            return Some(vec![]);
+        }
         Some(vec![format!("alter table {table} rename column {old} to {new}")])
     }
 
@@ -871,6 +882,9 @@ struct Shape {
     new_columns: Vec<(String, String)>,
     /// Each column renamed, by its new name, to its old.
     renamed: BTreeMap<String, String>,
+    /// Each column renamed to or from a name of the rowid, by its new name, to its old as written:
+    /// the target makes it under its new name, and the rebuild fills it from its old one.
+    filled_from: BTreeMap<String, String>,
     target: String,
     /// The target's flags, each column by its name before the renames.
     new_flags: BTreeMap<String, String>,
@@ -890,9 +904,15 @@ impl Shape {
         ps.iter().any(|p| p.column.as_deref() == Some(c))
     }
 
-    /// The columns its rows copy into a rebuild: those both sides have, but those the target generates.
+    /// The columns its rows copy into a rebuild: those both sides have, and those filled from
+    /// another, but those the target generates.
     fn copied(&self) -> Vec<String> {
-        self.new_parts.iter().filter(|p| p.column.as_deref().is_some_and(|c| Self::has(&self.old_parts, c) && !self.flag(c, 'g'))).map(|p| p.tokens[0].text.clone()).collect()
+        self.new_parts.iter().filter(|p| p.column.as_deref().is_some_and(|c| (Self::has(&self.old_parts, c) || self.filled_from.contains_key(c)) && !self.flag(c, 'g'))).map(|p| p.tokens[0].text.clone()).collect()
+    }
+
+    /// What a copied column reads where that is another column, each by the names the statements write.
+    fn sources(&self) -> BTreeMap<String, String> {
+        self.new_parts.iter().filter_map(|p| Some((p.tokens[0].text.clone(), self.filled_from.get(p.column.as_deref()?)?.clone()))).collect()
     }
 
     /// Every column either side names.
@@ -948,16 +968,21 @@ fn shape(from: &Object, to: &Object, decided: Option<Vec<(String, String)>>) -> 
         }
     }
     let written_as: BTreeMap<String, String> = old_parts.iter().filter_map(|p| Some((p.column.clone()?, p.tokens[0].text.clone()))).collect();
-    let target = before_renames(new_sql, &renamed, &written_as);
+    // SQLite renames no column to or from a name of the rowid: the target makes such a column under
+    // its new name, filled from its old one. Every other rename runs after, so the target writes
+    // the column by its old name until then.
+    let (filled, in_place): (BTreeMap<String, String>, BTreeMap<String, String>) = renamed.clone().into_iter().partition(|(new, old)| ROWID_NAMES.contains(&new.as_str()) || ROWID_NAMES.contains(&old.as_str()));
+    let filled_from: BTreeMap<String, String> = filled.into_iter().map(|(new, old)| (new, written_as.get(&old).cloned().unwrap_or_else(|| quote(&old)))).collect();
+    let target = before_renames(new_sql, &in_place, &written_as);
     let new_parts = parts(&target);
-    let new_flags: BTreeMap<String, String> = b.flags.iter().map(|(c, f)| (renamed.get(c).cloned().unwrap_or_else(|| c.clone()), f.clone())).collect();
+    let new_flags: BTreeMap<String, String> = b.flags.iter().map(|(c, f)| (in_place.get(c).cloned().unwrap_or_else(|| c.clone()), f.clone())).collect();
     let flag = |c: &str, f: char| new_flags.get(c).is_some_and(|x| x.contains(f));
 
     let constraints = |ps: &[Part]| -> BTreeSet<String> { ps.iter().filter(|p| p.column.is_none()).map(Part::canonical).collect() };
     let options = |def: &str| def.lines().next().unwrap_or_default().to_string();
     let find = |ps: &'_ [Part], c: &str| ps.iter().find(|p| p.column.as_deref() == Some(c)).cloned();
     let reshaped = options(&from.def) != options(&to.def);
-    let mut rebuild = reshaped || constraints(&old_parts) != constraints(&new_parts);
+    let mut rebuild = reshaped || !filled_from.is_empty() || constraints(&old_parts) != constraints(&new_parts);
     let mut drops = Vec::new();
     let mut adds = Vec::new();
     for p in old_parts.iter().filter(|p| p.column.is_some()) {
@@ -979,7 +1004,7 @@ fn shape(from: &Object, to: &Object, decided: Option<Vec<(String, String)>>) -> 
             }
         }
     }
-    Some(Shape { a, b, old_parts, new_parts, old_columns, new_columns, renamed, target, new_flags, reshaped, rebuild, drops, adds })
+    Some(Shape { a, b, old_parts, new_parts, old_columns, new_columns, renamed, filled_from, target, new_flags, reshaped, rebuild, drops, adds })
 }
 
 /// The columns the planner renamed in a table, by old name and new, from the table's name as its id writes it.
@@ -1274,15 +1299,22 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         }
         // Each member's columns to keep, the rowid where no column is it, and whether it counts.
         let mut members: Vec<(String, String, String, bool)> = Vec::new();
-        let lists = std::iter::once((&copied, &named)).chain(carried.iter().map(|(_, copied, named, _)| (copied, named)));
-        for (((x, y), text), (copied, names)) in family.iter().zip(&texts).zip(lists) {
+        // And what its rows' aside reads, each column named as the member reads it back: a table
+        // made `as select` names a read of the rowid `rowid` whatever name read it, and a column
+        // read from another by that other's name.
+        let mut reads: Vec<String> = Vec::new();
+        let lists = std::iter::once((&copied, &named, s.sources())).chain(carried.iter().map(|(_, copied, named, own)| (copied, named, own.as_ref().map(Shape::sources).unwrap_or_default())));
+        for (((x, y), text), (copied, names, sources)) in family.iter().zip(&texts).zip(lists) {
             let mut kept = copied.clone();
+            let mut read: Vec<String> = copied.iter().map(|c| sources.get(c).map_or_else(|| c.clone(), |from| format!("{from} as {c}"))).collect();
             if x.bare_rowid && y.bare_rowid {
-                if let Some(rowid) = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !names.iter().any(|c| c == n)) {
+                if let Some(rowid) = ROWID_NAMES.into_iter().find(|n| !names.iter().any(|c| c == n)) {
                     kept.insert(0, rowid.to_string());
+                    read.insert(0, if rowid == "rowid" { rowid.to_string() } else { format!("{rowid} as {rowid}") });
                 }
             }
             members.push((x.name.clone(), kept.join(", "), text.clone(), x.autoincrement && y.autoincrement));
+            reads.push(read.join(", "));
         }
         // Where each member's rows wait, and its counter: names no table has, nor another of these.
         let mut used: BTreeSet<String> = BTreeSet::new();
@@ -1294,9 +1326,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             used.insert(fold(&counter));
             asides.push((quote(&rows), quote(&counter)));
         }
-        for ((name, list, _, sequence), (aside, seq_aside)) in members.iter().zip(&asides) {
+        for (((name, list, _, sequence), (aside, seq_aside)), read) in members.iter().zip(&asides).zip(&reads) {
             if !list.is_empty() {
-                out.push(format!("create table {aside} as select {list} from {}", quote(name)));
+                out.push(format!("create table {aside} as select {read} from {}", quote(name)));
             }
             if *sequence {
                 out.push(format!("create table {seq_aside} as select seq from sqlite_sequence where name = {}", literal(name)));
@@ -1386,9 +1418,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         out.push(rewrite(create, &tokens, |k, _| if k == name { Some(quote(&scratch)) } else if k == table { Some(on.clone()) } else { None }));
         passing.push(scratch);
     }
-    copy_rows(&mut out, a, b, &scratches[&fold(&a.name)].0, copied, &named);
-    for ((x, y), (_, copied, named, _)) in family[1..].iter().zip(&carried) {
-        copy_rows(&mut out, x, y, &scratches[&fold(&x.name)].0, copied.clone(), named);
+    copy_rows(&mut out, a, b, &scratches[&fold(&a.name)].0, copied, &named, &s.sources());
+    for ((x, y), (_, copied, named, own)) in family[1..].iter().zip(&carried) {
+        copy_rows(&mut out, x, y, &scratches[&fold(&x.name)].0, copied.clone(), named, &own.as_ref().map(Shape::sources).unwrap_or_default());
     }
     // Children first, so that no drop has a row left to fire an action on.
     for &k in &drops {
@@ -1499,10 +1531,10 @@ fn reindexed(a: &Info, b: &Info, renamed: &BTreeMap<String, String>, old_parts: 
         match (old_has(key), new_has(key)) {
             // The same column, copied as it was.
             (true, true) => old_name(key) == key && same(key),
-            (false, false) if matches!(key, "rowid" | "oid" | "_rowid_") => {
+            (false, false) if ROWID_NAMES.contains(&key) => {
                 // The rowid is copied where neither table has a column that is it, and is the
                 // column that is it, copied, where both have that one.
-                let copied = a.bare_rowid && b.bare_rowid && ["rowid", "_rowid_", "oid"].into_iter().any(|n| !named.iter().any(|c| c == n));
+                let copied = a.bare_rowid && b.bare_rowid && ROWID_NAMES.into_iter().any(|n| !named.iter().any(|c| c == n));
                 let aliased = b.alias.as_deref().is_some_and(|c| a.alias.as_deref() == Some(old_name(c).as_str()));
                 copied || aliased
             }
@@ -1912,18 +1944,19 @@ fn defers(from: &Schema, to: &Schema, id: &str, decided: Renamed) -> bool {
     above.iter().any(|top| above.iter().all(|r| r == top || up(r).contains(top)))
 }
 
-/// What copies a table's rows into its rebuild, named `scratch`: the columns `copied` names, its
-/// rowid where no column is it, and AUTOINCREMENT's counter, which can be past every row's key.
-fn copy_rows(out: &mut Vec<String>, a: &Info, b: &Info, scratch: &str, mut copied: Vec<String>, named: &[String]) {
+/// What copies a table's rows into its rebuild, named `scratch`: the columns `copied` names, each
+/// from the column `sources` names for it where there is one, its rowid where no column is it, and
+/// AUTOINCREMENT's counter, which can be past every row's key.
+fn copy_rows(out: &mut Vec<String>, a: &Info, b: &Info, scratch: &str, mut copied: Vec<String>, named: &[String], sources: &BTreeMap<String, String>) {
     let (table, quoted) = (quote(&a.name), quote(scratch));
     if a.bare_rowid && b.bare_rowid {
-        if let Some(rowid) = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !named.iter().any(|c| c == n)) {
+        if let Some(rowid) = ROWID_NAMES.into_iter().find(|n| !named.iter().any(|c| c == n)) {
             copied.insert(0, rowid.to_string());
         }
     }
     if !copied.is_empty() {
-        let list = copied.join(", ");
-        out.push(format!("insert into {quoted} ({list}) select {list} from {table}"));
+        let read = copied.iter().map(|c| sources.get(c).unwrap_or(c).as_str()).collect::<Vec<_>>().join(", ");
+        out.push(format!("insert into {quoted} ({}) select {read} from {table}", copied.join(", ")));
     }
     if a.autoincrement && b.autoincrement {
         out.push(format!("delete from sqlite_sequence where name = {}", literal(scratch)));
