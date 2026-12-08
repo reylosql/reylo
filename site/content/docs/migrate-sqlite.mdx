@@ -9,7 +9,7 @@ description: SQL-first declarative migrations for SQLite, covering foreign-key-s
 
 | | |
 | --- | --- |
-| SQLite engine | Bundled SQLite 3.53; libSQL for Turso Cloud, and Turso's own engine |
+| SQLite engine | Bundled SQLite 3.54; libSQL for Turso Cloud, and Turso's own engine |
 | Connection | A `sqlite:./app.db` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), or `libsql://…` for Turso Cloud |
 | Shadow databases | In memory, needing no extra servers or permissions |
 | Programmatic API | In-process WebAssembly `migrate(db)` for `better-sqlite3`, `node:sqlite`, `bun:sqlite`, and `@tursodatabase/database`, plus synchronous `migrate(ctx.storage)` on Durable Objects |
@@ -209,6 +209,8 @@ These changes trigger a table rebuild on SQLite:
 - Adding a `STORED` generated column, a unique column, or a non-constant default
 - Toggling `STRICT` or `WITHOUT ROWID`
 - Dropping a column referenced by a table constraint or generated column
+- Adding or dropping a column named `rowid`, `_rowid_`, or `oid`
+- Renaming a column to or from `rowid`, `_rowid_`, or `oid`
 
 Add a `CHECK` constraint and turn on `STRICT` in `reylo/schema.sql`:
 
@@ -237,6 +239,8 @@ create index orders_total_idx on orders (total_cents);
 ```
 
 Rebuilds also preserve hidden `rowid` values on tables without an `INTEGER PRIMARY KEY`. On `AUTOINCREMENT` tables, Reylo copies the table's `sqlite_sequence` counter so IDs never repeat.
+
+SQLite 3.54 and later refuse in-place changes to `rowid`, `_rowid_`, or `oid` columns. No setting allows them, so an older history holding one fails when Reylo replays it on a shadow database. Squash the history into one migration with `reylo migrate init` from a database at the current schema. Then run `reylo migrate history push` on each deployed database to record over its old history.
 
 ### Foreign keys and referencing tables
 

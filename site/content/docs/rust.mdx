@@ -21,7 +21,7 @@ The attribute fills the module with the statement's types: `Query`, its paramete
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9 or 0.8**, with its Tokio runtime and your database's driver. SQLite needs sqlx 0.9.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8; SQLite needs 0.9.1 or later.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
