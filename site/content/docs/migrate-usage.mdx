@@ -319,9 +319,9 @@ Nothing was changed.
 
 $ reylo migrate new drop_bio --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_drop_bio.sql
-  - column users.bio
+  - dropped column users.bio
 
-  ! Drops the column users.bio and its data
+  ! drops column users.bio and its data
 ```
 
 A table is named alone:
@@ -329,9 +329,9 @@ A table is named alone:
 ```terminal
 $ reylo migrate new drop_tags --drop tags
 ✓ Wrote reylo/migrations/20261104150000_drop_tags.sql
-  - table tags
+  - dropped table tags
 
-  ! Drops the table tags and its rows
+  ! drops table tags and its rows
 ```
 
 ### Column renames
@@ -352,9 +352,9 @@ It's written as a rename, and says so:
 ```terminal
 $ reylo migrate new rename_bio
 ✓ Wrote reylo/migrations/20261104150000_rename_bio.sql
-  ~ column users.bio → about
+  ~ renamed column users.bio → about
 
-  ! Written as a rename, keeping its rows
+  ! assumes column users.bio was renamed about, keeping its rows
     If they're different columns, delete the file and run:
       reylo migrate new rename_bio --drop users.bio
 ```
@@ -394,7 +394,7 @@ Nothing was changed.
 
 $ reylo migrate new rename_title --rename posts.title=heading
 ✓ Wrote reylo/migrations/20261104150000_rename_title.sql
-  ~ column posts.title → heading
+  ~ renamed column posts.title → heading
 ```
 
 Several at once are asked together:
@@ -432,11 +432,11 @@ Nothing was changed.
 
 $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
 ✓ Wrote reylo/migrations/20261104150000_tidy_columns.sql
-  ~ column posts.title → heading
-  + column users.about
-  - column users.bio
+  ~ renamed column posts.title → heading
+  + added column users.about
+  - dropped column users.bio
 
-  ! Drops the column users.bio and its data
+  ! drops column users.bio and its data
 ```
 
 ### Table renames
@@ -462,9 +462,9 @@ It's written as a rename, including objects named after the table:
 ```terminal
 $ reylo migrate new rename_users
 ✓ Wrote reylo/migrations/20261104150000_rename_users.sql
-  ~ table users → accounts
+  ~ renamed table users → accounts
 
-  ! Written as a rename, keeping its rows
+  ! assumes table users was renamed accounts, keeping its rows
     If they're different tables, delete the file and run:
       reylo migrate new rename_users --drop users
 ```
@@ -502,11 +502,11 @@ Nothing was changed.
 
 $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
 ✓ Wrote reylo/migrations/20261104150000_invoices.sql
-  ~ table orders → invoices
-  + column invoices.paid_at
-  - column orders.note
+  ~ renamed table orders → invoices
+  + added column invoices.paid_at
+  - dropped column orders.note
 
-  ! Drops the column invoices.note and its data
+  ! drops column invoices.note and its data
 ```
 
 ### Indexes and constraints
@@ -530,7 +530,7 @@ Write its migration:
 ```terminal
 $ reylo migrate new index_order_email
 ✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + index orders_email on orders
+  + added index orders_email on orders
 ```
 
 The migration builds it with `concurrently`:
@@ -556,7 +556,7 @@ Write its migrations:
 $ reylo migrate new check_order_total
 ✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
 ✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + constraint orders_total_check on orders
+  + added constraint orders_total_check on orders
 ```
 
 The first checks existing rows without blocking writes before adding the check, and the second validates it:
@@ -606,9 +606,9 @@ Nothing was changed.
 
 $ reylo migrate new widen_amount --blocking
 ✓ Wrote reylo/migrations/20261104150000_widen_amount.sql
-  ~ column payments.amount
+  ~ changed column payments.amount
 
-  ! It rewrites payments, copying every row while it blocks reads and writes to it
+  ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
 ### Type changes
@@ -650,12 +650,12 @@ Run it:
 ```terminal
 $ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
 ✓ Wrote reylo/migrations/20261104150000_dates_only.sql
-  ~ column events.price
-  ~ column events.starts_at
+  ~ changed column events.price
+  ~ changed column events.starts_at
 
-  ! It rewrites events, copying every row while it blocks reads and writes to it
-  ! Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
-  ! Column events.starts_at changes from timestamp with time zone to date, which keeps only the date
+  ! rewrites events, copying every row while it blocks reads and writes to it
+  ! changes column events.price from numeric(10,2) to numeric(10,0), which rounds to whole numbers
+  ! changes column events.starts_at from timestamp with time zone to date, which keeps only the date
 ```
 
 A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
@@ -743,7 +743,7 @@ $ reylo run 'alter table users add column bio text'
 
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio
+  + added column users.bio
 
 $ reylo migrate dev
 Applying to postgres://localhost:5432/app

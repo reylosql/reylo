@@ -293,9 +293,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 1 pending migration:
     · 20261124235900_tidy_users.sql
-      ! It checks every row of users while it blocks reads and writes to it
-      ! It drops users.bio, which holds a value in 1403 rows on this database
-      ✗ It fails on this database: 8 rows break users_plan_check
+      ! checks every row of users while it blocks reads and writes to it
+      ! drops users.bio, which holds a value in 1403 rows on this database
+      ✗ fails on this database: 8 rows break users_plan_check
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 
@@ -318,10 +318,10 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tested 3 pending migrations:
     · 20261126062650_retire_team_plan.sql
-      ! It writes to users, which can't be tried on the 1520 rows it holds on this database
+      ! writes to users, which can't be tried on the 1520 rows it holds on this database
     · 20261126062651_plan_check.sql
     · 20261126062652_plan_check_2.sql
-      ! It holds rows to users_plan_check, which can't be checked here: 20261126062650_retire_team_plan.sql changes those rows first; 8 rows break it as they stand
+      ! holds rows to users_plan_check, which can't be checked here: 20261126062650_retire_team_plan.sql changes those rows first; 8 rows break it as they stand
         List the rows:
           select * from users where not (plan = ANY (ARRAY['free'::text, 'pro'::text]));
 ```
@@ -340,8 +340,8 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 ✓ The migrations match reylo/schema.sql
 ✓ Tried the pending migration on a shadow database:
     · 20261202120000_short_codes.sql
-      ! It rewrites products, copying every row while it blocks reads and writes to it
-      ! It converts products.code from character varying(10) to character varying(5), which can't be tried here: 1403 rows hold a value in it on this database, and a value the new type can't hold fails the deploy
+      ! rewrites products, copying every row while it blocks reads and writes to it
+      ! converts products.code from character varying(10) to character varying(5), which can't be tried here: 1403 rows hold a value in it on this database, and a value the new type can't hold fails the deploy
 ```
 
 To type your build against the schema the deploy leaves, put it after `--`. It runs on the dry run's shadow database, which is dropped when it exits:
