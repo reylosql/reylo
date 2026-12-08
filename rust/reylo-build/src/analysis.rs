@@ -55,9 +55,6 @@ struct Session<C, D> {
     /// The schema's fingerprint, or why the database could not be reached, and when.
     schema: Option<(Result<String, String>, Instant)>,
     answers: AnswerCache<D>,
-    /// Whether the last connection was retired at a lock timeout, so that the next stands in for it.
-    #[cfg(feature = "postgres")]
-    retired: bool,
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -104,7 +101,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str) -> MutexGuard<'static, Option<Session<C, D>>> {
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.as_ref().map_or(true, |s| s.url != url) {
-        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default(), #[cfg(feature = "postgres")] retired: false });
+        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default() });
     }
     guard
 }
@@ -318,20 +315,13 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
         return Ok(entry);
     }
     for tries in 1.. {
-        let client = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
+        let client = match postgres_client(&mut session.conn, &session.url).await {
             Ok(client) => client,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
             Err(other) => return Err(other.to_string()),
         };
-        let analysis = client.analyze(None, sql, &mut session.answers).await;
-        // A lock timeout leaves the statement's other describes queued on the connection behind the same
-        // lock: the next statement opens a new one rather than wait behind them.
-        if matches!(&analysis, Err(reylo_engine::ReplayError::Host(e)) if e.kind == reylo_engine::HostErrorKind::Locked) {
-            client.retire();
-            session.conn = None;
-            session.retired = true;
-        }
-        let analysis = analysis.map_err(|e| e.to_string())?;
+        // A lock timeout retires the session (`Driven::retired`): the next statement opens another.
+        let analysis = client.analyze(None, sql, &mut session.answers).await.map_err(|e| e.to_string())?;
         let now = postgres_schema(session).await;
         if matches!(now, Ok(Err(_))) {
             // The database gone: the next statement tries it again, rather than a minute offline, with
@@ -352,8 +342,8 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
 /// reached; the outer error is the build's (a refused login, a URL's bad TLS settings, a failed query).
 #[cfg(feature = "postgres")]
 async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<String, String>, String> {
-    let schema = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
-        Ok(client) => Ok(reylo_engine::postgres::schema(client).await.map_err(|e| format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())))?.fingerprint),
+    let schema = match postgres_client(&mut session.conn, &session.url).await {
+        Ok(client) => Ok(client.schema().await.map_err(|e| e.to_string())?.fingerprint),
         // Out of reach: the cache answers.
         Err(Failure::Unreachable(why)) => Err(why),
         Err(other) => return Err(other.to_string()),
@@ -364,13 +354,13 @@ async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::to
 
 /// The session's client, connected again where the server closed it, or where a lock timeout retired it.
 #[cfg(feature = "postgres")]
-async fn postgres_client<'c>(conn: &'c mut Option<Driven>, retired: &mut bool, url: &str) -> Result<&'c Driven, Failure> {
-    if conn.as_ref().map_or(true, |client| client.is_closed()) {
+async fn postgres_client<'c>(conn: &'c mut Option<Driven>, url: &str) -> Result<&'c Driven, Failure> {
+    if conn.as_ref().map_or(true, |client| client.is_closed() || client.retired()) {
         if let Some(refusal) = reylo_engine::postgres::transaction_pooler(url) {
             return Err(Failure::Error(refusal));
         }
-        let client = if *retired { reylo_engine::postgres::open_replacement(url).await?.0 } else { reylo_engine::postgres::open_driven(url).await?.0 };
-        *retired = false;
+        let retired = conn.as_ref().is_some_and(Driven::retired);
+        let client = if retired { reylo_engine::postgres::open_replacement(url).await?.0 } else { reylo_engine::postgres::open_driven(url).await?.0 };
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::postgres::bound_lock_wait(&client).await;
         *conn = Some(client);

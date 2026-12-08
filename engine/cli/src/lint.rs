@@ -89,8 +89,15 @@ async fn lint_all(target: &Target) -> i32 {
             print_diagnostics(input.file.as_deref(), &input.sql, &analysis.descriptor(&input.sql, version.clone()).diagnostics);
             continue;
         }
+        // A plan stopped at another session's lock on a table the statement names checked nothing:
+        // its line says so, and the run goes on, as for an analysis that met the lock.
         let planned = match session.scans(&input.sql, &analysis).await {
             Ok(planned) => planned,
+            Err(Failure::Locked(message) | Failure::Error(message)) => {
+                unread += 1;
+                print_diagnostics(input.file.as_deref(), &input.sql, &[Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }]);
+                continue;
+            }
             Err(failure) => return fail(&at(&failure)),
         };
         if !planned.scans.is_empty() {

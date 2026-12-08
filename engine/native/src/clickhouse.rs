@@ -166,8 +166,7 @@ impl Connection {
         }
         match analyzed {
             Ok(analysis) => Ok((analysis, judged)),
-            Err(ReplayError::Host(e)) if e.kind == crate::HostErrorKind::Lost => Err(json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() })),
-            Err(e) => Err(json!({ "status": "error", "message": e.to_string() })),
+            Err(e) => Err(crate::failed(&e, false)),
         }
     }
 }
@@ -255,11 +254,11 @@ impl Program for Clickhouse {
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
-        let op = request["op"].as_str()?;
+        let op = crate::Op::of(request)?;
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
-            "open" => match connect(request["url"].as_str().unwrap_or_default()) {
+            crate::Op::Open => match connect(request["url"].as_str().unwrap_or_default()) {
                 Ok((server, version)) => {
                     self.next += 1;
                     self.connections.insert(self.next, Connection::new(server, version.clone()));
@@ -267,7 +266,7 @@ impl Program for Clickhouse {
                 }
                 Err(failure) => failure,
             },
-            "run" => match self.connections.get_mut(&id) {
+            crate::Op::Run => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.analyze(sql, request["label"].as_str()) {
                     Ok((analysis, None)) => json!({ "status": "analysis", "analysis": analysis }),
@@ -277,7 +276,7 @@ impl Program for Clickhouse {
             },
             // A query the host runs itself (a host's own catalog query), its rows as the server's JSON
             // writes them.
-            "query" => match self.connections.get(&id) {
+            crate::Op::Query => match self.connections.get(&id) {
                 None => closed(id),
                 Some(c) => match c.server.ask(sql) {
                     Ok(Outcome::Rows(rows)) => json!({ "status": "rows", "rows": rows }),
@@ -286,7 +285,7 @@ impl Program for Clickhouse {
                 },
             },
             // The schema's fingerprint ([`crate::engines::clickhouse::schema_fingerprint`]).
-            "schema" => match self.connections.get_mut(&id) {
+            crate::Op::Schema => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => match c.schema() {
                     Ok(schema) => schema.answer(),
@@ -294,18 +293,19 @@ impl Program for Clickhouse {
                 },
             },
             // The schema changed: what the engine was told about the old one is stale.
-            "forget" => match self.connections.get_mut(&id) {
+            crate::Op::Forget => match self.connections.get_mut(&id) {
                 None => closed(id),
                 Some(c) => {
                     c.clear();
                     json!({ "status": "ok" })
                 }
             },
-            "close" => {
+            crate::Op::Close => {
                 self.connections.remove(&id);
                 json!({ "status": "ok" })
             }
-            _ => return None,
+            // Postgres's alone.
+            crate::Op::Describe => return None,
         })
     }
 }
@@ -347,6 +347,8 @@ fn too_old(version: &str) -> Option<String> {
 fn failure(server: &Server, outcome: Outcome) -> Value {
     match outcome {
         Outcome::Refused { message, code, status } if status == 401 || status == 403 || code.as_deref().is_some_and(|c| REFUSED.contains(&c)) => json!({ "status": "refused", "message": message, "code": code }),
+        // A table's lock, answered as on every request ([`answers::lock`]).
+        Outcome::Refused { code, .. } if answers::lock(code.as_deref()).is_some() => crate::failed(&ReplayError::Host(answers::lock(code.as_deref()).expect("matched")), false),
         Outcome::Refused { message, code, .. } => json!({ "status": "error", "message": message, "code": code }),
         Outcome::Foreign(what) => json!({ "status": "error", "message": format!("the server at {} answered with {what}, which ClickHouse's HTTP interface does not: the URL is the one an app gives @clickhouse/client, after clickhouse+, as clickhouse+http://localhost:8123", server.place()) }),
         Outcome::Rows(_) | Outcome::Typed(..) => json!({ "status": "error", "message": "the server answered with rows where none were asked for" }),
