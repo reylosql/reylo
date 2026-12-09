@@ -1,6 +1,8 @@
 case_expr.sql: many () -> { x: varchar }
 constants_only.sql: one () -> { v: double?, c: bigint }
 either_arm.sql: many () -> { n: text }
+empty_group.sql: one () -> { s: bigint?, c: bigint }
+empty_group_column.sql: one () -> { n: int?, c: bigint }
 function_call.sql: many () -> { x: varchar? }
 grouped.sql: many () -> { n: text, c: bigint }
 is_null.sql: many () -> { s: bigint? }

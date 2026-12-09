@@ -20,4 +20,5 @@ rollup.sql: many () -> { n: text(¬NUL)?, c: int8 }
 stable_call.sql: many () -> { l: text(¬NUL)? }
 subquery_scope.sql: many () -> { n: text(¬NUL)? }
 volatile_call.sql: many () -> { w: text(¬NUL)? }
+volatile_default.sql: many () -> { s: text(¬NUL)? }
 where_grouped.sql: many () -> { n: text(¬NUL), c: int8 }

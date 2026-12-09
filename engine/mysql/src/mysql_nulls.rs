@@ -236,11 +236,43 @@ pub fn tested(q: &Query) -> Vec<usize> {
 
 /// Whether a SELECT aggregates with no GROUP BY, or may: it returns one row over no rows, which its
 /// WHERE never tested, and MySQL lets it read a column the WHERE holds to one value outside its
-/// aggregates (`select n, count(*) from t where n = 1` is `(NULL, 0)` over an empty `t`). Any
-/// aggregate's name in its select list or a HAVING counts, a subquery's included.
+/// aggregates (`select n, count(*) from t where n = 1` is `(NULL, 0)` over an empty `t`).
 fn aggregates_alone(select: &ast::Select) -> bool {
     let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(e, modifiers) if e.is_empty() && modifiers.is_empty());
-    !grouped && (select.having.is_some() || select.projection.iter().any(|item| crate::mysql_shape::aggregates_in(&item.to_string()).0 > 0))
+    !grouped
+        && (select.having.is_some()
+            || select.projection.iter().any(|item| match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => may_aggregate(e),
+                _ => false,
+            }))
+}
+
+/// Whether an expression may call an aggregate outside a window: one of the built-in aggregates
+/// with no OVER, through the forms walked here, and any aggregate's name in the text of any other
+/// form, a subquery's included.
+fn may_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => false,
+        Expr::Function(f) => {
+            let args = match &f.args {
+                ast::FunctionArguments::List(list) => list.args.iter().any(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) | ast::FunctionArg::Named { arg: ast::FunctionArgExpr::Expr(x), .. } | ast::FunctionArg::ExprNamed { arg: ast::FunctionArgExpr::Expr(x), .. } => may_aggregate(x),
+                    _ => false,
+                }) || !list.clauses.is_empty() && crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+                ast::FunctionArguments::None => false,
+                ast::FunctionArguments::Subquery(_) => crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+            };
+            (f.over.is_none() && crate::mysql::AGGREGATES.contains(&crate::mysql::builtin(f).as_str())) || args || f.filter.is_some()
+        }
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Collate { expr: inner, .. } => may_aggregate(inner),
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::RLike { expr: left, pattern: right, .. } => may_aggregate(left) || may_aggregate(right),
+        Expr::Between { expr, low, high, .. } => may_aggregate(expr) || may_aggregate(low) || may_aggregate(high),
+        Expr::InList { expr, list, .. } => may_aggregate(expr) || list.iter().any(may_aggregate),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_some_and(may_aggregate) || conditions.iter().any(|c| may_aggregate(&c.condition) || may_aggregate(&c.result)) || else_result.as_deref().is_some_and(may_aggregate)
+        }
+        other => crate::mysql_shape::aggregates_in(&other.to_string()).0 > 0,
+    }
 }
 
 /// Whether an expression is one value wherever a row computes it: it reads columns and constants
