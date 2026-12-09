@@ -13,6 +13,7 @@ grouping_after_star.sql: many () -> { a: int4?, b: int4?, inserted_at: timestamp
 item_star_then_column.sql: many () -> { dag_id: int8, j: jsonb ({ id: int8 })[], id: int8 } key (id), (dag_id)
 lateral_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[]? } key (id)
 lateral_star_where.sql: many () -> { o: jsonb { id: int8 }, payload: jsonb?, id: int8 } key (id)
+merge_returning_star.sql: many () -> { dag_id: int8, j: jsonb?, id: int8, inserted_at: timestamptz, payload: jsonb? }
 renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int8 } }
 returning_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[] }
 row_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[] }
