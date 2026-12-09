@@ -297,7 +297,6 @@ export interface StructType extends Base {
 /** Keys to values, each key once and in no order: a dictionary. A map whose keys may repeat is an array of `{ key, value }` structs. Its size counts its keys, as JSON Schema's `minProperties` and `maxProperties` do. */
 export interface MapType extends Base, Sized {
   kind: "map";
-  /** Inside JSON content, a key is text and never null. */
   key: Slot;
   value: Slot;
 }
@@ -433,10 +432,10 @@ export interface Diagnostic {
   code?: string;
 }
 
-/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative, JSON content. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
+/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
 export interface Slot {
   type: Type;
-  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null; inside JSON content, the value may be JSON null. */
+  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null. */
   nullable?: true;
 }
 

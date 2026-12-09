@@ -401,16 +401,17 @@ export function queries(d: Dialect, typed = true) {
       { columns: [["profile", "json"], ["pair", "json"], ["glued", "text"], ["doc", "text"]] },
     ),
     // Postgres: JSON a statement builds holding floats and decimals that are not finite, which
-    // Postgres writes there as text, with the `nonFinite` the loader writes for it (src/render.ts,
-    // `jsonNumbers`), beside JSON whose text is only text.
+    // Postgres writes there as text and the type names as that text, with the `nonFinite` the
+    // loader writes for it (src/render.ts, `jsonNumbers`: the float8[]'s items flat), beside JSON
+    // whose text is only text.
     nonFiniteJson: q(
       `select json_build_object('nan', 'NaN'::float8, 'inf', 'Infinity'::numeric, 'neg', '-Infinity'::float4, 'n', 1.5::numeric, 'xs', array['NaN'::float8, 2]) as doc, jsonb_build_object('s', 'NaN') as raw`,
       [],
       "one",
-      { columns: [["doc", "json"], ["raw", "json"]], nonFinite: [{ keys: [["nan", true], ["inf", true], ["neg", true], ["n", true], ["xs", { items: true, deep: true }]] }, null] },
+      { columns: [["doc", "json"], ["raw", "json"]], nonFinite: [{ keys: [["xs", { items: false, flat: true }]] }, null] },
     ),
-    // -0 in a JSON parameter, which a `json` value keeps as written and `jsonb` makes 0; the
-    // JSON S10k reads, whose NaN and infinities Postgres's JSON holds no number for, is refused.
+    // -0 in a JSON parameter, which a `json` value keeps as written and `jsonb` makes 0; the JSON
+    // S10k reads goes back in, and a NaN, which Postgres's JSON holds no number for, is refused.
     nonFiniteBack: q(`select (:z::json) ->> 'z' = '-0' as zero, :doc::jsonb is not null as doc`, ["z", "doc"], "one", { inputs: { z: { type: T.json }, doc: { type: T.json } }, columns: [["zero", "bool"], ["doc", "bool"]] }),
     // SQLite: JSON a statement builds holding infinities, which SQLite writes as a number past a double's range.
     infiniteJson: q(`select json_object('r', 1e999, 'n', -1e999) as doc`, [], "one", { columns: [["doc", "json"]] }),
@@ -1111,12 +1112,12 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, is that number; other JSON text stays a string",
+    id: "S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, stays that text, as its type names it",
     on: "client",
     params: false,
     dialects: ["postgres"],
     async run(ctx, client, q) {
-      typedEq(await call(ctx, q.nonFiniteJson, client), { doc: { nan: NaN, inf: Infinity, neg: -Infinity, n: 1.5, xs: [NaN, 2] }, raw: { s: "NaN" } }, "row");
+      typedEq(await call(ctx, q.nonFiniteJson, client), { doc: { nan: "NaN", inf: "Infinity", neg: "-Infinity", n: 1.5, xs: ["NaN", 2] }, raw: { s: "NaN" } }, "row");
     },
   },
   {
@@ -1175,14 +1176,14 @@ export const SCENARIOS: Scenario[] = [
       const d = ctx.job.dialect;
       if (d === "postgres") {
         const { doc } = (await call(ctx, q.nonFiniteJson, client)) as { doc: unknown };
-        typedEq(await call(ctx, q.nonFiniteBack, client, { z: { z: -0 }, doc: { n: 1.5 } }), { zero: true, doc: true }, "-0 in a json value");
+        typedEq(await call(ctx, q.nonFiniteBack, client, { z: { z: -0 }, doc }), { zero: true, doc: true }, "-0 in a json value, and the document S10k reads");
         try {
-          await call(ctx, q.nonFiniteBack, client, { z: { z: 0 }, doc });
+          await call(ctx, q.nonFiniteBack, client, { z: { z: 0 }, doc: { n: NaN } });
         } catch (e) {
           if (e instanceof TypeError && /is NaN, which JSON holds no number for/.test(e.message)) return;
-          throw new Mismatch(`not the refusal of the document's NaN: ${describe(e)}`);
+          throw new Mismatch(`not the refusal of the NaN: ${describe(e)}`);
         }
-        throw new Mismatch("the document's NaN went in as a JSON parameter");
+        throw new Mismatch("a NaN went in as a JSON parameter");
       } else if (d === "sqlite") {
         const { doc } = (await call(ctx, q.infiniteJson, client)) as { doc: unknown };
         typedEq(doc, { n: -Infinity, r: Infinity }, "the document built");

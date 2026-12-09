@@ -99,8 +99,7 @@ fn bare_name(ty: &Type) -> &str {
 /// vector, a geometric type, a network address) and built-in system types, and the extensions'
 /// on Neon and Supabase (PostGIS's others, cube, seg, isn, intarray, h3, hll, ip4r, pgx_ulid,
 /// prefix, rdkit, roaringbitmap, semver, unit, VectorChord). An extension's type named nowhere
-/// here may have a cast to JSON, so inside a document it is any JSON value. The same list in
-/// src/in-document.ts, which tests/render.test.ts holds to this one.
+/// here may have a cast to JSON, so inside a document it is any JSON value.
 pub const POSTGRES_TEXT_IN_JSON: &[&str] = &[
     "bit", "varbit", "vector", "halfvec", "sparsevec", "point", "line", "lseg", "box", "path", "polygon", "circle", "inet", "cidr", "money", "tsvector", "tsquery", "regclass", "regtype", "ltree", "lquery", "ltxtquery",
     "oid", "pg_lsn", "jsonpath", "xid", "xid8", "oid8", "regdatabase", "regproc", "regprocedure", "regoper", "regoperator", "regnamespace", "regrole", "regcollation", "regconfig", "regdictionary",
@@ -115,7 +114,7 @@ pub const POSTGRES_TEXT_IN_JSON: &[&str] = &[
 /// names. A built-in structure (a geometric type, a bit string, a network address) is known by its
 /// own label, which a type of another schema never has, since the engine qualifies one: a composite
 /// of the user's named `public.point` is an object of its fields there. An extension's type is known
-/// by its name in whatever schema it was created in. The loader's in src/in-document.ts, `postgresInJson`.
+/// by its name in whatever schema it was created in.
 pub fn postgres_text_in_json(ty: &Type) -> bool {
     let name = bare_name(ty);
     match &ty.kind {

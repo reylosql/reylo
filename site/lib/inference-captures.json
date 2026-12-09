@@ -896,7 +896,7 @@
         },
         "rust": {
           "params": "Query { id: &'a str }",
-          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: serde_json::Value,\n}"
+          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: String,\n}"
         }
       }
     },
@@ -1959,9 +1959,7 @@
                     "properties": {
                       "id": {
                         "type": "integer",
-                        "format": "int64",
-                        "minimum": -9223372036854776000,
-                        "maximum": 9223372036854776000
+                        "format": "int64"
                       }
                     },
                     "required": [
@@ -1979,7 +1977,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ big_order: Option<Json<BigOrder>> }>\n\npub struct BigOrder {\n    pub id: serde_json::Number,\n}"
+          "returns": "Vec<{ big_order: Option<Json<BigOrder>> }>\n\npub struct BigOrder {\n    pub id: i64,\n}"
         }
       }
     },
@@ -2003,9 +2001,7 @@
                       },
                       "orders": {
                         "type": "integer",
-                        "format": "int64",
-                        "minimum": -9223372036854776000,
-                        "maximum": 9223372036854776000
+                        "format": "int64"
                       }
                     },
                     "required": [
@@ -2023,7 +2019,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ summary: Json<Summary> }>\n\npub struct Summary {\n    pub name: String,\n    pub orders: serde_json::Number,\n}"
+          "returns": "Vec<{ summary: Json<Summary> }>\n\npub struct Summary {\n    pub name: String,\n    pub orders: i64,\n}"
         }
       }
     },
@@ -2202,8 +2198,7 @@
           }
         },
         "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    totals: Json<Vec<serde_json::Value>>,\n}>"
+          "error": "totals_item holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
         }
       }
     },
@@ -4391,9 +4386,7 @@
                     "type": "array",
                     "items": {
                       "type": "integer",
-                      "format": "int64",
-                      "minimum": -9223372036854776000,
-                      "maximum": 9223372036854776000
+                      "format": "int64"
                     },
                     "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
@@ -4405,7 +4398,7 @@
         },
         "rust": {
           "params": "Query { user_id: i32 }",
-          "returns": "{ ids: Json<Vec<serde_json::Number>> }"
+          "returns": "{ ids: Json<Vec<i64>> }"
         }
       }
     },
@@ -5440,9 +5433,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64",
-                          "minimum": -9223372036854776000,
-                          "maximum": 9223372036854776000
+                          "format": "int64"
                         },
                         "title": {
                           "type": "string"
@@ -5463,7 +5454,7 @@
         },
         "rust": {
           "params": "Query { limit: i64 }",
-          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
+          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },
@@ -5903,9 +5894,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64",
-                          "minimum": -9223372036854776000,
-                          "maximum": 9223372036854776000
+                          "format": "int64"
                         },
                         "title": {
                           "type": "string"
@@ -5926,7 +5915,7 @@
         },
         "rust": {
           "params": "Query { since: &'a str }",
-          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
+          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },
@@ -6816,9 +6805,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64",
-                          "minimum": -9223372036854776000,
-                          "maximum": 9223372036854776000
+                          "format": "int64"
                         },
                         "title": {
                           "type": "string"
@@ -6843,9 +6830,7 @@
                     "properties": {
                       "id": {
                         "type": "integer",
-                        "format": "int64",
-                        "minimum": -9223372036854776000,
-                        "maximum": 9223372036854776000
+                        "format": "int64"
                       },
                       "title": {
                         "type": "string"
@@ -6866,7 +6851,7 @@
         },
         "rust": {
           "params": "Query { id: i64 }",
-          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },
