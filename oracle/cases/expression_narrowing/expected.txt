@@ -1,0 +1,24 @@
+case_arm.sql: many () -> { n: text(¬NUL)? }
+cast_tested.sql: many () -> { n: int4 }
+coalesced.sql: many () -> { x: text(¬NUL) }
+compared.sql: many () -> { l: text(¬NUL) }
+either_arm.sql: many () -> { n: text(¬NUL) }
+having_aggregate.sql: many () -> { a: text(¬NUL)?, m: text(¬NUL) } key (a)
+having_key_inside.sql: many () -> { a: text(¬NUL)?, m: text(¬NUL)? } key (a)
+having_other.sql: many () -> { a: text(¬NUL)?, m: text(¬NUL)? } key (a)
+having_string_agg.sql: many () -> { a: text(¬NUL)?, s: text(¬NUL) } key (a)
+inside.sql: many () -> { u: text(¬NUL)? }
+is_null.sql: many () -> { n: text(¬NUL)? }
+json_path.sql: many () -> { n: text(¬NUL) }
+not_strict.sql: many () -> { n: text(¬NUL)? }
+one_arm.sql: many () -> { n: text(¬NUL)? }
+ordered_agg.sql: many () -> { a: text(¬NUL)?, s: text(¬NUL)? } key (a)
+other_case.sql: many () -> { n: text(¬NUL)? }
+own_function.sql: many () -> { s: text(¬NUL) }
+random_nullif.sql: many () -> { r: float8? }
+rollup.sql: many () -> { n: text(¬NUL)?, c: int8 }
+stable_call.sql: many () -> { l: text(¬NUL)? }
+subquery_scope.sql: many () -> { n: text(¬NUL)? }
+volatile_call.sql: many () -> { w: text(¬NUL)? }
+volatile_default.sql: many () -> { s: text(¬NUL)? }
+where_grouped.sql: many () -> { n: text(¬NUL), c: int8 }

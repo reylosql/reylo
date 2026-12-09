@@ -818,9 +818,11 @@ fn names_word(text: &str, name: &str) -> bool {
 }
 
 /// The WITH query `name` of a recursive member's own statement, under the hypothesis that the
-/// columns given a filler are never NULL: the anchors' rows on the null-extended side of an outer
-/// join, so that every column is as NULL as the server can flag it, and those columns written
-/// `coalesce(column, filler)`. `columns` are the WITH query's column names.
+/// columns given a filler are never NULL: the anchors' columns on the null-extended side of an
+/// outer join that matches nothing, so that every column is as NULL as the server can flag it (an
+/// ON that always holds over one row of anchors would leave the join inner, `mysql_nulls::paired`),
+/// and those columns written `coalesce(column, filler)`. `columns` are the WITH query's column
+/// names.
 pub fn hypothesis(name: &str, columns: &[(String, Option<&str>)], anchors: &str) -> String {
     let quote = |n: &str| format!("`{}`", n.replace('`', "``"));
     let names: Vec<String> = columns.iter().map(|(n, _)| quote(n)).collect();
@@ -833,7 +835,7 @@ pub fn hypothesis(name: &str, columns: &[(String, Option<&str>)], anchors: &str)
         })
         .collect();
     let list: Vec<String> = (0..columns.len()).map(|i| format!("reylo_{i}")).collect();
-    format!("{} ({}) AS (SELECT {} FROM (SELECT 1) AS reylo_one LEFT JOIN ({anchors}) AS reylo_derived ({}) ON TRUE)", quote(name), names.join(", "), items.join(", "), list.join(", "))
+    format!("{} ({}) AS (SELECT {} FROM (SELECT 1) AS reylo_one LEFT JOIN ({anchors}) AS reylo_derived ({}) ON FALSE)", quote(name), names.join(", "), items.join(", "), list.join(", "))
 }
 
 /// The query a reference to the recursive WITH query `name` reads in its place: its columns, those
@@ -1140,7 +1142,7 @@ mod tests {
         let columns = [("n".to_string(), Some("0")), ("m".to_string(), None)];
         assert_eq!(
             hypothesis("r", &columns, "SELECT 1, 2"),
-            "`r` (`n`, `m`) AS (SELECT coalesce(reylo_derived.reylo_0, 0), reylo_derived.reylo_1 FROM (SELECT 1) AS reylo_one LEFT JOIN (SELECT 1, 2) AS reylo_derived (reylo_0, reylo_1) ON TRUE)"
+            "`r` (`n`, `m`) AS (SELECT coalesce(reylo_derived.reylo_0, 0), reylo_derived.reylo_1 FROM (SELECT 1) AS reylo_one LEFT JOIN (SELECT 1, 2) AS reylo_derived (reylo_0, reylo_1) ON FALSE)"
         );
         let through = query(&read_through("r", &columns));
         assert_eq!(through.to_string(), "SELECT coalesce(`r`.`n`, 0) AS `n`, `r`.`m` AS `m` FROM `r`");

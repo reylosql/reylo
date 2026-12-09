@@ -144,7 +144,7 @@ Register a generator under [`generators`](/docs/configuration#generators) in `.r
 ```yaml title=".reylo.yaml"
 generators:
   zod:
-    command: [bun, scripts/gen-zod.ts]
+    command: [node, scripts/gen-zod.ts]
     options:
       out: src/zod.ts
 ```
@@ -166,20 +166,21 @@ defineGenerator(({ schema, queries, options }) => {
 
 The `reylo/generator` entry point also exports `runGenerator()` for stream tests, all payload types, and Reylo Type Defs types.
 
-Run your configured generators with `reylo generate`:
+Run your configured generators with `reylo generate`, or pass a command directly after `--` with no `.reylo.yaml` required (using `DATABASE_URL` or `--url`):
 
 ```sh
 reylo generate
+reylo generate 'src/queries/**/*.sql' -- node scripts/gen-zod.ts
 ```
 
 ### Generator protocol
 
-Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo spawns each command from your project root with your resolved `.env` environment, and forwards stderr to the terminal.
+Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo spawns configured commands from your project root (and ad-hoc `--` commands from the current directory) with your resolved `.env` environment, and forwards stderr to the terminal.
 
 Reylo writes one JSON-RPC request line to stdin and closes stdin:
 
 ```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":1,"reylo_version":"0.10.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","options":{"out":"src/zod.ts"},"schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":1,"reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","options":{"out":"src/zod.ts"},"schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
 Each field of `params`:
@@ -255,13 +256,21 @@ How `analyze()` behaves:
 
 ## `reylo generate`
 
-Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, or a built-in generator.
+Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator.
 
 Run every configured generator, or name one:
 
 ```sh
 reylo generate
 reylo generate zod
+```
+
+To run a generator without `.reylo.yaml`, pass the command after `--` (using `DATABASE_URL` or `--url`):
+
+```sh
+reylo generate -- node scripts/gen-zod.ts
+reylo generate 'src/queries/**/*.sql' -- python3 scripts/gen_models.py
+reylo generate 'src/queries/**/*.sql' --url "$STAGING_DATABASE_URL" -- node scripts/gen-zod.ts
 ```
 
 Pass `.sql` files, directories, or quoted globs to scope `params.queries`. The full `params.schema` is always sent, and `params.scoped` becomes `true`:
@@ -271,7 +280,7 @@ reylo generate 'src/queries/**/*.sql'
 reylo generate zod src/queries/users
 ```
 
-Pass `--url` with configured generators to target another database:
+Pass `--url` with configured or ad-hoc generators to target another database:
 
 ```sh
 reylo generate --url "$STAGING_DATABASE_URL"

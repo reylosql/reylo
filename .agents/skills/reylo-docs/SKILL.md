@@ -67,6 +67,7 @@ Cut each of these on sight. None carries a fact.
 - **Alternatives are tabs**, never stacked blocks: install methods, package managers, drivers, dialects. Write them with `tab="…"` on each fence.
 - **The plain command, then the flag**, in one block: `reylo db push`, then `reylo db push --watch`.
 - **Postgres first.** A dialect switch starts on Postgres and changes only when the reader picks another.
+- **Node runs a script.** An example that runs a TypeScript file runs it with Node (`node scripts/gen-zod.ts`), which runs TypeScript itself; never with Bun or another runtime, except on the page or tab about that runtime.
 
 ## Code blocks and cards
 

@@ -1,0 +1,1 @@
+select lb.template_version_id from workspaces w left join lateral (select template_version_id, transition from wb where wb.workspace_id = w.id order by build_number desc limit 1) lb on true where lb.transition = 'start'

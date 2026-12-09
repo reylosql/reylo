@@ -1,0 +1,1 @@
+SELECT * FROM v1 AS a1 WHERE a1.c0 = 'a'

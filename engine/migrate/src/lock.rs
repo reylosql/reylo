@@ -28,13 +28,19 @@ const HEADER: &str = "# On a conflict, keep main's and run reylo migrate dev\n";
 /// checked by them, and a Reylo that reads an older version refuses a newer lock rather than read
 /// its checksums by the wrong rules, which would show every migration as edited. A correction
 /// where the old rules took two texts a database runs differently for the same moves none: a lock
-/// still checked by them would keep letting the edit through.
-pub const VERSION: u64 = 1;
+/// still checked by them would keep letting the edit through. Version 2 adds `schemas`, which a
+/// reader of version 1 would drop when it writes the lock again: a lock without it is still written
+/// as version 1, which every Reylo since 0.8.3 reads.
+pub const VERSION: u64 = 2;
 
-/// The lock: its migrations in order, and schema.sql's checksum where one was proven.
+/// The lock: its migrations in order, schema.sql's checksum where one was proven, and on Postgres the
+/// schemas its migrations put their tables, views, types and routines in, which are the project's
+/// on a database it deploys to ([`crate::catalog::owned_schemas`]). A lock without them, as one
+/// written before 0.11.0, leaves the project the whole database.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lock {
     pub schema: Option<String>,
+    pub schemas: Option<Vec<String>>,
     pub entries: Vec<Entry>,
 }
 
@@ -80,6 +86,8 @@ static VERSION_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]
 struct LockFile {
     #[serde(default)]
     schema: Option<String>,
+    #[serde(default)]
+    schemas: Option<Vec<String>>,
     #[serde(default)]
     migrations: Vec<EntryFile>,
 }
@@ -329,7 +337,7 @@ pub fn chain<'a>(migrations: impl IntoIterator<Item = (&'a str, &'a str)>) -> Ve
 
 fn parse(text: &str) -> Result<Lock, String> {
     let file: LockFile = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
-    Ok(Lock { schema: file.schema, entries: file.migrations.into_iter().map(|e| e.0).collect() })
+    Ok(Lock { schema: file.schema, schemas: file.schemas, entries: file.migrations.into_iter().map(|e| e.0).collect() })
 }
 
 /// The lock at `path`. Only a lock that isn't there is missing: one that is there and can't be read,
@@ -360,9 +368,13 @@ pub fn of_text(text: &str) -> State {
 }
 
 pub fn render(lock: &Lock) -> String {
-    let mut out = format!("{HEADER}version: {VERSION}\n");
+    let version = if lock.schemas.is_some() { VERSION } else { 1 };
+    let mut out = format!("{HEADER}version: {version}\n");
     if let Some(schema) = &lock.schema {
         out.push_str(&format!("schema: {}\n", scalar(schema)));
+    }
+    if let Some(schemas) = &lock.schemas {
+        out.push_str(&format!("schemas: [{}]\n", schemas.iter().map(|s| flow_scalar(s)).collect::<Vec<_>>().join(", ")));
     }
     out.push_str("migrations:\n");
     for e in &lock.entries {
@@ -385,6 +397,16 @@ fn scalar(value: &str) -> String {
     serde_yaml::to_string(value).map_or_else(|_| value.to_string(), |text| text.trim_end().to_string())
 }
 
+/// A value as a YAML flow sequence holds it: quoted where it holds anything but the characters an
+/// unquoted Postgres name may, or where YAML would read it as something other than its text.
+fn flow_scalar(value: &str) -> String {
+    static PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_$]*$").expect("a valid pattern"));
+    if PLAIN.is_match(value) && !matches!(value, "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n") {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 pub fn write(path: &Path, lock: &Lock) -> std::io::Result<()> {
     std::fs::write(path, render(lock))
 }
@@ -396,7 +418,7 @@ pub(crate) mod tests {
     #[test]
     fn a_lock_reads_back_as_written() {
         let entries = chain([("20261101000000_a.sql", "create table a (id int)"), ("20261102000000_b.sql", "create table b (id int)")]);
-        let lock = Lock { schema: Some(schema_sum(&entries[1].sum, "create table a (id int)")), entries };
+        let lock = Lock { schema: Some(schema_sum(&entries[1].sum, "create table a (id int)")), schemas: None, entries };
         let text = render(&lock);
         let dir = std::env::temp_dir().join(format!("reylo-lock-unit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -436,9 +458,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lock_with_its_schemas_is_version_2_and_reads_back() {
+        let entries = chain([("init.sql", "create schema app; create table app.a (id int)")]);
+        let lock = Lock { schema: None, schemas: Some(vec!["app".into(), "Billing".into(), "yes".into()]), entries };
+        let text = render(&lock);
+        assert!(text.starts_with(&format!("{HEADER}version: 2\nschemas: [app, 'Billing', 'yes']\n")), "{text}");
+        assert_eq!(of_text(&text), State::Lock(lock.clone()));
+        assert_eq!(of_text(&text.replace("version: 2", "version: 3")), State::Newer(3));
+    }
+
+    #[test]
     fn a_checksum_yaml_would_read_as_a_number_is_quoted_and_read_as_written() {
         let lock = Lock {
             schema: Some("01234567".into()),
+            schemas: None,
             entries: vec![
                 Entry { name: "init.sql".into(), sum: "00123456".into() },
                 Entry { name: "20261101000000_a.sql".into(), sum: "1e234567".into() },
@@ -470,7 +503,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_lock_a_newer_reylo_wrote_is_refused_by_its_version() {
-        assert_eq!(of_text("version: 2\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(2));
+        assert_eq!(of_text("version: 3\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(3));
         for version in ["0", "01", "+1", "0x2", "1.0", "one"] {
             let text = format!("version: {version}\nmigrations:\n");
             assert!(matches!(of_text(&text), State::Invalid(ref e) if e.contains(&format!("`version: {version}` isn't a lock's version"))), "{text}: {:?}", of_text(&text));
@@ -479,7 +512,7 @@ pub(crate) mod tests {
             assert_eq!(of_text(text), State::Lock(Lock::default()), "{text}");
         }
         assert!(matches!(of_text("version: 'null'\nmigrations:\n"), State::Invalid(e) if e.contains("`version: null` isn't a lock's version")));
-        assert_eq!(of_text("version: \"2\" # upgraded\nmigrations:\n"), State::Newer(2));
+        assert_eq!(of_text("version: \"3\" # upgraded\nmigrations:\n"), State::Newer(3));
     }
 
     #[test]

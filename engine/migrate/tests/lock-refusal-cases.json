@@ -110,7 +110,7 @@
       },
       "refusal": [
         "A newer Reylo wrote reylo/reylo.lock",
-        "  Its format is version 99, and Reylo {reylo} reads up to version 1.",
+        "  Its format is version 99, and Reylo {reylo} reads up to version 2.",
         "  Upgrade Reylo to read it."
       ]
     },
@@ -148,6 +148,22 @@
         "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
         "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n",
         "reylo/migrations/20260103000000_c.sql": "create table c (id int);\n"
+      },
+      "refusal": [
+        "The lock was merged out of order at 20260103000000_c.sql",
+        "  It was locked right after 20260101000000_a.sql. Keep main's lines, in main's order, and delete this branch's.",
+        "  Then run this branch's migrations after main's, locking them again:",
+        "    reylo migrate dev"
+      ]
+    },
+    {
+      "why": "Lines merged out of their order, beside a schema.sql: the lock's checksum of it is checked only once the lock agrees with the files, so the order is the one refusal.",
+      "files": {
+        "reylo/reylo.lock": "version: 1\nschema: 00000000\nmigrations:\n  - name: 20260101000000_a.sql\n    checksum: 6b503eeb\n  - name: 20260102000000_b.sql\n    checksum: e1bb7b90\n  - name: 20260103000000_c.sql\n    checksum: d06cb974\n",
+        "reylo/migrations/20260101000000_a.sql": "create table a (id int);\n",
+        "reylo/migrations/20260102000000_b.sql": "create table b (id int);\n",
+        "reylo/migrations/20260103000000_c.sql": "create table c (id int);\n",
+        "reylo/schema.sql": "create table a (id int);\ncreate table b (id int);\ncreate table c (id int);\n"
       },
       "refusal": [
         "The lock was merged out of order at 20260103000000_c.sql",

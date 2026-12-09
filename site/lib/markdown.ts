@@ -4,9 +4,9 @@ import path from 'node:path';
 import { pageMarkdown } from 'darjeeling/remark-sections';
 import { expandCompare } from '@/lib/compare';
 import { docsUrl, siteUrl } from '@/lib/layout.shared';
+import { builtContent } from '@/lib/built-content';
 import { expandInferenceCards } from '@/lib/inference-card-markdown';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
-import { rustContent } from '@/lib/rust-content';
 import { expandErrors } from '@/lib/sql-errors';
 import { DATABASE_NAMES, DATABASES } from '@/lib/typedefs';
 
@@ -65,22 +65,21 @@ function expandTypeDefs(text: string): string {
  * its title and description, with each link made absolute (Darjeeling's pageMarkdown). Each page's
  * is written to build/client/docs.md (or build/client/docs/<slug>.md) by app/routes/markdown.ts, which
  * vercel.json serves at the page's own address to an agent that asks for Markdown, and
- * /llms.txt is all of them (app/routes/llms.ts). Each file is read as the site builds it, its Rust
- * content left out while the docs leave Rust out (lib/rust-content.ts).
+ * /llms.txt is all of them (app/routes/llms.ts). Each file is read as the site builds it (lib/built-content.ts).
  */
 export async function markdownOf(slug: string): Promise<string> {
   const own = `${slug || 'index'}.mdx`;
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
   // Each inference card with the types the page shows for it (lib/inference-card-markdown.ts), and each
   // error example with its errors (lib/sql-errors.ts), and the comparison's marks as a table (lib/compare.ts).
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => expandTypeDefs(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(rustContent(text)))))))));
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => expandTypeDefs(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text)))))))));
   return pageMarkdown(sources, { site: siteUrl, page: docsUrl(slug ? `/${slug}` : '/') });
 }
 
 /** A blog post of content/blog as Markdown, at /blog/<slug>.md, with its date and release link. */
 export async function blogMarkdownOf(slug: string, meta?: { date: string; release?: { tag: string; url: string } }): Promise<string> {
   const raw = await readFile(path.resolve('content/blog', `${slug}.mdx`), 'utf8');
-  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(rustContent(raw)))));
+  const expanded = expandAnchors(expandAsides(expandSteps(expandCompare(builtContent(raw)))));
   const rendered = (await pageMarkdown([expanded], { site: siteUrl, page: `/blog/${slug}` }))
     .replace(/^# "([^"\n]+)"$/m, '# $1')
     .replace(/^> "([^"\n]+)"$/m, '> $1');

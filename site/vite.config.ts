@@ -2,12 +2,13 @@ import { readdirSync } from 'node:fs';
 import { docsRoutes, ogRoutes, route } from 'darjeeling/routes';
 import { darjeeling, frontmatterSchema } from 'darjeeling/vite';
 import { defineConfig } from 'vite';
+import { builtContentPlugin } from './lib/built-content.ts';
 import { compareCards } from './lib/compare-cards.ts';
 import { homeExamples } from './lib/home-examples.ts';
 import { live } from './lib/live/plugin.ts';
 import { playground } from './lib/playground-plugin.ts';
 import { mapperDependents } from './lib/remark-mapper.ts';
-import { builtPage, rustContentPlugin } from './lib/rust-content.ts';
+import { builtPage } from './lib/rust-content.ts';
 
 // The pages are content/docs. Usage and Inference go on in content/sections/ (lib/page-sections.ts),
 // so that an edit compiles one section. The blog's posts are content/blog, at /blog/<name>
@@ -94,11 +95,11 @@ const routes = (command: 'build' | 'serve') => [
 // section changes, and only then), and the local playground's endpoint on the dev server
 // (lib/playground-plugin.ts), and the live card's files (lib/live/plugin.ts). Every collection takes
 // lib/mdx-options.ts, imported inside the options so that only the build loads it (and TypeScript
-// with it). `@/` is the site's root. First of all, each file of content/ with its Rust content left
-// out while the docs leave Rust out (lib/rust-content.ts).
+// with it). `@/` is the site's root. First of all, each file of content/ as the site builds it,
+// its Rust content left out while the docs leave Rust out and Reylo's version written in (lib/built-content.ts).
 export default defineConfig(({ command }) => ({
   plugins: [
-    rustContentPlugin(),
+    builtContentPlugin(),
     ...darjeeling({ mdx: async (environment) => (await import('./lib/mdx-options.ts')).mdxOptions(environment), collections, root: 'app/root.tsx', routes: routes(command) }),
     mapperDependents(),
     playground(),

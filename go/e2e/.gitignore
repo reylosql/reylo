@@ -1,0 +1,9 @@
+# Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
+# them, the launcher, and SQLite's database.
+/pgdb/
+/mysqldb/
+/sqlitedb/
+/mssqldb/
+/.bin/
+/e2e.sqlite
+/setup.env

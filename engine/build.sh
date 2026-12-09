@@ -17,10 +17,9 @@
 # Inputs: rustup's `wasm32-wasip2` target, wasi-sdk 34 (set WASI_SDK_PATH, or unpack it under
 # `.wasi-sdk/`) and jco from the root's install, for the playground's engine only. SQLite is the
 # 3.53.4 amalgamation fetched into `sqlite/.sqlite/` and checked against a SHA-256, with the hooks of
-# `sqlite/csrc/patch-sqlite.py` applied. tokio-postgres 0.7.18 is fetched from crates.io into
-# `wasip2/.patched/` with the patch beside it, which builds its runtime for wasip2. tiberius
-# 0.13.0, SQL Server's client, is fetched from crates.io into `native/.patched/` with the patch beside
-# it, which makes ring its TLS fallback, as every other connection of the binary, for aws-lc-rs.
+# `sqlite/csrc/patch-sqlite.py` applied. tiberius 0.13.0, SQL Server's client, is fetched from
+# crates.io into `native/.patched/` with the patch beside it, which makes ring its TLS fallback, as
+# every other connection of the binary, for aws-lc-rs.
 # `./build.sh --prepare` stops after that, which is what a native build of the binary needs, and
 # what any cargo command in the workspace needs first.
 set -euo pipefail
@@ -69,22 +68,6 @@ if [ ! -f "$LIBSQL/sqlite3-private.c" ] || [ ! -d "$LIBSQL/sqlean" ]; then
   sed 's/SQLITE_API extern /SQLITE_API /' "$LIBSQL/$LIBSQL_CRATE/bundled/src/sqlite3.c" > "$LIBSQL/sqlite3-private.c.tmp"
   mv "$LIBSQL/sqlite3-private.c.tmp" "$LIBSQL/sqlite3-private.c"
   rm -rf "$LIBSQL/$LIBSQL_CRATE" "$LIBSQL/$LIBSQL_CRATE.crate"
-fi
-# tokio-postgres reads wasm32 as a browser, which has no sockets, and resolves host names on a
-# thread, which wasip2 has not: the component builds it with the patch beside it.
-TP=wasip2/.patched/tokio-postgres
-TP_SHA256=a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3
-TP_SOURCE="$TP_SHA256 $(sha256 wasip2/tokio-postgres-0.7.18.patch)"
-if [ "$(cat $TP/.source 2>/dev/null || true)" != "$TP_SOURCE" ]; then
-  rm -rf "$TP" && mkdir -p wasip2/.patched
-  curl -fsSL -A reylo-build -o wasip2/.patched/tokio-postgres.crate https://static.crates.io/crates/tokio-postgres/tokio-postgres-0.7.18.crate
-  if [ "$(sha256 wasip2/.patched/tokio-postgres.crate)" != "$TP_SHA256" ]; then
-    echo "tokio-postgres 0.7.18: the crate's SHA-256 is $(sha256 wasip2/.patched/tokio-postgres.crate), expected $TP_SHA256" >&2
-    exit 1
-  fi
-  tar -xzf wasip2/.patched/tokio-postgres.crate -C wasip2/.patched && mv wasip2/.patched/tokio-postgres-0.7.18 "$TP" && rm wasip2/.patched/tokio-postgres.crate
-  (cd "$TP" && patch -s -p1 < ../../tokio-postgres-0.7.18.patch)
-  echo "$TP_SOURCE" > "$TP/.source"
 fi
 # tiberius falls back to aws-lc-rs, a C library, for TLS where the process installed no crypto
 # provider, and builds tokio-rustls with it: the patch beside it makes the fallback ring, which the
@@ -138,7 +121,7 @@ export CFLAGS_wasm32_wasip2="--sysroot=$SYSROOT $PREFIX_MAPS"
 # frames that spill keep their locals, is 8 MiB: the analysis of a statement as deep as
 # the engine reads (core/src/stack.rs) needs about 0.5 MiB of it.
 export CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS="--cfg tokio_unstable -C link-arg=-L$SYSROOT/lib/wasm32-wasip2 -C link-arg=-zstack-size=8388608 --remap-path-prefix=$REPO_ROOT=/reylo --remap-path-prefix=$CARGO_HOME_DIR=/cargo"
-# The component crate is a workspace of its own, so that its tokio-postgres patch reaches no native
+# The component crate is a workspace of its own, so that its release profile reaches no native
 # build. It is built without LTO: the depth a statement may nest was measured on that code, and
 # LTO's larger frames spend more of the JavaScript engine's stack at the bound.
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target/wasip2}"

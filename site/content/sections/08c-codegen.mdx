@@ -70,7 +70,7 @@ Configure your own generators under [`generators`](/docs/configuration#generator
 
 ```yaml title=".reylo.yaml"
 generators:
-  zod: [bun, scripts/gen-zod.ts]
+  zod: [node, scripts/gen-zod.ts]
 ```
 
 Each generator receives your full database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen). Use `defineGenerator()` from `reylo/generator` in TypeScript, or speak NDJSON in any language. For one-off scripts, pipe [`reylo analyze`](/docs/reylo/cli#reylo-analyze) or call [`analyze()`](/docs/reylo/cli#javascript-api) directly.

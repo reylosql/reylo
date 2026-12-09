@@ -5,7 +5,7 @@ delete_triggered.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL
 delete_using.sql: many () -> { id: int4, name: text(¬NUL), note: text(¬NUL)?, next_name: text(¬NUL)? }
 insert_select.sql: many () -> { id: int4, name: text(¬NUL), note: text(¬NUL)? }
 insert_select_other_join.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)? }
-insert_select_triggered.sql: many () -> { id: int4?, name: text(¬NUL)?, slug: text(¬NUL)?, note: text(¬NUL)? }
+insert_select_triggered.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL), note: text(¬NUL)? }
 merge_returning_star.sql: many () -> { source_id: int4?, source_name: text(¬NUL)?, id: int4?, name: text(¬NUL)?, slug: text(¬NUL)?, note: text(¬NUL)? }
 merge_source_join.sql: many () -> { id: int4, name: text(¬NUL), slug: text(¬NUL) }
 merge_with_source_by_source.sql: many () -> { x: int4?, id: int4 }

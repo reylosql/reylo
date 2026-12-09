@@ -17,7 +17,7 @@ no_returns_upsert.sql: one (id: int4) -> { id: int4 }
 old_on_update_upsert.sql: one (id: int4) -> { id: int4 }
 olds_insert.sql: at_most_one (id: int4) -> { id: int4 }
 other_insert.sql: at_most_one (id: int4) -> { id: int4 }
-parent_and_child_in_one_statement.sql: many (id: int4) -> { id: int4, name: text(¬NUL) }
+parent_and_child_in_one_statement.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
 parent_update_by_key.sql: at_most_one (id: int4) -> { id: int4 }
 parent_upsert.sql: at_most_one (id: int4) -> { id: int4 }
 selected_insert.sql: at_most_one (id: int4) -> { id: int4 }

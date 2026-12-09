@@ -104,6 +104,7 @@ const KINDS: [string, RegExp][] = [
   ["BODIES_QUERY", /pg_function_is_visible/],
   ["SET_RETURNING_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.proretset/],
   ["SET_RETURNING_ATTRIBUTES_QUERY", /WHERE p\.proretset AND p\.pronargs/],
+  ["MUTABLE_OPERATORS_QUERY", /JOIN pg_catalog\.pg_proc p ON .* WHERE p\.provolatile/],
   ["TRIGGERS_QUERY", /AS skipping/],
   ["RELATION_TYPES_QUERY", /wanted AS/],
   ["TYPE_QUERY", /^SELECT t\.oid::pg_catalog\.int8.* WHERE t\.oid OPERATOR\(pg_catalog\.=\) ANY \(\$1/s],
@@ -269,10 +270,12 @@ test("every catalog query answers the same rows under a search path that puts a 
           again = ownRows(again);
           expected = ownRows(expected);
         }
-        // The functions query says which names have a function of a user's, as the hostile ones are.
+        // The functions query says which names have a function of a user's, as the hostile ones are,
+        // and so which are aggregates alone.
         if (kind === "FUNCTIONS_QUERY") {
           const defined = new Set([...hostile().matchAll(/create (?:function|aggregate) \w+\.(\w+)\(/g)].map((m) => m[1]));
-          expected = expected.map((r) => [...r.slice(0, 4), r[4] === true || defined.has(r[0] as string)]);
+          const functions = new Set([...hostile().matchAll(/create function \w+\.(\w+)\(/g)].map((m) => m[1]));
+          expected = expected.map((r) => [...r.slice(0, 4), r[4] === true || defined.has(r[0] as string), r[5], r[6] === true && !functions.has(r[0] as string)]);
         }
         const sorted = (rs: unknown[][]) => rs.map((r) => JSON.stringify(plain(r))).sort();
         assert.deepEqual(sorted(again), sorted(expected), `${kind} answers otherwise under the hostile path, for ${JSON.stringify(params)}`);

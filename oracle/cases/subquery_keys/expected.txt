@@ -46,7 +46,7 @@ recursive.sql: many (id: int8) -> { id: int8 }
 recursive_shadows_enclosing.sql: many (id: int8) -> { id: int8 }
 recursive_sibling.sql: many (id: int8) -> { id: int8, depth: int4 }
 renamed.sql: at_most_one (id: int8) -> { post_id: int8, title: text(¬NUL) }
-rollup.sql: many (a: int8) -> { author_id: int8, n: int8? }
+rollup.sql: many (a: int8) -> { author_id: int8, n: int8 }
 second_key.sql: at_most_one (e: text(¬NUL)) -> { id: int8, email: text(¬NUL) }
 self_join_key.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
 self_join_nonkey.sql: many (id: int8) -> { id: int8 }

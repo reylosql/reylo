@@ -7,6 +7,7 @@
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
 
 use reylo_engine_core::config;
+use reylo_engine_core::dialect::Dialect;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -104,22 +105,14 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     }
 }
 
-/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts).
-pub fn dialect_of(url: &str) -> Option<&'static str> {
-    let scheme = url.split_once(':')?.0.to_ascii_lowercase();
+/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
+/// both are held to url-dialect-cases.json).
+pub fn dialect_of(url: &str) -> Option<Dialect> {
+    let scheme = url.split_once(':')?.0;
     if !scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
         return None;
     }
-    match scheme.as_str() {
-        "postgres" | "postgresql" => Some("postgres"),
-        "mysql" | "mariadb" => Some("mysql"),
-        "file" | "sqlite" => Some("sqlite"),
-        "sqlserver" | "mssql" => Some("sqlserver"),
-        // ClickHouse is named by the URL of its HTTP interface, as an app gives it to
-        // @clickhouse/client, after `clickhouse+`: a bare http:// or https:// names no one database.
-        "clickhouse+http" | "clickhouse+https" => Some("clickhouse"),
-        _ => None,
-    }
+    Dialect::of_scheme(scheme)
 }
 
 /// `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, a relative one
@@ -845,15 +838,11 @@ mod tests {
 
     #[test]
     fn reads_the_database_from_a_url() {
-        assert_eq!(dialect_of("postgresql://u@h/db"), Some("postgres"));
-        assert_eq!(dialect_of("MySQL://root@h"), Some("mysql"));
-        assert_eq!(dialect_of("mariadb://root@h"), Some("mysql"));
-        assert_eq!(dialect_of("file:./app.db"), Some("sqlite"));
-        assert_eq!(dialect_of("clickhouse+http://h"), Some("clickhouse"));
-        assert_eq!(dialect_of("ClickHouse+HTTPS://app@h:8443/shop"), Some("clickhouse"));
-        assert_eq!(dialect_of("clickhouse://h:9000"), None);
-        assert_eq!(dialect_of("http://h"), None);
-        assert_eq!(dialect_of(":memory:"), None);
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("url-dialect-cases.json")).unwrap();
+        for case in &cases {
+            let url = case["url"].as_str().unwrap();
+            assert_eq!(dialect_of(url).map(Dialect::name), case["dialect"].as_str(), "{url}");
+        }
         assert_eq!(sqlite_path(":memory:", Path::new("/app")).unwrap(), ":memory:");
         if cfg!(unix) {
             let root = Path::new("/app");

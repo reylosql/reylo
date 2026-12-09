@@ -1,0 +1,1 @@
+SELECT concat(CASE WHEN a2.c1 = a2.c1 THEN 'a' END, '{"a":1}') AS c0, CASE WHEN toDateTime('2024-01-02 03:04:05') >= toDateTime('1970-01-02 00:00:00') THEN [1, 2] WHEN false < a1.c0 THEN [a2.c1, a2.c1] ELSE (SELECT [1, 2] AS c0 FROM t0_603 AS a3 LIMIT 1) END AS c1, 'a' AS c2 FROM t1_603 AS a1 RIGHT JOIN t0_603 AS a2 ON 1 = 1 WHERE a2.c1 IS NOT NULL

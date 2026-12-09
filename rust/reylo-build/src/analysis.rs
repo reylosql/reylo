@@ -143,16 +143,11 @@ impl Dialect {
         }
     }
 
-    /// The database the URL's scheme names.
+    /// The database the URL's scheme names, read as the type check reads it.
     fn of(url: &str) -> Result<Dialect, String> {
-        let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
-        match scheme.as_str() {
-            "postgres" | "postgresql" => Ok(Dialect::Postgres),
-            "sqlite" | "file" => Ok(Dialect::Sqlite),
-            "mysql" => Ok(Dialect::Mysql),
-            "sqlserver" | "mssql" => Err("the Rust crate runs its queries on sqlx, which has no SQL Server driver: type SQL Server's statements with the npm package `reylo`".into()),
-            "clickhouse+http" | "clickhouse+https" => Err("the Rust crate runs its queries on sqlx, which has no ClickHouse driver: type ClickHouse's statements with the npm package `reylo`".into()),
-            other => Err(format!("cannot tell the database from the URL's scheme {other:?}: reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs")),
+        match reylo_engine::project::dialect_of(url) {
+            Some(engine) => Dialect::of_engine(engine).map_err(|why| format!("{why}: type {}'s statements with the npm package `reylo`", engine.title())),
+            None => Err(format!("cannot tell the database from the URL's scheme {:?}: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs", url.split(':').next().unwrap_or_default().to_ascii_lowercase())),
         }
     }
 }
@@ -537,7 +532,7 @@ impl Located {
     fn cannot_connect(&self, url: &str, why: &str) -> String {
         match Dialect::of(url) {
             Ok(Dialect::Sqlite) => format!("cannot open the database {} ({}): {why}", reylo_engine::project::sqlite_path(url, &self.root).unwrap_or_else(|_| url.to_string()), self.source),
-            _ => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
+            Ok(Dialect::Postgres | Dialect::Mysql) | Err(_) => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
         }
     }
 }
@@ -684,7 +679,7 @@ fn server(url: &str) -> String {
     let choosing: &[&str] = match Dialect::of(url) {
         Ok(Dialect::Postgres) => &["dbname", "host", "hostaddr", "options", "port", "user"],
         Ok(Dialect::Mysql) => &["socket", "socketPath"],
-        _ => &[],
+        Ok(Dialect::Sqlite) | Err(_) => &[],
     };
     let listed = |pair: &str| decoded(pair.split('=').next().unwrap_or_default());
     let chosen: Vec<&str> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).collect();
@@ -723,13 +718,7 @@ fn read_entry(file: &Path) -> Option<Value> {
 /// Whether an entry carries no error an analysis is not kept with (`reylo_engine::server_errors::kept`),
 /// as one an older build wrote may. One of a dialect this build does not name is read as it is.
 fn kept_entry(entry: &Value) -> bool {
-    let dialect = match entry["dialect"].as_str() {
-        Some("postgres") => reylo_engine::Dialect::Postgres,
-        Some("mysql") => reylo_engine::Dialect::Mysql,
-        Some("sqlite") => reylo_engine::Dialect::Sqlite,
-        Some("clickhouse") => reylo_engine::Dialect::Clickhouse,
-        _ => return true,
-    };
+    let Ok(dialect) = serde_json::from_value::<reylo_engine::Dialect>(entry["dialect"].clone()) else { return true };
     let diagnostics = entry["analysis"]["diagnostics"].as_array().map_or(&[][..], Vec::as_slice);
     diagnostics.iter().all(|d| d["server_code"].as_str().is_none_or(|code| reylo_engine::server_errors::kept(dialect, code, d["message"].as_str())))
 }

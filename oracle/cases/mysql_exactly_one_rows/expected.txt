@@ -1,0 +1,13 @@
+aggregate_scalar.sql: one () -> { n: bigint }
+correlated_aggregate_scalar.sql: many () -> { id: int, n: bigint }
+derived_before_right.sql: many () -> { n: bigint? }
+derived_count.sql: many () -> { n: bigint }
+derived_grouped.sql: many () -> { n: bigint? }
+derived_limit_zero.sql: many () -> { n: bigint? }
+derived_literal.sql: many () -> { n: int }
+derived_on_condition.sql: many () -> { n: bigint? }
+derived_on_left_test.sql: many () -> { n: bigint? }
+lateral_count.sql: many () -> { n: bigint }
+lateral_having.sql: many () -> { n: bigint? }
+literal_cte_scalar.sql: one () -> { r: varchar? }
+where_false_scalar.sql: one () -> { r: varchar? }

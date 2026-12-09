@@ -1,31 +1,39 @@
 ---
 title: SQLite
-description: SQL-first declarative migrations for SQLite, covering foreign-key-safe table rebuilds, STRICT and WITHOUT ROWID tables, in-process WebAssembly deploys, Turso, Cloudflare D1, and Durable Objects.
+description: SQL-first SQLite migrations with foreign-key-safe 12-step table rebuilds, STRICT and WITHOUT ROWID tables, FTS5, in-memory shadows, Turso, D1, and Durable Objects.
 ---
 
-<p className="dk-subheader">SQL-first declarative migrations for SQLite</p>
+<p className="dk-subheader">SQL-first migrations for SQLite</p>
 
-[Reylo Migrate](/docs/migrate) writes, checks, and deploys SQLite migrations from your plain SQL schema.
+[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your SQLite `schema.sql` into plain, reviewable SQL migrations. It works with any language or stack, with no Node or TypeScript required:
+
+<MigrationsDiagram />
+
+What it handles for SQLite (see the [tool comparison](/docs/migrate/compare)):
+
+- **Foreign-key-safe 12-step table rebuilds.** Rebuilds tables while keeping `rowid`, `sqlite_sequence`, and triggers intact. Dependent indexes, views, and referencing child tables rebuild together even with `foreign_keys = ON`.
+- **Triggers, views, and FTS5.** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns and partial or expression indexes. Diffs triggers, views, and FTS4/FTS5 virtual tables. Deploys lock upfront with `BEGIN IMMEDIATE`.
+- **In-memory shadows and drift checks.** Runs shadow checks in memory with no extra server required. Catches schema drift, refuses silent drops, and reports dropped-row counts before deploy.
+- **Local files, Turso, and Cloudflare.** Migrates local SQLite files, Turso Cloud, and Cloudflare D1 from the same schema. Also supports self-migrating Cloudflare Durable Objects via WebAssembly.
+
+Supported setups:
 
 | | |
 | --- | --- |
-| SQLite engine | Bundled SQLite 3.53; libSQL for Turso Cloud, and Turso's own engine |
+| Install | Standalone native binary; works with any language or stack, no Node required |
+| SQLite engine | Bundled SQLite 3.54; libSQL for Turso Cloud, and Turso's own engine |
 | Connection | A `sqlite:./app.db` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), or `libsql://…` for Turso Cloud |
 | Shadow databases | In memory, needing no extra servers or permissions |
-| Programmatic API | In-process WebAssembly `migrate(db)` for `better-sqlite3`, `node:sqlite`, `bun:sqlite`, and `@tursodatabase/database`, plus synchronous `migrate(ctx.storage)` on Durable Objects |
 | Hosted and edge | Turso Cloud, Cloudflare D1, and Cloudflare Durable Objects |
-| Query typing | Static TypeScript inference from `.sql` files ([SQLite query typing](/docs/sqlite)) |
+| Programmatic API | Optional in-process WebAssembly `migrate(db)` for JS/TS (`better-sqlite3`, `node:sqlite`, `bun:sqlite`, `@tursodatabase/database`), plus `migrate(ctx.storage)` on Durable Objects |
+| Query typing | Optional TypeScript type inference from `.sql` files ([SQLite queries](/docs/sqlite)) |
 
 ## Quick start
 
-Install the `reylo` command:
+Install the `reylo` binary:
 
 ```bash tab="Homebrew"
 brew install reylosql/tap/reylo
-```
-
-```bash tab="npm"
-npm install --global reylo
 ```
 
 ```bash tab="curl"
@@ -41,10 +49,14 @@ scoop bucket add reylo https://github.com/reylosql/scoop-bucket
 scoop install reylo
 ```
 
+```bash tab="npm"
+npm install --global reylo
+```
+
 Point `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) at your local SQLite file:
 
 ```yaml title=".reylo.yaml"
-# relative paths start at package.json
+# relative to .reylo.yaml
 direct_url: sqlite:./app.db
 ```
 
@@ -76,7 +88,7 @@ Generate the migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + added column users.bio
+  + column users.bio
 ```
 
 Inspect or edit the plain SQL file directly:
@@ -102,6 +114,116 @@ Applying to sqlite:./prod.db
   ✓ 20261104140347_add_bio.sql  applied · 3 ms
 ✓ Applied 1 migration
 ```
+
+## Table rebuilds
+
+SQLite's `ALTER TABLE` supports only adding simple columns, dropping unreferenced columns, and renaming columns. For every other change, Reylo Migrate writes the table rebuild for you.
+
+### Automatic rebuilds
+
+These changes trigger a table rebuild on SQLite:
+
+- Adding or changing `CHECK`, `UNIQUE`, and `FOREIGN KEY` constraints
+- Changing a table's `PRIMARY KEY`
+- Changing a column's type, nullability, or default value
+- Adding a `STORED` generated column, a unique column, or a non-constant default
+- Toggling `STRICT` or `WITHOUT ROWID`
+- Dropping a column referenced by a table constraint or generated column
+- Adding or dropping a column named `rowid`, `_rowid_`, or `oid`
+- Renaming a column to or from `rowid`, `_rowid_`, or `oid`
+
+Add a `CHECK` constraint and turn on `STRICT` in `reylo/schema.sql`:
+
+```sql title="reylo/schema.sql"
+create table orders (
+  id integer primary key,
+  total_cents integer not null -- [!code --]
+  total_cents integer not null check (total_cents >= 0) -- [!code ++]
+); -- [!code --]
+) strict; -- [!code ++]
+
+create index orders_total_idx on orders (total_cents);
+```
+
+Reylo Migrate generates the full rebuild and recreates every dependent index, trigger, and view:
+
+```sql title="reylo/migrations/20261104150000_strict_orders.sql"
+create table new_orders (
+  id integer primary key,
+  total_cents integer not null check (total_cents >= 0)
+) strict;
+insert into new_orders (id, total_cents) select id, total_cents from orders;
+drop table orders;
+alter table new_orders rename to orders;
+create index orders_total_idx on orders (total_cents);
+```
+
+Rebuilds also preserve hidden `rowid` values on tables without an `INTEGER PRIMARY KEY`. On `AUTOINCREMENT` tables, Reylo copies the table's `sqlite_sequence` counter so IDs never repeat.
+
+SQLite 3.54 and later refuse in-place changes to `rowid`, `_rowid_`, or `oid` columns. No setting allows them, so an older history holding one fails when Reylo replays it on a shadow database. To squash that history, move `reylo/` aside and re-initialize from a database at the current schema:
+
+```bash
+# move reylo/ aside first; init refuses while schema.sql, migrations, or reylo.lock exist
+mv reylo reylo-old
+reylo migrate init --url <url>
+
+# record the new history on each other deployed database already at that schema
+reylo migrate history push --url <other-url>
+```
+
+The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own. A deployed database may run it at the next deploy, so skip existing rows. For example, `insert or ignore` skips a row whose unique key is taken.
+
+### Foreign keys and referencing tables
+
+Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep every row on every runtime, Reylo rebuilds referencing tables alongside the rebuilt parent.
+
+Add a `CHECK` constraint to a parent table referenced with `ON DELETE CASCADE`:
+
+```sql title="reylo/schema.sql"
+create table users (
+  id integer primary key,
+  name text not null,
+  age integer not null -- [!code --]
+  age integer not null check (age >= 0) -- [!code ++]
+);
+
+create table posts (
+  id integer primary key,
+  user_id integer not null references users (id) on delete cascade
+);
+```
+
+Reylo creates both scratch tables and copies parents before children. It drops children first and renames both back:
+
+```sql title="reylo/migrations/20261104151000_check_user_age.sql"
+create table new_users (id integer primary key, name text not null, age integer not null check (age >= 0));
+create table new_posts (id integer primary key, user_id integer not null references new_users (id) on delete cascade);
+insert into new_users (id, name, age) select id, name, age from users;
+insert into new_posts (id, user_id) select id, user_id from posts;
+drop table posts;
+drop table users;
+alter table new_users rename to users;
+alter table new_posts rename to posts;
+```
+
+This order keeps every row even where `PRAGMA foreign_keys = ON` cannot be disabled, such as Cloudflare Durable Objects. When rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;` so checks wait for commit.
+
+### Lossy type changes
+
+SQLite's flexible typing keeps most column type changes lossless. Only changing `TEXT`, `BLOB`, or untyped columns to a numeric type loses values.
+
+Changing `users.code` from `text` to `integer` is refused until you confirm with `--drop`:
+
+```terminal
+$ reylo migrate new numeric_code
+✗ Column users.code changes from text to integer, which stores text that reads as a number as that number ('007' becomes 7)
+  To accept that:
+    reylo migrate new numeric_code --drop users.code
+
+Nothing was changed.
+```
+
+Column drops, table drops, and ambiguous renames follow the standard [disambiguation flags](/docs/migrate/usage#disambiguation). SQLite never asks for `--blocking`.
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
@@ -194,101 +316,6 @@ Reylo Migrate ignores internal and platform-managed tables in every comparison, 
 | Wrangler and other tools | `d1_migrations`, custom `migrations_table` tables, and other migration tools' history tables |
 
 Add custom ignored tables under [`migrate.exclude`](/docs/configuration#migrateexclude) in `.reylo.yaml`.
-
-## Table rebuilds
-
-SQLite's `ALTER TABLE` supports only adding simple columns, dropping unreferenced columns, and renaming columns. For every other change, Reylo Migrate writes the table rebuild for you.
-
-### Automatic rebuilds
-
-These changes trigger a table rebuild on SQLite:
-
-- Adding or changing `CHECK`, `UNIQUE`, and `FOREIGN KEY` constraints
-- Changing a table's `PRIMARY KEY`
-- Changing a column's type, nullability, or default value
-- Adding a `STORED` generated column, a unique column, or a non-constant default
-- Toggling `STRICT` or `WITHOUT ROWID`
-- Dropping a column referenced by a table constraint or generated column
-
-Add a `CHECK` constraint and turn on `STRICT` in `reylo/schema.sql`:
-
-```sql title="reylo/schema.sql"
-create table orders (
-  id integer primary key,
-  total_cents integer not null -- [!code --]
-  total_cents integer not null check (total_cents >= 0) -- [!code ++]
-); -- [!code --]
-) strict; -- [!code ++]
-
-create index orders_total_idx on orders (total_cents);
-```
-
-Reylo Migrate generates the full rebuild and recreates every dependent index, trigger, and view:
-
-```sql title="reylo/migrations/20261104150000_strict_orders.sql"
-create table new_orders (
-  id integer primary key,
-  total_cents integer not null check (total_cents >= 0)
-) strict;
-insert into new_orders (id, total_cents) select id, total_cents from orders;
-drop table orders;
-alter table new_orders rename to orders;
-create index orders_total_idx on orders (total_cents);
-```
-
-Rebuilds also preserve hidden `rowid` values on tables without an `INTEGER PRIMARY KEY`. On `AUTOINCREMENT` tables, Reylo copies the table's `sqlite_sequence` counter so IDs never repeat.
-
-### Foreign keys and referencing tables
-
-Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep every row on every runtime, Reylo rebuilds referencing tables alongside the rebuilt parent.
-
-Add a `CHECK` constraint to a parent table referenced with `ON DELETE CASCADE`:
-
-```sql title="reylo/schema.sql"
-create table users (
-  id integer primary key,
-  name text not null,
-  age integer not null -- [!code --]
-  age integer not null check (age >= 0) -- [!code ++]
-);
-
-create table posts (
-  id integer primary key,
-  user_id integer not null references users (id) on delete cascade
-);
-```
-
-Reylo creates both scratch tables and copies parents before children. It drops children first and renames both back:
-
-```sql title="reylo/migrations/20261104151000_check_user_age.sql"
-create table new_users (id integer primary key, name text not null, age integer not null check (age >= 0));
-create table new_posts (id integer primary key, user_id integer not null references new_users (id) on delete cascade);
-insert into new_users (id, name, age) select id, name, age from users;
-insert into new_posts (id, user_id) select id, user_id from posts;
-drop table posts;
-drop table users;
-alter table new_users rename to users;
-alter table new_posts rename to posts;
-```
-
-This order keeps every row even where `PRAGMA foreign_keys = ON` cannot be disabled, such as Cloudflare Durable Objects. When rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;` so checks wait for commit.
-
-### Lossy type changes
-
-SQLite's flexible typing keeps most column type changes lossless. Only changing `TEXT`, `BLOB`, or untyped columns to a numeric type loses values.
-
-Changing `users.code` from `text` to `integer` is refused until you confirm with `--drop`:
-
-```terminal
-$ reylo migrate new numeric_code
-✗ Column users.code changes from text to integer, which stores text that reads as a number as that number ('007' becomes 7)
-  To accept that:
-    reylo migrate new numeric_code --drop users.code
-
-Nothing was changed.
-```
-
-Column drops, table drops, and ambiguous renames follow the standard [disambiguation flags](/docs/migrate/usage#disambiguation). SQLite never asks for `--blocking`.
 
 ## Transactions, locking, and shadows
 

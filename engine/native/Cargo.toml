@@ -64,11 +64,11 @@ serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 tokio = { version = "1", features = ["rt", "io-std", "io-util", "net", "sync", "time"] }
 # `with-serde_json-1`: a `json` or `jsonb` column reads as its value, as the answers of the server-side
 # extension come back.
-tokio-postgres = { version = "0.7", optional = true, features = ["with-serde_json-1"] }
+tokio-postgres = { version = "0.7.19", optional = true, features = ["with-serde_json-1"] }
 tokio-postgres-rustls = { version = "0.14", optional = true }
 # TLS over rustls and ring, as the Postgres program's.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"], optional = true }
-rusqlite = { version = "0.39", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 # TDS 7.3 and later (SQL Server 2008 and later), over rustls with ring for its crypto, as the
 # program's every other connection.
 tiberius = { workspace = true, features = ["tds73", "rustls"], optional = true }

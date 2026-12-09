@@ -1,0 +1,1 @@
+SELECT CASE WHEN a2.number IS NOT NULL THEN toDateTime('2024-01-02 03:04:05') WHEN a2.number = a2.number THEN CAST({p1:String} AS DateTime) END AS c0, 1.5 AS c1, a2.number AS c2, true AS c3 FROM t0_502 AS a1 JOIN numbers(0) AS a2 ON 1 = 1

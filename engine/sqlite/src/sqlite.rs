@@ -429,8 +429,38 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
+    drawn_names(sql, ddl, &mut analysis);
     let unique_keys = t.tables.iter().map(|(name, info)| (name.clone(), info.unique_keys.clone())).collect();
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
+}
+
+/// SQLite names the columns of one name a view, a subquery or a WITH query gives apart, `c0`, `c0:1`
+/// up to `c0:4`, and past the fourth with a number it draws at random each time it reads the schema
+/// or prepares the statement (`sqlite3ColumnsFromExprList`): such a column's name is no name a run
+/// gives it, and a row keyed by it changes from run to run. A name of a number past 4 beside a
+/// column of its own name, or of another number of it, is refused, where neither the statement nor
+/// the schema writes it: a name either writes, as an alias `"09:30"` beside `"09:00"` or a column
+/// a `create table … as` stored, is the same each time. SQLite finds two names the same as it
+/// compares names, with ASCII's letters in either case, and a name is written bare or in quotes
+/// that double a quote it holds.
+fn drawn_names(sql: &str, ddl: &[String], analysis: &mut Analysis) {
+    let numbered = |name: &str| name.rsplit_once(':').and_then(|(base, n)| (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (base.to_string(), n.parse::<u64>().unwrap_or(u64::MAX))));
+    let mut found = Vec::new();
+    for (i, column) in analysis.columns.iter().enumerate() {
+        let Some((base, _)) = numbered(&column.name).filter(|&(_, n)| n > 4) else { continue };
+        let beside = analysis.columns.iter().enumerate().any(|(k, other)| k != i && (other.name.eq_ignore_ascii_case(&base) || numbered(&other.name).is_some_and(|(b, _)| b.eq_ignore_ascii_case(&base))));
+        let spellings: Vec<String> = std::iter::once(column.name.clone()).chain(['"', '`', '\''].map(|q| column.name.replace(q, &format!("{q}{q}")))).collect();
+        let written = std::iter::once(sql).chain(ddl.iter().map(String::as_str)).any(|text| spellings.iter().any(|name| text.contains(name.as_str())));
+        if beside && !written {
+            let message = format!("Column {} is one of several columns named {base}, which SQLite names apart with a number, and past the fourth with one it draws anew each time it reads the schema or prepares the statement, so its name differs from run to run. Give the columns names of their own with `as` where the view, subquery or WITH query makes them.", i + 1);
+            found.push(crate::analysis::diag(message, 0, sql.trim_end().len(), crate::analysis::UNNAMED_COLUMN));
+        }
+    }
+    // A name drawn so is no name to type a row by: the statement gives no columns.
+    if !found.is_empty() {
+        analysis.columns.clear();
+    }
+    analysis.diagnostics.extend(found);
 }
 
 /// The host's functions as the walker takes them.
@@ -1249,7 +1279,8 @@ struct Analyzer<'a> {
 struct Level {
     /// Columns (cursor, name) a strict WHERE test rejects NULL in: not NULL in a returned row.
     narrowed: HashSet<(i64, String)>,
-    /// Cursors of outer-joined items a strict WHERE test reads: a returned row has their row.
+    /// Cursors of outer-joined items a returned row has a row of: a strict WHERE test reads them,
+    /// or the join never null-extends them ([`Analyzer::paired`]).
     reduced: HashSet<i64>,
     /// A plain GROUP BY: no group is empty.
     grouped: bool,
@@ -1271,6 +1302,10 @@ struct Level {
     /// so such a call is an arm's around this one (`(select json_group_array(name) from posts)`
     /// over `users` aggregates the users), and reads that arm's rows, each one there.
     foreign: u32,
+    /// Expressions other than columns, as written ([`written`]), that a strict WHERE test of the arm
+    /// is strict in and that are one value wherever the row computes them ([`Analyzer::tested`]):
+    /// not NULL in a returned row.
+    tested: HashSet<String>,
     /// The arm has a window call. SQLite then computes the arm's aggregates in a subquery and
     /// reads each back as that subquery's column, which drops the JSON subtype:
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
@@ -1303,7 +1338,7 @@ fn level_of(sel: &Sel, extras: &Extras) -> Level {
     }
     let reduced = narrowed.iter().map(|(cursor, _)| *cursor).filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && sel.group_by.is_empty() { own.clone() } else { HashSet::new() };
-    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, windowed: sel.window }
+    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, tested: HashSet::new(), windowed: sel.window }
 }
 
 /// Whether an expression reads a column of one of `cursors`, or may: a subquery in it may read
@@ -1344,7 +1379,8 @@ use Strict::{At, Every};
 /// NULL path as JSON's null in an array before 3.45; and on the Turso engine `json_set`,
 /// `json_insert`, `json_replace` and their `jsonb_` forms edit a NULL document, `json_remove`
 /// takes a NULL path as no edit, `jsonb_remove` edits a NULL document, and `jsonb(NULL)` is a
-/// blob (0.6.1 and 0.7.2).
+/// blob (0.6.1 and 0.7.2). `json_array_insert` and `jsonb_array_insert`, new in SQLite 3.54, were
+/// measured on no other.
 ///
 /// `nullif(a, NULL)` is `a`, `concat_ws` skips a NULL after its separator, `printf` and `format`
 /// write a NULL value as nothing, `json_pretty` reads a NULL indent as the default one, and
@@ -1397,16 +1433,22 @@ fn strict_positions(name: &str, count: usize, second: Option<&str>) -> Vec<usize
 /// The columns a WHERE test at the top level rejects NULL in: under AND the ones any arm does, and
 /// under OR the ones every arm does; `IS NOT NULL` and `IN`, the columns the tested value answers
 /// NULL for; `BETWEEN`, the ones the value or a bound does; any other test, a comparison, a `LIKE`
-/// or a bare value, the columns it answers NULL for ([`nulls_with`]). `IS` and `IS NOT` compare
+/// or a bare value, the columns it answers NULL for ([`answering`]). `IS` and `IS NOT` compare
 /// NULL like a value, and reject nothing.
 fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
-    let nulls = |x: &Node| nulls_with(x, extras);
+    columns(strict_all(n, extras))
+}
+
+/// What a test is strict in, as [`strict_in`] reads it: its columns, and the expressions on the
+/// way to them ([`answering`]), each of which is NULL where the test rejects the row.
+fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let nulls = |x: &'n Node| answering(x, extras);
     match n.op.as_str() {
-        "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_in(x, extras)).collect(),
+        "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_all(x, extras)).collect(),
         "or" => {
-            let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return HashSet::new() };
-            let right = strict_in(r, extras);
-            strict_in(l, extras).into_iter().filter(|c| right.contains(c)).collect()
+            let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return Vec::new() };
+            let right = strict_all(r, extras);
+            strict_all(l, extras).into_iter().filter(|c| right.iter().any(|x| same(x, c))).collect()
         }
         // `x IN (SELECT …)` is NULL or false for a NULL `x`.
         "notnull" | "in" => n.left.as_deref().map(nulls).unwrap_or_default(),
@@ -1418,22 +1460,61 @@ fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
     }
 }
 
-/// The columns an expression answers NULL for: the column itself; through arithmetic,
-/// concatenation, a bitwise operator, a comparison, NOT, a cast or a COLLATE, every column an
-/// operand answers NULL for; through `IN` and `BETWEEN`, every column the tested value does (a
-/// bound or a list member that is NULL leaves the answer false where another settles it); and
-/// through a built-in, every column the arguments [`strict_args`] names answer NULL for; through a
-/// CASE, every column each result it can give answers NULL for, a NULL answering NULL for every
-/// one and a CASE with no ELSE giving NULL where no WHEN holds. A row value is NULL in none of its
-/// fields: `(NULL, 1) = (1, 2)` is false.
-fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
+/// The columns among expressions.
+fn columns(nodes: Vec<&Node>) -> HashSet<(i64, String)> {
+    nodes.into_iter().filter(|x| x.op == "column").filter_map(|x| Some((x.cursor, x.column.clone()?))).collect()
+}
+
+/// Whether two expressions are one column, or one expression as written ([`written`]).
+fn same(a: &Node, b: &Node) -> bool {
+    match (a.op.as_str(), b.op.as_str()) {
+        ("column", "column") => a.cursor == b.cursor && a.column.is_some() && a.column == b.column,
+        ("column", _) | (_, "column") => false,
+        _ => written(a).is_some_and(|w| written(b) == Some(w)),
+    }
+}
+
+/// An expression as written, as SQLite resolved it, without where it is written: two writings of
+/// it give the same text. `None` for one that holds a subquery, which may read another row each
+/// time it runs, or a COLLATE, whose collation the tree does not name.
+fn written(n: &Node) -> Option<String> {
+    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
+        return None;
+    }
+    let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
+    let one = |node: &Option<Box<Node>>| match node {
+        Some(x) => written(x),
+        None => Some(String::new()),
+    };
+    Some(format!(
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
+        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct, n.over,
+        all(&n.args)?, all(&n.list)?, one(&n.left)?, one(&n.right)?, all(&n.order_by)?,
+    ))
+}
+
+/// The expressions an expression answers NULL for, itself among them, each NULL wherever it is:
+/// a column it reads; through arithmetic, concatenation, a bitwise operator, a comparison, NOT, a
+/// cast or a COLLATE, whatever an operand answers NULL for; through `IN` and `BETWEEN`, whatever
+/// the tested value does (a bound or a list member that is NULL leaves the answer false where
+/// another settles it); through a built-in, whatever the arguments [`strict_args`] names answer
+/// NULL for; through a CASE, whatever each result it can give answers NULL for, a NULL answering
+/// NULL for every one and a CASE with no ELSE giving NULL where no WHEN holds. A row value is NULL
+/// in none of its fields: `(NULL, 1) = (1, 2)` is false.
+fn answering<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let mut out = vec![n];
+    out.extend(reaching(n, extras));
+    out
+}
+
+/// What [`answering`] reads beneath an expression.
+fn reaching<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     match n.op.as_str() {
-        "column" => n.column.clone().map(|c| HashSet::from([(n.cursor, c)])).unwrap_or_default(),
-        "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" | "=" | "!=" | "<" | "<=" | ">" | ">=" => n.left.iter().chain(n.right.iter()).flat_map(|x| nulls_with(x, extras)).collect(),
-        "neg" | "pos" | "~" | "not" | "cast" | "collate" | "between" => n.left.as_deref().map(|x| nulls_with(x, extras)).unwrap_or_default(),
+        "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" | "=" | "!=" | "<" | "<=" | ">" | ">=" => n.left.iter().chain(n.right.iter()).flat_map(|x| answering(x, extras)).collect(),
+        "neg" | "pos" | "~" | "not" | "cast" | "collate" | "between" => n.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
         // `x IN (SELECT …)` is false where the subquery returns no row; a list is never empty.
-        "in" if n.select.is_none() => n.left.as_deref().map(|x| nulls_with(x, extras)).unwrap_or_default(),
-        "function" => strict_args(n, extras).into_iter().filter_map(|i| n.args.get(i)).flat_map(|x| nulls_with(x, extras)).collect(),
+        "in" if n.select.is_none() => n.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
+        "function" => strict_args(n, extras).into_iter().filter_map(|i| n.args.get(i)).flat_map(|x| answering(x, extras)).collect(),
         // `list` alternates WHEN and THEN; an odd tail is the ELSE.
         "case" => {
             fn null(x: &Node) -> bool {
@@ -1445,13 +1526,13 @@ fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
             }
             let results = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some(&pair[1]) } else { None });
             let otherwise = if n.list.len() % 2 == 1 { n.list.last() } else { None };
-            let each: Vec<HashSet<(i64, String)>> = results.chain(otherwise).filter(|x| !null(x)).map(|x| nulls_with(x, extras)).collect();
+            let each: Vec<Vec<&Node>> = results.chain(otherwise).filter(|x| !null(x)).map(|x| answering(x, extras)).collect();
             match each.split_first() {
-                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
-                None => HashSet::new(),
+                Some((first, rest)) => first.iter().copied().filter(|c| rest.iter().all(|r| r.iter().any(|x| same(x, c)))).collect(),
+                None => Vec::new(),
             }
         }
-        _ => HashSet::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -1944,6 +2025,26 @@ impl Analyzer<'_> {
     }
 
     fn type_of(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        let fact = self.type_here(n, scope);
+        if fact.non_null || n.op == "column" || !self.tested_here(n) {
+            return fact;
+        }
+        Fact { non_null: true, ..fact }
+    }
+
+    /// Whether the arm's WHERE tested `n` as written ([`Level::tested`]), where the row it reads is
+    /// a row the WHERE passed: not over no rows, as an aggregate with no GROUP BY reads its arm's
+    /// columns, nor an arm's around this one there.
+    fn tested_here(&self, n: &Node) -> bool {
+        let level = self.level.borrow();
+        if level.tested.is_empty() {
+            return false;
+        }
+        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
+        !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
+    }
+
+    fn type_here(&self, n: &Node, scope: &ScopeStack) -> Fact {
         let arg = |x: &Option<Box<Node>>| x.as_deref().map(|x| self.type_of(x, scope)).unwrap_or_else(Fact::unknown);
         match n.op.as_str() {
             "column" => self.column_ref(n, scope),
@@ -2617,12 +2718,33 @@ impl Analyzer<'_> {
     /// FROM items, and the cursors of the arms around it that are NULL where it reads them.
     fn level_within(&self, sel: &Sel) -> Level {
         let mut level = level_of(sel, self.extras);
+        level.tested = self.tested(sel);
+        level.reduced.extend(self.paired(sel));
         let outer = self.level.borrow();
         level.around = outer.around.clone();
         if outer.aggregating == 0 {
             level.around.extend(outer.lone.iter().copied());
         }
         level
+    }
+
+    /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
+    /// ([`written`]), that read the arm's own FROM items, and nothing else, as [`level_of`] narrows
+    /// columns: one that reads only constants is no value of a row the WHERE passed,
+    /// and call nothing that may give one row two values ([`Self::calls_volatile`]). An arm around
+    /// this one reads the expression in rows the WHERE never tested, as an aggregate's one row
+    /// over none. An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after
+    /// it.
+    fn tested(&self, sel: &Sel) -> HashSet<String> {
+        let extended = sel.from.iter().any(|f| f.left_of_right);
+        let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
+        conjuncts(sel.where_.as_ref())
+            .into_iter()
+            .filter(|t| !t.outer_on && !(t.inner_on && extended))
+            .flat_map(|t| strict_all(t, self.extras))
+            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| !read.is_empty() && read.iter().all(|c| own.contains(c))))
+            .filter_map(written)
+            .collect()
     }
 
     /// `f` over a select arm's own scope and level, as [`Analyzer::select_column`] reads its columns.
@@ -3305,12 +3427,26 @@ impl Analyzer<'_> {
     /// A VALUES in a FROM is any number of rows: SQLite reads a list of several rows as one such
     /// item, which does not say how many it lists.
     fn never_empty(&self, sel: &Sel) -> bool {
-        let holds = |t: &Node| match (t.op.as_str(), t.left.as_deref().and_then(integer), t.right.as_deref().and_then(integer)) {
-            ("=", Some(l), Some(r)) => l == r,
-            _ => integer(t).is_some_and(|n| n != 0),
-        };
-        sel.from.iter().all(|f| !f.right && (f.outer || f.subquery.as_ref().is_some_and(|sub| !sub.values && self.exactly_one(sub).is_ok())))
-            && conjuncts(sel.where_.as_ref()).iter().all(|t| t.outer_on || holds(t))
+        sel.from.iter().all(|f| !f.right && (f.outer || self.one_row_item(f)))
+            && conjuncts(sel.where_.as_ref()).iter().all(|t| t.outer_on || always_holds(t))
+    }
+
+    /// Whether a FROM item is a subquery or a WITH query of exactly one row.
+    fn one_row_item(&self, f: &From) -> bool {
+        f.subquery.as_ref().is_some_and(|sub| !sub.values && self.exactly_one(sub).is_ok())
+    }
+
+    /// The cursors of an arm's items that sit on the nullable side of a LEFT JOIN and are never
+    /// null-extended: the join's ON holds whatever the rows, and the item is exactly one row, which
+    /// every row of the other side pairs with (`left join (select count(*) as n from t) c on true`).
+    fn paired(&self, sel: &Sel) -> HashSet<i64> {
+        let terms = conjuncts(sel.where_.as_ref());
+        sel.from.iter()
+            .filter(|f| f.outer && !f.right && !f.left_of_right && f.on.as_ref().is_none_or(always_holds))
+            .filter(|f| terms.iter().filter(|t| t.outer_on && t.join == f.cursor).all(|t| always_holds(t)))
+            .filter(|f| self.one_row_item(f))
+            .map(|f| f.cursor)
+            .collect()
     }
 
     fn at_most_one(&self, sel: &Sel) -> Result<(), String> {
@@ -3468,14 +3604,14 @@ impl Analyzer<'_> {
     /// that changes from row to row, and carries no COLLATE.
     fn key_pinned(&self, table: &str, cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
         let Some(info) = self.tree.tables.get(table) else { return false };
-        let pins: Vec<&str> = terms.iter().filter_map(|t| self.pins(t, cursor, done, index)).collect();
+        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, done, index)).collect();
         info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
     /// through `cursor`) to a value, as [`Self::key_pinned`] equates a table's.
     fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let pinned: Vec<i64> = terms.iter().filter_map(|t| self.pinned_column(t, cursor, done, index)).map(|c| c.index).collect();
+        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, done, index)).map(|c| c.index).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|p| pinned.contains(p)))
     }
 
@@ -3544,7 +3680,7 @@ impl Analyzer<'_> {
                 // one value.
                 let fixed = |c: &str| {
                     let none = vec![false; n];
-                    conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pinned_column(t, f.cursor, &none, &index).and_then(|col| col.column.as_deref()).is_some_and(|name| name.eq_ignore_ascii_case(c)))
+                    conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
                 for key in info.unique_keys.iter().filter(|k| !k.is_empty()) {
                     keys.extend(
@@ -3601,42 +3737,41 @@ impl Analyzer<'_> {
         keys
     }
 
-    /// The column of `cursor` a term equates to a value, if it does, under a comparison that
-    /// leaves the column as it is ([`keeps_column`]) and a collation its unique index holds to:
-    /// the left operand's column's, else the right's (`sqlite3BinaryCompareCollSeq`), which must
-    /// be BINARY or the key's own.
-    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Option<&'n str> {
-        self.pinned_column(t, cursor, done, index).and_then(|col| col.column.as_deref())
+    /// The columns of `cursor` a term equates to a value ([`Self::pinned_columns`]), by name.
+    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n str> {
+        self.pinned_columns(t, cursor, done, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
     }
 
-    /// [`Self::pins`]'s column itself.
-    fn pinned_column<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Option<&'n Node> {
-        if t.op == "in" {
-            return t.left.as_deref().filter(|col| col.op == "column" && col.cursor == cursor && t.select.as_deref().is_some_and(|sub| self.one_row_in(col, sub)));
-        }
-        if t.op != "=" {
-            return None;
-        }
-        let (l, r) = (t.left.as_deref()?, t.right.as_deref()?);
-        let collation = column_of(l).or_else(|| column_of(r)).and_then(|c| c.coll.as_deref()).unwrap_or("BINARY");
-        [(l, r), (r, l)].into_iter().find_map(|(col, other)| {
-            let value = col.op == "column"
-                && col.cursor == cursor
-                && !has_op(other, "collate")
-                && keeps_column(col, other)
-                && (collation.eq_ignore_ascii_case("BINARY") || col.coll.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(collation)))
-                && !self.calls_volatile(other)
-                && (scalar_subquery_value(other) || (other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])))));
-            value.then_some(col)
-        })
+    /// The columns of `cursor` a term equates to a value ([`Self::holds_to_one_value`]), where the
+    /// value reads no column of `cursor` and of this FROM only `done` items' (through `index`).
+    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
+        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])));
+        compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
     }
 
-    /// Whether `col IN (sub)` holds `col` to one value: `sub` reads nothing of the statement around
-    /// it, so SQLite runs it once, it returns one row at most, and its column is compared as `col`
-    /// holds its values ([`keeps_column`]), under `col`'s collation, which a COLLATE in it would
-    /// replace.
-    fn one_row_in(&self, col: &Node, sub: &Sel) -> bool {
-        self_contained(sub) && sub.columns.len() == 1 && !has_op(&sub.columns[0].expr, "collate") && keeps_column(col, &sub.columns[0].expr) && self.at_most_one(sub).is_ok()
+    /// Whether comparing column `col` with `value` holds it to one value: under a comparison that
+    /// leaves the column as it is ([`keeps_column`]), a `collation` its unique index holds to
+    /// (BINARY or the key's own), no COLLATE of the value's, which may compare more loosely than
+    /// the index distinguishes, and a value that is one for every row: an expression `read`
+    /// accepts or a subquery that reads nothing around it, which SQLite runs once, calling nothing
+    /// that changes from row to row. A subquery an IN reads must also return one row at most.
+    fn holds_to_one_value(&self, col: &Node, value: &Compared, collation: &str, read: &dyn Fn(&Node) -> bool) -> bool {
+        let collated = collation.eq_ignore_ascii_case("BINARY") || col.coll.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(collation));
+        let one = |other: &Node| !has_op(other, "collate") && keeps_column(col, other) && !self.calls_volatile(other);
+        collated
+            && match value {
+                Compared::Value(other) => one(other) && (scalar_subquery_value(other) || read(other)),
+                // A compound or a VALUES of several rows takes each field's affinity from its last
+                // row, where the tree holds the first: only a plain SELECT's field is the one compared.
+                Compared::Field(sub, at, count) | Compared::In(sub, at, count) => {
+                    self_contained(sub)
+                        && sub.rows.is_empty()
+                        && sub.arms().nth(1).is_none()
+                        && sub.columns.len() == *count
+                        && one(&sub.columns[*at].expr)
+                        && (matches!(value, Compared::Field(..)) || self.at_most_one(sub).is_ok())
+                }
+            }
     }
 
     /// Whether every row carries the same value of `e`: a column of a constant item, a column the
@@ -3656,7 +3791,7 @@ impl Analyzer<'_> {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| !t.outer_on).filter_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            return terms.iter().filter(|t| !t.outer_on).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
@@ -3702,35 +3837,14 @@ impl Analyzer<'_> {
     /// the value calls nothing that changes from row to row, or is a subquery that reads nothing
     /// around it; and `col IN (<such a subquery of one row at most>)`.
     fn equated(&self, where_: Option<&Node>) -> HashSet<(i64, String)> {
-        let mut out = HashSet::new();
-        for n in conjuncts(where_) {
-            if n.outer_on {
-                continue;
-            }
-            if n.op == "in" {
-                if let (Some(col), Some(sub)) = (n.left.as_deref(), n.select.as_deref()) {
-                    if let (true, Some(name)) = (col.op == "column" && self.one_row_in(col, sub), &col.column) {
-                        out.insert((col.cursor, name.clone()));
-                    }
-                }
-                continue;
-            }
-            if n.op != "=" {
-                continue;
-            }
-            if let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) {
-                for (col, other) in [(l, r), (r, l)] {
-                    // An explicit COLLATE (NOCASE) may compare more loosely than the
-                    // unique index distinguishes.
-                    if col.op == "column" && (!reads_column(other) || scalar_subquery_value(other)) && !has_op(other, "collate") && keeps_column(col, other) && !self.calls_volatile(other) {
-                        if let Some(name) = &col.column {
-                            out.insert((col.cursor, name.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        out
+        let read = |other: &Node| !reads_column(other);
+        conjuncts(where_)
+            .into_iter()
+            .filter(|n| !n.outer_on)
+            .flat_map(compared)
+            .filter(|(col, value, collation)| col.op == "column" && self.holds_to_one_value(col, value, collation, &read))
+            .filter_map(|(col, _, _)| Some((col.cursor, col.column.clone()?)))
+            .collect()
     }
 
     /// Whether `n` calls a function that may give each row another value: `random()`,
@@ -4065,6 +4179,16 @@ const KNOWN_FUNCTIONS: &[&str] = &[
 ];
 
 /// An integer literal's value.
+/// Whether a WHERE or ON term holds whatever the rows: TRUE, a nonzero integer, or two equal
+/// integers compared (`1 = 1`).
+fn always_holds(t: &Node) -> bool {
+    match (t.op.as_str(), t.left.as_deref().and_then(integer), t.right.as_deref().and_then(integer)) {
+        ("=", Some(l), Some(r)) => l == r,
+        ("truefalse", ..) => t.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        _ => integer(t).is_some_and(|n| n != 0),
+    }
+}
+
 fn integer(n: &Node) -> Option<i64> {
     if n.op == "integer" { n.value.as_deref().and_then(|v| v.parse().ok()) } else { None }
 }
@@ -4168,6 +4292,46 @@ fn has_aggregate(n: &Node) -> bool {
 /// every row, since SQLite runs such a subquery once per statement (`OP_Once`) and takes its first
 /// row, or NULL for none. A COLLATE inside it leaves a comparison with it alone: SQLite reads no
 /// collation off a subquery.
+/// What a WHERE term compares an operand with, pair by pair, each pair with the collation SQLite
+/// compares it under (`sqlite3BinaryCompareCollSeq`: the left operand's column's, else the
+/// right's): `a = b` either way round; a row field by field, `(a, b) = (x, y)`, each field
+/// against the value at its place; a row against a subquery's row, `(a, b) = (SELECT x, y …)`;
+/// and `a IN (SELECT x …)` or `(a, b) IN (SELECT x, y …)`, each field against the subquery's
+/// column at its place.
+enum Compared<'n> {
+    Value(&'n Node),
+    /// Column `at` of a subquery whose row is `count` values wide, compared by `=`.
+    Field(&'n Sel, usize, usize),
+    /// Column `at` of a subquery an IN reads, `count` values wide.
+    In(&'n Sel, usize, usize),
+}
+
+fn compared(t: &Node) -> Vec<(&Node, Compared<'_>, &str)> {
+    fn collation<'n>(left: &'n Node, right: Option<&'n Node>) -> &'n str {
+        column_of(left).or_else(|| right.and_then(column_of)).and_then(|c| c.coll.as_deref()).unwrap_or("BINARY")
+    }
+    fn fields(n: &Node) -> Vec<&Node> {
+        if n.op == "vector" { n.list.iter().collect() } else { vec![n] }
+    }
+    match (t.op.as_str(), t.left.as_deref(), t.right.as_deref(), t.select.as_deref()) {
+        ("in", Some(left), _, Some(sub)) => {
+            let fields = fields(left);
+            let count = fields.len();
+            fields.into_iter().enumerate().map(|(at, field)| (field, Compared::In(sub, at, count), collation(field, None))).collect()
+        }
+        ("=", Some(l), Some(r), _) if l.op == "vector" && r.op == "vector" => match l.list.len() == r.list.len() {
+            true => l.list.iter().zip(&r.list).flat_map(|(a, b)| [(a, Compared::Value(b), collation(a, Some(b))), (b, Compared::Value(a), collation(a, Some(b)))]).collect(),
+            false => Vec::new(),
+        },
+        ("=", Some(l), Some(r), _) if l.op == "vector" && r.op == "select" => match r.select.as_deref() {
+            Some(sub) => l.list.iter().enumerate().map(|(at, field)| (field, Compared::Field(sub, at, l.list.len()), collation(field, None))).collect(),
+            None => Vec::new(),
+        },
+        ("=", Some(l), Some(r), _) if l.op != "vector" && r.op != "vector" => vec![(l, Compared::Value(r), collation(l, Some(r))), (r, Compared::Value(l), collation(l, Some(r)))],
+        _ => Vec::new(),
+    }
+}
+
 fn scalar_subquery_value(n: &Node) -> bool {
     n.op == "select" && n.select.as_deref().is_some_and(self_contained)
 }
@@ -5542,15 +5706,48 @@ mod tests {
         }
     }
 
-    /// The whole path, schema query included, as the host drives it.
-    fn analyzed(sql: &str) -> Analysis {
+    #[test]
+    fn a_name_sqlite_draws_for_a_view_s_column_is_refused() {
+        // A view of six columns named c0: SQLite names them c0, c0:1 to c0:4, and the sixth with a
+        // number it draws each time it reads the schema.
         let ddl = [
-            "create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)",
+            "create table t0 (c0 text not null)",
+            "create view v0 as select * from t0 a1 join t0 a2 on a1.c0 = a2.c0 join t0 a3 on a1.c0 = a3.c0",
+            "create view v1 as select * from v0 a4 join v0 a6 on a4.c0 = a6.c0",
         ];
+        let a = over(&ddl, "select * from v1");
+        assert!(a.columns.is_empty(), "{:?}", a.columns);
+        assert_eq!(a.diagnostics.len(), 1, "{:?}", a.diagnostics);
+        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of several columns named c0, "), "{}", a.diagnostics[0].message);
+        // SQLite finds `ID` the same name as `id`, and draws the sixth's number all the same.
+        let a = over(&[], "select * from (select 1 as id, 2 as id, 3 as id, 4 as id, 5 as id, 6 as ID)");
+        assert!(a.columns.is_empty(), "{:?}", a.columns);
+        assert!(a.diagnostics[0].message.starts_with("Column 6 is one of several columns named ID, "), "{}", a.diagnostics[0].message);
+    }
+
+    #[test]
+    fn a_name_a_statement_writes_is_no_draw() {
+        // Aliases by time slot keep the names written, whatever they look like.
+        let a = analyzed("select 1 as \"09:00\", 2 as \"09:30\", 3 as \"09:45\"");
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["09:00", "09:30", "09:45"]);
+        // A name written in quotes doubles a quote it holds.
+        let a = over(&["create table slots (\"a\"\"b:00\" text, \"a\"\"b:30\" text)"], "select * from slots");
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!(a.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a\"b:00", "a\"b:30"]);
+    }
+
+    /// The whole path over a schema of the test's own.
+    fn over(ddl: &[&str], sql: &str) -> Analysis {
         let rows = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
         let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
         let host = Host::new(&answers);
         analyze(sql, &lex::lex(sql, Dialect::Sqlite).unwrap(), &host, &[]).expect("the schema and the functions were answered")
+    }
+
+    /// The whole path, schema query included, as the host drives it.
+    fn analyzed(sql: &str) -> Analysis {
+        over(&["create table users (id integer primary key, name text not null, email text unique, score real, avatar blob, created_at text not null default current_timestamp)"], sql)
     }
 
     /// What a SQLite with none of the optional families lists, as [`FUNCTIONS_QUERY`]'s rows: the
@@ -6639,6 +6836,7 @@ mod tests {
         const ELSEWHERE: &[(&str, usize, usize, Strict)] = &[
             ("json_valid", 1, 2, At(&[0])), ("json_extract", 3, 8, Every), ("jsonb", 1, 1, Every), ("json_remove", 2, 8, Every), ("jsonb_remove", 1, 8, Every),
             ("json_insert", 1, 9, At(&[0])), ("json_replace", 1, 9, At(&[0])), ("json_set", 1, 9, At(&[0])), ("jsonb_insert", 1, 9, At(&[0])), ("jsonb_replace", 1, 9, At(&[0])), ("jsonb_set", 1, 9, At(&[0])),
+            ("json_array_insert", 1, 9, At(&[0])), ("jsonb_array_insert", 1, 9, At(&[0])),
         ];
 
         /// `k` arguments from [`VALUES`]: every combination where there are at most 4,000, else

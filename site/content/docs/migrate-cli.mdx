@@ -81,7 +81,7 @@ $ reylo migrate init
     reylo migrate new <name>
 ```
 
-It reads every schema. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
+It reads every schema. Pass `--schema` to read only the schemas you name and any they refer to. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
 
 It leaves out the history tables of other migration tools, as it leaves out its own:
 
@@ -151,7 +151,7 @@ Writes the next migration, from your change to `schema.sql`.
 - It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
 - With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
 - Edit the file freely, and add any data changes.
-- On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a primary key on a nullable column, need `--blocking`. So does a table rewrite. A statement gives up a busy lock after half a second, and its migration runs again from the start.
+- On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a deferrable key, need `--blocking`. So do a table rewrite and an identity added to a column no index serves. A statement gives up a busy lock after half a second, and its migration runs again from the start.
 - On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
 - On Postgres, a changed index or key is built beside the old one, then takes its place.
 - On Postgres, a new enum value the change also uses gets a migration of its own, before its first use. Postgres can't use a value in the transaction that adds it.
@@ -247,7 +247,7 @@ On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration tha
 It needs no shadow database. It refuses to run:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
-- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index.
+- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index. On Postgres, only [the schemas your migrations own](/docs/migrate/usage#sharing-a-database) count.
 
 The refusal shows the change:
 
@@ -653,7 +653,6 @@ Where it can't check the schema, it prints the database's own dump instead, and 
 
 - Reylo's SQL can't make all of your schema
 - your role can't create a database, and `shadow_url` is unset
-- `--schema` names only some of your schemas
 
 On Postgres, the dump needs `pg_dump` of your server's version or newer. Where it checks the schema, a `shadow_url` whose server can't make a shadow database fails the run.
 

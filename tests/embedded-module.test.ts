@@ -183,8 +183,8 @@ test("the lock refuses what the command line refuses: a key it doesn't know, a k
 });
 
 test("a lock a newer Reylo wrote is refused by its version, whatever the rest holds", () => {
-  assert.deepEqual(readLock("version: 2\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), { newer: 2 });
-  assert.deepEqual(readLock('version: "2" # upgraded\nmigrations:\n'), { newer: 2 });
+  assert.deepEqual(readLock("version: 3\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), { newer: 3 });
+  assert.deepEqual(readLock('version: "3" # upgraded\nmigrations:\n'), { newer: 3 });
 });
 
 test("a lock the command line refuses gives migrate its error, and a quoted schema checksum is still held to schema.sql", async () => {
@@ -197,8 +197,8 @@ test("a lock the command line refuses gives migrate its error, and a quoted sche
   writeFileSync(lock, text.replace(/^  - name: \S+$/m, "  - name: ."));
   assert.match((await projectMigrations(root)).error ?? "", /^The lock lists \., which isn't in reylo\/migrations\n/);
   assert.match(text, /^# On a conflict, keep main's and run reylo migrate dev\nversion: 1\nschema: /);
-  writeFileSync(lock, text.replace(/^version: 1$/m, "version: 2"));
-  assert.match((await projectMigrations(root)).error ?? "", /^A newer Reylo wrote reylo\/reylo\.lock\n  Its format is version 2, and Reylo \S+ reads up to version 1\.\n  Upgrade Reylo to read it\.$/);
+  writeFileSync(lock, text.replace(/^version: 1$/m, "version: 3"));
+  assert.match((await projectMigrations(root)).error ?? "", /^A newer Reylo wrote reylo\/reylo\.lock\n  Its format is version 3, and Reylo \S+ reads up to version 2\.\n  Upgrade Reylo to read it\.$/);
   writeFileSync(lock, text.replace(/^(    checksum: .*)$/m, "$1\n    transaction: false"));
   assert.match((await projectMigrations(root)).error ?? "", /^Reylo can't read reylo\/reylo\.lock as a lock\n  Its line \d+ doesn't parse\.\n  Write it again from a database that ran its migrations:\n    reylo migrate history pull$/);
   assert.match(text, /^schema: '?[0-9a-f]{8}'?$/m);

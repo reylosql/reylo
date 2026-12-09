@@ -300,7 +300,7 @@ function Examples() {
 /* ── The hero ───────────────────────────────────────────────────────────── */
 
 /** The blog post (content/blog) the pill above the headline links: the latest launch, which a patch release never replaces. */
-const NEWS = { href: '/blog/reylo-0-10-0', title: 'Reylo v0.10 — ClickHouse, Turso, DSQL, and Postgres 19' };
+const NEWS = { href: '/blog/reylo-0-11-0', title: 'Reylo v0.11 — Codecs, generators, and preview support for SQL Server' };
 
 /** Above the headline, a pill to the latest launch's post: a "New" badge, its title, which a narrow window ellipsizes, and an arrow. */
 function NewsPill() {

@@ -24,7 +24,7 @@ rollup_over.sql: many () -> { n: int8? }
 schema_qualified.sql: many () -> { id: int8, score: int4 } key (id)
 set_inside.sql: many () -> { g: int4 }
 star_between.sql: one () -> { one: int4, n: int8, top: text(¬NUL)?, two: int4 }
-two_stars.sql: one () -> { n: int8?, top: text(¬NUL)? }
+two_stars.sql: one () -> { n: int8, top: text(¬NUL)? }
 union_null.sql: many () -> { n: int8? }
 values_inside.sql: many () -> { a: int4? }
 where_over.sql: at_most_one (min: int8) -> { n: int8 }

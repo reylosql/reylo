@@ -1,0 +1,5 @@
+coalesced.sql: many () -> { template_version_id: uuid? }
+derived.sql: many () -> { template_version_id: uuid }
+is_null.sql: many () -> { template_version_id: uuid? }
+lateral.sql: many () -> { template_version_id: uuid? }
+or_arm.sql: many () -> { template_version_id: uuid? }

@@ -595,17 +595,14 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     if column["name"].as_str() != Some(name.as_str()) && analysis["value"].as_bool() != Some(true) {
                         problems.push(format!("{file}: column {name} is typed as {} (with {})", column["name"], shown()));
                     }
-                    // A column computed from a scalar subquery comes back without the `Nullable`
-                    // where the subquery finds a row, and the analysis marks it so.
-                    let loose = (column["folded"].as_bool() == Some(true)).then(|| types::parse(described).and_then(|d| types::without_null(&d)).map(|d| d.to_string())).flatten();
-                    let matched = matches!(&came, Some(came) if came.to_string() == described || loose.as_deref() == Some(came.to_string().as_str()));
+                    // ClickHouse folds a value it knows as the statement runs into what it computes,
+                    // which comes back as a type the analysis's keeps, and the run time takes it. A
+                    // column the analysis types `unknown` names no type to hold it against.
+                    let matched = column["type"]["kind"] == "unknown" || matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
                     match &came {
                         _ if matched => {
                             held.insert((state, format!("type of {name}")));
                         }
-                        // A column computed from a scalar subquery the server folded in takes its type
-                        // from the rows the subquery finds, past nullability too (a documented limit).
-                        _ if column["folded"].as_bool() == Some(true) => notes.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {}): it is computed from a scalar subquery, whose answer ClickHouse folds into its type", shown())),
                         _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
                     named.push((came, matched));

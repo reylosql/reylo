@@ -1621,10 +1621,11 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select tg.oid, format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and tg.tgparentid = 0 and {ns} and {} and {} and {trigger_function} and {kept_rel} and not {}",
+            where not tg.tgisinternal and tg.tgparentid = 0 and ({ns} or {platform_tg}) and {} and {} and {trigger_function} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
             not_platform("f.proowner"),
-            crate::catalog::pg_tool_trigger("tg")
+            crate::catalog::pg_tool_trigger("tg"),
+            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
         ))
         .await?
     {
@@ -1657,9 +1658,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, tg.tgenabled as enabled, tg.tgparentid as parent,
               (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) as parent_enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace
-            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and {ns} and {} and {kept_rel} and not {}",
+            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and ({ns} or {platform_tg}) and {} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
-            crate::catalog::pg_tool_trigger("tg")
+            crate::catalog::pg_tool_trigger("tg"),
+            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
         ))
         .await?
     {
@@ -1691,7 +1693,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where ({ns} or {platform_po}) and {kept_rel}",
+            platform_po = crate::exclude::pg_platform_policy("p", "n")
         ))
         .await?
     {
@@ -1959,11 +1962,12 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select w.oid, format('%I', w.fdwname) as name, case when w.fdwhandler <> 0 then format('%s', w.fdwhandler::regproc) end as handler,
               case when w.fdwvalidator <> 0 then format('%s', w.fdwvalidator::regproc) end as validator, {} as options, {} as acl
-            from pg_foreign_data_wrapper w where {} and {}",
+            from pg_foreign_data_wrapper w where {} and {} and {}",
             option_pairs("w.fdwoptions"),
             acl("w.fdwacl", 'F', "w.fdwowner"),
             crate::catalog::not_extension("pg_foreign_data_wrapper", "w"),
-            database_wide("w.fdwowner")
+            database_wide("w.fdwowner"),
+            crate::exclude::pg_whole_database()
         ))
         .await?
     {
@@ -1995,9 +1999,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select s.oid, format('%I', s.srvname) as name, format('%I', w.fdwname) as fdw, s.srvtype as type, s.srvversion as version,
               (select string_agg(format('%I %L', split_part(o, '=', 1), substr(o, strpos(o, '=') + 1)), ', ') from unnest(s.srvoptions) o) as options, {} as acl
-            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
+            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {} and {}",
             acl("s.srvacl", 'S', "s.srvowner"),
-            database_wide("s.srvowner")
+            database_wide("s.srvowner"),
+            crate::exclude::pg_whole_database()
         ))
         .await?
     {
@@ -3690,7 +3695,7 @@ fn moved_to_start(sequence: &str, start: &str, increment: &str, low: &str, high:
                 execute format('select {edge}(%I)::numeric {past} from %s', c.attname, c.rel) into reach; \
                 if reach {beyond} goal and reach between {low} and {high} then goal := reach; end if; end loop; \
                 execute format('select case when is_called then last_value::numeric + ({increment}) else last_value end from %s', s) into stands; \
-                if goal {beyond} stands then perform setval(s, goal, false); end if; end"
+                if goal {beyond} stands then perform setval(s, goal::bigint, false); end if; end"
             )),
         );
     }
@@ -5449,14 +5454,18 @@ impl Alterer for PostgresAlterer {
                         let named = identity_sequence(to).map(|n| named_identity(kind, &n)).unwrap_or_else(|| kind.clone());
                         out.push(format!("{at} add {named}"));
                         // A new identity starts past the rows the table holds, or its first insert
-                        // collides; one that counts down is left where it starts.
+                        // collides: moved as a sequence's new start is, so that a file that reads
+                        // every row to do it is named. Its start and step are the identity's own,
+                        // Postgres's where it names none. It passes every row, none of which it
+                        // gave: one past its bounds fails the file rather than being passed over.
                         let (_, options) = identity_parts(kind);
+                        let increment = options.get("increment by").map_or("1", |v| v.as_str());
+                        let (first, edge) = if increment.starts_with('-') { ("-1", "maxvalue") } else { ("1", "minvalue") };
+                        let start = options.get("start with").or(options.get(edge)).map_or(first, |v| v.as_str());
                         let sequence = format!("pg_get_serial_sequence({}, {})", literal(&table), literal(&unquoted(&name)));
-                        match (options.get("increment by").map(|i| i.starts_with('-')), options.get("start with").or(options.get("minvalue"))) {
-                            (Some(true), _) => {}
-                            (_, None) => out.push(format!("select setval({sequence}, coalesce(max({name}), 0) + 1, false) from {table}")),
-                            (_, Some(start)) => out.push(format!("select setval({sequence}, greatest(coalesce(max({name}) + 1, {start}), {start}), false) from {table}")),
-                        }
+                        let (read, moved) = moved_to_start(&sequence, start, increment, "'-infinity'::numeric", "'infinity'::numeric", self.dsql);
+                        out.extend(read);
+                        out.push(moved);
                     }
                     (Some(x), Some(y)) if x != y => {
                         let ((kx, ox), (ky, oy)) = (identity_parts(x), identity_parts(y));
@@ -6316,7 +6325,7 @@ mod tests {
         for refused in ["exception", "set_config", "current_setting", "lock table", "alter sequence"] {
             assert!(!moved.contains(refused), "DSQL refuses {refused}: {moved}");
         }
-        assert!(moved.contains("perform setval(s, goal, false)"), "{moved}");
+        assert!(moved.contains("perform setval(s, goal::bigint, false)"), "{moved}");
         let (read, moved) = moved_to_start("'public.ticket_no'", "100", "5", "10", "100000", false);
         assert!(read.is_some_and(|r| r.contains("lock table")) && moved.contains("restart with"));
     }

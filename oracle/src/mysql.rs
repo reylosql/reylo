@@ -70,7 +70,7 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
 use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
@@ -365,10 +365,12 @@ struct Column {
     length: u64,
     /// The fractional digits of a time's seconds.
     fraction: u32,
+    /// The SRID a spatial column's `SRID` attribute fixes.
+    srid: Option<u32>,
 }
 
 const COLUMNS_QUERY: &str = "select c.table_name, coalesce(t.engine, ''), c.column_name, c.data_type, c.column_type, c.extra, c.is_nullable = 'YES', \
-    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0) \
+    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0), c.srs_id \
     from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and t.table_type = 'BASE TABLE' order by t.create_time, c.table_name, c.ordinal_position";
 
@@ -376,9 +378,9 @@ const KEYS_QUERY: &str = "select table_name, index_name, column_name from inform
     where table_schema = database() and non_unique = 0 order by table_name, index_name, seq_in_index";
 
 async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
-    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32, Option<u32>)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
     let mut out: Vec<Table> = Vec::new();
-    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction) in rows {
+    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction, srid) in rows {
         let extra = extra.to_ascii_lowercase();
         let column = Column {
             name,
@@ -392,6 +394,7 @@ async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
             scale,
             length,
             fraction,
+            srid,
         };
         match out.last_mut() {
             Some(t) if t.name == table => t.columns.push(column),
@@ -590,10 +593,43 @@ fn pool(col: &Column, scenario: Scenario) -> Vec<String> {
                 }
             }
         }
-        "point" | "geometry" => push(&["ST_GeomFromText('POINT(1 1)')", "ST_GeomFromText('POINT(0 0)')"]),
+        // A value of each shape the column takes, under the SRID it fixes, which it refuses any other
+        // for, or under two where it fixes none: what MySQL accepts, not what a type claims.
+        spatial if spatial_shapes(spatial).is_some() => {
+            let srids = col.srid.map_or(vec![0, 4326], |srid| vec![srid]);
+            for srid in srids {
+                for shape in spatial_shapes(spatial).unwrap_or_default() {
+                    out.push(format!("ST_GeomFromText('{shape}', {srid})"));
+                }
+            }
+        }
         _ => push(&["'1'", "'a'"]),
     }
     out
+}
+
+/// The values of each shape a spatial column of `data_type` takes, as well-known text, or None for
+/// a type that is no spatial type: a GEOMCOLLECTION column takes each multi shape too, and a
+/// GEOMETRY column every shape.
+fn spatial_shapes(data_type: &str) -> Option<Vec<&'static str>> {
+    const POINTS: [&str; 2] = ["POINT(1 1)", "POINT(0 0)"];
+    const LINE: &str = "LINESTRING(0 0,1 1)";
+    const POLYGON: &str = "POLYGON((0 0,1 0,1 1,0 0))";
+    const MULTIPOINT: &str = "MULTIPOINT((1 1),(0 0))";
+    const MULTILINE: &str = "MULTILINESTRING((0 0,1 1))";
+    const MULTIPOLYGON: &str = "MULTIPOLYGON(((0 0,1 0,1 1,0 0)))";
+    const COLLECTION: &str = "GEOMETRYCOLLECTION(POINT(1 1))";
+    Some(match data_type {
+        "point" => POINTS.to_vec(),
+        "linestring" => vec![LINE],
+        "polygon" => vec![POLYGON],
+        "multipoint" => vec![MULTIPOINT],
+        "multilinestring" => vec![MULTILINE],
+        "multipolygon" => vec![MULTIPOLYGON],
+        "geomcollection" | "geometrycollection" => vec![COLLECTION, MULTIPOINT, MULTILINE, MULTIPOLYGON],
+        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION],
+        _ => return None,
+    })
 }
 
 /// A value of the column's type no pool holds, for a key column to take.
@@ -723,6 +759,9 @@ enum Js {
     Number(f64),
     Text(&'static str),
     Bytes(&'static [u8]),
+    /// A geometry, as MySQL holds one and a codec sends it: its SRID in four bytes, least
+    /// significant first, then its WKB.
+    Geometry(Vec<u8>),
     /// A `Date`: year, month, day, hour.
     Date(u16, u8, u8, u8),
 }
@@ -757,9 +796,34 @@ fn admitted(ty: &Value) -> Vec<Js> {
         ],
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
         Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
+        Some((Kind::Geometry(geometry), _)) => geometries(geometry),
         Some((Kind::Text(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
     }
+}
+
+/// The geometries a parameter of `geometry`'s type admits, as the GeoJSON codec sends them: of the
+/// shape the type fixes, else a point, a MultiPoint and a collection (which a GEOMCOLLECTION
+/// column, claiming no shape, takes), under the SRID it fixes or 0. The last, a point at (2 2), is
+/// one no seeded row holds.
+fn geometries(geometry: &GeometryType) -> Vec<Js> {
+    let point = |x: f64, y: f64| -> Vec<u8> { [x.to_le_bytes(), y.to_le_bytes()].concat() };
+    let wkb = |code: u8, body: Vec<u8>| -> Vec<u8> { [vec![1, code, 0, 0, 0], body].concat() };
+    let count = |n: u32| n.to_le_bytes().to_vec();
+    let line = || [count(2), point(0.0, 0.0), point(1.0, 1.0)].concat();
+    let ring = || [count(1), count(4), point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.0)].concat();
+    let shapes = match geometry.subtype {
+        Some(GeometrySubtype::Point) => vec![wkb(1, point(1.0, 1.0)), wkb(1, point(2.0, 2.0))],
+        None => vec![wkb(1, point(1.0, 1.0)), wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(1, point(2.0, 2.0))],
+        Some(GeometrySubtype::Linestring) => vec![wkb(2, line())],
+        Some(GeometrySubtype::Polygon) => vec![wkb(3, ring())],
+        Some(GeometrySubtype::Multipoint) => vec![wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+        Some(GeometrySubtype::Multilinestring) => vec![wkb(5, [count(1), wkb(2, line())].concat())],
+        Some(GeometrySubtype::Multipolygon) => vec![wkb(6, [count(1), wkb(3, ring())].concat())],
+        Some(GeometrySubtype::Geometrycollection) => vec![wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+    };
+    let srid = u32::try_from(geometry.srid.unwrap_or(0)).unwrap_or(0).to_le_bytes();
+    shapes.into_iter().map(|shape| Js::Geometry([srid.to_vec(), shape].concat())).collect()
 }
 
 /// One value as it is bound, as a driver that binds nothing writes it into the statement's text,
@@ -803,6 +867,10 @@ fn bound(js: &Js, hint: Option<(u8, bool)>, hinted: bool) -> Bound {
         Js::Bytes(b) => {
             let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
             Bound { value: My::Bytes(b.to_vec()), literal: format!("X'{hex}'"), shown: format!("x'{hex}'") }
+        }
+        Js::Geometry(b) => {
+            let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            Bound { value: My::Bytes(b.clone()), literal: format!("X'{hex}'"), shown: format!("a geometry x'{hex}'") }
         }
         Js::Date(y, m, d, h) => Bound { value: My::Date(*y, *m, *d, *h, 0, 0, 0), literal: format!("'{y:04}-{m:02}-{d:02} {h:02}:00:00.000'"), shown: format!("Date {y:04}-{m:02}-{d:02} {h:02}:00:00") },
     }
@@ -1176,9 +1244,9 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             // A NULL the engine let a parameter take, which the server refuses
                             // as a NOT NULL column's or a CHECK's, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given values of its pool writes a row, or fails
-                            // otherwise, as on Postgres ([`crate::seed::blamed_values`]); then each
-                            // that is refused alone, the others given those values, is named.
+                            // each of them given values of its pool writes a row, as on Postgres
+                            // ([`crate::seed::blamed_values`]); then each that is refused alone, the
+                            // others given those values, is named.
                             if refused {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).is_some_and(|b| b.value == My::NULL) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|b| b.value != My::NULL))).collect();
                                 let widest = nulls.iter().map(|&i| pools[i].iter().filter(|b| b.value != My::NULL).count()).max().unwrap_or(0);
@@ -1208,13 +1276,23 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                 // The next NULL to try alone, by its place in `nulls`.
                                 let mut alone = 0;
                                 let mut k = 0;
+                                // Whether the try with every parameter at a fresh value has had its
+                                // control ([`crate::seed::try_fresh`]): those values with the NULLs kept.
+                                let mut controlled = false;
                                 while !nulls.is_empty() {
                                     // The tries with values, then, once they say which values, each NULL alone.
+                                    let control = ran.is_none() && k == widest && !controlled;
                                     let other = if ran.is_none() {
                                         if k > widest || (k == widest && !crate::seed::try_fresh(&fills)) {
                                             break;
                                         }
-                                        filled(None, k)
+                                        let mut other = filled(None, k);
+                                        if control {
+                                            for &i in &nulls {
+                                                other[i] = values[i].clone();
+                                            }
+                                        }
+                                        other
                                     } else {
                                         let Some(&i) = nulls.get(alone) else { break };
                                         alone += 1;
@@ -1250,11 +1328,17 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                         answers.push(if killed { None } else { Some(refusal) });
                                         continue;
                                     }
+                                    if control {
+                                        controlled = true;
+                                        if killed || refusal.as_deref() != Some(before.as_str()) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let fill = match &again {
                                         _ if killed => Fill::Nothing,
                                         Ok(_) if wrote => Fill::Wrote,
                                         Err(_) if refusal.as_deref() == Some(before.as_str()) => Fill::Refused,
-                                        Err(_) if refusal.is_some() => Fill::Past,
                                         _ => Fill::Nothing,
                                     };
                                     fills.push(fill);
@@ -1425,7 +1509,8 @@ fn type_contradiction(ty: &Value, code: u8, charset: u16) -> Option<String> {
 /// none of the labels or the literals its type lists, a number or a day outside its type's bounds, text or
 /// bytes of another length than the size says (text counted in the unit the size names, in the
 /// session's UTF-8), a BIT of n bits in other than its (n + 7) / 8 bytes, a DECIMAL of more digits
-/// than its precision or scale, or a time finer than its tick. The text protocol sends each
+/// than its precision or scale, a time finer than its tick, or a geometry of another shape or
+/// SRID than its type fixes. The text protocol sends each
 /// value as its text, and the binary one a number as itself, a DATETIME, a TIMESTAMP or a TIME as
 /// its parts and anything else as bytes.
 fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
@@ -1463,6 +1548,11 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::Duration(DurationType { tick: Some(tick), .. }), My::Time(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
+        // MySQL sends a geometry as its SRID in four bytes, least significant first, then its WKB.
+        (Kind::Geometry(geometry), My::Bytes(bytes)) => {
+            let srid = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+            crate::seed::geometry_contradiction(geometry, Some(srid), bytes.get(4..)?)
+        }
         _ => None,
     }
 }
@@ -1658,7 +1748,7 @@ mod tests {
     use serde_json::json;
 
     fn column(data_type: &str, column_type: &str) -> Column {
-        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0 }
+        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0, srid: None }
     }
 
     #[test]
@@ -1752,6 +1842,25 @@ mod tests {
         // The NULL type carries no value, and an unknown type claims nothing.
         assert_eq!(type_contradiction(&bigint, 6, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "unknown" }), 8, 63), None);
+    }
+
+    #[test]
+    fn a_geometry_is_held_against_the_shape_and_srid_its_column_declares() {
+        let ty = |json: Value| serde_json::from_value::<Type>(json).unwrap();
+        // POINT(1 2) under SRID 4326: the SRID's four bytes, then its WKB, least significant first.
+        let mut point = 4326u32.to_le_bytes().to_vec();
+        point.extend([1, 1, 0, 0, 0]);
+        point.extend(1f64.to_le_bytes());
+        point.extend(2f64.to_le_bytes());
+        let point = My::Bytes(point);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "label": "point" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "label": "geometry" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 3857, "label": "geometry" })), &point).as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "subtype": "linestring", "label": "linestring" })), &point).as_deref(), Some("typed a Linestring holds a Point"));
+        // A GEOMCOLLECTION column keeps a MultiPoint as it is, so its type claims no shape.
+        let mut multipoint = 0u32.to_le_bytes().to_vec();
+        multipoint.extend([1, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 0, "label": "geomcollection" })), &My::Bytes(multipoint)), None);
     }
 
     #[test]

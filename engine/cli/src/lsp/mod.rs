@@ -12,6 +12,7 @@ use reading::{catalog_key, created_tables, for_grammar, items, key, output_colum
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
+use reylo_engine_core::dialect::Dialect as Engine;
 use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
 use serde_json::{json, Value};
@@ -218,14 +219,14 @@ enum LocateJob {
 
 /// What the analyzing thread is asked.
 enum AnalyzeJob {
-    Register { place: PathBuf, database: Option<(String, &'static str)>, base: PathBuf, project: Option<Box<Project>> },
+    Register { place: PathBuf, database: Option<(String, Engine)>, base: PathBuf, project: Option<Box<Project>> },
     /// `epoch`: which database of the project the text was sent for.
     Statement { uri: String, place: PathBuf, text: String, epoch: u64 },
 }
 
 /// What the schema-reading thread is asked.
 enum ReadJob {
-    Register { place: PathBuf, dialect: Dialect, database: Option<(String, &'static str)>, base: PathBuf },
+    Register { place: PathBuf, dialect: Dialect, database: Option<(String, Engine)>, base: PathBuf },
     Schema { place: PathBuf },
 }
 
@@ -310,7 +311,7 @@ impl Locator {
         // The project's database decides; `--dialect` is for the file that has none.
         // A URL whose command wasn't run still says its dialect, where it opens with a scheme, and that's enough for syntax errors.
         let unrun = project.filter(|p| p.url_runs_command() && !self.allow_commands).and_then(|p| p.config.direct_url.as_deref()).and_then(project::dialect_of);
-        let dialect = named.or(unrun).and_then(dialect_named).or(self.forced);
+        let dialect = named.or(unrun).map(crate::scans::grammar).or(self.forced);
         let problem = problem.or_else(|| dialect.is_none().then(|| format!("{} names no database, so its files get no diagnostics: set DATABASE_URL, or pass --dialect", key.display())));
         if let Some(why) = problem.as_ref().filter(|why| said.as_ref() != Some(*why)) {
             log(why);
@@ -335,7 +336,7 @@ impl Locator {
 
 /// The analyzing thread's side of a project.
 struct AnalysisPlace {
-    database: Option<(String, &'static str)>,
+    database: Option<(String, Engine)>,
     base: PathBuf,
     project: Option<Box<Project>>,
     session: Option<Session>,
@@ -398,7 +399,7 @@ impl Analyzer {
             }
         }
         let session = place.session.as_mut().expect("opened above");
-        let version = reylo_engine_core::types::DialectVersion { name: name.to_string(), version: session.version().to_string() };
+        let version = reylo_engine_core::types::DialectVersion { name: name.name().to_string(), version: session.version().to_string() };
         // The schema may have changed since the last analysis, which an editor can't tell the session.
         session.forget();
         let result = runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&text)).await });
@@ -419,7 +420,7 @@ impl Analyzer {
                     if let Ok(Ok(planned)) = planned {
                         for scan in &planned.scans {
                             let (start, end) = crate::scans::located(crate::scans::grammar(name), &text, scan);
-                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(crate::scans::database_name(name)), None);
+                            let mut warning = diagnostic(&text, &lines, start, end, &scan.message(name.title()), None);
                             warning["severity"] = json!(2);
                             found.push(warning);
                         }
@@ -441,7 +442,7 @@ impl Analyzer {
 /// The schema-reading thread's side of a project.
 struct ReadPlace {
     dialect: Dialect,
-    database: Option<(String, &'static str)>,
+    database: Option<(String, Engine)>,
     base: PathBuf,
     /// A connection kept between reads. A SQLite file is opened for each, so that nothing holds it.
     db: Option<Db>,
@@ -461,7 +462,7 @@ impl Reader {
             match job {
                 ReadJob::Register { place, dialect, database, base } => {
                     let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
-                    let file = database.as_ref().filter(|(_, name)| *name == "sqlite").and_then(|(url, _)| project::sqlite_path(url, &base).ok()).map(|path| reylo_engine::sqlite::ReadableFile::new(&path));
+                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_path(url, &base).ok()).map(|path| reylo_engine::sqlite::ReadableFile::new(&path));
                     self.places.insert(place, ReadPlace { dialect, database, base, db, file });
                 }
                 ReadJob::Schema { place } => self.read(&runtime, place),
@@ -478,7 +479,7 @@ impl Reader {
         };
         let (base, mut db) = (place.base.clone(), place.db.take());
         // ClickHouse answers over HTTP, which keeps no connection to hold between reads.
-        let read = if name == "clickhouse" {
+        let read = if name == Engine::Clickhouse {
             Ok(clickhouse_columns(&url).map(|rows| (rows, Vec::new())).map_err(reylo_migrate::Error::new))
         } else {
             runtime.block_on(async {
@@ -505,7 +506,7 @@ impl Reader {
                 return;
             }
         };
-        if name != "sqlite" {
+        if name != Engine::Sqlite {
             place.db = db;
         }
         let mut tables: Vec<Table> = Vec::new();
@@ -513,7 +514,7 @@ impl Reader {
             // ClickHouse's type names its nullability, which the hover writes as `?`.
             let (ty, nullable) = match dialect {
                 Dialect::ClickHouse => declared::clickhouse(r.text("ty")),
-                _ => (r.text("ty").to_string(), r.text("nn") != "1"),
+                Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::SqlServer => (r.text("ty").to_string(), r.text("nn") != "1"),
             };
             let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty, nullable };
             match tables.last_mut().filter(|t| t.schema == r.text("s") && t.name == r.text("t")) {
@@ -527,9 +528,9 @@ impl Reader {
 }
 
 /// A database's columns, and on MySQL, whose reserved words change with its version, the words it lists.
-async fn list_columns(connection: &mut Db, name: &str) -> Result<(Vec<reylo_migrate::db::Row>, Vec<reylo_migrate::db::Row>), reylo_migrate::Error> {
+async fn list_columns(connection: &mut Db, name: Engine) -> Result<(Vec<reylo_migrate::db::Row>, Vec<reylo_migrate::db::Row>), reylo_migrate::Error> {
     let rows = connection.rows(columns_query(name)).await?;
-    let reserved = if name == "mysql" { connection.rows("select cast(word as char) as w from information_schema.keywords where reserved = 1").await? } else { Vec::new() };
+    let reserved = if name == Engine::Mysql { connection.rows("select cast(word as char) as w from information_schema.keywords where reserved = 1").await? } else { Vec::new() };
     Ok((rows, reserved))
 }
 
@@ -537,7 +538,7 @@ async fn list_columns(connection: &mut Db, name: &str) -> Result<(Vec<reylo_migr
 fn clickhouse_columns(url: &str) -> Result<Vec<reylo_migrate::db::Row>, String> {
     use reylo_engine::clients::clickhouse::{Outcome, Server};
     const NAMES: [&str; 6] = ["s", "t", "c", "ty", "nn", "sp"];
-    let sql = "SELECT database AS s, table AS t, name AS c, type AS ty, if(startsWith(type, 'Nullable(') OR startsWith(type, 'LowCardinality(Nullable('), '0', '1') AS nn, '0' AS sp FROM system.columns WHERE database = currentDatabase() ORDER BY table, position";
+    let sql = columns_query(Engine::Clickhouse);
     match Server::of(url)?.ask(sql)? {
         Outcome::Rows(rows) | Outcome::Typed(_, rows) => Ok(rows.into_iter().map(|row| reylo_migrate::db::Row::new(NAMES.iter().map(|n| n.to_string()).collect(), row.iter().map(|v| v.as_str().map(str::to_string)).collect())).collect()),
         Outcome::Refused { message, .. } => Err(message),
@@ -1389,20 +1390,22 @@ fn quoted(place: &Place, name: &str) -> String {
         // ClickHouse reads a backslash in backquotes as an escape, as it does in a string.
         Dialect::ClickHouse => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
         Dialect::SqlServer => format!("[{}]", name.replace(']', "]]")),
-        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 
-fn columns_query(dialect: &str) -> &'static str {
+fn columns_query(dialect: Engine) -> &'static str {
     match dialect {
         // A column's type as the descriptor labels it: the type's own name, bare in `pg_catalog` and else qualified and quoted where it must be (`public."Role"`), with the modifier `format_type` writes (`varchar(255)`, `numeric(10,2)`, `timestamptz(3)`, `geometry(Point,4326)`), but an interval's fields and a time's default precision, and `[]` for an array, which is a type whose input is `array_in`, as the engine reads one: `oidvector` and `int2vector` have elements, but are no arrays.
-        "postgres" => r#"select n.nspname as s, c.relname as t, a.attname as c, case when xn.nspname = 'pg_catalog' then x.typname else (case when xn.nspname ~ '^[a-z_][a-z0-9_]*$' then xn.nspname else '"' || replace(xn.nspname, '"', '""') || '"' end) || '.' || (case when x.typname ~ '^[a-z_][a-z0-9_]*$' then x.typname else '"' || replace(x.typname, '"', '""') || '"' end) end || case when m.modifier = '(6)' and x.typname in ('time', 'timetz', 'timestamp', 'timestamptz') then '' else m.modifier end || case when e.oid is null then '' else '[]' end as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_type ty on ty.oid = a.atttypid left join pg_catalog.pg_type e on ty.typinput = 'pg_catalog.array_in'::pg_catalog.regproc and e.oid = ty.typelem join pg_catalog.pg_type x on x.oid = coalesce(e.oid, ty.oid) join pg_catalog.pg_namespace xn on xn.oid = x.typnamespace cross join lateral (select case when a.atttypmod < 0 or x.typname = 'interval' then '' else coalesce(substring(pg_catalog.format_type(a.atttypid, a.atttypmod) from '\([^()]*\)'), '') end as modifier) m where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' order by n.nspname, c.relname, a.attnum"#,
-        "mysql" => "select cast(table_schema as char) as s, cast(table_name as char) as t, cast(column_name as char) as c, cast(column_type as char) as ty, if(is_nullable = 'NO', '1', '0') as nn, '0' as sp from information_schema.columns where table_schema = database() order by table_name, ordinal_position",
+        Engine::Postgres => r#"select n.nspname as s, c.relname as t, a.attname as c, case when xn.nspname = 'pg_catalog' then x.typname else (case when xn.nspname ~ '^[a-z_][a-z0-9_]*$' then xn.nspname else '"' || replace(xn.nspname, '"', '""') || '"' end) || '.' || (case when x.typname ~ '^[a-z_][a-z0-9_]*$' then x.typname else '"' || replace(x.typname, '"', '""') || '"' end) end || case when m.modifier = '(6)' and x.typname in ('time', 'timetz', 'timestamp', 'timestamptz') then '' else m.modifier end || case when e.oid is null then '' else '[]' end as ty, case when a.attnotnull then '1' else '0' end as nn, coalesce(pg_catalog.array_position(pg_catalog.current_schemas(false), n.nspname)::pg_catalog.text, '') as sp from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_type ty on ty.oid = a.atttypid left join pg_catalog.pg_type e on ty.typinput = 'pg_catalog.array_in'::pg_catalog.regproc and e.oid = ty.typelem join pg_catalog.pg_type x on x.oid = coalesce(e.oid, ty.oid) join pg_catalog.pg_namespace xn on xn.oid = x.typnamespace cross join lateral (select case when a.atttypmod < 0 or x.typname = 'interval' then '' else coalesce(substring(pg_catalog.format_type(a.atttypid, a.atttypmod) from '\([^()]*\)'), '') end as modifier) m where c.relkind in ('r', 'v', 'm', 'f', 'p') and a.attnum > 0 and not a.attisdropped and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' order by n.nspname, c.relname, a.attnum"#,
+        Engine::Mysql => "select cast(table_schema as char) as s, cast(table_name as char) as t, cast(column_name as char) as c, cast(column_type as char) as ty, if(is_nullable = 'NO', '1', '0') as nn, '0' as sp from information_schema.columns where table_schema = database() order by table_name, ordinal_position",
         // A bare name reaches the login's default schema first, then `dbo`.
-        "sqlserver" => "select s.name as s, o.name as t, c.name as c, case when ty.is_user_defined = 1 then ty.name when ty.name in ('char', 'varchar', 'binary', 'varbinary') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length) end + ')' when ty.name in ('nchar', 'nvarchar') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length / 2) end + ')' when ty.name in ('decimal', 'numeric') then ty.name + '(' + convert(nvarchar(10), c.precision) + ', ' + convert(nvarchar(10), c.scale) + ')' when ty.name in ('datetime2', 'time', 'datetimeoffset') then ty.name + '(' + convert(nvarchar(10), c.scale) + ')' else ty.name end as ty, case when c.is_nullable = 0 then '1' else '0' end as nn, case when s.name = schema_name() then '1' when s.name = 'dbo' then '2' else '' end as sp from sys.columns c join sys.objects o on o.object_id = c.object_id join sys.schemas s on s.schema_id = o.schema_id join sys.types ty on ty.user_type_id = c.user_type_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by s.name, o.name, c.column_id",
+        Engine::Sqlserver => "select s.name as s, o.name as t, c.name as c, case when ty.is_user_defined = 1 then ty.name when ty.name in ('char', 'varchar', 'binary', 'varbinary') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length) end + ')' when ty.name in ('nchar', 'nvarchar') then ty.name + '(' + case when c.max_length = -1 then 'max' else convert(nvarchar(10), c.max_length / 2) end + ')' when ty.name in ('decimal', 'numeric') then ty.name + '(' + convert(nvarchar(10), c.precision) + ', ' + convert(nvarchar(10), c.scale) + ')' when ty.name in ('datetime2', 'time', 'datetimeoffset') then ty.name + '(' + convert(nvarchar(10), c.scale) + ')' else ty.name end as ty, case when c.is_nullable = 0 then '1' else '0' end as nn, case when s.name = schema_name() then '1' when s.name = 'dbo' then '2' else '' end as sp from sys.columns c join sys.objects o on o.object_id = c.object_id join sys.schemas s on s.schema_id = o.schema_id join sys.types ty on ty.user_type_id = c.user_type_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by s.name, o.name, c.column_id",
         // A primary key holds NULL unless it is the rowid, or the table is WITHOUT ROWID. A lone INTEGER key is the rowid unless SQLite made it an index of its own, as it does `integer primary key desc`, however the declaration is spaced or commented.
         // A column declared with no type holds any value, which the hover writes as `ANY`, as STRICT does.
-        _ => "select 'main' as s, m.name as t, p.name as c, case when p.type = '' then 'ANY' else p.type end as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and not exists (select 1 from pragma_index_list(m.name) i where i.origin = 'pk')) then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
+        Engine::Sqlite => "select 'main' as s, m.name as t, p.name as c, case when p.type = '' then 'ANY' else p.type end as ty, case when p.\"notnull\" or (p.pk > 0 and (select l.wr from pragma_table_list l where l.schema = 'main' and l.name = m.name)) or (p.pk = 1 and lower(p.type) = 'integer' and (select count(*) from pragma_table_xinfo(m.name) q where q.pk > 0) = 1 and not exists (select 1 from pragma_index_list(m.name) i where i.origin = 'pk')) then '1' else '0' end as nn, '0' as sp from sqlite_schema m join pragma_table_xinfo(m.name) p where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\' order by m.name, p.cid",
+        // ClickHouse answers over its HTTP interface (clickhouse_columns); a column holds no NULL unless its type is `Nullable`.
+        Engine::Clickhouse => "SELECT database AS s, table AS t, name AS c, type AS ty, if(startsWith(type, 'Nullable(') OR startsWith(type, 'LowCardinality(Nullable('), '0', '1') AS nn, '0' AS sp FROM system.columns WHERE database = currentDatabase() ORDER BY table, position",
     }
 }
 

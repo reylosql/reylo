@@ -73,6 +73,20 @@ pub enum Dialect {
     Mysql,
 }
 
+impl Dialect {
+    /// The engine's database as the crate's, or why the crate types none of its statements: it runs
+    /// them on sqlx, which has a driver for these three alone.
+    pub fn of_engine(dialect: reylo_engine_core::dialect::Dialect) -> Result<Dialect, String> {
+        use reylo_engine_core::dialect::Dialect as Engine;
+        match dialect {
+            Engine::Postgres => Ok(Dialect::Postgres),
+            Engine::Sqlite => Ok(Dialect::Sqlite),
+            Engine::Mysql => Ok(Dialect::Mysql),
+            Engine::Sqlserver | Engine::Clickhouse => Err(format!("the Rust crate runs its queries on sqlx, which has no {} driver", dialect.title())),
+        }
+    }
+}
+
 /// Which crate's types the items use for dates and times.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dates {

@@ -25,6 +25,7 @@ scalars.sql: many (u8: UInt8, i64: Int64, u64: UInt64, u256: UInt256, f: Float64
 since_text.sql: many (since: String(UTF-8, ill-formed)) -> { id: UInt64 }
 subquery.sql: many (least: Decimal(18,2), since: Date) -> { id: UInt64, big_orders: UInt64? }
 table_function.sql: many (count: UInt8) -> { number: UInt64, twice: UInt64 }
+time_zone.sql: many (zone: String(UTF-8, ill-formed)) -> { t: DateTime64 }
 top_k.sql: one (k: UInt8) -> { top: String(UTF-8, ill-formed)[] }
 transform_arrays.sql: many (from: String(UTF-8, ill-formed)[], to: String(UTF-8, ill-formed)[]) -> { mapped: String(UTF-8, ill-formed) }
 unit_text.sql: many (unit: String(UTF-8, ill-formed)) -> { age: Int64 }

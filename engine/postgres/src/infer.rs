@@ -124,10 +124,13 @@ pub const POSTGRES_NO_ARGUMENT_NEVER_NULL: &[&str] = &["version", "pg_backend_pi
 /// `current_setting(name)` raises for a setting that does not exist, where `current_setting(name,
 /// missing_ok)` answers NULL for it.
 pub const POSTGRES_TOTAL_ONE_ARGUMENT: &[&str] = &["current_setting"];
-/// The set-returning functions whose every row holds a value, which a NULL argument leaves with no
-/// row rather than a NULL one: a strict function that returns a set returns none for a NULL
-/// argument. Their forms of one argument are none of theirs ([`Reader::projection`]).
-pub const POSTGRES_SERIES: &[&str] = &["generate_series", "generate_subscripts"];
+/// Whether a call of the built-in set-returning function `name` with `arity` arguments returns one
+/// value per row that is never NULL, as a select list's target: a function of [`FROM_FUNCTIONS`]
+/// of one column that is never NULL, by a count of arguments it takes. A NULL argument leaves a
+/// strict function that returns a set with no row rather than a NULL one.
+pub(crate) fn never_null_series(name: &str, arity: usize) -> bool {
+    FROM_FUNCTIONS.iter().any(|(n, min, max, shown)| *n == name && (*min..=*max).contains(&arity) && matches!(shown, [(_, false)]))
+}
 /// `extract(field FROM x)` and `date_part(field, x)`: NULL for an infinite timestamp, date or
 /// interval, unless the field grows with time, for which they answer an infinity. Those fields,
 /// by the names the server takes for them, are total on every source; any other is total where the
@@ -169,10 +172,12 @@ fn constructed(name: &str, arity: usize) -> Option<(u32, bool)> {
     let (_, oid) = POSTGRES_MULTIRANGE_CONSTRUCTORS.iter().find(|(n, _)| *n == name)?;
     (arity <= 1).then_some((*oid, arity == 0))
 }
-/// The set-returning functions among the ones the rules read, every name of the lists above with
-/// a built-in overload that is `proretset` on PostgreSQL 18, and `unnest`: a target that calls one
-/// may be no row or several ([`one_value`]).
-const POSTGRES_SET_RETURNING: &[&str] = &["generate_series", "generate_subscripts", "unnest"];
+/// Whether `name` is one of the set-returning functions among the ones the rules read: those of
+/// [`FROM_FUNCTIONS`], and `unnest`. A target that calls one may be no row or several
+/// ([`one_value`]).
+fn set_returning(name: &str) -> bool {
+    name == "unnest" || FROM_FUNCTIONS.iter().any(|(n, ..)| *n == name)
+}
 /// Built-in types none of which is an array: the cast targets [`POSTGRES_CASTS`] names.
 const POSTGRES_SCALARS: &[u32] = &[
     oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC, oid::FLOAT4, oid::FLOAT8, oid::BOOL,
@@ -360,7 +365,7 @@ pub fn postgres_function_names() -> Vec<&'static str> {
     let lists: &[&[&'static str]] = &[
         FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
         POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
-        POSTGRES_FRAME_VALUES, POSTGRES_SET_RETURNING, POSTGRES_SERIES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE], crate::jsonshape::POSTGRES_FUNCTIONS,
+        POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], crate::jsonshape::POSTGRES_FUNCTIONS,
         &constructors,
     ];
     let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
@@ -467,6 +472,10 @@ pub enum Expr {
     /// The inner expression, which cannot be NULL where it is read: a column inside a CASE arm
     /// that runs only where it is not NULL. Its type is the inner one's.
     Narrowed(Box<Expr>),
+    /// The inner expression, of the type the leaf probe's column at this place has where the rules
+    /// name none: the server's own type of the expression, which the probe selects whole
+    /// ([`Reader::typed_operand`]).
+    TypedAs(Box<Expr>, usize),
     /// An array built from these elements: `ARRAY[a, b]`, `array_agg(x)` whose elements are the
     /// values of `x`, or a literal. The array itself is never NULL when `non_null` says so; its
     /// elements are as these are ([`items_nullable`]), once `ARRAY[…]` has converted them to their
@@ -762,6 +771,13 @@ pub struct Plan {
     pub star: bool,
     /// `SELECT <the leaves> FROM <the statement's FROM>`, when an expression reads a column.
     pub leaves: Option<String>,
+    /// The same probe with each cast operand among the leaves ([`Expr::TypedAs`]) written as
+    /// NULL, for where one of them is no expression the probe can select, as an aggregate beside
+    /// the columns: such a cast then has no type for its operand, as before the probe asked
+    /// (the NULL's own, `text`, is not read).
+    pub plain_leaves: Option<String>,
+    /// The places of those cast operands among the leaves.
+    pub operands: Vec<usize>,
     /// Each leaf as the statement writes it, in order, before a RETURNING's old or new row is
     /// read as the target relation's.
     pub sources: Vec<Node>,
@@ -832,6 +848,63 @@ pub struct Trust {
     /// which `transform_null_equals` turns into `IS NULL`: no such comparison is then a strict
     /// test, which a probe's NULL in place of a parameter stands for otherwise.
     pub null_equals: bool,
+    /// What the catalog says of the functions the statement calls and of every operator: which
+    /// give one row one value however often they run ([`Immutable`]). `None` where the host did
+    /// not ask, and then a test narrows a column alone, never another expression.
+    pub immutable: Option<std::sync::Arc<Immutable>>,
+}
+
+/// The calls an expression may make and still be one value for one row, wherever the statement
+/// computes it: functions whose every overload is immutable (`provolatile = 'i'`), an aggregate's
+/// functions all so, and operators no function that is not immutable implements, as the catalog
+/// says. A stable function is not enough: `current_setting('x')` reads one value in the WHERE and
+/// another in the select list after a `set_config('x', …)` there.
+#[derive(Debug, Default)]
+pub struct Immutable {
+    pub functions: HashSet<String>,
+    /// The function names of the statement's whose every overload is an aggregate.
+    pub aggregates: HashSet<String>,
+    pub mutable_operators: HashSet<String>,
+}
+
+impl Immutable {
+    /// Whether `node` is one value wherever a row computes it ([`Immutable`]): it reads columns,
+    /// parameters and constants, through such calls and the constructs that call nothing (CASE,
+    /// COALESCE, NULLIF, GREATEST, a subscript), and holds no cast, whose function may be any,
+    /// no subquery and no window call. With `group`, it is also a value of the group: every
+    /// column it reads stands inside an aggregate call.
+    pub fn holds(&self, node: &Node, group: bool) -> bool {
+        fn walk(v: &serde_json::Value, me: &Immutable, aggregated: bool, group: bool) -> bool {
+            match v {
+                serde_json::Value::Object(map) => map.iter().all(|(key, child)| {
+                    if !key.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return walk(child, me, aggregated, group);
+                    }
+                    // A constant or a parameter is one value for the whole statement.
+                    if matches!(key.as_str(), "AConst" | "ParamRef") {
+                        return true;
+                    }
+                    let mut inside = aggregated;
+                    let allowed = match key.as_str() {
+                        "ColumnRef" => !group || aggregated,
+                        "String" | "List" | "CoalesceExpr" | "CaseExpr" | "CaseWhen" | "NullTest" | "BooleanTest" | "BoolExpr" | "MinMaxExpr" | "AIndirection" | "AIndices" | "RowExpr" | "CollateClause" => true,
+                        "AExpr" => crate::cardinality::operator_names(child).iter().all(|n| !me.mutable_operators.contains(n)),
+                        "FuncCall" => {
+                            let name = child.get("funcname").and_then(serde_json::Value::as_array).and_then(|n| n.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(serde_json::Value::as_str);
+                            let windowed = child.get("over").is_some_and(|o| !o.is_null());
+                            inside |= name.is_some_and(|n| me.aggregates.contains(n));
+                            name.is_some_and(|n| me.functions.contains(n)) && !windowed
+                        }
+                        _ => false,
+                    };
+                    allowed && walk(child, me, inside, group)
+                }),
+                serde_json::Value::Array(items) => items.iter().all(|i| walk(i, me, aggregated, group)),
+                _ => true,
+            }
+        }
+        serde_json::to_value(node).is_ok_and(|tree| walk(&tree, self, false, group))
+    }
 }
 
 impl Trust {
@@ -996,10 +1069,14 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     if target_named_by_with(top, with.as_ref()) {
         return Plan::default();
     }
-    // A grouping set nulls a grouping column in its super-aggregate rows, which a probe over the
-    // `FROM` alone would never show: a leaf there proves nothing.
+    // A grouping set nulls a grouping key in the rows of a set that leaves it out, which a probe
+    // over the `FROM` alone never shows: every target that is or holds a key outside an aggregate
+    // is nulled after it is read ([`GroupingKeys::null`]), and a leaf proves the rest, which the
+    // sets leave as they are: an aggregate's arguments, and a column no set nulls.
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if s.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))));
-    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !grouped && !s.group_clause.is_empty());
+    // Every group holds a row where no set the GROUP BY expands to is empty: `()`, a ROLLUP's or a
+    // CUBE's last, is one group over every row, none at all included.
+    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set));
     let windows: &[Node] = match top {
         NodeEnum::SelectStmt(s) => &s.window_clause,
         _ => &[],
@@ -1009,16 +1086,23 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
     let fields = row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: (!grouped).then(Vec::new), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust), operands: Vec::new() };
     let scope = match top {
-        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && !grouped => Some(Scope::of(s, &mut reader)),
+        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => Some(Scope::of(s, &mut reader)),
         _ => None,
     };
     // A column the WHERE narrows only by a call of a name a user also defined is narrowed in the
     // expressions that read it too: the leaf probe writes the statement's parameters as NULLs,
     // of no type, which check nothing there.
     if let Some(scope) = &scope {
-        reader.narrowed.extend(scope.strict.iter().filter(|n| !n.checks.is_empty()).cloned());
+        reader.narrowed.extend(scope.strict.iter().filter(|n| !n.checks.is_empty() || n.expr.is_some()).cloned());
+    }
+    // A HAVING narrows the aggregates it tests in the select list, which reads the same group.
+    if let (Some(_), NodeEnum::SelectStmt(s)) = (&scope, top) {
+        if let Some(having) = s.having_clause.as_deref() {
+            let tested = reader.narrowings(having, true);
+            reader.narrowed.extend(tested);
+        }
     }
     // A `*` whose columns the FROM shows for certain is those columns, each read as the qualified
     // reference to it, which is what the WHERE's tests narrow.
@@ -1027,15 +1111,16 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         NodeEnum::SelectStmt(s) if grouped => Some(GroupingKeys::of(s)),
         _ => None,
     };
-    let starred = targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(|v| is_star(v) || expands(v))));
+    let starred = targets.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
     let mut plan = Plan::default();
     for (position, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
         let Some(val) = rt.val.as_deref() else { continue };
         // `(row).*` is as many columns as the row's type has, none at all included, which the
         // rules do not count: a `*` whose columns the plan leaves to the describe.
-        if is_star(val) || expands(val) {
-            let expanded = match (scope.as_ref(), level.as_ref(), val.node.as_ref()) {
+        if spreads(val) {
+            // Under grouping sets a `*` is the describe's, which the sets' keys degrade.
+            let expanded = match (scope.as_ref().filter(|_| keys.is_none()), level.as_ref(), val.node.as_ref()) {
                 (Some(scope), Some(level), Some(NodeEnum::ColumnRef(c))) => star_columns(c, level).map(|columns| {
                     columns.iter().map(|column| {
                         let node = Node { node: Some(NodeEnum::ColumnRef(column.clone())) };
@@ -1062,7 +1147,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
         let claim = match &keys {
-            Some(keys) => claim.map(|c| keys.null(c, Some((position, rt.name.as_str(), starred)), val, trust)),
+            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::figured_name(rt).as_deref(), starred)), val, trust)),
             None => claim,
         };
         if plan.star {
@@ -1081,35 +1166,115 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
             _ => None,
         };
         plan.leaves = select_text(version, &leaves, &from, filter, with.as_ref());
+        if !reader.operands.is_empty() {
+            let null = Node { node: Some(NodeEnum::AConst(protobuf::AConst { isnull: true, location: -1, val: None })) };
+            let plain: Vec<Node> = leaves.iter().enumerate().map(|(i, leaf)| if reader.operands.contains(&i) { null.clone() } else { leaf.clone() }).collect();
+            plan.plain_leaves = select_text(version, &plain, &from, filter, with.as_ref());
+            plan.operands = reader.operands.clone();
+        }
     }
     plan
 }
 
+/// Per output column of a statement whose top SELECT groups by grouping sets, whether those sets
+/// may null it: it is or holds a key outside an aggregate ([`GroupingKeys::null`]). A column read
+/// as written that no set nulls keeps what its provenance says. Per target, which [`places`] puts
+/// in its column: a `*` may expand to a key, so it is nulled.
+pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
+    let parsed = crate::stack::parse(sql).ok()?;
+    let Some(NodeEnum::SelectStmt(s)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return None };
+    let keys = GroupingKeys::of(s);
+    // A GROUP BY position counts the columns a `*` expands to, which the targets' places do not.
+    let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
+    s.target_list
+        .iter()
+        .enumerate()
+        .map(|(position, target)| {
+            let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { return None };
+            let val = rt.val.as_deref()?;
+            if spreads(val) {
+                return Some(true);
+            }
+            let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
+            let name = crate::jsonshape::figured_name(rt);
+            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), starred)), &tree))
+        })
+        .collect()
+}
+
+/// Whether an item of a GROUP BY may expand to the empty set: `()`, a ROLLUP or a CUBE, GROUPING SETS
+/// that hold one, a parenthesized list of such; never an expression.
+fn may_be_empty_set(node: &Node) -> bool {
+    use protobuf::GroupingSetKind as K;
+    let Some(NodeEnum::GroupingSet(set)) = node.node.as_ref() else { return false };
+    match set.kind {
+        k if k == K::GroupingSetEmpty as i32 || k == K::GroupingSetRollup as i32 || k == K::GroupingSetCube as i32 => true,
+        k if k == K::GroupingSetSets as i32 => set.content.iter().any(may_be_empty_set),
+        _ => set.content.iter().all(may_be_empty_set),
+    }
+}
+
 /// The expressions a statement's grouping sets group by, which each is NULL in the rows of a set
 /// that leaves it out: each written, as a canonical tree, and those that name an output column by
-/// its name or its position.
+/// its name or its position. One that every set the GROUP BY expands to holds, as written, is
+/// NULL in none of them, and is left out.
 struct GroupingKeys {
     trees: Vec<String>,
     names: Vec<String>,
     positions: Vec<usize>,
+    /// The names of the columns the keys read, and of the fields they select from rows: a target
+    /// that reads a column or a field of one of these names outside an aggregate may be or hold
+    /// the key, however the two are spelled, which Postgres matches by meaning (`a::bigint` and
+    /// `a::int8`).
+    columns: Vec<String>,
+    /// Whether a key reads no column: any target may then be it.
+    constant: bool,
 }
 
 impl GroupingKeys {
     fn of(s: &protobuf::SelectStmt) -> GroupingKeys {
-        fn collect(v: &serde_json::Value, inside: bool, keys: &mut GroupingKeys) {
+        /// The expressions, as written, that every set an item of the GROUP BY expands to holds:
+        /// a plain expression itself, those every set of `GROUPING SETS` holds, a parenthesized
+        /// list's every member, and none of `ROLLUP`, `CUBE` or `()`, which expand to the empty set
+        /// among others.
+        fn always(v: &serde_json::Value) -> Vec<String> {
+            use protobuf::GroupingSetKind as K;
+            if let Some(set) = v.pointer("/node/GroupingSet") {
+                let content: Vec<&serde_json::Value> = set.get("content").and_then(|c| c.as_array()).into_iter().flatten().collect();
+                let kind = set.get("kind").and_then(|k| k.as_i64()).unwrap_or_default();
+                return if kind == K::GroupingSetSimple as i64 {
+                    content.into_iter().flat_map(always).collect()
+                } else if kind == K::GroupingSetSets as i64 {
+                    let mut each = content.into_iter().map(always);
+                    let first = each.next().unwrap_or_default();
+                    each.fold(first, |kept, set| kept.into_iter().filter(|k| set.contains(k)).collect())
+                } else {
+                    Vec::new()
+                };
+            }
+            // A parenthesized list groups by each member; `ROW(a, b)` is one value, the row.
+            let explicit = v.pointer("/node/RowExpr/row_format").and_then(|f| f.as_i64()) == Some(protobuf::CoercionForm::CoerceExplicitCall as i64);
+            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()).filter(|_| !explicit) {
+                return args.iter().flat_map(always).collect();
+            }
+            vec![v.to_string()]
+        }
+        fn collect(v: &serde_json::Value, inside: bool, always: &[String], keys: &mut GroupingKeys) {
             if let Some(set) = v.pointer("/node/GroupingSet") {
                 for item in set.get("content").and_then(|c| c.as_array()).into_iter().flatten() {
-                    collect(item, true, keys);
+                    collect(item, true, always, keys);
                 }
                 return;
             }
-            if !inside {
+            if !inside || always.contains(&v.to_string()) {
                 return;
             }
-            // `ROLLUP ((a, b))` groups by each of the row's members together.
-            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()) {
+            // `ROLLUP ((a, b))` groups by each of the row's members together; `ROLLUP (ROW(a, b))` by
+            // the row, one value, which is the key.
+            let explicit = v.pointer("/node/RowExpr/row_format").and_then(|f| f.as_i64()) == Some(protobuf::CoercionForm::CoerceExplicitCall as i64);
+            if let Some(args) = v.pointer("/node/RowExpr/args").and_then(|a| a.as_array()).filter(|_| !explicit) {
                 for arg in args {
-                    collect(arg, true, keys);
+                    collect(arg, true, always, keys);
                 }
                 return;
             }
@@ -1127,20 +1292,40 @@ impl GroupingKeys {
                 }
             }
             keys.trees.push(key_tree(v).to_string());
+            let read = column_names(v);
+            keys.constant |= read.is_empty();
+            keys.columns.extend(read);
         }
-        let mut keys = GroupingKeys { trees: Vec::new(), names: Vec::new(), positions: Vec::new() };
-        for item in &s.group_clause {
-            collect(&canonical(&serde_json::to_value(item).unwrap_or_default()), false, &mut keys);
+        let mut keys = GroupingKeys { trees: Vec::new(), names: Vec::new(), positions: Vec::new(), columns: Vec::new(), constant: false };
+        let items: Vec<serde_json::Value> = s.group_clause.iter().map(|item| canonical(&serde_json::to_value(item).unwrap_or_default())).collect();
+        let always: Vec<String> = items.iter().flat_map(always).collect();
+        for item in &items {
+            collect(item, false, &always, &mut keys);
         }
         // A key that names an output column, by its name or its position, is that column's
         // expression, which another column may hold too (`ARRAY[concat(x)]` beside `concat(x) AS
         // k` under `ROLLUP (k)`). An input column of the name would come first, so this may add an
         // expression the grouping sets leave alone, which costs precision only.
+        // A position past a `*` is one of the columns it expands to, which no target here names: a
+        // key that may be any of them.
+        let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
+        keys.constant |= starred && !keys.positions.is_empty();
         for (position, target) in s.target_list.iter().enumerate() {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
             let Some(val) = rt.val.as_deref() else { continue };
-            if (!rt.name.is_empty() && keys.names.contains(&rt.name)) || keys.positions.contains(&(position + 1)) {
-                keys.trees.push(key_tree(&serde_json::to_value(val).unwrap_or_default()).to_string());
+            // A bare name in the GROUP BY may be an output column's, its alias or else the name
+            // Postgres gives it (`rollup (coalesce)`), which a name the port does not figure may
+            // be any of.
+            let named = match crate::jsonshape::figured_name(rt) {
+                Some(name) => keys.names.contains(&name),
+                None => !keys.names.is_empty(),
+            };
+            if named || keys.positions.contains(&(position + 1)) {
+                let val = serde_json::to_value(val).unwrap_or_default();
+                keys.trees.push(key_tree(&val).to_string());
+                let read = column_names(&val);
+                keys.constant |= read.is_empty();
+                keys.columns.extend(read);
             }
         }
         keys
@@ -1153,37 +1338,46 @@ impl GroupingKeys {
     /// value it is the value's nullable self; where it sits inside, an array of it may hold the
     /// NULL as an element (`ARRAY[a]` under `ROLLUP (a)`), and nothing is known. `column` is the
     /// output column's position, name and whether a `*` stands before it, where `val` is one.
-    fn null(&self, claim: Expr, column: Option<(usize, &str, bool)>, val: &Node, trust: &Trust) -> Expr {
+    fn null(&self, claim: Expr, column: Option<(usize, Option<&str>, bool)>, val: &Node, trust: &Trust) -> Expr {
         let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-        let named = column.is_some_and(|(position, name, starred)| (!name.is_empty() && self.names.iter().any(|n| n == name)) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
         // A key below the value's root may be NULL inside it, whether or not the value is a key too.
-        if self.holds(&tree, trust, true) {
+        // A key that reads no column may be any value no aggregate gives.
+        if self.holds(&tree, trust, true) || (self.constant && !aggregated(&tree, trust)) {
             Expr::Nullable(Box::new(unsure_elements(claim)))
-        } else if named || self.trees.contains(&tree.to_string()) {
+        } else if self.is_key(column, &tree) {
             Expr::Nullable(Box::new(claim))
         } else {
             claim
         }
     }
 
+    /// Whether the value of canonical tree `tree`, of output column `column`, is a key whole.
+    fn is_key(&self, column: Option<(usize, Option<&str>, bool)>, tree: &serde_json::Value) -> bool {
+        // A GROUP BY cannot name GROUPING's column.
+        if tree.pointer("/node/GroupingFunc").is_some() {
+            return false;
+        }
+        // A name the port of `FigureColname` does not figure may be any bare name of a key.
+        let by_name = |name: Option<&str>| match name {
+            Some(name) => self.names.iter().any(|n| n == name),
+            None => !self.names.is_empty(),
+        };
+        let named = column.is_some_and(|(position, name, starred)| by_name(name) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
+        named || self.trees.contains(&tree.to_string()) || self.reads_key_column(tree)
+    }
+
+    /// Whether `v` is a column reference or a field of a row that reads a name a key reads.
+    fn reads_key_column(&self, v: &serde_json::Value) -> bool {
+        read_names(v).iter().any(|n| self.columns.contains(n))
+    }
+
     /// Whether `v` is or holds a key outside an aggregate, `v` itself left out with `below`.
     fn holds(&self, v: &serde_json::Value, trust: &Trust, below: bool) -> bool {
         // An aggregate's arguments and GROUPING's are read before the grouping sets null anything.
-        if v.pointer("/node/GroupingFunc").is_some() {
+        if aggregated(v, trust) {
             return false;
         }
-        if let Some(call) = v.pointer("/node/FuncCall") {
-            let name = call.get("funcname").and_then(|f| f.as_array()).and_then(|f| f.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(|n| n.as_str()).unwrap_or_default();
-            let arity = call.get("args").and_then(|a| a.as_array()).map_or(0, Vec::len);
-            // The aggregates the rules read ([`Reader::aggregates`]); any other call of a key may
-            // be NULL with it.
-            const READ: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg", "json_object_agg", "jsonb_object_agg"];
-            let window = call.get("over").is_some_and(|o| !o.is_null());
-            if !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || (READ.contains(&name) && trust.aggregates(name, arity))) {
-                return false;
-            }
-        }
-        if !below && v.get("node").is_some() && self.trees.contains(&v.to_string()) {
+        if !below && v.get("node").is_some() && (self.trees.contains(&v.to_string()) || self.reads_key_column(v)) {
             return true;
         }
         match v {
@@ -1192,6 +1386,49 @@ impl GroupingKeys {
             _ => false,
         }
     }
+}
+
+/// Whether `v` is an aggregate the rules read, or GROUPING, whose arguments are read before the
+/// grouping sets null anything; any other call of a key may be NULL with it.
+fn aggregated(v: &serde_json::Value, trust: &Trust) -> bool {
+    if v.pointer("/node/GroupingFunc").is_some() {
+        return true;
+    }
+    let Some(call) = v.pointer("/node/FuncCall") else { return false };
+    let name = call.get("funcname").and_then(|f| f.as_array()).and_then(|f| f.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(|n| n.as_str()).unwrap_or_default();
+    let arity = call.get("args").and_then(|a| a.as_array()).map_or(0, Vec::len);
+    // The aggregates the rules read ([`Reader::aggregates`]).
+    const READ: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg", "json_object_agg", "jsonb_object_agg"];
+    let window = call.get("over").is_some_and(|o| !o.is_null());
+    !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || (READ.contains(&name) && trust.aggregates(name, arity)))
+}
+
+/// The names one node reads: a column reference's column (a whole row's, for its alias alone),
+/// the fields a selection from a row picks, and the name of a call of one argument, which may be
+/// a column of the row it is given (`a(t)` is `t.a`); `*` is none.
+fn read_names(v: &serde_json::Value) -> Vec<String> {
+    let names = |list: Option<&serde_json::Value>| -> Vec<String> { list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(|s| s.as_str()).map(String::from)).collect() };
+    let mut out: Vec<String> = names(v.pointer("/node/ColumnRef/fields")).into_iter().last().into_iter().collect();
+    out.extend(names(v.pointer("/node/AIndirection/indirection")));
+    if v.pointer("/node/FuncCall/args").and_then(|a| a.as_array()).is_some_and(|a| a.len() == 1) {
+        out.extend(names(v.pointer("/node/FuncCall/funcname")).into_iter().last());
+    }
+    out
+}
+
+/// Every name a parse tree reads ([`read_names`]), at any depth.
+fn column_names(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        out.extend(read_names(v));
+        match v {
+            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    walk(v, &mut out);
+    out
 }
 
 /// A parse tree as a grouping key is compared: [`canonical`], with each column reference by its
@@ -1206,7 +1443,8 @@ fn key_tree(v: &serde_json::Value) -> serde_json::Value {
                         fields.drain(..fields.len() - 1);
                     }
                 }
-                map.into_iter().map(|(k, v)| (k, unqualified(v))).collect()
+                // `ROW(a, b)` and `(a, b)` are one value spelled two ways.
+                map.into_iter().filter(|(k, _)| k != "row_format").map(|(k, v)| (k, unqualified(v))).collect()
             }
             serde_json::Value::Array(items) => items.into_iter().map(unqualified).collect(),
             other => other,
@@ -1232,6 +1470,7 @@ fn unsure_elements(expr: Expr) -> Expr {
         },
         Expr::Nullable(inner) => Expr::Nullable(Box::new(unsure_elements(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(unsure_elements(*inner))),
+        Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(unsure_elements(*inner)), at),
         Expr::Guarded(inner, types) => Expr::Guarded(Box::new(unsure_elements(*inner)), types),
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(unsure_elements(*inner))),
         Expr::NotJsonbItems(inner) => Expr::NotJsonbItems(Box::new(unsure_elements(*inner))),
@@ -1364,6 +1603,11 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
         Expr::Narrowed(inner) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: true, ..fact }, may)
+        }
+        Expr::TypedAs(inner, at) => {
+            let (fact, may) = resolve_may(inner, leaves);
+            let described = leaves.and_then(|l| l.get(*at)).map(|col| col.type_oid).filter(|t| *t != oid::UNKNOWN);
+            (Fact { type_oid: fact.type_oid.or(described), ..fact }, may)
         }
         Expr::NotJsonbItems(inner) => resolve_may(inner, leaves),
         Expr::CastsToPath(inner, types) => {
@@ -1730,7 +1974,7 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
             Some(conversion) if converted_items(items, conversion, leaves, is_array) => Some(true),
             _ => array_items(items, leaves, is_array),
         },
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
         // An array converted element by element through a user's cast function may hold a NULL
         // where it held a value.
         Expr::Converted(c) => {
@@ -1800,7 +2044,7 @@ impl Nesting {
 pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> Option<bool>) -> Option<Nesting> {
     let nested = match expr {
         Expr::Array { items, .. } => items_nesting(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
         // Converting an array element by element keeps its dimensions.
         Expr::Converted(c) => return nesting(&c.values, leaves, is_array),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
@@ -1870,7 +2114,7 @@ fn array_items(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &dy
 fn reads_unread(expr: &Expr) -> bool {
     match expr {
         Expr::Unread(_) => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
         Expr::JsonPath { base, .. } => reads_unread(base),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_unread),
         Expr::Array { items, .. } => items.iter().any(reads_unread),
@@ -1886,7 +2130,7 @@ fn reads_unread(expr: &Expr) -> bool {
 pub fn named_types(expr: &Expr, leaves: Option<&[DescribedColumn]>, out: &mut Vec<u32>) {
     out.extend(resolve(expr, leaves).type_oid);
     match expr {
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().for_each(|o| named_types(o, leaves, out)),
         Expr::Array { items, .. } => items.iter().for_each(|i| named_types(i, leaves, out)),
         Expr::Call(call) => call.args.iter().for_each(|a| named_types(a, leaves, out)),
@@ -1935,7 +2179,7 @@ fn spelled_array(expr: &Expr) -> bool {
 fn builds_array(expr: &Expr) -> bool {
     match expr {
         Expr::Array { .. } => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
         Expr::Call(call) => matches!(call.claim, Claim::Array(_)),
         _ => false,
     }
@@ -2052,7 +2296,7 @@ pub fn one_value(target: &Node, dialect: Dialect, trust: &Trust) -> bool {
                         // An inline window's PARTITION BY and ORDER BY run over the rows.
                         return f.get("over").is_none_or(|o| walk(o, trust));
                     }
-                    if !trust.returns_no_set(Kind::Function, n) || POSTGRES_SET_RETURNING.contains(&n) || !postgres_function_names().contains(&n) {
+                    if !trust.returns_no_set(Kind::Function, n) || set_returning(n) || !postgres_function_names().contains(&n) {
                         return false;
                     }
                 }
@@ -2131,7 +2375,7 @@ pub(crate) fn set_calls(target: &Node, trust: &Trust) -> usize {
                     match name(f.get("funcname")) {
                         // Its inline window's PARTITION BY and ORDER BY are the target list's.
                         Some(n) if [FUNCTIONS, POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON].iter().any(|list| list.contains(&n)) && trust.aggregates(n, arity) => return f.get("over").map_or(0, |o| walk(o, trust)),
-                        Some(n) if trust.returns_no_set(Kind::Function, n) && !POSTGRES_SET_RETURNING.contains(&n) && postgres_function_names().contains(&n) => {}
+                        Some(n) if trust.returns_no_set(Kind::Function, n) && !set_returning(n) && postgres_function_names().contains(&n) => {}
                         _ => own = 1,
                     }
                 }
@@ -2186,6 +2430,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
         Expr::Guarded(inner, types) => Expr::Guarded(Box::new(elements_not_jsonb(*inner)), types),
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(elements_not_jsonb(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(elements_not_jsonb(*inner))),
+        Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(elements_not_jsonb(*inner)), at),
         Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
         Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
         Expr::Call(mut call) => {
@@ -2236,7 +2481,7 @@ fn array_elements(node: &Node) -> Option<Vec<&Node>> {
 /// rows may have ([`row_fields`]), `None` where the caller does not see the whole statement, and
 /// `arg_type` gives the type of a column an argument reads where the caller knows it.
 pub fn aggregates(expr: &Node, dialect: Dialect, trust: &Trust, level: Option<&Level>, fields: Option<&HashSet<String>>, arg_type: &dyn Fn(&Node) -> Option<u32>) -> bool {
-    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false }.aggregates(expr, true, level, arg_type)
+    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false, operands: Vec::new() }.aggregates(expr, true, level, arg_type)
 }
 
 /// The aggregates the rules read that no built-in of takes a row on every server Reylo supports
@@ -2428,7 +2673,8 @@ struct Reader<'a> {
     /// Each of `leaves` as the statement writes it, before a RETURNING's old or new row is read as
     /// the target relation's.
     sources: Vec<Node>,
-    /// Whether the expressions belong to a SELECT with a plain `GROUP BY`, where no group is empty.
+    /// Whether the expressions belong to a SELECT whose `GROUP BY` expands to no empty set, where
+    /// no group is empty.
     grouped: bool,
     /// The columns, as written, that cannot be NULL where the reader stands: inside a CASE arm
     /// whose WHEN is strict in them, or after a WHEN that tested them `IS NULL` and failed, and
@@ -2447,18 +2693,36 @@ struct Reader<'a> {
     /// subqueries ([`set_calls`]): the server runs them in step, and a shorter one's value is NULL
     /// in the rows a longer one goes on for.
     lockstep: bool,
+    /// The places among `leaves` of the cast operands the probe selects whole
+    /// ([`Reader::typed_operand`]).
+    operands: Vec<usize>,
 }
 
 /// A column, as written, that a test is strict in, where every check holds: one per call of a
-/// name a user also defined that the test rests on, none where it rests on built-ins alone.
+/// name a user also defined that the test rests on, none where it rests on built-ins alone. Or,
+/// with `column` empty, another expression it is strict in, as written ([`written`]), which is
+/// one value wherever the row computes it ([`Immutable::holds`]).
 #[derive(Debug, Clone)]
 struct Narrowing {
     column: Vec<String>,
+    expr: Option<serde_json::Value>,
     checks: Vec<Check>,
 }
 
 impl Reader<'_> {
+    /// An expression is not NULL where a test it passed was strict in that same expression, as
+    /// written, which is one value wherever the row computes it: `j->>'name'` after `WHERE
+    /// j->>'name' IS NOT NULL`, `max(a)` after `HAVING max(a) > 0`.
     fn read(&mut self, expr: &Node) -> Expr {
+        let tested = !matches!(expr.node.as_ref(), Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None) && self.narrowed.iter().any(|n| n.expr.is_some()) && {
+            let key = written(expr);
+            self.narrowed.iter().any(|n| n.expr.as_ref() == Some(&key))
+        };
+        let read = self.read_node(expr);
+        if tested { Expr::Narrowed(Box::new(read)) } else { read }
+    }
+
+    fn read_node(&mut self, expr: &Node) -> Expr {
         let bool_ty = Ty::Is(oid::BOOL);
         match expr.node.as_ref() {
             Some(NodeEnum::AConst(c)) => {
@@ -2566,11 +2830,11 @@ impl Reader<'_> {
                             };
                             Expr::Every(operands, ty)
                         }
-                        _ => Expr::Unknown,
+                        Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                     Coercion::Value { .. } => match self.dialect {
                         Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
                             let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                             Expr::Every(vec![operand], self.cast_type(&name))
                         }
@@ -2580,7 +2844,7 @@ impl Reader<'_> {
                         // A type a user's cast function targets: the cast is a built-in one where the
                         // operand's type is none of that function's sources.
                         Dialect::Postgres => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
                             let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                             self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                         }
@@ -2588,7 +2852,7 @@ impl Reader<'_> {
                             let ty = SQLITE_CASTS.iter().find(|(n, _)| *n == name).map_or(Ty::Unknown, |(_, o)| Ty::Is(*o));
                             Expr::Every(vec![operand], ty)
                         }
-                        _ => Expr::Unknown,
+                        Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                 }
             }
@@ -2745,7 +3009,7 @@ impl Reader<'_> {
                     };
                     let before = self.narrowed.len();
                     if let (true, Some(test)) = (searched, w.expr.as_deref()) {
-                        let strict = self.narrowings(test);
+                        let strict = self.narrowings(test, false);
                         self.narrowed.extend(strict);
                     }
                     results.push(self.read(result));
@@ -2757,7 +3021,7 @@ impl Reader<'_> {
                                 Some(NodeEnum::String(s)) => Some(s.sval.clone()),
                                 _ => None,
                             }).collect();
-                            self.narrowed.extend(fields.map(|column| Narrowing { column, checks: Vec::new() }));
+                            self.narrowed.extend(fields.map(|column| Narrowing { column, expr: None, checks: Vec::new() }));
                         }
                     }
                 }
@@ -2778,7 +3042,7 @@ impl Reader<'_> {
                 let read = self.call(f);
                 // Beside another set-returning call a set-returning one may run out first, and is
                 // NULL in the rows the other goes on for.
-                if self.lockstep && builtin_name(&f.funcname).is_some_and(|n| POSTGRES_SET_RETURNING.contains(&n.as_str())) {
+                if self.lockstep && builtin_name(&f.funcname).is_some_and(|n| set_returning(&n)) {
                     Expr::Nullable(Box::new(read))
                 } else {
                     read
@@ -2834,7 +3098,7 @@ impl Reader<'_> {
         let outer = f.over.is_some().then(|| std::mem::take(&mut self.narrowed));
         let before = self.narrowed.len();
         if let Some(filter) = f.agg_filter.as_deref() {
-            let strict = self.narrowings(filter);
+            let strict = self.narrowings(filter, false);
             self.narrowed.extend(strict);
         }
         let read = self.call_unfiltered(f);
@@ -2942,7 +3206,7 @@ impl Reader<'_> {
             },
             (Dialect::Postgres, n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
             (Dialect::Postgres, n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) && self.trust.builtin(n) => Expr::Every(self.args(f, projection), Ty::Is(oid::TEXT)),
-            (Dialect::Postgres, n, 2..) if POSTGRES_SERIES.contains(&n) && self.trust.builtin(n) => Expr::NonNull(None),
+            (Dialect::Postgres, n, arity) if never_null_series(n, arity) && self.trust.builtin(n) => Expr::NonNull(None),
             (Dialect::Postgres, n, 2) if POSTGRES_DATE_PARTS.contains(&n) && self.trust.builtin(n) => {
                 let monotonic = monotonic_field(&f.args[0]);
                 let mut operands: Vec<Expr> = f.args.iter().map(|a| self.read(a)).collect();
@@ -3074,7 +3338,7 @@ impl Reader<'_> {
             ("uuidv7", 0) => (Claim::NonNull(Some(oid::UUID)), None),
             (n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) => (Claim::NonNull(never_null_type(n)), None),
             (n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) => (Claim::Every(None, Ty::Is(oid::TEXT)), None),
-            (n, 2..) if POSTGRES_SERIES.contains(&n) => (Claim::NonNull(None), None),
+            (n, arity) if never_null_series(n, arity) => (Claim::NonNull(None), None),
             (n, 2) if POSTGRES_DATE_PARTS.contains(&n) => (Claim::Every(None, Ty::Unknown), (!monotonic_field(&f.args[0])).then_some((1, TIMES_OF_DAY))),
             ("substring", 2 | 3) => (Claim::Every(None, Ty::Unknown), Some((1, INTEGER_TYPES))),
             (n, 1) if POSTGRES_FRAME_VALUES.contains(&n) && f.over.as_deref().is_some_and(|over| frame_holds_current_row(over, self.windows)) => (Claim::Every(None, Ty::Unknown), None),
@@ -3202,10 +3466,12 @@ impl Reader<'_> {
             None => level,
         };
         let lockstep = select_lockstep(select, self.dialect, self.trust);
-        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep };
+        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new() };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
-        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, None, inner, self.trust) } else { value };
+        // Its one target is output column 1, by the name it carries.
+        let name = single_target(select).and_then(crate::jsonshape::figured_name);
+        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_deref(), false)), inner, self.trust) } else { value };
         if array {
             // Its elements are the subquery's values: arrays of arrays where they are arrays
             // ([`Nesting`]), and as the subquery's target says otherwise. A column it collects is
@@ -3294,16 +3560,36 @@ pub enum ItemRead {
     /// One result column: `coalesce(c, '[]')` of such a reference `c`, which is that column's
     /// array or an empty one, and never NULL.
     Defaulted { item: usize, column: String },
-    /// `*` or `item.*`: every column of item `item` in order, or of something else (`None`).
-    Star { item: Option<usize> },
-    /// `*` or `item.*` over tables alone: every column a table of the statement's own FROM
-    /// shows, whose provenance is that column, as [`ItemRead::Table`]'s is.
-    TableStar,
-    /// One result column: a bare name of a column of item `item` among several items, which is
-    /// that item's where none of the tables `tables` (by the names the catalog gives them) has a
-    /// column of the name, and no user's function of the names `builtins` is the one called: the
-    /// item's columns and those of the other functions beside it are those built-ins' own.
-    Bare { item: usize, column: String, tables: Vec<String>, builtins: Vec<&'static str> },
+    /// `*`, `item.*` or `(row).*`: every column of each of `items` in turn, by the name it goes by,
+    /// as `item.*` shows its item's and a bare `*` every FROM item's, in the FROM's order. `None`
+    /// where that is not known: `(row).*`, or a join that merges its sides' columns with USING or
+    /// NATURAL. An item of no name (a subquery without an alias) is `None` by name. A table's
+    /// columns have the provenance of a bare reference to them, as [`ItemRead::Table`]'s.
+    Star { items: Option<Vec<(Option<String>, Item)>> },
+    /// One result column: a bare name of a column of one of the items `items` among several items,
+    /// which is the one item whose columns, as its probe describes them, hold the name, where none
+    /// of the tables `tables` (by the names the catalog gives them) has a column of the name, and
+    /// no user's function of the names `builtins` is the one called: the item's columns and those
+    /// of the other functions beside it are those built-ins' own.
+    Bare { items: Vec<usize>, column: String, tables: Vec<String>, builtins: Vec<&'static str> },
+}
+
+impl ItemRead {
+    /// Whether this target is a `*`, as many columns as it expands to.
+    pub fn is_star(&self) -> bool {
+        matches!(self, ItemRead::Star { .. })
+    }
+
+    /// Whether this target reads item `i`'s columns, or may: a bare name reads each item that may
+    /// hold it.
+    pub fn reads(&self, i: usize) -> bool {
+        match self {
+            ItemRead::Column { item, .. } | ItemRead::Defaulted { item, .. } => *item == i,
+            ItemRead::Star { items: Some(items) } => items.iter().any(|(_, item)| matches!(item, Item::Query(q) if *q == i)),
+            ItemRead::Bare { items, .. } => items.contains(&i),
+            _ => false,
+        }
+    }
 }
 
 /// A FROM item as a statement of its own: a WITH query read by name or a derived table, the
@@ -3342,6 +3628,15 @@ pub struct ItemQuery {
     /// For a LATERAL subquery, what reads an arm of a set operation over the items before it, where
     /// the arms can be described: the rules alone read no set operation.
     pub around: Option<Around>,
+    /// For an item other than a WITH query that an outer join nulls, the tests of the top-level
+    /// WHERE strict in one of its columns: a NULL-extended row has NULL in every one, so where one
+    /// such test holds of NULL nowhere, no row of the result is (the planner's outer-join
+    /// reduction, which a table and a WITH query get by name).
+    pub reduced: Vec<crate::analyze::Witness>,
+    /// Whether the one outer join that nulls this subquery is a LEFT JOIN on `true`, which pairs
+    /// every row of its left side with every row of the subquery: the subquery's columns are NULL
+    /// only where it returns no row, never where it returns exactly one.
+    pub paired: bool,
 }
 
 /// The columns of a FROM item the SQL settles ([`ItemQuery::known`]).
@@ -3387,11 +3682,10 @@ thread_local! {
 
 /// Per target of the select list, or of a write's RETURNING list, what it reads of the FROM items
 /// that are statements of their own, and those items. `None` when the statement is a set
-/// operation or a `VALUES`, reads no such item, or when a `(row).*` hides how many columns a
-/// target is.
+/// operation or a `VALUES`, or reads no such item.
 pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let (reads, queries) = crate::stack::kept(&READS, sql, || crate::stack::run(|| reads_here(sql)))?;
-    let read = |i: usize| reads.iter().any(|r| matches!(r, ItemRead::Column { item, .. } | ItemRead::Bare { item, .. } | ItemRead::Defaulted { item, .. } | ItemRead::Star { item: Some(item) } if *item == i));
+    let read = |i: usize| reads.iter().any(|r| r.reads(i));
     (0..queries.len()).any(read).then_some((reads, queries))
 }
 
@@ -3399,6 +3693,33 @@ pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
 /// any of them is a statement of its own. `None` where [`item_reads`] cannot tell.
 pub fn target_reads(sql: &str) -> Option<Vec<ItemRead>> {
     crate::stack::run(|| reads_here(sql)).map(|(reads, _)| reads)
+}
+
+/// How many result columns each target of `sql`'s select list, or of a write's RETURNING list, is:
+/// one, or `None` for a target that [`spreads`], as many as it expands to. `None` for a statement
+/// no list of its own gives the columns of: a set operation or a `VALUES`.
+pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
+        if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
+            return None;
+        }
+        let (targets, _, _) = top_context(top)?;
+        targets
+            .iter()
+            .map(|target| match target.node.as_ref() {
+                Some(NodeEnum::ResTarget(rt)) => Some((!rt.val.as_deref().is_some_and(spreads)).then_some(1)),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Each target's place among `sql`'s `count` result columns ([`crate::analysis::places`]), where only a target that
+/// is no `*` has a width the SQL alone says. Empty where [`target_widths`] has none.
+pub fn target_places(sql: &str, count: usize) -> Vec<Option<std::ops::Range<usize>>> {
+    target_widths(sql).map(|widths| crate::analysis::places(&widths, count)).unwrap_or_default()
 }
 
 fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
@@ -3422,6 +3743,16 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
         items.before = Some(from[..at].to_vec());
         items.beside = from[..at].to_vec();
         items.read(item, false)?;
+    }
+    if let (NodeEnum::SelectStmt(select), false) = (top, items.merged) {
+        let strict = select.where_clause.as_deref().map(strict_in).unwrap_or_default();
+        for (name, item) in &items.names {
+            let (Some(name), Item::Query(q)) = (name, item) else { continue };
+            let query = &mut items.queries[*q];
+            if query.nulled && query.with.is_none() {
+                query.reduced = strict.iter().filter(|s| matches!(s.column.as_slice(), [q, _] if q == name)).cloned().map(crate::analyze::Witness::from).collect();
+            }
+        }
     }
     let strings = |fields: &[Node]| -> Option<Vec<String>> {
         fields.iter().map(|f| match f.node.as_ref() {
@@ -3457,15 +3788,15 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
                 },
                 _ => ItemRead::Other,
             },
-            // `(row).*` is as many columns as the row's type has.
-            Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))) => return None,
+            // `(row).*` is as many columns as the row's type has, of no item the reader names.
+            Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))) => ItemRead::Star { items: None },
             Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
                 Some((last, qualifier)) if matches!(last.node, Some(NodeEnum::AStar(_))) => match strings(qualifier)?.as_slice() {
-                    [] if items.tables() => ItemRead::TableStar,
-                    [] => ItemRead::Star { item: items.only() },
-                    [name] if matches!(items.find(|n| n == Some(name.as_str())), Some(Item::Table)) => ItemRead::TableStar,
-                    [name] => ItemRead::Star { item: items.named(name) },
-                    _ => ItemRead::Star { item: None },
+                    // A MERGE's RETURNING shows its source's columns before its target's, an order of its own.
+                    [] if matches!(top, NodeEnum::MergeStmt(_)) => ItemRead::Star { items: None },
+                    [] => ItemRead::Star { items: items.all() },
+                    [name] => ItemRead::Star { items: items.find(|n| n == Some(name.as_str())).map(|item| vec![(Some(name.clone()), item)]) },
+                    _ => ItemRead::Star { items: None },
                 },
                 _ => {
                     // A bare name says which item it reads only when there is one.
@@ -3534,13 +3865,16 @@ enum Shows {
     /// Every column of item `query`'s statement, for certain where no user's function of the name
     /// `builtin` is the one called.
     Names { query: usize, names: Vec<String>, builtin: Option<&'static str> },
+    /// The columns of item `query`'s statement, as its probe describes them: a WITH query's or a
+    /// subquery's.
+    Described { query: usize },
     /// Columns the reader does not know.
     Unknown,
 }
 
 /// What one FROM item is to the reader.
-#[derive(Debug, Clone, Copy)]
-enum Item {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Item {
     /// A statement of its own, by its place in [`Items::queries`].
     Query(usize),
     /// A table, a view or anything else the catalog names, read by name and not a WITH query.
@@ -3550,33 +3884,33 @@ enum Item {
 }
 
 impl Items<'_> {
-    /// The item a bare name `column` reads among several, where one item shows a column of the name
-    /// for certain and every other one is a table whose columns the caller checks
-    /// ([`ItemRead::Bare`]) or shows its columns for certain and none of the name. A system column
-    /// is every table's.
+    /// The items a bare name `column` may read among several: those that show a column of the name
+    /// for certain, and those whose columns their probes describe, where every other item is a
+    /// table whose columns the caller checks ([`ItemRead::Bare`]) or shows its columns for certain
+    /// and none of the name. The server accepted the statement, so the name is a column of one item
+    /// alone. A system column is every table's.
     fn bare(&self, column: &str) -> Option<ItemRead> {
         const SYSTEM_COLUMNS: &[&str] = &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "oid"];
         if self.merged || SYSTEM_COLUMNS.contains(&column) {
             return None;
         }
-        let (mut owner, mut tables, mut builtins) = (None, Vec::new(), Vec::new());
+        let (mut items, mut tables, mut builtins) = (Vec::new(), Vec::new(), Vec::new());
         for shows in &self.shows {
             match shows {
                 Shows::Table(relation) => tables.push(relation.clone()),
                 Shows::Names { query, names, builtin } => {
                     builtins.extend(*builtin);
                     if names.iter().any(|n| n == column) {
-                        if owner.is_some() {
-                            return None;
-                        }
-                        owner = Some(*query);
+                        items.push(*query);
                     }
                 }
+                Shows::Described { query } => items.push(*query),
                 Shows::Unknown => return None,
             }
         }
-        Some(ItemRead::Bare { item: owner?, column: column.to_string(), tables, builtins })
+        (!items.is_empty()).then(|| ItemRead::Bare { items, column: column.to_string(), tables, builtins })
     }
+
 
     /// `None` for a FROM whose names the reader does not follow: a join with an alias of its own.
     fn read(&mut self, node: &Node, nulled: bool) -> Option<()> {
@@ -3602,9 +3936,19 @@ impl Items<'_> {
                     t if t == JoinType::JoinRight as i32 => (true, nulled),
                     _ => (true, true),
                 };
+                // A subquery joined LEFT on `true`, which no other outer join nulls: paired with every
+                // row of the left side ([`ItemQuery::paired`]).
+                let paired = j.jointype == JoinType::JoinLeft as i32
+                    && !nulled
+                    && matches!(j.rarg.as_deref().and_then(|r| r.node.as_ref()), Some(NodeEnum::RangeSubselect(_)))
+                    && matches!(j.quals.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::AConst(c)) if !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval));
                 self.read(j.larg.as_deref()?, left)?;
                 self.beside.extend(j.larg.as_deref().cloned());
+                let before = self.queries.len();
                 self.read(j.rarg.as_deref()?, right)?;
+                if paired && self.queries.len() == before + 1 {
+                    self.queries[before].paired = true;
+                }
                 self.beside = beside;
                 return Some(());
             }
@@ -3643,7 +3987,7 @@ impl Items<'_> {
                         NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_) => write_text(self.version, body, scope.as_ref())?,
                         _ => return None,
                     };
-                    Some(ItemQuery { sql, columns: names, with: Some(cte.ctename.clone()), nulled, known: None, ordinality: None, lateral: false, around: None, extra })
+                    Some(ItemQuery { sql, columns: names, with: Some(cte.ctename.clone()), nulled, known: None, ordinality: None, lateral: false, around: None, extra, reduced: Vec::new(), paired: false })
                 });
                 let name = Some(alias(rv.alias.as_ref()).unwrap_or_else(|| rv.relname.clone()));
                 if cte.is_none() {
@@ -3657,7 +4001,7 @@ impl Items<'_> {
             Some(NodeEnum::RangeSubselect(r)) => {
                 let query = r.subquery.as_deref().and_then(as_select).and_then(|body| {
                     let around = r.lateral.then(|| Around::of(self.version, &self.beside, self.with)).flatten();
-                    Some(ItemQuery { sql: arm_text(self.version, body, self.with)?, columns: columns(r.alias.as_ref()), with: None, nulled, known: None, ordinality: None, lateral: r.lateral, around, extra: 0 })
+                    Some(ItemQuery { sql: arm_text(self.version, body, self.with)?, columns: columns(r.alias.as_ref()), with: None, nulled, known: None, ordinality: None, lateral: r.lateral, around, extra: 0, reduced: Vec::new(), paired: false })
                 });
                 (alias(r.alias.as_ref()), query)
             }
@@ -3699,7 +4043,7 @@ impl Items<'_> {
                     // A call that reads a column reads one of the items before it: the probe reads
                     // it over them, as the statement does.
                     let before = if reads_a_column(call) { self.before.as_deref().unwrap_or(&[]) } else { &[] };
-                    Some(ItemQuery { sql: value_text(self.version, call, before, self.with)?, columns: vec![column], with: None, nulled, known, ordinality, lateral: false, around: None, extra: 0 })
+                    Some(ItemQuery { sql: value_text(self.version, call, before, self.with)?, columns: vec![column], with: None, nulled, known, ordinality, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false })
                 });
                 self.shows.push(match &query {
                     Some(ItemQuery { known: Some(known), .. }) => Shows::Names { query: self.queries.len(), names: known.columns.iter().map(|c| c.name.clone()).collect(), builtin: known.builtin },
@@ -3721,13 +4065,14 @@ impl Items<'_> {
             // (a path that finds nothing, a nested path's columns in its sibling's rows).
             Some(NodeEnum::JsonTable(t)) => {
                 let columns = json_table_columns(&t.columns, true);
-                let query = columns.map(|columns| ItemQuery { sql: String::new(), columns: Vec::new(), with: None, nulled, known: Some(Known { builtin: None, columns }), ordinality: None, lateral: false, around: None, extra: 0 });
+                let query = columns.map(|columns| ItemQuery { sql: String::new(), columns: Vec::new(), with: None, nulled, known: Some(Known { builtin: None, columns }), ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false });
                 (alias(t.alias.as_ref()), query)
             }
             _ => (None, None),
         };
         self.shows.push(match &query {
             Some(ItemQuery { known: Some(known), .. }) => Shows::Names { query: self.queries.len(), names: known.columns.iter().map(|c| c.name.clone()).collect(), builtin: known.builtin },
+            Some(q) if !q.sql.is_empty() => Shows::Described { query: self.queries.len() },
             _ => Shows::Unknown,
         });
         let item = match query {
@@ -3750,9 +4095,10 @@ impl Items<'_> {
         }
     }
 
-    /// Whether the FROM has items and every one is a table.
-    fn tables(&self) -> bool {
-        !self.names.is_empty() && self.names.iter().all(|(_, item)| matches!(item, Item::Table))
+    /// Every item of the FROM in order, by the name it goes by where it has one, as a bare `*`
+    /// shows their columns: `None` where a join merges its sides' columns, which a `*` shows first.
+    fn all(&self) -> Option<Vec<(Option<String>, Item)>> {
+        (!self.merged && !self.names.is_empty()).then(|| self.names.clone())
     }
 
     /// The statement of the one item of the FROM, when it has one item and that one has one.
@@ -3846,15 +4192,15 @@ impl Around {
     }
 }
 
-/// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
-/// statement's FROM, whose elements are that subquery's one column. `None` for a statement whose
-/// targets are not one per column: a `*`, or a set operation.
-pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
+/// Per target of a SELECT that is a scalar subquery, `(SELECT …)` whole, that subquery as a
+/// statement of its own, the statement's WITH clause in front of it, and what reads it over the
+/// statement's FROM; [`places`] puts each in its column. `None` as for [`array_subqueries`].
+pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
     crate::stack::run(|| {
         let parsed = crate::stack::parse(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
-        if set_kind(select).is_some() || !select.values_lists.is_empty() {
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
             return None;
         }
         let around = std::cell::OnceCell::new();
@@ -3864,8 +4210,41 @@ pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
             .map(|target| {
                 let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
                 match target.val.as_deref()?.node.as_ref()? {
-                    NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                    _ if expands(target.val.as_deref()?) => None,
+                    _ if spreads(target.val.as_deref()?) => Some(None),
+                    NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32 => {
+                        let sub = s.subselect.as_deref().and_then(as_select);
+                        let alone = sub.and_then(|sub| arm_text(version, sub, select.with_clause.as_ref()));
+                        let text = sub.and_then(|sub| arm_text(version, sub, None));
+                        let around = around.get_or_init(|| Around::of(version, &select.from_clause, select.with_clause.as_ref()));
+                        Some(alone.zip(text).zip(around.as_ref()).map(|((alone, text), around)| (alone, around.with(&text))))
+                    }
+                    _ => Some(None),
+                }
+            })
+            .collect()
+    })
+}
+
+/// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
+/// statement's FROM, whose elements are that subquery's one column; [`places`] puts each in its
+/// column. `None` for a set operation or a `VALUES`, and for a statement that groups by grouping
+/// sets, which null the keys such a subquery may read, where a probe over the FROM never sees it.
+pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let version = parsed.protobuf.version;
+        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
+            return None;
+        }
+        let around = std::cell::OnceCell::new();
+        select
+            .target_list
+            .iter()
+            .map(|target| {
+                let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
+                match target.val.as_deref()?.node.as_ref()? {
+                    _ if spreads(target.val.as_deref()?) => Some(None),
                     NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32 => {
                         let text = s.subselect.as_deref().and_then(as_select).and_then(|sub| arm_text(version, sub, None));
                         let around = around.get_or_init(|| Around::of(version, &select.from_clause, select.with_clause.as_ref()));
@@ -3881,8 +4260,8 @@ pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
 /// Per target of the statement's select list, whether it is an array of distinct elements:
 /// `array_agg(DISTINCT x)` of the built-in, which keeps one of each set of values `x`'s equality
 /// finds equal, one NULL among them, bare or under `coalesce(…, '{}')` with no cast on the `'{}'`. A FILTER or an ORDER BY
-/// keeps the elements distinct. `None` where the list is not one the rules read: a set operation,
-/// a `VALUES` list, a `*` among it.
+/// keeps the elements distinct; [`places`] puts each in its column. `None` where the list is not one
+/// the rules read: a set operation or a `VALUES` list.
 pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
     fn distinct(node: &Node, trust: &Trust) -> bool {
         match node.node.as_ref() {
@@ -3906,11 +4285,7 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
         .map(|target| {
             let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
             let val = target.val.as_deref()?;
-            match val.node.as_ref()? {
-                NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => None,
-                _ if expands(val) => None,
-                _ => Some(distinct(val, trust)),
-            }
+            Some(!spreads(val) && distinct(val, trust))
         })
         .collect()
 }
@@ -3918,7 +4293,8 @@ pub fn distinct_arrays(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
 /// Per target of the statement's select list or RETURNING list, the RFC 9562 version of each UUID
 /// a target makes whole: 4 for `gen_random_uuid()` and `uuidv4()`, and 7 for `uuidv7()`, with or
 /// without its shift, each where only the built-in can answer the call. A UUID a statement reads, or
-/// one a default wrote, may be any. `None` where the list is not one the rules read, a `*` among it.
+/// one a default wrote, may be any; [`places`] puts each in its column. `None` where the list is not
+/// one the rules read.
 pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
     let parsed = crate::stack::parse(sql).ok()?;
     let targets = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
@@ -3934,10 +4310,8 @@ pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
         .map(|target| {
             let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
             Some(match target.val.as_deref()?.node.as_ref()? {
-                // A `*` expands to any number of columns, none at all included (`(x).*` of a type
-                // with no column), which leaves the targets and the columns out of line.
-                NodeEnum::ColumnRef(c) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) => return None,
-                _ if expands(target.val.as_deref()?) => return None,
+                // A `*` is any number of columns, none of them a UUID it makes.
+                _ if spreads(target.val.as_deref()?) => None,
                 NodeEnum::FuncCall(f) if !f.agg_star && !f.func_variadic && f.over.is_none() && f.agg_order.is_empty() && f.agg_filter.is_none() => {
                     let name = builtin_name(&f.funcname);
                     // A call of one argument over a row is that row's column of the name
@@ -3990,29 +4364,32 @@ pub fn lateral_columns(sql: &str, trust: &Trust) -> Option<Vec<(String, bool)>> 
 /// function it calls, or the keyword of `CURRENT_DATE` and its kin. Any other expression has none
 /// the proof reads.
 pub(crate) fn function_item_name(f: &protobuf::RangeFunction) -> Option<String> {
-    use protobuf::SqlValueFunctionOp as Op;
     let Some(NodeEnum::List(first)) = f.functions.first()?.node.as_ref() else { return None };
     match first.items.first()?.node.as_ref()? {
         NodeEnum::FuncCall(c) => last_string(&c.funcname),
-        NodeEnum::SqlvalueFunction(v) => {
-            let name = match Op::try_from(v.op).ok()? {
-                Op::SvfopCurrentDate => "current_date",
-                Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
-                Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
-                Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
-                Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
-                Op::SvfopCurrentRole => "current_role",
-                Op::SvfopCurrentUser => "current_user",
-                Op::SvfopUser => "user",
-                Op::SvfopSessionUser => "session_user",
-                Op::SvfopCurrentCatalog => "current_catalog",
-                Op::SvfopCurrentSchema => "current_schema",
-                Op::SqlvalueFunctionOpUndefined => return None,
-            };
-            Some(name.to_string())
-        }
+        NodeEnum::SqlvalueFunction(v) => sql_value_function_name(v).map(String::from),
         _ => None,
     }
+}
+
+/// The name of `current_date`, `current_user` and the other functions SQL spells as keywords, as
+/// a FROM item and a result column take it.
+pub(crate) fn sql_value_function_name(v: &protobuf::SqlValueFunction) -> Option<&'static str> {
+    use protobuf::SqlValueFunctionOp as Op;
+    Some(match Op::try_from(v.op).ok()? {
+        Op::SvfopCurrentDate => "current_date",
+        Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
+        Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
+        Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
+        Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
+        Op::SvfopCurrentRole => "current_role",
+        Op::SvfopCurrentUser => "current_user",
+        Op::SvfopUser => "user",
+        Op::SvfopSessionUser => "session_user",
+        Op::SvfopCurrentCatalog => "current_catalog",
+        Op::SvfopCurrentSchema => "current_schema",
+        Op::SqlvalueFunctionOpUndefined => return None,
+    })
 }
 
 /// Whether an expression reads a column anywhere in it.
@@ -4085,7 +4462,7 @@ impl Scope {
         if outer_join {
             tables.clear();
         }
-        let mut strict = filter.map(|w| reader.narrowings(w)).unwrap_or_default();
+        let mut strict = filter.map(|w| reader.narrowings(w, false)).unwrap_or_default();
         // A row the result keeps passed the ON of every inner join no outer join can null, so what
         // that ON is strict in holds of it as a WHERE's would.
         let mut quals = Vec::new();
@@ -4093,7 +4470,7 @@ impl Scope {
             inner_quals(item, &mut quals);
         }
         for qual in quals {
-            strict.extend(reader.narrowings(qual));
+            strict.extend(reader.narrowings(qual, false));
         }
         let converts = conversion_casts(reader.trust).is_some();
         Scope { tables, names, using, natural, converts, strict }
@@ -4129,10 +4506,13 @@ impl Scope {
     /// USING or NATURAL join merges: the merged column is the left side's under a LEFT JOIN and
     /// `coalesce` of both under a FULL one, so a test of it proves nothing of a side's own. A test
     /// of a side's column does prove the merged one, which is NULL only where both sides are,
-    /// unless the merged column may be that side's converted through a user's cast function.
+    /// unless the merged column may be that side's converted through a user's cast function. A
+    /// column qualified by no item of this SELECT is a query's around it, which this WHERE tests
+    /// in no row a query that aggregates with no GROUP BY returns over no rows
+    /// ([`Reader::reads_this_from`]).
     fn same_column(&self, tested: &[String], read: &[String]) -> bool {
         if tested == read {
-            return true;
+            return tested.len() != 2 || self.names.contains(&tested[0]);
         }
         let (bare, qualified) = match (tested.len(), read.len()) {
             (1, 2) if self.natural || self.using.contains(&tested[0]) => return false,
@@ -4196,14 +4576,27 @@ impl Reader<'_> {
     /// The column references a test is strict in at its top level ([`strict_in`]), where every
     /// cast it rests on keeps its argument's nullability, and every operator and function it rests
     /// on is the built-in one, or else resolves to it for its operands' types: each such call is
-    /// a check of the [`Narrowing`]. A row the test passes has that column not NULL.
-    fn narrowings(&mut self, node: &Node) -> Vec<Narrowing> {
+    /// a check of the [`Narrowing`]. A row the test passes has that column not NULL. And the
+    /// other expressions it is strict in ([`strict_all`]) that are one value wherever the row
+    /// computes them. With `group`, the test is a HAVING's: a column there is the group's key,
+    /// which a row of the group may hold another writing of, so only an expression whose columns
+    /// all stand inside aggregates narrows ([`Immutable::holds`]).
+    fn narrowings(&mut self, node: &Node, group: bool) -> Vec<Narrowing> {
         let mut out: Vec<Narrowing> = Vec::new();
-        for strict in strict_in(node) {
-            if out.iter().any(|n| n.column == strict.column && n.checks.is_empty()) {
+        for strict in strict_all(node) {
+            if self.trust.null_equals && strict.calls.iter().any(StrictCall::null_equality) {
                 continue;
             }
-            if self.trust.null_equals && strict.calls.iter().any(StrictCall::null_equality) {
+            // Another expression than a column, where it is one value wherever the row computes
+            // it and the claim rests on built-ins alone.
+            if let Some(expr) = &strict.expr {
+                let one_value = self.trust.immutable.as_ref().is_some_and(|immutable| immutable.holds(expr, group)) && self.reads_this_from(expr);
+                if one_value && !strict.calls.iter().any(|c| self.trust.call_checked(c)) {
+                    out.push(Narrowing { column: Vec::new(), expr: Some(written(expr)), checks: Vec::new() });
+                }
+                continue;
+            }
+            if group || out.iter().any(|n| n.column == strict.column && n.checks.is_empty()) {
                 continue;
             }
             let mut checks = Vec::new();
@@ -4220,9 +4613,59 @@ impl Reader<'_> {
             if checks.is_empty() {
                 out.retain(|n| n.column != strict.column);
             }
-            out.push(Narrowing { column: strict.column, checks });
+            out.push(Narrowing { column: strict.column, expr: None, checks });
         }
         out
+    }
+
+    /// Whether an expression reads a column of the FROM the reader stands in: qualified by one of
+    /// its items, or bare and lacking from none for certain. A query that aggregates with no GROUP
+    /// BY returns its one row over no rows, which its WHERE never tested, and only its aggregates
+    /// may read its FROM: what reads it outside them is a row the WHERE passed, and what reads
+    /// only constants or a query around it is not.
+    fn reads_this_from(&self, expr: &Node) -> bool {
+        let Some(level) = self.scope.as_ref().and_then(|scope| scope.last()) else { return false };
+        fn walk(v: &serde_json::Value, level: &Level) -> bool {
+            match v {
+                serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                    "SubLink" => false,
+                    "ColumnRef" => {
+                        let fields: Vec<&str> = child.get("fields").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|f| f.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
+                        match fields.as_slice() {
+                            [column] => !level.lacks(column),
+                            [item, _] => level.names(item) == Some(true),
+                            _ => false,
+                        }
+                    }
+                    _ => walk(child, level),
+                }),
+                serde_json::Value::Array(items) => items.iter().any(|i| walk(i, level)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(expr).is_ok_and(|tree| walk(&tree, level))
+    }
+
+    /// A cast's operand the rules name no type for, read as of the type the leaf probe describes
+    /// for it, which the probe then selects whole ([`Expr::TypedAs`]): the server's own type of
+    /// that expression over the statement's FROM. A cast of a value to a number or a boolean asks
+    /// it, since a JSON null cast so is NULL and any other value of a type the rules know is not
+    /// (`coalesce(current_setting('x.y', true), 'off')::boolean`). Where the reader keeps no
+    /// leaves, as inside a subquery, or the operand is a column, which is a leaf already, it stays
+    /// as it is; and where it reads a parameter, which the probe writes as a NULL of no type, so
+    /// that the operand may take another type there (`coalesce($1, 'null')` is text, where the
+    /// statement reads `$1` as jsonb).
+    fn typed_operand(&mut self, arg: &Node, operand: Expr) -> Expr {
+        let reads_parameter = || serde_json::to_string(arg).map_or(true, |text| text.contains("\"ParamRef\""));
+        if matches!(operand, Expr::Leaf(_)) || resolve(&operand, None).type_oid.is_some() || reads_parameter() {
+            return operand;
+        }
+        let Some(leaves) = self.leaves.as_mut() else { return operand };
+        leaves.push(arg.clone());
+        self.sources.push(arg.clone());
+        let at = leaves.len() - 1;
+        self.operands.push(at);
+        Expr::TypedAs(Box::new(operand), at)
     }
 
     /// An operand of a check that stands apart from any call the reader builds: what the SQL says
@@ -4377,12 +4820,14 @@ pub(crate) fn postgres_number(text: &str) -> Option<u32> {
     valid.then_some(oid::NUMERIC)
 }
 
-/// A column a predicate cannot pass with NULL in it, and the built-in operators, functions and
-/// casts that claim rests on, each with its operands: a user's of one of those names may hold for
-/// NULL, so a caller drops the claim where a call may resolve to one ([`Trust::call_checked`]).
+/// A column a predicate cannot pass with NULL in it, or another expression where `expr` holds it
+/// (`column` then empty), and the built-in operators, functions and casts that claim rests on,
+/// each with its operands: a user's of one of those names may hold for NULL, so a caller drops the
+/// claim where a call may resolve to one ([`Trust::call_checked`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Strict {
     pub column: Vec<String>,
+    pub expr: Option<Node>,
     pub calls: Vec<StrictCall>,
 }
 
@@ -4399,6 +4844,21 @@ impl Strict {
         self.calls.push(StrictCall { kind, name: name.to_string(), args });
         self
     }
+
+    /// Whether two claims are of one column, or of one expression as written.
+    fn same(&self, other: &Strict) -> bool {
+        self.column == other.column
+            && match (&self.expr, &other.expr) {
+                (None, None) => true,
+                (Some(a), Some(b)) => written(a) == written(b),
+                _ => false,
+            }
+    }
+}
+
+/// An expression as written, without where it is written: two writings of it compare equal.
+fn written(node: &Node) -> serde_json::Value {
+    canonical(&serde_json::to_value(node).unwrap_or_default())
 }
 
 impl StrictCall {
@@ -4444,9 +4904,18 @@ pub fn compares_with_null(sql: &str) -> bool {
 /// every arm is strict in (`nickname like 'a%' or nickname like 'b%'`); `IS NOT NULL`; NOT over a
 /// test strict in it, or over `IS NULL`; a comparison, `IN`, `BETWEEN`, `LIKE`, `ILIKE` or
 /// `SIMILAR TO`, in the columns its operands answer NULL for ([`nulls_with`]), which reach
-/// through strict functions and operators (`lower(nickname) = $1`); a bare boolean expression.
+/// through strict functions and operators (`lower(nickname) = $1`); `x op ANY (array)` and
+/// `x op ANY (subquery)` (`x IN (subquery)`) of a strict operator, in the columns `x` answers NULL for, each field's
+/// for a row, since a NULL compared with each element is NULL and with none is false, where
+/// `ALL` and `NOT IN` are true over no element; a bare boolean expression.
 /// The planner's `find_nonnullable_vars` reads the same shapes.
 pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
+    strict_all(node).into_iter().filter(|s| s.expr.is_none()).collect()
+}
+
+/// What a predicate is strict in, as [`strict_in`] reads it: its columns, and the expressions on
+/// the way to them ([`answering`]), each of which is NULL where the predicate rejects the row.
+pub(crate) fn strict_all(node: &Node) -> Vec<Strict> {
     // Each claim rests on these calls of the infix operator `name` too.
     let called = |found: Vec<Strict>, name: &str, pairs: &[(&Node, &Node)]| -> Vec<Strict> {
         found
@@ -4465,14 +4934,14 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
         }
     };
     match node.node.as_ref() {
-        Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(strict_in).collect(),
+        Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(strict_all).collect(),
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::OrExpr as i32 => {
-            let mut arms = b.args.iter().map(strict_in);
+            let mut arms = b.args.iter().map(strict_all);
             let Some(first) = arms.next() else { return Vec::new() };
             arms.fold(first, |kept, arm| {
                 kept.into_iter()
                     .filter_map(|mut k| {
-                        let other = arm.iter().find(|a| a.column == k.column)?;
+                        let other = arm.iter().find(|a| a.same(&k))?;
                         k.calls.extend(other.calls.iter().cloned());
                         Some(k)
                     })
@@ -4480,11 +4949,25 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
             })
         }
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::NotExpr as i32 => match b.args.first().and_then(|a| a.node.as_ref()) {
-            Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNull as i32 => t.arg.as_deref().map(nulls_with).unwrap_or_default(),
+            Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNull as i32 => t.arg.as_deref().map(answering).unwrap_or_default(),
             Some(_) => b.args.first().map(test_nulls_with).unwrap_or_default(),
             None => Vec::new(),
         },
-        Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNotNull as i32 => t.arg.as_deref().map(nulls_with).unwrap_or_default(),
+        Some(NodeEnum::NullTest(t)) if t.nulltesttype == protobuf::NullTestType::IsNotNull as i32 => t.arg.as_deref().map(answering).unwrap_or_default(),
+        // `x op ANY (subquery)`, `x IN (subquery)` with `=`: each field of `x` against the
+        // subquery's column at its place, whose type no check of a shadowed operator reads here.
+        Some(NodeEnum::SubLink(l)) if l.sub_link_type == protobuf::SubLinkType::AnySublink as i32 => {
+            let op = if l.oper_name.is_empty() { Some("=".to_string()) } else { builtin_name(&l.oper_name) }.filter(|o| POSTGRES_STRICT_OPERATORS.contains(&o.as_str()));
+            let (Some(op), Some(test)) = (op, l.testexpr.as_deref()) else { return Vec::new() };
+            // A row compared by `=` is each field compared so; by another operator, the first
+            // field that differs decides (`(1, NULL) < (2, 0)`), and none is null-rejecting.
+            let fields: Vec<&Node> = match test.node.as_ref() {
+                Some(NodeEnum::RowExpr(r)) if op == "=" => r.args.iter().collect(),
+                Some(NodeEnum::RowExpr(_)) => Vec::new(),
+                _ => vec![test],
+            };
+            fields.into_iter().flat_map(|field| called(answering(field), &op, &[(field, field), (field, node)])).collect()
+        }
         Some(NodeEnum::AExpr(e)) => {
             let kind = e.kind;
             let op = builtin_name(&e.name).unwrap_or_default();
@@ -4497,17 +4980,36 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
                 let items = list(e.rexpr.as_deref());
                 let mut pairs: Vec<(&Node, &Node)> = vec![(l, l)];
                 pairs.extend(items.iter().map(|i| (l, i)));
-                called(nulls_with(l), &op, &pairs)
+                called(answering(l), &op, &pairs)
+            } else if kind == protobuf::AExprKind::AexprOpAny as i32 {
+                // A strict operator, compared with each element: those `ARRAY[…]` writes, else one of the type a cast
+                // to an array names, else the array itself, which no check of a shadowed operator
+                // takes for an element.
+                let Some(r) = e.rexpr.as_deref().filter(|_| POSTGRES_STRICT_OPERATORS.contains(&op.as_str())) else { return Vec::new() };
+                let elements: Vec<Node> = match (array_elements(r), r.node.as_ref()) {
+                    (Some(elements), _) => elements.into_iter().cloned().collect(),
+                    (None, Some(NodeEnum::TypeCast(t))) if t.type_name.as_ref().is_some_and(|n| !n.array_bounds.is_empty()) => {
+                        let mut element = t.type_name.clone().map(|mut n| {
+                            n.array_bounds.clear();
+                            n
+                        });
+                        vec![Node { node: Some(NodeEnum::TypeCast(Box::new(protobuf::TypeCast { arg: Some(Box::new(Node { node: Some(NodeEnum::AConst(protobuf::AConst { isnull: true, location: -1, val: None })) })), type_name: element.take(), location: -1 }))) }]
+                    }
+                    _ => vec![r.clone()],
+                };
+                let mut pairs: Vec<(&Node, &Node)> = vec![(l, l)];
+                pairs.extend(elements.iter().map(|i| (l, i)));
+                called(answering(l), &op, &pairs)
             } else if [protobuf::AExprKind::AexprBetween as i32, protobuf::AExprKind::AexprNotBetween as i32].contains(&kind) {
                 // `x BETWEEN a AND b` is `x >= a AND x <= b`, and NOT BETWEEN `x < a OR x > b`.
                 let bounds = list(e.rexpr.as_deref());
                 let [low, high] = bounds.as_slice() else { return Vec::new() };
                 let (below, above) = if kind == protobuf::AExprKind::AexprBetween as i32 { (">=", "<=") } else { ("<", ">") };
-                called(called(nulls_with(l), below, &[(l, low)]), above, &[(l, high)])
+                called(called(answering(l), below, &[(l, low)]), above, &[(l, high)])
             } else if [protobuf::AExprKind::AexprLike as i32, protobuf::AExprKind::AexprIlike as i32, protobuf::AExprKind::AexprSimilar as i32].contains(&kind) {
-                let mut found: Vec<Strict> = nulls_with(l);
+                let mut found: Vec<Strict> = answering(l);
                 if kind != protobuf::AExprKind::AexprSimilar as i32 {
-                    found.extend(e.rexpr.as_deref().map(nulls_with).unwrap_or_default());
+                    found.extend(e.rexpr.as_deref().map(answering).unwrap_or_default());
                 }
                 match e.rexpr.as_deref() {
                     Some(r) => called(found, &op, &[(l, r)]),
@@ -4524,7 +5026,7 @@ pub(crate) fn strict_in(node: &Node) -> Vec<Strict> {
 /// A test that is NULL wherever its operands answer NULL: a strict comparison, or any expression
 /// [`nulls_with`] reads, taken as a boolean (`WHERE active`).
 fn test_nulls_with(node: &Node) -> Vec<Strict> {
-    nulls_with(node)
+    answering(node)
 }
 
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
@@ -4532,23 +5034,39 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
 /// a built-in type, every column an operand answers NULL for, and through a CASE, every column
 /// each of its results answers NULL for.
 pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
+    answering(node).into_iter().filter(|s| s.expr.is_none()).collect()
+}
+
+/// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
+/// on the way to them, itself among them: each is NULL wherever the expression is not.
+fn answering(node: &Node) -> Vec<Strict> {
+    let mut out: Vec<Strict> = match node.node.as_ref() {
+        Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None => Vec::new(),
+        Some(_) => vec![Strict { column: Vec::new(), expr: Some(node.clone()), calls: Vec::new() }],
+    };
+    out.extend(reaching(node));
+    out
+}
+
+/// What [`answering`] reads beneath an expression.
+fn reaching(node: &Node) -> Vec<Strict> {
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {
                 Some(NodeEnum::String(s)) => Some(s.sval.clone()),
                 _ => None,
             }).collect();
-            fields.map(|column| vec![Strict { column, calls: Vec::new() }]).unwrap_or_default()
+            fields.map(|column| vec![Strict { column, expr: None, calls: Vec::new() }]).unwrap_or_default()
         }
         Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprOp as i32 => {
             let Some(op) = builtin_name(&e.name).filter(|o| POSTGRES_STRICT_OPERATORS.contains(&o.as_str())) else { return Vec::new() };
             let operands: Vec<Node> = e.lexpr.iter().chain(e.rexpr.iter()).map(|o| (**o).clone()).collect();
             let kind = if e.lexpr.is_some() { Kind::Infix } else { Kind::Prefix };
-            operands.iter().flat_map(nulls_with).map(|f| f.calling(kind, &op, operands.clone())).collect()
+            operands.iter().flat_map(answering).map(|f| f.calling(kind, &op, operands.clone())).collect()
         }
         Some(NodeEnum::FuncCall(f)) if f.over.is_none() && f.agg_filter.is_none() && !f.agg_star && !f.agg_distinct && !f.func_variadic && f.agg_order.is_empty() => {
             let Some(name) = builtin_name(&f.funcname).filter(|n| POSTGRES_STRICT.contains(&n.as_str())) else { return Vec::new() };
-            f.args.iter().flat_map(nulls_with).map(|s| s.calling(Kind::Function, &name, f.args.clone())).collect()
+            f.args.iter().flat_map(answering).map(|s| s.calling(Kind::Function, &name, f.args.clone())).collect()
         }
         // A CASE is NULL for a column where each result it can give is, a NULL or NULL for that
         // column, a CASE with no ELSE giving NULL where no WHEN holds: whichever WHEN holds, it
@@ -4562,18 +5080,18 @@ pub(crate) fn nulls_with(node: &Node) -> Vec<Strict> {
                 }
             }
             results.extend(c.defresult.as_deref());
-            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !is_null_literal(r)).map(nulls_with).collect();
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !is_null_literal(r)).map(answering).collect();
             let Some((first, rest)) = each.split_first() else { return Vec::new() };
             first
                 .iter()
-                .filter(|s| rest.iter().all(|r| r.iter().any(|t| t.column == s.column)))
-                .map(|s| Strict { column: s.column.clone(), calls: s.calls.iter().chain(rest.iter().flatten().filter(|t| t.column == s.column).flat_map(|t| t.calls.iter())).cloned().collect() })
+                .filter(|s| rest.iter().all(|r| r.iter().any(|t| t.same(s))))
+                .map(|s| Strict { column: s.column.clone(), expr: s.expr.clone(), calls: s.calls.iter().chain(rest.iter().flatten().filter(|t| t.same(s)).flat_map(|t| t.calls.iter())).cloned().collect() })
                 .collect()
         }
         Some(NodeEnum::TypeCast(t)) => {
             let target = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names));
             match (target.filter(|n| POSTGRES_CASTS.iter().any(|(c, _)| c == n)), t.arg.as_deref()) {
-                (Some(target), Some(arg)) => nulls_with(arg)
+                (Some(target), Some(arg)) => answering(arg)
                     .into_iter()
                     .map(|mut f| {
                         f.calls.push(StrictCall { kind: Kind::Cast, name: target.clone(), args: vec![arg.clone()] });
@@ -4654,11 +5172,16 @@ fn holds_current_row(options: i32) -> bool {
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
 fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
     let withs = Withs::default().with(s.with_clause.as_ref(), columns);
-    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     let mut rows: Vec<Vec<Expr>> = Vec::new();
     let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
         let Some(NodeEnum::List(list)) = row.node.as_ref() else { return Plan::default() };
+        // `(row).*` is as many values as the row has fields, none at all included, which leaves
+        // the items and the columns out of line.
+        if list.items.iter().any(spreads) {
+            return Plan::default();
+        }
         rows.push(list.items.iter().map(|v| reader.read(v)).collect());
         lists.push(&list.items);
     }
@@ -4798,7 +5321,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
     let withs = Withs::default().with(with.as_ref(), columns);
     let level = Level::of(&from, &withs, columns);
     let target = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     let scope = Scope::over(&from, filter, &mut reader);
     // The reference's claim, and whose column it reads.
     let mut narrowed = |c: &protobuf::ColumnRef| -> Option<WriteRead> {
@@ -5025,7 +5548,7 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
         }
         out.push(c.as_ref().filter(|_| new).and_then(target_column));
     }
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     // One value as the rules read it. `excluded` says whether `excluded.<column>` is the row an
     // upsert proposed, and `own` names the column the value is written to.
     let mut value = |node: &Node, excluded: bool, own: &str| -> Option<WrittenValue> {
@@ -5180,8 +5703,9 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
 }
 
 /// Whether a value is `*`, `x.*` or `(row).*`, which Postgres expands into as many values as it
-/// shows, none at all included.
-fn spreads(node: &Node) -> bool {
+/// shows, none at all included: a target of a select list, an entry of a VALUES row or a field of
+/// a row constructor.
+pub(crate) fn spreads(node: &Node) -> bool {
     is_star(node) || expands(node)
 }
 
@@ -5337,7 +5861,7 @@ fn array_literal(text: &str) -> Option<Vec<String>> {
 
 fn reads_leaf(expr: &Expr) -> bool {
     match expr {
-        Expr::Leaf(_) | Expr::Row(..) => true,
+        Expr::Leaf(_) | Expr::Row(..) | Expr::TypedAs(..) => true,
         Expr::Nullable(inner) => reads_leaf(inner),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_leaf),
         Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_leaf(inner),
@@ -5402,8 +5926,8 @@ mod tests {
         assert_eq!(uuid_versions("select gen_random_uuid() as a, uuidv4(), uuidv7(), pg_catalog.uuidv7('1 day'::interval), id from t", &trust), Some(vec![Some(4), Some(4), Some(7), Some(7), None]));
         // A RETURNING list, where the column a default wrote may hold any UUID.
         assert_eq!(uuid_versions("insert into t (name) values ('a') returning id, uuidv7() as made", &trust), Some(vec![None, Some(7)]));
-        // What the rules cannot line up with the columns, and an aggregate or a cast of one.
-        assert_eq!(uuid_versions("select * from t", &trust), None);
+        // A `*` makes no UUID, and an aggregate or a cast of one makes none whole.
+        assert_eq!(uuid_versions("select * from t", &trust), Some(vec![None]));
         // A call of one argument over a row is that row's column of the name.
         assert_eq!(uuid_versions("select uuidv7(t), uuidv7(t.created), uuidv7(now(1)), uuidv7(x + 1), uuidv7(interval '1 day'), uuidv7('1 day') from t", &trust), Some(vec![None, None, None, None, Some(7), Some(7)]));
         // A parameter is a shift only where the describe types it `interval`.
@@ -5411,7 +5935,7 @@ mod tests {
         assert_eq!(uuid_versions("select uuidv7($1)", &Trust { param_types: vec![16500], ..Trust::default() }), Some(vec![None]));
         assert_eq!(uuid_versions("select uuidv7($1)", &trust), Some(vec![None]));
         // A composite's `*` may expand to no column at all.
-        assert_eq!(uuid_versions("select (null::empty).*, uuidv7(), (w).* from w", &trust), None);
+        assert_eq!(uuid_versions("select (null::empty).*, uuidv7(), (w).* from w", &trust), Some(vec![None, Some(7), None]));
         assert_eq!(uuid_versions("select uuidv7() union all select uuidv7()", &trust), None);
         assert_eq!(uuid_versions("select min(uuidv7()), uuidv7()::text, coalesce(id, uuidv7()) from t", &trust), Some(vec![None, None, None]));
         // A name a user also defined proves nothing: pgcrypto's own `gen_random_uuid()` among them.
@@ -6510,7 +7034,7 @@ mod tests {
         // A MERGE names its action for every row, and reads its source through an outer join
         // where it acts on target rows the source does not match.
         let m = pg("MERGE INTO todos t USING drafts s ON t.id = s.id WHEN MATCHED THEN UPDATE SET title = s.title WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action() AS action, s.title || '' AS source, old.title || '' AS was, new.title || '' AS now");
-        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON true"));
+        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON false"));
         assert_eq!(resolve(m.head[0].as_ref().unwrap(), None), Fact { non_null: true, type_oid: Some(oid::TEXT) });
         // The source's leaf is nullable in the probe's own describe, by the join.
         assert_eq!((1..4).map(|n| fact(&m, n, &[text(true), text(false), text(false)])).collect::<Vec<_>>(), [false, true, false]);
@@ -6524,16 +7048,18 @@ mod tests {
         // By its name, its position and its expression; an aggregate of it, GROUPING of it and a
         // column outside every grouping set are what they are.
         assert_eq!(nullable("SELECT 1 AS one, count(*) AS n FROM todos GROUP BY ROLLUP (one)"), [true, false]);
-        assert_eq!(nullable("SELECT 1 AS one, 'x' AS x FROM todos GROUP BY CUBE (1)"), [true, false]);
+        // A key that reads no column may be any value no aggregate gives, however it is spelled.
+        assert_eq!(nullable("SELECT 1 AS one, 'x' AS x FROM todos GROUP BY CUBE (1)"), [true, true]);
         assert_eq!(nullable("SELECT generate_series(1, n) + 1 AS g, count(n) AS c, GROUPING(generate_series(1, n)) AS k FROM todos GROUP BY ROLLUP (generate_series(1, n))"), [true, false, false]);
         assert_eq!(nullable("SELECT lower('A') AS l FROM todos GROUP BY GROUPING SETS ((lower('A')), ())"), [true]);
     }
 
     #[test]
-    fn a_grouping_set_takes_the_leaves_away() {
+    fn a_grouping_set_nulls_its_keys_over_the_leaves() {
+        // The leaves prove what the sets leave alone; a target that holds a key is nulled after.
         let p = pg("SELECT owner_id || '' AS o, count(*) AS n FROM todos GROUP BY ROLLUP (owner_id)");
-        assert_eq!(p.leaves, None);
-        assert!(!resolve(p.head[0].as_ref().unwrap(), None).non_null);
+        assert!(p.leaves.is_some());
+        assert!(!resolve(p.head[0].as_ref().unwrap(), Some(&[col(false, oid::TEXT)])).non_null);
         assert!(resolve(p.head[1].as_ref().unwrap(), None).non_null, "a count is still a count");
     }
 
@@ -6652,7 +7178,7 @@ mod tests {
         // A user's own `=` may be true of NULL, and a grouping set nulls the column again.
         let shadowed = Trust { shadowed: ["=".to_string()].into_iter().collect(), ..Default::default() };
         assert_eq!(plan("SELECT email FROM users WHERE email = $1", Dialect::Postgres, &shadowed).head[0], None);
-        assert_eq!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0], None);
+        assert!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0].as_ref().is_none_or(|e| !resolve(e, Some(&[col(false, oid::TEXT)])).non_null));
     }
 
     #[test]
@@ -6701,18 +7227,26 @@ mod tests {
         // A reading of a WITH query is nulled by its own place, whatever another reading's is.
         let (_, queries) = item_reads("WITH c AS (SELECT 1 AS n) SELECT a.n FROM c a LEFT JOIN c b ON b.n = a.n").unwrap();
         assert_eq!(queries.iter().map(|q| q.nulled).collect::<Vec<_>>(), [false, true]);
-        // A bare name among several FROM items could be any item's; a table is not a WITH query.
-        assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT x FROM a, users"), None);
+        // A bare name among several FROM items is the WITH query's where the table lacks the
+        // column, as its probe and the catalog say; a table is not a WITH query.
+        let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT x FROM a, users").unwrap();
+        assert_eq!(reads, vec![ItemRead::Bare { items: vec![0], column: "x".into(), tables: vec!["users".into()], builtins: vec![] }]);
         assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT id FROM users"), None);
         assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT x FROM public.a"), None);
         assert_eq!(item_reads("SELECT id FROM users"), None);
-        // A `*` is every column of the one item, or of the item it names.
+        // A `*` is every column of each FROM item in turn, or of the item it names.
+        let star = |items: &[(&str, Item)]| ItemRead::Star { items: Some(items.iter().map(|(n, i)| (Some(n.to_string()), *i)).collect()) };
         let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT *, x FROM a").unwrap();
-        assert_eq!(reads, vec![ItemRead::Star { item: Some(0) }, column(0, "x")]);
+        assert_eq!(reads, vec![star(&[("a", Item::Query(0))]), column(0, "x")]);
         let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT u.*, a.*, a.x FROM users u, a").unwrap();
-        assert_eq!(reads, vec![ItemRead::TableStar, ItemRead::Star { item: Some(0) }, column(0, "x")]);
-        assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), None);
-        assert_eq!(item_reads("WITH a AS (SELECT ROW(1, 2)::pair AS p) SELECT (p).*, p FROM a"), None);
+        assert_eq!(reads, vec![star(&[("u", Item::Table)]), star(&[("a", Item::Query(0))]), column(0, "x")]);
+        let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users").unwrap();
+        assert_eq!(reads, vec![star(&[("a", Item::Query(0)), ("users", Item::Table)])]);
+        // A subquery of no alias is an item of no name, whose columns a `*` still shows.
+        assert_eq!(item_reads("SELECT * FROM (SELECT jsonb_build_object('id', 1) AS j)").unwrap().0, vec![ItemRead::Star { items: Some(vec![(None, Item::Query(0))]) }]);
+        // A join that merges its sides' columns shows them first, and `(row).*` is of no item.
+        assert_eq!(target_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a JOIN a b USING (x)"), Some(vec![ItemRead::Star { items: None }]));
+        assert_eq!(item_reads("WITH a AS (SELECT ROW(1, 2)::pair AS p) SELECT (p).*, p FROM a").unwrap().0, vec![ItemRead::Star { items: None }, column(0, "p")]);
     }
 
     #[test]
@@ -6730,9 +7264,10 @@ mod tests {
         assert_eq!(reads("WITH w AS (INSERT INTO t DEFAULT VALUES RETURNING id) SELECT w.id FROM w"), vec![ItemRead::Column { item: 0, column: "id".into() }]);
         assert_eq!(item_reads("WITH v AS (SELECT 1 AS id), w AS (UPDATE t SET n = v.id FROM v RETURNING t.id) SELECT w.id FROM w").unwrap().1[0].sql, "WITH v AS (SELECT 1 AS id) UPDATE t SET n = v.id FROM v RETURNING t.id");
         assert_eq!(reads("WITH w AS (DELETE FROM t RETURNING id) SELECT w.id FROM w"), vec![ItemRead::Other]);
-        assert_eq!(reads("SELECT u.id + 1, u.* FROM users u"), vec![ItemRead::Other, ItemRead::TableStar]);
-        assert_eq!(reads("SELECT * FROM users u JOIN posts p ON p.user_id = u.id"), vec![ItemRead::TableStar]);
-        assert_eq!(reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), vec![ItemRead::Star { item: None }]);
+        let star = |items: &[(&str, Item)]| ItemRead::Star { items: Some(items.iter().map(|(n, i)| (Some(n.to_string()), *i)).collect()) };
+        assert_eq!(reads("SELECT u.id + 1, u.* FROM users u"), vec![ItemRead::Other, star(&[("u", Item::Table)])]);
+        assert_eq!(reads("SELECT * FROM users u JOIN posts p ON p.user_id = u.id"), vec![star(&[("u", Item::Table), ("p", Item::Table)])]);
+        assert_eq!(reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), vec![star(&[("a", Item::Query(0)), ("users", Item::Table)])]);
         assert_eq!(reads("SELECT s.id FROM users u, LATERAL (SELECT u.id) s"), vec![ItemRead::Column { item: 0, column: "id".into() }]);
         // A set operation at the top hides which arm a column is.
         assert_eq!(target_reads("SELECT id FROM users UNION SELECT id FROM posts"), None);
@@ -6755,7 +7290,7 @@ mod tests {
         let column = |item: usize, column: &str| ItemRead::Column { item, column: column.into() };
         let (reads, queries) = item_reads("WITH c AS (SELECT 1 AS one) SELECT s.n, u.id FROM users u LEFT JOIN (SELECT count(*) AS n FROM c) s (total) ON true").unwrap();
         assert_eq!(reads, vec![column(0, "n"), ItemRead::Table]);
-        assert_eq!(queries, vec![ItemQuery { sql: "WITH c AS (SELECT 1 AS one) SELECT count(*) AS n FROM c".into(), columns: vec!["total".into()], with: None, nulled: true, known: None, ordinality: None, lateral: false, around: None, extra: 0 }]);
+        assert_eq!(queries, vec![ItemQuery { sql: "WITH c AS (SELECT 1 AS one) SELECT count(*) AS n FROM c".into(), columns: vec!["total".into()], with: None, nulled: true, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: true }]);
         // The preserved side of an outer join is not nulled; a FULL JOIN nulls both.
         let nulled = |sql: &str| item_reads(sql).unwrap().1.iter().map(|q| q.nulled).collect::<Vec<_>>();
         assert_eq!(nulled("SELECT a.x, b.y FROM (SELECT 1 AS x) a LEFT JOIN (SELECT 2 AS y) b ON true"), vec![false, true]);
@@ -6765,8 +7300,8 @@ mod tests {
         // A function is the same call in a select list, its parameters kept, under the name the
         // item's one column goes by.
         let (reads, queries) = item_reads("SELECT * FROM lower($1)").unwrap();
-        assert_eq!(reads, vec![ItemRead::Star { item: Some(0) }]);
-        assert_eq!(queries, vec![ItemQuery { sql: "SELECT lower($1) AS value".into(), columns: vec!["lower".into()], with: None, nulled: false, known: None, ordinality: None, lateral: false, around: None, extra: 0 }]);
+        assert_eq!(reads, vec![ItemRead::Star { items: Some(vec![(Some("lower".to_string()), Item::Query(0))]) }]);
+        assert_eq!(queries, vec![ItemQuery { sql: "SELECT lower($1) AS value".into(), columns: vec!["lower".into()], with: None, nulled: false, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false }]);
         assert_eq!(item_reads("SELECT t FROM now() AS t").unwrap().1[0].columns, vec!["t"]);
         assert_eq!(item_reads("SELECT v FROM now() AS t (v)").unwrap().1[0].columns, vec!["v"]);
         assert_eq!(item_reads("SELECT * FROM CURRENT_DATE AS d").unwrap().1[0].sql, "SELECT current_date AS value");
@@ -6813,7 +7348,10 @@ mod tests {
         );
         // A bare name among several items is the function's where the tables lack it.
         let (reads, _) = item_reads("SELECT d FROM generate_series(1, 2) d LEFT JOIN orders o ON o.id = d").unwrap();
-        assert_eq!(reads, vec![ItemRead::Bare { item: 0, column: "d".into(), tables: vec!["orders".into()], builtins: vec!["generate_series"] }]);
+        assert_eq!(reads, vec![ItemRead::Bare { items: vec![0], column: "d".into(), tables: vec!["orders".into()], builtins: vec!["generate_series"] }]);
+        // Beside a WITH query or a subquery, each is a candidate its probe settles.
+        let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT x FROM a, (SELECT 2 AS y) b").unwrap();
+        assert_eq!(reads, vec![ItemRead::Bare { items: vec![0, 1], column: "x".into(), tables: vec![], builtins: vec![] }]);
         assert_eq!(item_reads("SELECT d FROM generate_series(1, 2) d JOIN orders o USING (d)"), None);
         assert_eq!(item_reads("SELECT d FROM generate_series(1, 2) d, public.orders o"), None);
         assert_eq!(item_reads("SELECT xmin FROM generate_series(1, 2) xmin, orders o"), None);

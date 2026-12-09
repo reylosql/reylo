@@ -71,7 +71,7 @@ Drop the `clickhouse+` prefix when passing the URL to `@clickhouse/client`. Add 
 | `http_header_<name>=` | Sends a custom HTTP header on every request |
 | `pathname=` | Prepends a base path when ClickHouse sits behind a proxy |
 
-A read-only user is enough to type-check `SELECT`, `DELETE` and `UPDATE` statements. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
+A read-only user with `readonly = 2` can type-check `SELECT`, `DELETE`, and `UPDATE` statements. Users with `readonly = 1` are refused on queries that read tables, because type checking changes query settings. Checking an `INSERT` requires insert privileges, because ClickHouse builds an insert pipeline to validate it.
 
 Behind a load balancer, the type check keeps an analysis only once every replica that answered it has shown the schema it was made for. It tells replicas apart by their `display_name`, the host's name by default, so give each replica its own. It types faster where a connection stays on one replica, as with ClickHouse Cloud's [replica-aware routing](https://clickhouse.com/docs/products/cloud/features/infrastructure/replica-aware-routing), which its requests ask for.
 
@@ -98,7 +98,7 @@ How Reylo uses your client:
 
 ## Where types come from [#sources]
 
-Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. Scalar subqueries are the one exception, since ClickHouse evaluates them while describing the query.
+Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
 
 ClickHouse's type system determines nullability directly: a column can be null only when typed `Nullable` or `Variant`. Reylo infers row cardinality separately using [`EXPLAIN QUERY TREE`](https://clickhouse.com/docs/sql-reference/statements/explain).
 
@@ -201,7 +201,7 @@ A column can be null only when ClickHouse types it as `Nullable` or `Variant`. C
 
 - **A `LEFT JOIN`'s missing row** fills non-nullable columns with default values like `0` or `''`. Enable `join_use_nulls` to make them `Nullable` instead (arrays and maps stay empty).
 - **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
-- **A scalar subquery or anything computed from it** is typed nullable, even when ClickHouse describes it as non-nullable.
+- **A scalar subquery** is also described with empty tables. Any `NULL` from an empty table stays nullable even when your dev database has rows.
 
 A default left join returns non-null columns from the joined table:
 
@@ -234,13 +234,13 @@ LEFT JOIN orders o ON o.user_id = u.id
 SETTINGS join_use_nulls = 1
 ```
 
-Settings on a shared user profile apply to both connections too. At runtime, `.run()` verifies the server's column types against the build's types and throws before returning rows if they differ. A mismatch usually means your client sets a different session option, or the table changed after the build.
+Settings on a shared user profile apply to both connections too. At runtime, `.run()` accepts any column type whose values fit the build's type and returns them as the build's type. On any other type, it throws before returning rows. That usually means a different session setting or a schema change.
 
 ## Cardinality
 
 Reylo infers how many rows a query returns from its aggregates and `LIMIT`:
 
-- **An aggregate without `GROUP BY`** returns exactly one row.
+- **An aggregate without `GROUP BY`** returns exactly one row. If a subquery can fold the only aggregate away inside `CASE` or `if`, it returns an array instead.
 - **A literal `LIMIT 1`** returns at most one row (`Row | null`).
 - **Everything else** returns an array (`Row[]`). ClickHouse does not enforce primary-key uniqueness, so add `LIMIT 1` for single-row lookups.
 
@@ -351,7 +351,6 @@ ClickHouse substitutes parameters before planning, so some functions read a para
 | --- | --- |
 | `toDateTime64` | scale |
 | `CAST` | target type name |
-| `toTimeZone` | time zone |
 | `tupleElement` | element index or name |
 
 Passing the scale to `toDateTime64` fails type checking:
@@ -367,6 +366,7 @@ Parameters work in constant positions that never change result types:
 - The right side of an `IN` list
 - The format of `formatDateTime`
 - The unit of `dateDiff`
+- The time zone of `toTimeZone`
 - An aggregate's own parameter
 
 Reylo verifies this by describing the query with multiple probe values:
@@ -521,8 +521,9 @@ These column types and statement forms require an explicit projection or your ra
 | Non-UTF-8 bytes in `String` or `FixedString` columns, such as hashes | Encode as text with `hex(x)` or `base64Encode(x)` |
 | Empty tuples returned by `tuple()` | Omit them from the `SELECT` list |
 | Unnamed expression columns beside other columns, like `count()` | Add an alias: `count() AS orders` |
-| Columns computed from a scalar subquery when its result changes the type beyond nullability, such as decimal scale or array element type | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
+| Columns whose type changes from a scalar subquery over a table function (`merge()`, `remote()`, `cluster()`, `s3()`, or `url()`), or a type argument set by a scalar subquery (such as a `toDecimal64` scale) | Cast the column explicitly, such as `CAST(… AS Decimal(18, 4))` |
 | `WITH TOTALS` and the `extremes` setting | Use `WITH ROLLUP` or a second query |
+| Statements setting `additional_table_filters` in a `SETTINGS` clause | Set `additional_table_filters` on the user's profile instead |
 | Statements outside `SELECT`, `INSERT`, `DELETE` and `UPDATE` (such as `CREATE TABLE` or `SHOW TABLES`) | Run them directly on your client |
 
 ### Parameters [#parameter-limits]
@@ -535,7 +536,7 @@ These parameter forms are refused or require explicit typing:
 | Parameters that change result types, partition IDs, `Identifier` or `Variant` parameters | Inline the literal or declare a concrete single type |
 | `DateTime64` parameters in the second before 1970 without an explicit UTC zone | Include the zone, as `DateTime64(3, 'UTC')` |
 | Serialized parameter values over 128 KiB (such as huge arrays) | Send smaller batches or raise `http_max_field_value_size` |
-| Expressions using a parameter ClickHouse reads as a constant (like a time zone) | Cast explicitly in SQL, such as `CAST(… AS DateTime64(3))` |
+| Expressions using a parameter ClickHouse reads as a constant (like a `toDateTime64` scale) | Cast explicitly in SQL, such as `CAST(… AS DateTime64(3))` |
 | Parameters passed to parameterized views | Declare the parameter with the view's exact type |
 
 ### Writes [#write-limits]

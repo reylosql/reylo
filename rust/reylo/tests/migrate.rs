@@ -102,7 +102,7 @@ impl Project {
     fn lock(&self) {
         let (files, _) = reylo_migrate::commands::read_migrations(&self.dir.join("reylo/migrations")).unwrap();
         let entries = reylo_migrate::lock::chain(files.iter().map(|f| (f.name.as_str(), f.sql.as_str())));
-        reylo_migrate::lock::write(&self.dir.join("reylo").join(reylo_migrate::lock::LOCK), &reylo_migrate::lock::Lock { schema: None, entries }).unwrap();
+        reylo_migrate::lock::write(&self.dir.join("reylo").join(reylo_migrate::lock::LOCK), &reylo_migrate::lock::Lock { schema: None, schemas: None, entries }).unwrap();
     }
 
     /// The project's files as `reylo::migrate!()` would compile them in.

@@ -1,0 +1,6 @@
+composite_is_null.sql: many () -> { id: int4 } key (id)
+distinct_is_null.sql: many (e: text(¬NUL)) -> { id: int4 } key (id)
+is_not_null.sql: many (e: text(¬NUL)) -> { id: int4 } key (id)
+is_null.sql: at_most_one (e: text(¬NUL)) -> { id: int4 }
+partial_is_null.sql: at_most_one () -> { id: int4 }
+partial_lends_nothing.sql: many () -> { id: int4 } key (id)

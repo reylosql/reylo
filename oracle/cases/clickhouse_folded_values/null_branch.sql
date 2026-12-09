@@ -1,0 +1,1 @@
+SELECT 1 AS c0, toFloat64(CASE WHEN 1 = 0 THEN CAST({p1:Float64} AS Int64) END) AS c1, 1 AS c2, 1 AS c3 FROM t0_611 AS a1

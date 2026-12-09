@@ -3,18 +3,19 @@
 
 use crate::lsp::reading::{for_grammar, scopes, tokens};
 use reylo_engine::scans::Scan;
+use reylo_engine_core::dialect::Dialect as Engine;
 use syntax::Dialect;
 
 /// The lines that report each scan of the statement `sql`, as a compiler reports a place in a file:
 /// `file:line:column:`, then the message (after `warning:` where `warning`), then the statement's
 /// line with the table's name marked.
-pub fn reported(dialect: &str, file: Option<&str>, sql: &str, scans: &[Scan], warning: bool) -> Vec<String> {
+pub fn reported(dialect: Engine, file: Option<&str>, sql: &str, scans: &[Scan], warning: bool) -> Vec<String> {
     use reylo_migrate::commands::paint;
     let grammar = grammar(dialect);
     let mut out = Vec::new();
     for scan in scans {
         let (start, end) = located(grammar, sql, scan);
-        let message = scan.message(database_name(dialect));
+        let message = scan.message(dialect.title());
         let mut lines = crate::analyze::placed(file, sql, start, end, &message, |marks| paint("yellow", &marks));
         // The place in bold, and the label, as a compiler paints them.
         let (place, rest) = lines[0].split_at(lines[0].len() - message.len() - 1);
@@ -25,23 +26,14 @@ pub fn reported(dialect: &str, file: Option<&str>, sql: &str, scans: &[Scan], wa
     out
 }
 
-/// The database, as a scan's message names it.
-pub fn database_name(dialect: &str) -> &'static str {
-    match dialect {
-        "postgres" => "Postgres",
-        "mysql" => "MySQL",
-        "clickhouse" => "ClickHouse",
-        _ => "SQLite",
-    }
-}
-
 /// The grammar a dialect's statements are read with.
-pub fn grammar(dialect: &str) -> Dialect {
+pub fn grammar(dialect: Engine) -> Dialect {
     match dialect {
-        "postgres" => Dialect::Postgres,
-        "mysql" => Dialect::Mysql,
-        "clickhouse" => Dialect::ClickHouse,
-        _ => Dialect::Sqlite,
+        Engine::Postgres => Dialect::Postgres,
+        Engine::Mysql => Dialect::Mysql,
+        Engine::Sqlite => Dialect::Sqlite,
+        Engine::Clickhouse => Dialect::ClickHouse,
+        Engine::Sqlserver => Dialect::SqlServer,
     }
 }
 

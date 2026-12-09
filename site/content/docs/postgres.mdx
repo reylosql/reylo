@@ -466,7 +466,7 @@ Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrel
 
 **Through a `with` query or a subquery**
 
-JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union` or a `*`, it becomes `Json`.
+JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, or a `*` over a join that merges columns with `using`, it becomes `Json`.
 
 <InferenceCard>
 
@@ -922,7 +922,7 @@ How postgres.js runs queries:
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
 - **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](/docs/inference#dynamic-filtering).
 - **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
-- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only.
+- **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. Use postgres.js 4.3.0 or later; on 4.2, a late cancel can stop the connection's next query with `57014`. A cancel can still stop another query already sent on that connection: one the pool queues behind it at `max`, or one run alongside it in a transaction or reserved connection.
 
 ### `pg-promise`
 

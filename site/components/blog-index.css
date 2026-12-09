@@ -3,6 +3,11 @@
    window of what it announces, then the releases as rows led by their version. The window is dark on
    either theme, as the homepage's are. */
 
+.bl {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
 .bl-main {
   max-width: 1000px;
   margin: 0 auto;
@@ -12,9 +17,9 @@
 .bl-h1 {
   margin: 0 0 2rem;
   font-size: clamp(2.25rem, 4.6vw, 3rem);
-  font-weight: 600;
+  font-weight: 550;
   line-height: 1;
-  letter-spacing: -0.04em;
+  letter-spacing: -0.03em;
   color: var(--color-fd-foreground);
 }
 
@@ -59,9 +64,9 @@
 .bl-feat h2 {
   margin: 1rem 0 0;
   font-size: clamp(2rem, 4vw, 2.75rem);
-  font-weight: 600;
-  line-height: 1.02;
-  letter-spacing: -0.04em;
+  font-weight: 550;
+  line-height: 1.04;
+  letter-spacing: -0.03em;
   color: var(--color-fd-foreground);
 }
 
@@ -178,7 +183,7 @@
 
 .bl-releases a {
   display: grid;
-  grid-template-columns: 9.5rem minmax(0, 1fr) auto;
+  grid-template-columns: 9.5rem minmax(0, 1fr);
   gap: 1.75rem;
   align-items: baseline;
   padding: 1.625rem 0;
@@ -204,14 +209,7 @@
   color: var(--color-fd-foreground);
 }
 
-.bl-releases time {
-  font: 0.75rem var(--font-code);
-  letter-spacing: 0.06em;
-  white-space: nowrap;
-  color: var(--color-fd-muted-foreground);
-}
-
-/* Narrower, the card stacks, and a release's date goes under its version. */
+/* Narrower, the card stacks, and each release's summary sits under its version. */
 @media (max-width: 767px) {
   .bl-main {
     padding: 2.5rem 1.25rem 4rem;

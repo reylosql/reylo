@@ -15,7 +15,7 @@ cte_carrier.sql: many () -> { id: int8?, j: jsonb { a: int8[], m: int4 }? }
 cte_rollup_outer.sql: many () -> { j: jsonb { k: unknown?, c: unknown? }? }
 derived_agg_outer.sql: one () -> { j: jsonb { k: unknown?, c: unknown? }? }
 derived_carrier.sql: one () -> { j: jsonb { a: int8[], m: int4, k: text(¬NUL) }? }
-derived_rollup_outer.sql: many () -> { j: jsonb { k: int8?, c: int8, a: int8?[] }? }
+derived_rollup_outer.sql: many () -> { j: jsonb { k: int8?, c: int8, a: int8[] }? }
 distinct_aggregates.sql: one () -> { j: jsonb { s: text(¬NUL), c: int8, a: {text(¬NUL)?}, m: int4? }? }
 empty_table.sql: one () -> { j: jsonb { c: int8, m: int4?, a: int4[]?, s: int8? } }
 empty_table_grouped.sql: one () -> { j: jsonb { c: int8, m: int4, a: int4[] }? }
@@ -50,7 +50,7 @@ no_from_own.sql: many () -> { j: jsonb { m: int4?, c: int8, a: int4[]? } }
 null_funcs_grouped_sub.sql: one () -> { j: jsonb { ni: int4?, y: int4?, m: text(¬NUL)?, c: int8, z: int4? }? }
 order_outer.sql: many () -> { j: jsonb { t: unknown?, s: unknown? }? }
 outer_col_in_inner_agg.sql: many () -> { j: jsonb { m: int8, a: int8[], c: int8 }? }
-own_empty_set.sql: one () -> { j: jsonb? }
+own_empty_set.sql: one () -> { j: jsonb }
 own_rollup.sql: one () -> { j: jsonb? }
 own_rollup_empty.sql: one () -> { j: jsonb? }
 returning_sub.sql: many () -> { j: jsonb { c: int8, m: int4, a: text(¬NUL)[] }? }

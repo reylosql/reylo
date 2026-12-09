@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { builtContent } from './built-content.ts';
 
 /** Where each prompt for a coding agent is written, in an `<AgentPrompt>` card: Reylo's in Setup, and Reylo Migrate's on its intro. */
 export const agentPromptFiles = {
@@ -11,7 +12,7 @@ export const agentPromptFiles = {
  * another page (the docs intro's, a landing's) copies the same text. Run at build time.
  */
 export async function readAgentPrompt(file: string): Promise<string | undefined> {
-  const text = await readFile(file, 'utf8');
+  const text = builtContent(await readFile(file, 'utf8'));
   const prompt = text.match(/<AgentPrompt[^>]*>\s*```text\n([\s\S]*?)\n```\s*<\/AgentPrompt>/)?.[1];
   return prompt === undefined ? undefined : `${prompt}\n`;
 }

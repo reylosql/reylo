@@ -11,11 +11,9 @@
 // `reylo_capture` (REYLO_CAPTURE_POSTGRES, REYLO_CAPTURE_MYSQL and REYLO_CAPTURE_CLICKHOUSE name
 // others; the database is dropped and made again, so its name must start with reylo_capture),
 // SQLite a temporary file. It
-// compiles the syntax the engine does not build yet (typed JSON parameters, `::` on MySQL and
-// SQLite), has the loader's own Session analyze each statement through the dialect's driver, and
-// renders the module exactly as src/mapper.ts does, with each typed JSON parameter's type computed
-// from its schema (scripts/schema-type.ts) where the loader still says `unknown`. An error in a
-// statement a block imports fails the run; one in a statement nothing imports is a warning.
+// has the loader's own Session analyze each statement as written, as the type check reads it, and
+// renders the module exactly as src/mapper.ts does. An error in a statement a block imports fails
+// the run; one in a statement nothing imports is a warning.
 //
 // Each error example (a `sql` block marked `errors`, lib/sql-errors.ts) goes to the content mapper
 // itself, `src/mapper.ts` started as TypeScript starts it (scripts/mapper-diagnostics.ts), on the
@@ -38,13 +36,12 @@ import { queryErrorType, standardColumnsType } from '../../src/module-types.ts';
 import { queryModule } from '../../src/query-module.ts';
 import type { Analysis } from '../../src/engine.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
-import { descriptor } from '../../src/analyze-api.ts';
+import { descriptor } from '../../src/descriptor.ts';
 import { captureNative, capturedNative, collectFiles, plan, isStatement, DIALECT_NAME, SCHEMA_FILE, type Block, type Dialect, type Modules } from '../lib/remark-mapper.ts';
 import { EngineCore } from '../../src/engine-core.ts';
 import { nativeBinary } from '../../src/native.ts';
 import { sitePages } from '../lib/page-files.ts';
 import { isErrorExample, type Errors } from '../lib/sql-errors.ts';
-import { schemaType } from './schema-type.ts';
 import { openMapper, positionOf } from './mapper-diagnostics.ts';
 
 const site = path.resolve(import.meta.dirname, '..');
@@ -94,36 +91,6 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-// ---- The syntax the engine does not build yet ----
-
-const NAME = String.raw`:[A-Za-z_]\w*`;
-const SCHEMA_STRING = String.raw`'((?:[^']|'')*)'`;
-
-/** Each typed JSON parameter of the statement as written: its name and its schema. */
-function jsonParams(sql: string): { name: string; schema: unknown }[] {
-  return [...sql.matchAll(new RegExp(String.raw`\(?(${NAME})\)?::jsonb?\(${SCHEMA_STRING}\)`, 'g'))].map((m) => {
-    const text = m[2]!.replace(/''/g, "'");
-    try {
-      return { name: m[1]!.slice(1), schema: JSON.parse(text) };
-    } catch (e) {
-      throw new Error(`the schema of ${m[1]} is not JSON: ${(e as Error).message}`);
-    }
-  });
-}
-
-/**
- * The statement the engine reads: Postgres `:x::jsonb('…')` → `:x::jsonb`; MySQL `(:x)::json('…')`
- * → `cast(:x as json)`; SQLite `:x::json('…')` → `:x` (each with or without the parentheses). A
- * plain `::type` stays as written: since 2026-10-20 the engine writes it as MySQL's or SQLite's own
- * cast, `CAST(? AS CHAR)` for `::text` on MySQL, which a rewrite to `cast(:x as text)` here broke.
- */
-function compile(sql: string, dialect: Dialect): string {
-  if (dialect === 'postgres') return sql.replace(new RegExp(String.raw`::(jsonb?)\(${SCHEMA_STRING}\)`, 'g'), '::$1');
-  // The parentheses come in a pair or not at all: a call's own, as in `json_table(:x::json('…'), …)`, stays.
-  const json = new RegExp(String.raw`(?:\((${NAME})\)|(${NAME}))::json\(${SCHEMA_STRING}\)`, 'g');
-  return sql.replace(json, (_, wrapped: string | undefined, bare: string | undefined) => (dialect === 'mysql' ? `cast(${wrapped ?? bare} as json)` : (wrapped ?? bare)!));
-}
-
 // ---- The module, as src/mapper.ts renders it ----
 
 /**
@@ -131,13 +98,10 @@ function compile(sql: string, dialect: Dialect): string {
  * (src/query-module.ts): `written` is the file's text, declared as `raw`, and `sql` what the engine reads; the
  * module's `sql` is the engine's compiled text, without the comment naming the file that the run
  * time adds where it sends the statement.
- * One change: a typed JSON parameter takes the type computed from its schema (`json`), where the
- * loader says `unknown`.
  */
-async function render(session: Session, source: string, written: string, sql: string, json: Map<string, string>, strict = session.project.strictParams): Promise<{ text: string; analysis: Analysis; raw: Analysis } | { error: string }> {
+async function render(session: Session, source: string, written: string, sql: string, strict = session.project.strictParams): Promise<{ text: string; analysis: Analysis; raw: Analysis } | { error: string }> {
   const project = session.project;
   const paramType = (q: Analysis['params'][number], rendered: string): string => {
-    if (json.has(q.name)) return json.get(q.name)!;
     if (q.type.kind === 'unknown') return 'unknown';
     return q.nullable ? orNull(rendered) : rendered;
   };
@@ -159,7 +123,7 @@ async function render(session: Session, source: string, written: string, sql: st
   // The mapper places these in the file as errors; a statement on the page must have none.
   if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('; ') };
   if (strict) {
-    const untyped = analysis.params.filter((q) => q.type.kind === 'unknown' && !json.has(q.name));
+    const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
     if (untyped.length) return { error: `nothing types ${untyped.map((q) => `:${q.name}`).join(', ')}` };
   }
   const inferred = analysis.cardinality === 'at_most_one' ? 'maybeOne' : analysis.cardinality;
@@ -362,20 +326,12 @@ try {
       }
       // One statement's module, from a session on the schema it is analyzed against.
       const analyze = async (session: Session, block: Block) => {
+        // The statement as written, as the type check reads it: the engine types a typed JSON parameter itself.
         const written = block.node.value;
-        let sql: string;
-        const json = new Map<string, string>();
-        try {
-          sql = compile(written, dialect);
-          for (const p of jsonParams(written)) json.set(p.name, schemaType(p.schema as never, dialect, `:${p.name}`));
-        } catch (e) {
-          report(block, (e as Error).message);
-          return;
-        }
         // A block that shows what `allow_untyped_params: true` gives says so with `strict="false"`, and is
         // analyzed as such a project would be; every other block must type each parameter.
         const strict = !/(?:^|\s)strict="false"(?:\s|$)/.test(block.node.meta ?? '') && session.project.strictParams;
-        const result = await render(session, block.name ?? 'query.sql', `${written}\n`, `${sql}\n`, json, strict);
+        const result = await render(session, block.name ?? 'query.sql', `${written}\n`, `${written}\n`, strict);
         if ('error' in result) {
           report(block, result.error);
           return;
@@ -494,12 +450,9 @@ const before = existsSync(capturesFile) ? (JSON.parse(readFileSync(capturesFile,
 const keyOf = (c: { dialect: string; name: string; hash: string }) => `${c.dialect}\0${c.name}\0${c.hash}`;
 const rust = new Map<string, InferenceCapture['rust']>();
 const renderer = process.env.REYLO_DOCS_RUST;
-// The Rust crate types no SQL Server statement, since sqlx has no SQL Server driver.
-for (const c of inference) if (c.dialect === 'sqlserver') rust.set(keyOf(c), { error: 'The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.' });
-// The Rust crate types no ClickHouse statement, since sqlx has no ClickHouse driver.
-for (const c of inference) if (c.dialect === 'clickhouse') rust.set(keyOf(c), { error: 'The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.' });
 if (renderer) {
-  const input = inference.filter((c) => c.dialect !== 'clickhouse' && c.dialect !== 'sqlserver').map((c) => JSON.stringify({ key: keyOf(c), dialect: c.dialect, analysis: c.raw })).join('\n');
+  // Every card goes to the renderer, a database the crate types none of too: it says why, as the attribute does.
+  const input = inference.map((c) => JSON.stringify({ key: keyOf(c), dialect: c.dialect, analysis: c.raw })).join('\n');
   const run = spawnSync(renderer, [], { input, encoding: 'utf8', maxBuffer: 1 << 28 });
   if (run.status !== 0) fail(`REYLO_DOCS_RUST (${renderer}) exited ${run.status}: ${run.stderr}`);
   for (const line of run.stdout.split('\n').filter(Boolean)) {

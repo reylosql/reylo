@@ -3,7 +3,7 @@
 //! the type (`bigint`, `tinyint(1)`, `datetime`).
 
 use crate::api::MysqlColumn;
-use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, InstantType, IntegerType, Kind, Slot, Size, TextType, Type, MICROSECOND};
+use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, Slot, Size, TextType, Type, MICROSECOND};
 
 /// The protocol's flag for an UNSIGNED integer column.
 const UNSIGNED: u32 = 32;
@@ -26,6 +26,25 @@ pub(crate) fn set() -> Type {
 /// MySQL's `ENUM`: one of its labels, where they are known, else text.
 pub(crate) fn enumeration(labels: Option<Vec<String>>) -> Type {
     labels.map_or_else(Type::text, Type::text_of).named("enum")
+}
+
+/// A spatial column's type as `information_schema.columns` declares it, which the prepare leaves
+/// out: the shape its `data_type` names and the SRID its `SRID` attribute fixes (`srs_id`), each
+/// of which MySQL holds every value the column stores to. A `GEOMETRY` column holds any shape, and
+/// so does a `GEOMCOLLECTION`, which stores a MultiPoint, a MultiLineString or a MultiPolygon as
+/// it is. None for a `data_type` that is no spatial type.
+pub(crate) fn spatial(data_type: &str, srid: Option<i64>) -> Option<Type> {
+    let subtype = match data_type {
+        "geometry" | "geomcollection" | "geometrycollection" => None,
+        "point" => Some(GeometrySubtype::Point),
+        "linestring" => Some(GeometrySubtype::Linestring),
+        "polygon" => Some(GeometrySubtype::Polygon),
+        "multipoint" => Some(GeometrySubtype::Multipoint),
+        "multilinestring" => Some(GeometrySubtype::Multilinestring),
+        "multipolygon" => Some(GeometrySubtype::Multipolygon),
+        _ => return None,
+    };
+    Some(Type::new(Kind::Geometry(GeometryType { srid, subtype, ..GeometryType::default() })).named(data_type))
 }
 
 /// MySQL's `SET`: each of its members once, one of its labels where they are known.
@@ -509,5 +528,18 @@ mod tests {
         assert_eq!(widened(&bigint(), true).unwrap().short(), "bigint | double | decimal | text");
         assert_eq!(widened(&date(), false).unwrap().short(), "text | date | datetime | time");
         assert!(widened(&Type::text(), false).is_none());
+    }
+
+    #[test]
+    fn a_spatial_columns_shape_and_srid_are_read_from_its_definition() {
+        let geometry = |data_type: &str, srid: Option<i64>| match spatial(data_type, srid).map(|t| (t.label, t.kind)) {
+            Some((label, Kind::Geometry(g))) => Some((label.unwrap_or_default(), g.subtype, g.srid)),
+            _ => None,
+        };
+        assert_eq!(geometry("point", Some(4326)), Some(("point".to_string(), Some(GeometrySubtype::Point), Some(4326))));
+        assert_eq!(geometry("geometry", None), Some(("geometry".to_string(), None, None)));
+        assert_eq!(geometry("geomcollection", Some(0)), Some(("geomcollection".to_string(), None, Some(0))));
+        assert_eq!(geometry("multipolygon", None), Some(("multipolygon".to_string(), Some(GeometrySubtype::Multipolygon), None)));
+        assert_eq!(geometry("varchar", None), None);
     }
 }

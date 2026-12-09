@@ -3,7 +3,7 @@
 --   alter table accounts drop column old_code;
 --   alter table accounts add column code integer not null;
 alter table accounts rename column old_code to code;
-alter table accounts add constraint code_not_null check (code is not null) not valid;
+alter table accounts add constraint code_not_null check (code is distinct from null) not valid;
 -- file 2 of 2
 alter table accounts validate constraint code_not_null;
 alter table accounts alter column code set not null;

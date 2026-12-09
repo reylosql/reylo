@@ -1,0 +1,1 @@
+with a as (select agent_id, min(created_at) as since from agent_rows group by agent_id), b as (select agent_id, count(*) as n from agent_rows group by agent_id) select * from a join b on a.agent_id = b.agent_id

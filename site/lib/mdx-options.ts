@@ -19,6 +19,7 @@ export async function mdxOptions(environment: Environment) {
   const { rehypeErrorSections } = await import('./sql-errors.ts');
   const { terminal, terminalColors } = await import('./terminal.ts');
   const { rehypeTerminalDiff } = await import('./rehype-terminal-diff.ts');
+  const { rehypeReleaseAppendix } = await import('./rehype-release-appendix.ts');
   // The GitHub themes Darjeeling uses, with the colours of the CLI's own output added for ```terminal blocks.
   const { bundledThemes } = await import('shiki');
   const theme = async (name: 'github-light' | 'github-dark', extra: typeof terminalColors.dark) => {
@@ -29,6 +30,6 @@ export async function mdxOptions(environment: Environment) {
   const { tableHovers } = await import('./table-hovers.ts');
   const options = await docsMdxOptions(environment, { remarkPlugins: [remarkAlerts, remarkTypedefs, remarkMapper], twoslash: reyloTwoslash(), langs: ['shellscript', 'sql', terminal], themes, transformers: [tableHovers] });
   // After Darjeeling's rehypeSections: each inference card's section Markdown carries its types, and
-  // each error example its errors.
-  return { ...options, rehypePlugins: [...(options.rehypePlugins ?? []), rehypeTerminalDiff, rehypeInferenceCardSections, rehypeErrorSections] };
+  // each error example its errors. Release blog appendices wrap after section Markdown is captured.
+  return { ...options, rehypePlugins: [...(options.rehypePlugins ?? []), rehypeTerminalDiff, rehypeInferenceCardSections, rehypeErrorSections, rehypeReleaseAppendix] };
 }

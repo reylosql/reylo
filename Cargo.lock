@@ -542,7 +542,7 @@ version = "0.0.0"
 dependencies = [
  "reylo",
  "reylo-build",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "tokio",
 ]
 
@@ -552,7 +552,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "reylo",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "tokio",
 ]
 
@@ -561,7 +561,7 @@ name = "demo-mysql"
 version = "0.0.0"
 dependencies = [
  "reylo",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "tokio",
 ]
 
@@ -574,7 +574,7 @@ dependencies = [
  "reylo",
  "serde",
  "serde_json",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "tokio",
 ]
 
@@ -583,7 +583,7 @@ name = "demo-sqlite"
 version = "0.0.0"
 dependencies = [
  "reylo",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "tokio",
 ]
 
@@ -1121,6 +1121,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashlink"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1548,9 +1557,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.37.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -1996,11 +2005,11 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "postgres-protocol"
-version = "0.6.12"
+version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "byteorder",
  "bytes",
  "fallible-iterator 0.2.0",
@@ -2014,9 +2023,9 @@ dependencies = [
 
 [[package]]
 name = "postgres-types"
-version = "0.2.14"
+version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
 dependencies = [
  "bytes",
  "fallible-iterator 0.2.0",
@@ -2297,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "reylo"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -2309,7 +2318,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx 0.8.6",
- "sqlx 0.9.0",
+ "sqlx 0.9.1",
  "time",
  "tokio",
  "uuid",
@@ -2317,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-build"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "glob",
  "mysql_async",
@@ -2336,7 +2345,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "flate2",
  "regex",
@@ -2356,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "azure_core",
  "azure_identity",
@@ -2389,11 +2398,11 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-build"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "reylo-engine-clickhouse"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -2403,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "reylo-engine-build",
@@ -2415,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-mysql"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "mysql_async",
  "reylo-engine-build",
@@ -2428,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-postgres"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -2441,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-sqlite"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cc",
  "reylo-engine-build",
@@ -2454,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-sqlserver"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -2465,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-macros"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2476,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-migrate"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cc",
  "futures-util",
@@ -2499,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-migrate-wasm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reylo-engine-core",
  "reylo-migrate",
@@ -2527,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-sql"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reylo-engine-build",
  "serde",
@@ -2608,24 +2617,23 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "rusqlite"
-version = "0.39.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0d2b0146dd9661bf67bb107c0bb2a55064d556eeb3fc314151b957f313bcd4e"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags",
  "fallible-iterator 0.3.0",
  "fallible-streaming-iterator",
- "hashlink 0.11.1",
+ "hashlink 0.12.2",
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
@@ -3015,14 +3023,12 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -3060,14 +3066,14 @@ dependencies = [
 
 [[package]]
 name = "sqlx"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "378620ccc25c62c89d8be1c819e76a88d59bdcc3304733330788948e619bfd71"
+checksum = "edb1dddfbdfe5fb99dba0541a87b2edb8adbd59e45815db22d32d4fbbb8813dd"
 dependencies = [
- "sqlx-core 0.9.0",
- "sqlx-macros 0.9.0",
- "sqlx-mysql 0.9.0",
- "sqlx-postgres 0.9.0",
+ "sqlx-core 0.9.1",
+ "sqlx-macros 0.9.1",
+ "sqlx-mysql 0.9.1",
+ "sqlx-postgres 0.9.1",
  "sqlx-sqlite",
 ]
 
@@ -3109,9 +3115,9 @@ dependencies = [
 
 [[package]]
 name = "sqlx-core"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb"
+checksum = "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -3136,7 +3142,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "smallvec",
  "thiserror 2.0.20",
  "time",
@@ -3163,14 +3169,14 @@ dependencies = [
 
 [[package]]
 name = "sqlx-macros"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd2b84f2bc39a5705ef27ec785a11c934a41bbd4a24941e257927cddc26b60bf"
+checksum = "bf62c58a1e7fd6031ee684eee21d07572f5aebe71c273a01ae4f04eeeba47c47"
 dependencies = [
  "proc-macro2",
  "quote",
- "sqlx-core 0.9.0",
- "sqlx-macros-core 0.9.0",
+ "sqlx-core 0.9.1",
+ "sqlx-macros-core 0.9.1",
  "syn 2.0.119",
 ]
 
@@ -3200,9 +3206,9 @@ dependencies = [
 
 [[package]]
 name = "sqlx-macros-core"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb8d96de5fdc85a5c4ec813432b523ec637e80ba98f046555f75f7908ddac7c3"
+checksum = "c1ff75c9d609ac84aa8a3e0d92b5c0c54bf541a7f70db492fb40c9a4bea792c8"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -3213,10 +3219,10 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "sqlx-core 0.9.0",
- "sqlx-mysql 0.9.0",
- "sqlx-postgres 0.9.0",
+ "sha2 0.11.0",
+ "sqlx-core 0.9.1",
+ "sqlx-mysql 0.9.1",
+ "sqlx-postgres 0.9.1",
  "sqlx-sqlite",
  "syn 2.0.119",
  "tokio",
@@ -3269,9 +3275,9 @@ dependencies = [
 
 [[package]]
 name = "sqlx-mysql"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90b8020fe17c5f2c245bfa2505d7ef59c5604839527c740266ad2214acebea27"
+checksum = "19eeb93b96eb10a3a59dfb436f3daf87d2fc41168ed9e9dc153ec8257dd6a761"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -3291,7 +3297,7 @@ dependencies = [
  "serde",
  "sha1 0.11.0",
  "sha2 0.11.0",
- "sqlx-core 0.9.0",
+ "sqlx-core 0.9.1",
  "thiserror 2.0.20",
  "time",
  "tracing",
@@ -3340,9 +3346,9 @@ dependencies = [
 
 [[package]]
 name = "sqlx-postgres"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87a2bdd6e83f6b3ea525ca9fee568030508b58355a43d0b2c1674d5f79dcd65e"
+checksum = "b0e9e02f764a1fe640eeefc8eb33eeddd274204654ec9f2db8ff851a1dee2364"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -3370,7 +3376,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "smallvec",
- "sqlx-core 0.9.0",
+ "sqlx-core 0.9.1",
  "stringprep",
  "thiserror 2.0.20",
  "time",
@@ -3381,9 +3387,9 @@ dependencies = [
 
 [[package]]
 name = "sqlx-sqlite"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "488e99c397a62007e4229aec669a179816339afc6d2620ca6fa420dbee2e982c"
+checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi",
  "chrono",
@@ -3398,7 +3404,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sqlx-core 0.9.0",
+ "sqlx-core 0.9.1",
  "thiserror 2.0.20",
  "time",
  "tracing",
@@ -3676,9 +3682,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-postgres"
-version = "0.7.18"
+version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3"
+checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
 dependencies = [
  "async-trait",
  "byteorder",

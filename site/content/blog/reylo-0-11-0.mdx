@@ -1,0 +1,303 @@
+---
+title: "Reylo v0.11.0"
+description: "JavaScript codecs, SQL Server support in preview, third-party code generators over JSON-RPC, AbortSignal cancellation, Cloudflare D1 batches, schema-scoped Postgres migrations, js.drivers, and reylo lint watch mode."
+date: 2026-12-08
+release: v0.11.0
+---
+
+Reylo v0.11.0 ships opt-in JavaScript codecs, preview SQL Server support, custom code generators, query cancellation, Cloudflare D1 batches, and schema-scoped Postgres migrations ([Upgrading from v0.10.0](#upgrading-from-v0100)).
+
+- [JavaScript codecs](#javascript-codecs) for `Temporal`, `decimal.js`, `GeoJSON`, typed arrays, and more
+- [SQL Server, in preview](#sql-server-in-preview) with T-SQL batch analysis, `mssql` execution, and migrations
+- [Third-party code generators](#third-party-code-generators) over stdio JSON-RPC in any language
+- [Query cancellation with AbortSignal](#query-cancellation-with-abortsignal) and [Cloudflare D1 batches](#cloudflare-d1-batches)
+- [Schema-scoped Postgres migrations](#schema-scoped-postgres-migrations), [`js.drivers`](#driver-narrowing-with-jsdrivers), and [`reylo lint --watch`](#expanded-reylo-lint-and---watch)
+
+## JavaScript codecs
+
+Configure [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs) in `.reylo.yaml` to map families of SQL values onto exact JavaScript types across both results and parameters ([#385](https://github.com/reylosql/reylo/pull/385)):
+
+```yaml title=".reylo.yaml"
+js:
+  codecs:
+    decimal: decimal.js  # or bignumber.js, big.js, number, or string (the default)
+    bytes: string  # base64, or Uint8Array (the default)
+    date: Temporal.PlainDate  # or string (the default)
+    time: Temporal.PlainTime  # or string (the default)
+    datetime: Temporal.PlainDateTime  # or string (the default)
+    instant: Temporal.Instant  # or string (the default)
+    duration: Temporal.Duration  # or string (the default)
+    set: Array  # or Set (the default)
+    vector: TypedArray  # number[] if left out
+    geometry: GeoJSON  # the database's encoding if left out
+    inet: ip-address  # string if left out
+```
+
+Any family left out keeps its default representation. Configured codecs apply to input parameters, row results, arrays, Postgres row values, ClickHouse tuples and maps, and structured parameters while leaving values inside built JSON documents untouched. Rather than silently losing precision or information, a codec throws with the column name on unrepresentable values: `number` refuses decimals it can't round-trip digit for digit, `Temporal` classes refuse `infinity` or mixed-sign intervals, `big.js` refuses `NaN` and `infinity`, and `GeoJSON` refuses M coordinates and curves.
+
+Supported families per dialect:
+
+| Dialect | Codec families |
+| --- | --- |
+| Postgres | `decimal`, `bytes`, `date`, `time`, `datetime`, `instant`, `duration`, `vector`, `geometry`, `inet` |
+| MySQL | `decimal`, `bytes`, `date`, `datetime`, `duration`, `set`, `vector`, `geometry` |
+| SQLite | `bytes` |
+| ClickHouse | `decimal`, `date`, `instant` |
+| SQL Server | `decimal` (with tedious's `decimalAsString`), `bytes`, `date`, `time`, `datetime` |
+
+## SQL Server, in preview
+
+Reylo now types queries, executes them through `mssql`, and runs migrations on [SQL Server](https://reylo.dev/docs/sqlserver) 2019 and later and Azure SQL in preview; its types and parameter syntax may still change ([#272](https://github.com/reylosql/reylo/pull/272)):
+
+```sql title="orders_by_user.sql"
+select u.id, u.name,
+  isnull((
+    select o.id, o.total, o.ships_on
+    from orders o
+    where o.user_id = u.id
+    order by o.id
+    for json path
+  ), '[]') as orders
+from users u
+```
+
+Analysis describes parameters through `sp_describe_undeclared_parameters` and columns through `sys.dm_exec_describe_first_result_set`, narrowing nullability and cardinality across T-SQL batches (variables, table variables, `if`, `while`, and `exec`). Both `@name` and `:name` parameters work, and nested JSON shapes are inferred from `for json path`, `json_object`, and `json_array`:
+
+- Connections support SQL Server logins and Microsoft Entra ID via `authentication=` (`ActiveDirectoryDefault`, `ActiveDirectoryAzureCli`, `ActiveDirectoryManagedIdentity`, `ActiveDirectoryWorkloadIdentity`, and `ActiveDirectoryServicePrincipal`).
+- Migrations run `reylo migrate` and `reylo db` over `GO`-delimited batches, system-versioned tables, and computed-column rebuilds (`migrate.exclude`, `migrate(pool)`, lock warnings, and dry-run constraint row counts are not yet in preview).
+- Until `tedious` ships [tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839) and [tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840), `.run()` throws on `decimal`, `numeric`, `money`, `smallmoney`, and `datetimeoffset` columns rather than returning rounded or shifted values.
+
+## Third-party code generators
+
+Register custom code generators under [`generators`](https://reylo.dev/docs/configuration#generators) in `.reylo.yaml` and run them with `reylo generate` over stdio JSON-RPC ([#762](https://github.com/reylosql/reylo/pull/762)):
+
+```yaml title=".reylo.yaml"
+generators:
+  zod:
+    command: [node, scripts/gen-zod.ts]
+    options:
+      out: src/zod.ts
+```
+
+In TypeScript or JavaScript, `defineGenerator()` from `reylo/generator` reads stdin, writes the JSON-RPC reply, and routes `console.log()` calls to stderr:
+
+```ts title="scripts/gen-zod.ts"
+import { writeFileSync } from "node:fs";
+import { defineGenerator } from "reylo/generator";
+
+defineGenerator(({ schema, queries, options }) => {
+  const out = String(options?.out ?? "src/generated.ts");
+  const header = `// ${schema.tables.length} tables, ${queries.length} queries\n`;
+  const names = schema.tables.map((t) => JSON.stringify(t.name)).join(" | ");
+  writeFileSync(out, `${header}export type TableName = ${names || "never"};\n`);
+  return { files: [out] };
+});
+```
+
+Generators in any language speak one-shot NDJSON JSON-RPC 2.0 on stdio from the project root with your resolved `.env` environment, forwarding stderr directly to the terminal. Each receives the full database schema (tables, views, typed columns, keys, indexes, checks, named types, and dialect extras across Postgres, MySQL, SQLite, SQL Server, and ClickHouse) alongside every analyzed query descriptor. Running `reylo generate` invokes all configured generators in order, `reylo generate <name>` runs one, optional paths scope `queries` while still sending the full `schema`, and schema-only projects with zero `.sql` files are supported.
+
+## Query cancellation with AbortSignal
+
+Both `.run()` and `.try()` now accept an optional `{ signal }` argument to cancel statements with an `AbortSignal` ([#721](https://github.com/reylosql/reylo/pull/721), [#760](https://github.com/reylosql/reylo/pull/760)):
+
+```ts
+const controller = new AbortController();
+const user = await getUser.run(db, { id: 1 }, { signal: controller.signal });
+
+// parameterless queries pass {} (or undefined) before options
+await listPosts.run(db, {}, { signal: AbortSignal.timeout(5000) });
+```
+
+Already-aborted signals reject with `signal.reason` without contacting the database, and in-flight cancellations reject with `signal.reason` instead of driver cancel errors (including on `.try()`). Cancellation forwards to `postgres.js` 4.2's `signal()`, ClickHouse `KILL QUERY`, Knex pool waits, and read-only queries on Drizzle Postgres pools, Neon HTTP `neon()`, and `mysql2`; drivers without native cancellation check `signal.aborted` before sending. Calling `.runSync()`, `.trySync()`, or `.with()` with `{ signal }` is refused, and passing a bare `AbortSignal`, an unknown option key, or `signal` inside `params` rejects with a `TypeError`.
+
+## Cloudflare D1 batches
+
+Queries now expose `.bind(params)` alongside a root `batch()` export from `reylo` to execute bound statements atomically through Cloudflare D1's `batch()` ([#745](https://github.com/reylosql/reylo/pull/745), closes [#742](https://github.com/reylosql/reylo/issues/742)):
+
+```ts
+import { batch } from "reylo";
+
+const [, ended] = await batch(env.DB, [
+  changeEmail.bind({ email, updated_at: now, id }),
+  endOtherSessions.bind({ account_id: id, kept_id: sessionId }),
+]);
+```
+
+Calling `batch()` checks and encodes every parameter before sending and resolves to a tuple matching each bound query's `.run()` return type (or an array when built with `.map()`). It accepts a D1 database binding, a session from `.withSession()`, or a Drizzle connection over D1, refusing other clients with an error pointing to their own transactions. A failing statement rejects with D1's error without writing anything, a decode error after D1 commits starts with `"The batch committed"`, and each statement publishes on Reylo's tracing channel.
+
+## Schema-scoped Postgres migrations
+
+On Postgres, Reylo Migrate now owns only the schemas your migrations populate, letting multiple applications or Reylo projects share one database without tripping drift checks ([#779](https://github.com/reylosql/reylo/pull/779)):
+
+```sql title="reylo/schema.sql"
+create schema app;
+
+create table app.repos (
+  id bigint primary key,
+  name text not null
+);
+```
+
+Schema ownership flows through every lockfile and deploy command:
+
+- Running `reylo migrate dev`, `lock`, `history push`, `history pull`, or `init` records `schemas: [...]` in `reylo/reylo.lock` (`version: 2`), scoping `deploy`, `deploy --dry-run`, `status`, `history push`, and `migrate()` to those schemas and placing each project's `__reylo_migrations` table in its own schema.
+- Deploys refuse schemas that already hold another app's objects (`schema-held`), and dry runs and deploys refuse and roll back migrations (even with `cascade`) that would drop an object another app's view, foreign key, trigger, policy, or index depends on.
+- Passing `--schema` to `reylo migrate init` or `reylo db introspect` adopts individual schemas on a shared database without refusing populated sibling schemas.
+
+## Driver narrowing with js.drivers
+
+Generated files from `reylo generate typescript` now keep only the drivers declared in `package.json`, matching bundler plugins, and projects can override driver detection with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers) in `.reylo.yaml` ([#749](https://github.com/reylosql/reylo/pull/749), closes [#744](https://github.com/reylosql/reylo/issues/744)):
+
+```yaml title=".reylo.yaml"
+js:
+  drivers: [d1]
+```
+
+A Cloudflare Worker declaring `wrangler` automatically narrows from twelve SQLite drivers to three (`node:sqlite`, D1, and Durable Objects), and setting `js.drivers: [d1]` shrinks a D1 query bundle from 40.7 KB to 32.6 KB minified (~2.4 KB gzipped saved). The option accepts npm driver and adapter names alongside `node:sqlite`, `bun:sqlite`, `bun`, `d1`, and `durable-object`, controlling bundles, generated files, and SQLite statement checks during type checking.
+
+## Expanded reylo lint and --watch
+
+The `reylo lint` command now reports every statement error in `reylo analyze`'s format, covers ClickHouse and SQL Server, and adds `--watch` for local iteration ([#770](https://github.com/reylosql/reylo/pull/770)):
+
+```terminal
+$ reylo lint queries
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+queries/post.sql:3:25: operator does not exist: text = integer (42883)
+  join users u on u.email = p.author_id
+                          ^
+
+✗ Errors in 2 of 3 statements
+```
+
+It catches syntax, catalog, and untyped-parameter errors across all five dialects while keeping unindexed filter and join checks on Postgres, MySQL, and SQLite, streaming each finding as statements finish so earlier diagnostics survive a mid-run disconnect. Running `reylo lint --watch` re-checks statements whenever `.sql`, `.reylo.yaml`, or `.env` files change, keeping idle serverless databases asleep between saves.
+
+## Column navigation and shorter hovers
+
+The TypeScript content mapper now maps each row property directly onto its column name in `.sql` files and renders shorter, file-named query hovers ([#751](https://github.com/reylosql/reylo/pull/751) by [@JoviDeCroock](https://github.com/JoviDeCroock), closes [#741](https://github.com/reylosql/reylo/issues/741); [#730](https://github.com/reylosql/reylo/pull/730), [#734](https://github.com/reylosql/reylo/pull/734)):
+
+```ts
+(alias) const listTodos: Query<{
+    owner: string;
+}, {
+    id: number;
+    title: string;
+}, "many", "postgres", QueryError> & {
+    readonly sql: typeof sql;
+    readonly raw: typeof raw;
+    readonly source: string;
+    readonly "~standard": StandardQuery;
+}
+```
+
+Jumping to a property like `user.email` opens `email` in the `.sql` select list instead of the whole statement, and find references on a column name in `.sql` lists TypeScript call sites across all five dialects ([#751](https://github.com/reylosql/reylo/pull/751)). Imported queries declare themselves under their camelCase filename instead of `query` ([#730](https://github.com/reylosql/reylo/pull/730)), and expanded decoder types in hovers and emitted `.d.ts` files are replaced by a named `StandardQuery` export (and `<query>.StandardQuery` in `reylo generate typescript`) ([#734](https://github.com/reylosql/reylo/pull/734)).
+
+## Non-blocking Postgres migrations and clearer readouts
+
+Reylo Migrate now splits more Postgres constraint changes into non-blocking migration files, warns in `--dry-run` when narrowing conversions or data writes can fail on live rows, and prints shorter, verb-led CLI readouts ([#775](https://github.com/reylosql/reylo/pull/775), [#786](https://github.com/reylosql/reylo/pull/786), [#736](https://github.com/reylosql/reylo/pull/736), closes [#731](https://github.com/reylosql/reylo/issues/731); [#769](https://github.com/reylosql/reylo/pull/769)):
+
+```sql
+-- file 1
+alter table plain add constraint b_not_null check (b is not null) not valid;
+-- file 2
+create unique index concurrently plain_pkey on plain (b);
+-- file 3
+alter table plain validate constraint b_not_null;
+alter table plain alter column b set not null;
+alter table plain drop constraint b_not_null;
+alter table plain add constraint plain_pkey primary key using index plain_pkey;
+```
+
+Primary keys added over nullable columns, unique and primary keys with storage parameters or tablespaces, and Postgres 18 named `NOT NULL` constraints now split across non-blocking files instead of requiring `--blocking`, while newly caught partition and table scans emit `!` warnings ([#775](https://github.com/reylosql/reylo/pull/775), [#786](https://github.com/reylosql/reylo/pull/786)).
+
+Two companion improvements clarify dry runs and CLI output:
+
+- Running `reylo migrate deploy --dry-run` warns when narrowing column conversions, enum or domain changes, or DML writes touch non-empty target tables, and follows whole-table copies on SQLite so type changes report real conversion warnings instead of false table-drop warnings ([#736](https://github.com/reylosql/reylo/pull/736), [#746](https://github.com/reylosql/reylo/pull/746)).
+- The `reylo migrate new` command lists changed objects by name with verb-led summary and risk lines, renders in-place diffs on one `~` line, and keeps `--url <url>` in suggested fix commands ([#732](https://github.com/reylosql/reylo/pull/732), [#735](https://github.com/reylosql/reylo/pull/735), [#737](https://github.com/reylosql/reylo/pull/737), [#768](https://github.com/reylosql/reylo/pull/768), [#769](https://github.com/reylosql/reylo/pull/769)).
+
+## Upgrading from v0.10.0
+
+These are the major breaking changes most upgrading projects can hit. Smaller typing refinements, edge-case refusals, and dialect fixes are listed in [Changelog](#changelog).
+
+### Reylo Engine
+
+- [`#749`](https://github.com/reylosql/reylo/pull/749) Generated files from `reylo generate typescript` now include only drivers declared in `package.json`. Projects that import a generated file from an environment whose driver isn't listed in the workspace's `package.json` (such as a Supabase Edge Function using `deno.json`) must list those drivers under `js.drivers` in `.reylo.yaml` and regenerate.
+- [`#782`](https://github.com/reylosql/reylo/pull/782) On ClickHouse (preview), type checking queries that read tables now requires a user allowed to change settings (`readonly = 0` or `readonly = 2`). A `readonly = 1` user is refused on table-reading queries, and statements setting `additional_table_filters` in their own `SETTINGS` clause are refused.
+
+### Reylo Migrate
+
+- [`#756`](https://github.com/reylosql/reylo/pull/756) [`#757`](https://github.com/reylosql/reylo/pull/757) The first `reylo migrate status` and `reylo migrate deploy` after upgrading print `"Couldn't check whether this database still matches its migrations"`. The catalog reader version bumped for partition handling; run `reylo migrate deploy --dry-run` to inspect, and the next `deploy` writes an updated fingerprint.
+- [`#779`](https://github.com/reylosql/reylo/pull/779) On Postgres, `reylo/reylo.lock` moves to `version: 2` once `schemas:` is written, and shared databases gain two deploy refusals. Older Reylo versions refuse a `version: 2` lock, so upgrade CI and deploy environments together. Deploying into a schema that already holds another app's objects is now refused (`schema-held`), and migrations that drop an object another app's view, foreign key, trigger, policy, or index depends on are refused and rolled back even with `cascade`.
+- [`#763`](https://github.com/reylosql/reylo/pull/763) On Amazon Aurora DSQL (preview) and Turso Cloud / libSQL servers, migrations now hold a run-wide lock row in `__reylo_migrations_lock`. A second concurrent run is refused immediately even when pending migrations differ, and a killed run (crash, Ctrl-C, or cancelled CI job) leaves the row until cleared with `reylo migrate release` once nothing else is running. Upgrade every machine deploying to the same database together, since older Reylo versions ignore the hold.
+
+## Changelog
+
+Every substantive change since v0.10.0, grouped by area.
+
+### Core and runtime
+
+- [`#385`](https://github.com/reylosql/reylo/pull/385) Announce and document opt-in JavaScript codecs under `js.codecs` in `.reylo.yaml` (`decimal`, `bytes`, `date`, `time`, `datetime`, `instant`, `duration`, `set`, `vector`, `geometry`, and `inet`), with live test coverage added for ClickHouse and SQL Server.
+- [`#762`](https://github.com/reylosql/reylo/pull/762) Add third-party code generators under `generators:` in `.reylo.yaml` over stdio JSON-RPC, with `defineGenerator()` and `runGenerator()` from `reylo/generator`.
+- [`#721`](https://github.com/reylosql/reylo/pull/721) [`#760`](https://github.com/reylosql/reylo/pull/760) Add `AbortSignal` cancellation to `.run()` and `.try()` via `{ signal }`, refusing `{ signal }` on `.runSync()`, `.trySync()`, and `.with()`.
+- [`#749`](https://github.com/reylosql/reylo/pull/749) Narrow `reylo generate typescript` output to declared drivers, add `js.drivers` in `.reylo.yaml`, and unify package-to-driver detection across bundles and type checks (closes [#744](https://github.com/reylosql/reylo/issues/744)).
+- [`#751`](https://github.com/reylosql/reylo/pull/751) Map each row property onto its column name in `.sql` for go-to-definition and find references across all five dialects, by [@JoviDeCroock](https://github.com/JoviDeCroock) (closes [#741](https://github.com/reylosql/reylo/issues/741)).
+- [`#730`](https://github.com/reylosql/reylo/pull/730) [`#734`](https://github.com/reylosql/reylo/pull/734) Declare each imported `.sql` query under its camelCase filename and export `StandardQuery` for shorter hovers and declaration emit.
+- [`#770`](https://github.com/reylosql/reylo/pull/770) Report every statement error in `reylo lint` (including ClickHouse and SQL Server), add `--watch`, and stream findings as statements finish.
+- [`#737`](https://github.com/reylosql/reylo/pull/737) [`#776`](https://github.com/reylosql/reylo/pull/776) [`#777`](https://github.com/reylosql/reylo/pull/777) Shorten and simplify CLI messages across `reylo`, wrap every command's `--help` at 80 columns, and fix exhaustive dialect handling in CLI diagnostics.
+- [`#771`](https://github.com/reylosql/reylo/pull/771) Handle lock waits consistently across every engine round, capping plan queries at 1 s and SQL Server and ClickHouse lock waits at 10 s.
+- [`#784`](https://github.com/reylosql/reylo/pull/784) Infer `at_most_one` cardinality for row comparisons and single-row `IN` / `VALUES` subqueries across Postgres, MySQL, and SQLite.
+- [`#750`](https://github.com/reylosql/reylo/pull/750) Infer non-null parameter types when writing to columns that feed generated columns constrained non-null by `CHECK` across Postgres, MySQL, and SQLite, and refuse uncast MySQL parameters inside an aggregate's `CASE` without `ELSE`.
+- [`#748`](https://github.com/reylosql/reylo/pull/748) Redesign `/play` on reylo.dev with a three-pane schema, query, and types layout, featured examples, one-click edits, and a JSON descriptor toggle.
+
+### Postgres
+
+- [`#790`](https://github.com/reylosql/reylo/pull/790) Close nullability and cardinality precision gaps from real-world queries: `SELECT *` / `RETURNING *` beside outer joins, bare column names across multiple `FROM` items, `GROUPING SETS`, `ANY` and subquery `IN` predicates, outer-joined derived tables, select-list set-returning functions (plus side-by-side padding soundness), chained `WITH` cardinality, boolean conjuncts and inner-join partial-index keys, `UNIQUE NULLS NOT DISTINCT`, and `CHECK`-fixed keys.
+- [`#755`](https://github.com/reylosql/reylo/pull/755) Type arrays built from enums, domains, and ranges with non-null elements, by [@SirajChokshi](https://github.com/SirajChokshi).
+- [`#728`](https://github.com/reylosql/reylo/pull/728) Pin unique keys matched by row subqueries and unify built-in aggregate window-frame nullability rules.
+- [`#787`](https://github.com/reylosql/reylo/pull/787) Upgrade `tokio-postgres` to 0.7.19, dropping the local playground patch and fixing type lookups for enums, composites, and domains when a schema ahead of `pg_catalog` in `search_path` defines its own `=` or `>`.
+
+### SQLite and Turso
+
+- [`#745`](https://github.com/reylosql/reylo/pull/745) Add `.bind(params)` and `batch()` from `reylo` to run bound queries atomically through Cloudflare D1's `batch()` (closes [#742](https://github.com/reylosql/reylo/issues/742)).
+- [`#791`](https://github.com/reylosql/reylo/pull/791) Refuse SQLite queries returning six or more columns sharing one name (where SQLite assigns random suffixes from the fifth repeat onward) until the columns are aliased.
+- [`#766`](https://github.com/reylosql/reylo/pull/766) Update the Drizzle documentation for all supported SQLite drivers and custom SQL under `migrate.schema` (closes [#754](https://github.com/reylosql/reylo/issues/754)).
+
+### SQL Server (preview)
+
+- [`#272`](https://github.com/reylosql/reylo/pull/272) Add preview support for SQL Server 2019+ and Azure SQL: live query type checking, T-SQL batches, nested `for json path` inference, Microsoft Entra ID sign-in, runtime execution via `mssql`, and `reylo migrate` / `reylo db`.
+
+### ClickHouse (preview)
+
+- [`#773`](https://github.com/reylosql/reylo/pull/773) Type ClickHouse queries with unknown parameter values instead of constant-folded probes, accept widening-safe column types at runtime, and stop refusing `toTimeZone` parameters.
+- [`#782`](https://github.com/reylosql/reylo/pull/782) Describe ClickHouse queries a second time with referenced tables and views treated as empty via `additional_table_filters` so scalar subqueries don't depend on dev rows, requiring a `readonly = 0` or `readonly = 2` user.
+- [`#791`](https://github.com/reylosql/reylo/pull/791) Check both pre-branch and post-branch query trees on ClickHouse so `if` and single-`WHEN` `CASE` expressions whose condition depends on table rows no longer infer one row when only one branch aggregates.
+
+### Reylo Migrate
+
+- [`#779`](https://github.com/reylosql/reylo/pull/779) Scope Postgres deploys, dry runs, `status`, `history push`, and `migrate()` to the schemas recorded in `reylo/reylo.lock` (`version: 2`), with per-project history tables, `schema-held` and external-dependent-drop guards, and `--schema` support on `init` and `db introspect`.
+- [`#758`](https://github.com/reylosql/reylo/pull/758) Make `migrate.exclude`, empty-database `init`, and role grants work on Amazon Aurora DSQL by compiling exclude lists directly into catalog queries and copying the target cluster's non-system roles onto temporary shadow clusters, by [@ivanbarlog](https://github.com/ivanbarlog).
+- [`#763`](https://github.com/reylosql/reylo/pull/763) Hold a run-wide lock row in `__reylo_migrations_lock` on Amazon Aurora DSQL and libSQL servers (Turso Cloud) and add `reylo migrate release` to clear stranded locks.
+- [`#775`](https://github.com/reylosql/reylo/pull/775) [`#786`](https://github.com/reylosql/reylo/pull/786) [`#795`](https://github.com/reylosql/reylo/pull/795) Split Postgres primary keys over nullable columns, unique and primary keys with storage parameters or tablespaces, and Postgres 18 named `NOT NULL` constraints into non-blocking migration files, warning on newly caught table and partition scans and requiring `--blocking` when adding an identity to an existing unindexed column (while fixing descending identities over negative values).
+- [`#736`](https://github.com/reylosql/reylo/pull/736) [`#746`](https://github.com/reylosql/reylo/pull/746) Warn in `reylo migrate deploy --dry-run` when narrowing column conversions, enum/domain changes, or DML writes touch non-empty target tables, and track whole-table copies on SQLite so type changes report conversion warnings instead of false table drops (closes [#731](https://github.com/reylosql/reylo/issues/731)).
+- [`#756`](https://github.com/reylosql/reylo/pull/756) [`#757`](https://github.com/reylosql/reylo/pull/757) Treat run-time partitions as data across every Migrate command, replay pending migrations against the target's partitions in `--dry-run`, and attribute per-partition foreign-key copies and options to their partitions.
+- [`#732`](https://github.com/reylosql/reylo/pull/732) [`#735`](https://github.com/reylosql/reylo/pull/735) [`#768`](https://github.com/reylosql/reylo/pull/768) [`#769`](https://github.com/reylosql/reylo/pull/769) [`#788`](https://github.com/reylosql/reylo/pull/788) Show in-place schema changes on one `~` line, list `reylo migrate new` summaries by object name with verb-led risk and dry-run lines, keep `--url <url>` in suggested fix commands, unify lock-refusal wording across CLI and bundler plugins, and report lock problems identically in `deploy` and `status`.
+- [`#774`](https://github.com/reylosql/reylo/pull/774) [`#778`](https://github.com/reylosql/reylo/pull/778) [`#780`](https://github.com/reylosql/reylo/pull/780) Write explicit identity `CACHE` clauses and `bigint`-cast `setval` sequence moves on Amazon Aurora DSQL.
+
+## Contributors
+
+Thanks to everyone outside the core repository who contributed code or filed reports that shipped in v0.11.0.
+
+Pull requests:
+
+- [@ivanbarlog](https://github.com/ivanbarlog) — Amazon Aurora DSQL `migrate.exclude`, `init`, and shadow-cluster role support ([#758](https://github.com/reylosql/reylo/pull/758)).
+- [@JoviDeCroock](https://github.com/JoviDeCroock) — column-name go-to-definition and find references in `.sql` files ([#751](https://github.com/reylosql/reylo/pull/751), closes [#741](https://github.com/reylosql/reylo/issues/741)).
+- [@SirajChokshi](https://github.com/SirajChokshi) — non-null element types for Postgres arrays of enums, domains, and ranges ([#755](https://github.com/reylosql/reylo/pull/755)).
+
+Issue reports:
+
+- [@aniravi24](https://github.com/aniravi24) — [#731](https://github.com/reylosql/reylo/issues/731)
+- [@artberri](https://github.com/artberri) — [#742](https://github.com/reylosql/reylo/issues/742), [#744](https://github.com/reylosql/reylo/issues/744)
+- [@cr101](https://github.com/cr101) — [#754](https://github.com/reylosql/reylo/issues/754)
+
+**Full Changelog:** [v0.10.0...v0.11.0](https://github.com/reylosql/reylo/compare/v0.10.0...v0.11.0)

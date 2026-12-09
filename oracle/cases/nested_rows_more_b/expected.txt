@@ -5,8 +5,8 @@ a24_nested_join_element.sql: one () -> { arr: (record{ id: int8 }?)[] }
 a25_table_right_join_element.sql: one () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? }?)[] }
 a26_domain_not_null_outer.sql: one () -> { arr: (record{ d: int4?, big: int8? }?)[] }
 a27_union_inside.sql: one () -> { arr: (record{ id: int8?, body: text(¬NUL)? })[] }
-a28_rollup_inside.sql: one () -> { arr: (record{ post_id: int8?, n: int8? })[] }
-a29_cube_inside.sql: one () -> { arr: (record{ post_id: int8?, big: int8?, n: int8? })[] }
+a28_rollup_inside.sql: one () -> { arr: (record{ post_id: int8?, n: int8 })[] }
+a29_cube_inside.sql: one () -> { arr: (record{ post_id: int8?, big: int8?, n: int8 })[] }
 a30_recursive.sql: one () -> { arr: (record{ n: int4, m: int4? })[] }
 a31_rows_from.sql: one () -> { arr: record?[] }
 a32_unnest_multi.sql: one () -> { arr: record?[] }

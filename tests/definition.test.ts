@@ -105,6 +105,22 @@ test("go-to-definition on a query and its Row opens the .sql file at its stateme
   }
 });
 
+// The client watches the project's files, as an editor does, so the server starts no watcher of its own (tests/helpers.ts): it registers what it watches with the client, in the background once the project is open.
+test("the language server registers its file watchers with the client, and starts none of its own", async () => {
+  const root = project();
+  const lsp = languageServer(root);
+  try {
+    await lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(root).href, capabilities: {}, initializationOptions: { runExternalCode: true } });
+    lsp.notify("initialized", {});
+    const uri = pathToFileURL(join(root, "main.ts")).href;
+    lsp.notify("textDocument/didOpen", { textDocument: { uri, languageId: "typescript", version: 1, text: readFileSync(join(root, "main.ts"), "utf8") } });
+    for (let i = 0; i < 100 && !lsp.watchesThroughClient(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(lsp.watchesThroughClient());
+  } finally {
+    await lsp.close();
+  }
+});
+
 // Each dialect reads where its statement writes each column's name off the statement's syntax tree
 // (engine/core/src/reading.rs), so a row's keys reach their names on every database.
 const tables = {
