@@ -590,10 +590,15 @@ pub fn converted_params(sql: &str) -> Vec<usize> {
         let written = analyze(sql).map(|a| a.filled.iter().chain(&a.selected).map(|(n, _, _)| *n as usize).collect()).unwrap_or_default();
         let mut out: Vec<usize> = written;
         visit(&tree, &mut |key, node| {
-            if key == "TypeCast" {
-                if let Some(n) = node.get("arg").and_then(bare_param_number) {
-                    out.push(n as usize);
+            match key {
+                "TypeCast" => out.extend(node.get("arg").and_then(bare_param_number).map(|n| n as usize)),
+                // A MERGE action's SET and VALUES write whole, as an UPDATE's and an INSERT's do.
+                "MergeWhenClause" => {
+                    let set = node.get("target_list").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("node")?.get("ResTarget")?.get("val"));
+                    let values = node.get("values").and_then(Value::as_array).into_iter().flatten();
+                    out.extend(set.chain(values).filter_map(direct_param_number).map(|n| n as usize));
                 }
+                _ => {}
             }
         });
         out

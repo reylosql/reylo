@@ -107,7 +107,16 @@ impl Apart {
     /// `message`, said of `sql`, as the author wrote the statement: each later use's placeholder
     /// named as it is written there (`:q_2` is `:q`).
     fn authored(&self, message: &str, sql: &str) -> String {
-        let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$';
+        // A name goes on past its end where a letter, a digit, `_` or `$` follows, or a `.` and a
+        // segment of a dotted name.
+        let goes_on = |rest: &str| {
+            let mut chars = rest.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '$' => true,
+                Some('.') => chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'),
+                _ => false,
+            }
+        };
         let mut out = message.to_string();
         for &(os, oe, s, e) in &self.spans {
             let (here, written) = (&self.sql[s..e], &sql[os..oe]);
@@ -117,7 +126,7 @@ impl Apart {
             let mut from = 0;
             while let Some(at) = out[from..].find(here).map(|at| from + at) {
                 let end = at + here.len();
-                if out[end..].starts_with(name) {
+                if goes_on(&out[end..]) {
                     from = end;
                     continue;
                 }
@@ -180,15 +189,17 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
             let p = &lexed.placeholders[k];
             let written = &sql[p.start..p.end];
             if !same(ty, &first_ty) {
-                // A cast to this use's type makes them agree where its name tells them apart. Two
-                // types of one kind and name differ in what the name leaves out, as a size, which a
-                // cast may not carry (MySQL's text casts are the bare placeholder), so the value is
-                // read once in a `with`.
-                let fix = if std::mem::discriminant(&ty.kind) == std::mem::discriminant(&first_ty.kind) && ty.label == first_ty.label {
-                    "select it once in a with and read it from there".to_string()
-                } else {
-                    let label = if first_ty.label != ty.label { ty.label.as_ref().or(first_ty.label.as_ref()) } else { None };
-                    format!("cast each use to one type{}", label.map_or(String::new(), |label| format!(", as in {written}::{label}")))
+                // A cast to one of the types makes the uses agree where their names tell them apart;
+                // two types of one kind and name differ in what the name leaves out, as a size,
+                // which a cast may not carry (MySQL's text casts are the bare placeholder). Reading
+                // the value once in a `with` makes them one use either way.
+                let with = "select it once in a with and read it from there";
+                let labels: Vec<&String> = [&ty.label, &first_ty.label].into_iter().flatten().collect();
+                let fix = match labels.as_slice() {
+                    [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
+                    [a] if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&first_ty.kind) => format!("cast each use to one type, as in {written}::{a}, or {with}"),
+                    _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&first_ty.kind) => format!("cast each use to one type, or {with}"),
+                    _ => with.to_string(),
                 };
                 differ.push(diag(format!("The parameter {written} is {} here and {} at its first use: {fix}.", ty.short(), first_ty.short()), p.start, p.end - p.start, CODE));
             } else if *null != first_null {
@@ -298,6 +309,7 @@ mod tests {
         assert_eq!(a.to_author(third, a.sql.len()), (23, 25));
         assert_eq!(a.to_author(0, a.sql.len()), (0, sql.len()));
         // A message names each use as the author wrote it, and leaves a longer name alone.
-        assert_eq!(a.authored("group by :a_2 and :a_3, :a_20", sql), "group by :a and :a, :a_20");
+        assert_eq!(a.authored("group by :a_2 and :a_3, :a_20, :a_2.x", sql), "group by :a and :a, :a_20, :a_2.x");
+        assert_eq!(a.authored("it is :a_3.", sql), "it is :a.");
     }
 }
