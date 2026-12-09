@@ -77,7 +77,6 @@ pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.s
                       -- <command> [<args>...]
        reylo generate <typescript | rust-sqlx>
                       [<file.sql | directory | 'glob'> ...] --out <file>
-       reylo generate <go-pgx | go-sql> [<file.sql | directory | dir/...> ...]
 
 Runs generators configured under `generators:` in .reylo.yaml, a command passed
 after `--`, or a built-in generator.
@@ -88,11 +87,6 @@ Generators:
                             imports
   rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
                             writes them, for the crate's reylo dependency
-  go-pgx                    A Query and a Row type with Run, beside each .sql
-                            file, on pgx for Postgres; runs from the reylo Go
-                            module
-  go-sql                    The same on database/sql, for MySQL, SQLite and SQL
-                            Server; runs from the reylo Go module
 
 Third-party generators (configured in .reylo.yaml, or passed after `--`):
   generators:
@@ -615,11 +609,6 @@ fn ci(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0"))
 }
 
-/// Where a Go generator runs: from the reylo Go module, which this binary is not.
-pub(crate) fn go_generator(name: &str) -> String {
-    format!("the {name} generator runs from the reylo Go module: go get -tool github.com/reylosql/reylo/go/cmd/reylo, then go tool reylo generate {name}")
-}
-
 /// `reylo generate [generator] [paths...] [--url <url>] [--out <file>] [-- <command> ...]`.
 fn generate_command(args: &[String]) -> i32 {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
@@ -631,10 +620,6 @@ fn generate_command(args: &[String]) -> i32 {
     }
     if let Some("typescript") = args.first().map(String::as_str) {
         eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
-        return 2;
-    }
-    if let Some(go @ ("go-pgx" | "go-sql")) = args.first().map(String::as_str) {
-        eprintln!("reylo generate: {}", go_generator(go));
         return 2;
     }
     if args.first().map(String::as_str) != Some("rust-sqlx") {

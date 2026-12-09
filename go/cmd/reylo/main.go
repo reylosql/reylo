@@ -19,8 +19,14 @@ import (
 
 func main() {
 	args := os.Args[1:]
-	if len(args) >= 2 && args[0] == "generate" && slices.Contains(gen.Targets, args[1]) {
-		os.Exit(gen.Main(args[1], args[2:], os.Stdout, os.Stderr))
+	// A Go generator named anywhere after generate, its flags before it or after: the rest is reylo's.
+	if len(args) >= 2 && args[0] == "generate" {
+		for i, a := range args[1:] {
+			if slices.Contains(gen.Targets, a) {
+				rest := append(slices.Clone(args[1:i+1]), args[i+2:]...)
+				os.Exit(gen.Main(a, rest, os.Stdout, os.Stderr))
+			}
+		}
 	}
 	code, err := engine.Run(args)
 	if err != nil {

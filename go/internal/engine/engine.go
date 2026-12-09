@@ -24,8 +24,8 @@ import (
 	"time"
 )
 
-// Version is the reylo release this module runs, which is reylo's own version: the release tags this
-// module go/v<Version> on the commit it tags v<Version>.
+// Version is the reylo release this module runs, which is reylo's own version: scripts/build.ts
+// refuses a checkout where it differs from package.json's.
 const Version = "0.11.0"
 
 const releases = "https://github.com/reylosql/reylo/releases/download"
@@ -33,6 +33,14 @@ const releases = "https://github.com/reylosql/reylo/releases/download"
 // Path returns the engine binary to run, downloading it on first use.
 func Path() (string, error) {
 	if p := os.Getenv("REYLO_ENGINE_PATH"); p != "" {
+		// The descriptors the generator reads are this version's: a binary of another is refused.
+		out, err := exec.Command(p, "--version").Output()
+		if err != nil {
+			return "", fmt.Errorf("REYLO_ENGINE_PATH names %s, which does not run: %w", p, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "reylo "+Version {
+			return "", fmt.Errorf("REYLO_ENGINE_PATH names %s, which is %s, and this module runs reylo %s", p, got, Version)
+		}
 		return p, nil
 	}
 	asset, err := assetName()
@@ -45,8 +53,12 @@ func Path() (string, error) {
 	}
 	dir := filepath.Join(cache, "reylo", Version, strings.TrimSuffix(asset, ".tar.gz"))
 	bin := filepath.Join(dir, exeName())
-	if _, err := os.Stat(bin); err == nil {
+	if exists(bin) {
 		return bin, nil
+	}
+	// A directory without its binary is what a damaged cache leaves: it is unpacked again.
+	if err := os.RemoveAll(dir); err != nil {
+		return "", err
 	}
 	sums, err := download(fmt.Sprintf("%s/v%s/SHA256SUMS", releases, Version))
 	if err != nil {
@@ -69,7 +81,18 @@ func Path() (string, error) {
 	if err := unpack(archive, dir); err != nil {
 		return "", err
 	}
+	if !exists(bin) {
+		return "", fmt.Errorf("unpacking the engine left no %s", bin)
+	}
 	return bin, nil
+}
+
+// command runs the engine, telling it that its version is this module's, so that it runs as it is
+// rather than as the version a Cargo.lock above the working directory pins.
+func command(bin string, args ...string) *exec.Cmd {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), "REYLO_VERSION_MATCHED=1")
+	return cmd
 }
 
 // Run runs the engine with args, wired to this process's standard streams, and returns its exit code.
@@ -78,7 +101,7 @@ func Run(args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	cmd := exec.Command(bin, args...)
+	cmd := command(bin, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
@@ -104,7 +127,7 @@ func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) 
 	}
 	args = append(args, files...)
 	var out bytes.Buffer
-	cmd := exec.Command(bin, args...)
+	cmd := command(bin, args...)
 	cmd.Stdout, cmd.Stderr = &out, stderr
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
@@ -163,7 +186,7 @@ func download(url string) ([]byte, error) {
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloading the engine: %w", err)
+		return nil, fmt.Errorf("downloading the engine: %w (REYLO_ENGINE_PATH names a reylo %s binary to run instead)", err, Version)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {

@@ -10,6 +10,9 @@ if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
     [ -n "${!v:-}" ] || { echo "run.sh: $v is unset" >&2; exit 1; }
   done
 fi
+# The checkout's own engine, as the loader's tests run it, where one is built and none is named.
+if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
+rm -rf pgdb mysqldb sqlitedb mssqldb
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a

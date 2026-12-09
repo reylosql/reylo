@@ -10,7 +10,6 @@ use crate::analyze::{check, failed_at, reported, Session};
 use reylo_engine::project::{self, Project};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
-use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
 use reylo_migrate::commands::paint;
@@ -133,10 +132,7 @@ pub fn run(args: &[String]) -> i32 {
     } else if let Some((first, tail)) = positional.split_first() {
         if let Some(gen) = project.config.generators.get(first.as_str()) {
             (vec![Target { name: Some(first.as_str()), command: gen.command(), options: gen.options(), work_dir: &project.root }], tail)
-        } else if first.starts_with("go-") && BUILTIN_GENERATORS.contains(&first.as_str()) {
-            eprintln!("reylo generate: {}", crate::go_generator(first));
-            return 2;
-        } else if BUILTIN_GENERATORS.contains(&first.as_str()) {
+        } else if matches!(first.as_str(), "typescript" | "rust-sqlx") {
             eprintln!("reylo generate: built-in generator `{first}` must be named first (`reylo generate {first} ... --out <file>`) and does not take --url");
             return 2;
         } else if !project.config.generators.is_empty() && is_path_like(first, &cwd) {
@@ -151,9 +147,13 @@ pub fn run(args: &[String]) -> i32 {
                 &positional,
             )
         } else {
-            let mut available = BUILTIN_GENERATORS.to_vec();
-            available.extend(project.config.generators.keys().map(String::as_str));
-            let names = available.join(", ");
+            let names = if project.config.generators.is_empty() {
+                "typescript or rust-sqlx".to_string()
+            } else {
+                let mut available = vec!["typescript", "rust-sqlx"];
+                available.extend(project.config.generators.keys().map(String::as_str));
+                available.join(", ")
+            };
             eprintln!("reylo generate: no generator {first}: use {names} (reylo generate --help)");
             return 2;
         }

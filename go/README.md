@@ -18,7 +18,7 @@ user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when t
 go get -tool github.com/reylosql/reylo/go/cmd/reylo
 ```
 
-Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...`. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
+Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
 The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`.
 

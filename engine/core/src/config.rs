@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 /// Built-in generator names handled by `reylo generate <name>`, which a custom generator under
 /// `generators:` may not shadow.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "go-pgx", "go-sql"];
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
