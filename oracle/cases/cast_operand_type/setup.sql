@@ -1,4 +1,4 @@
--- A cast to a number or a boolean of a value whose type the rules do not name reads the type the server gives it: only a JSON null casts to NULL.
+-- A cast to a number or a boolean of a value whose type the rules do not name reads the type the server gives it: only a JSON null casts to NULL, which PostgreSQL 18 does and older servers refuse.
 create table docs (id int primary key, j jsonb, flag text);
 create table nm (id int primary key, updated_at timestamptz not null, q float8);
 create function g(int) returns boolean language plpgsql as $$ begin return $1 > 0; end $$;
