@@ -35,15 +35,15 @@ test("every Postgres type's decoded value is the type the module declares for it
     const t = pg(name);
     const kind = columnKind(t, "postgres");
     const value = textDecoder(kind)(text);
-    const declared = renderType(t, false, "postgres");
+    const declared = renderType(t, "postgres");
     // A JSON value is any JSON, `Json`: what JSON.parse gives back.
     if (declared === "Json") assert.deepEqual(JSON.parse(JSON.stringify(value)), value, name);
     else if (declared !== "unknown") assert.equal(typeOf(value), declared, name);
     // The array of it, NULL elements null.
     const values = textDecoder(columnKind(array(t), "postgres"))(`{${JSON.stringify(text)},NULL}`) as unknown[];
     assert.equal(values[1], null, name);
-    if (declared === "Json") assert.equal(renderType(array(t), false, "postgres"), "Json[]", name);
-    else if (declared !== "unknown") assert.equal(`(${typeOf(values[0])} | null)[]`, renderType(array(t), false, "postgres"), name);
+    if (declared === "Json") assert.equal(renderType(array(t), "postgres"), "Json[]", name);
+    else if (declared !== "unknown") assert.equal(`(${typeOf(values[0])} | null)[]`, renderType(array(t), "postgres"), name);
   }
 });
 
@@ -68,14 +68,12 @@ test("a geometric type is an object of its fields, declared and decoded alike, a
     assert.deepEqual(coercePostgres(kind, text, "c"), value, `${name}: from the text a driver gave`);
     assert.equal(postgresLiteral(t, value, (m) => assert.fail(m)), text.replace("1e+300", "1e+300"), `${name}: back as its text`);
     // The type the module declares and the parameter's say the same object.
-    const declared = renderType(t, false, "postgres");
+    const declared = renderType(t, "postgres");
     assert.equal(renderParamType(t, "postgres"), declared, name);
     assert.equal(declared, kindType(kind), name);
   }
-  assert.equal(renderType(pg("point"), false, "postgres"), "{ x: number; y: number }");
-  assert.equal(renderType(pg("circle"), false, "postgres"), "{ center: { x: number; y: number }; radius: number }");
-  // Inside a document Postgres writes a geometric type as its text.
-  assert.equal(renderType(pg("box"), true, "postgres"), "string");
+  assert.equal(renderType(pg("point"), "postgres"), "{ x: number; y: number }");
+  assert.equal(renderType(pg("circle"), "postgres"), "{ center: { x: number; y: number }; radius: number }");
   // An array of boxes is written with a semicolon between them, since a box's own text holds commas.
   assert.deepEqual(textDecoder("box[]", ";")("{(3,4),(1,2);(1,1),(0,0)}"), [{ high: { x: 3, y: 4 }, low: { x: 1, y: 2 } }, { high: { x: 1, y: 1 }, low: { x: 0, y: 0 } }]);
   assert.deepEqual(textDecoder(columnKind(array(pg("lseg")), "postgres"))('{"[(0,0),(1,1)]",NULL}'), [[{ x: 0, y: 0 }, { x: 1, y: 1 }], null]);
@@ -97,7 +95,7 @@ test("a Postgres row value is an object of its fields, each decoded and bound as
   assert.deepEqual(parseRow(String.raw`(,"","\\",a\,b,"x""y")`, 5), [null, "", "\\", "a,b", 'x"y']);
   assert.deepEqual(parseRow("()", 1), [null]);
   assert.deepEqual(textDecoder(`${kind}[]`)(`{${JSON.stringify(text)},NULL}`), [value, null]);
-  assert.equal(renderType(address, false, "postgres"), "{ street: string | null; zip: number | null; tags: (string | null)[] | null; at: string | null; spot: { x: number; y: number } | null; boxes: ({ high: { x: number; y: number }; low: { x: number; y: number } } | null)[] | null }");
+  assert.equal(renderType(address, "postgres"), "{ street: string | null; zip: number | null; tags: (string | null)[] | null; at: string | null; spot: { x: number; y: number } | null; boxes: ({ high: { x: number; y: number }; low: { x: number; y: number } } | null)[] | null }");
   // Back as the text record_in reads: every field quoted, NULL empty, and a field left out NULL.
   const literal = postgresLiteral(address, { ...value, tags: ["a", null], boxes: [{ high: { x: 3, y: 4 }, low: { x: 1, y: 2 } }] }, (m) => assert.fail(m));
   assert.equal(literal, String.raw`("1 \"Main\", St","12345","{\"a\",NULL}","2026-10-20T08:00:00.000000Z","(1,2)","{\"(3,4),(1,2)\"}")`);
@@ -132,11 +130,9 @@ test("a range is an object of its bounds and their brackets, each bound in its s
   assert.equal(postgresLiteral(pg("int4range"), { lower: 1, upper: 5 }, (m) => assert.fail(m)), '["1","5")');
   assert.deepEqual(textDecoder(columnKind(array(pg("tstzrange")), "postgres"))(String.raw`{"[\"2026-10-20 08:00:00+00\",)",empty}`), [{ lower: "2026-10-20T08:00:00.000000Z", bounds: "[)" }, { empty: true }]);
   const brackets = `"[)" | "[]" | "(]" | "()"`;
-  assert.equal(renderType(pg("int4range"), false, "postgres"), `{ empty: true } | { lower?: number; upper?: number; bounds: ${brackets} }`);
-  assert.equal(renderType(pg("int4multirange"), false, "postgres"), `({ empty: true } | { lower?: number; upper?: number; bounds: ${brackets} })[]`);
+  assert.equal(renderType(pg("int4range"), "postgres"), `{ empty: true } | { lower?: number; upper?: number; bounds: ${brackets} }`);
+  assert.equal(renderType(pg("int4multirange"), "postgres"), `({ empty: true } | { lower?: number; upper?: number; bounds: ${brackets} })[]`);
   assert.equal(renderParamType(pg("int8range"), "postgres"), `{ empty: true } | { lower?: number | bigint | string; upper?: number | bigint | string; bounds?: ${brackets} }`);
-  // Inside a document Postgres writes a range as its text.
-  assert.equal(renderType(pg("int4range"), true, "postgres"), "string");
   // A null bound, an unknown key, brackets of another shape and anything but an object are refused.
   for (const v of [{ lower: null }, { min: 1 }, { empty: true, lower: 1 }, { lower: 1, bounds: "[[" }, "[1,5)"]) {
     assert.throws(() => postgresLiteral(pg("int4range"), v, (m) => { throw new TypeError(m); }), /^TypeError: int4range, \{ empty: true \} or \{ lower, upper, bounds \}/, JSON.stringify(v));
@@ -146,7 +142,7 @@ test("a range is an object of its bounds and their brackets, each bound in its s
 test("a MySQL ENUM of known labels is refused the '' MySQL stores for any other value, unless it lists one", () => {
   const labelled = (...labels: string[]) => ({ kind: "enum", type: { kind: "text" }, values: labels.map((value) => ({ value })), label: "enum" }) as EngineType;
   assert.equal(columnKind(labelled("a", "b"), "mysql"), "enum");
-  assert.equal(renderType(labelled("a", "b"), false, "mysql"), '"a" | "b"');
+  assert.equal(renderType(labelled("a", "b"), "mysql"), '"a" | "b"');
   assert.equal(coerce("enum", "a", "kind"), "a");
   assert.throws(() => coerce("enum", "", "kind"), (e: Error) => e instanceof DecodeError && /^Column "kind" holds "", which is none of its ENUM's labels.*nullif\(kind, ''\)/.test(e.message));
   // One that lists '' holds it as any other label, and one whose labels are not known is its text.
@@ -163,10 +159,8 @@ test("a MySQL SET is a Set of its members, declared and decoded alike, and is it
   assert.deepEqual(coerce("set", "", "tags"), new Set());
   // mariadb gives an array of its members.
   assert.deepEqual(coerce("set", ["a", "c"], "tags"), new Set(["a", "c"]));
-  assert.equal(renderType(t, false, "mysql"), "Set<string>");
+  assert.equal(renderType(t, "mysql"), "Set<string>");
   assert.equal(renderParamType(t, "mysql"), "Set<string>");
-  // MySQL writes a SET inside a document as its text.
-  assert.equal(renderType(t, true, "mysql"), "string");
 });
 
 test("the representation, value by value", () => {
@@ -457,8 +451,7 @@ test("SQLite: the kinds, and a NUMERIC column of either", () => {
 
 test("SQLite: a column declared BIGINT, INT8 or UNSIGNED BIG INT (the engine's int8) is a BigInt, as on Postgres and MySQL, and its parameter takes one back", () => {
   assert.equal(columnKind(lite("int8"), "sqlite"), "int8");
-  assert.equal(renderType(lite("int8"), false, "sqlite"), "bigint");
-  assert.equal(renderType(lite("int8"), true, "sqlite"), "number", "inside a JSON document, the number SQLite writes");
+  assert.equal(renderType(lite("int8"), "sqlite"), "bigint");
   assert.equal(renderParamType(lite("int8"), "sqlite"), "number | bigint");
 });
 
@@ -547,10 +540,6 @@ test("the kinds: a BIGINT is a BigInt, and an integer a temporary table may wide
   assert.deepEqual(mysql.map((t) => columnKind(t, "mysql")), ["int8", "int8", "int8", "int8|float|decimal", "int|int8|float|decimal", "bool", "timestamp", "date"]);
   assert.deepEqual(mysql.map((t) => kindType(columnKind(t, "mysql"))), ["bigint", "bigint", "bigint", "bigint | number | string", "number | bigint | string", "boolean", "string", "string"]);
   assert.equal(renderType(array(pg("int8"))), "(bigint | null)[]");
-  assert.equal(renderType(pg("int8"), true), "number", "inside a JSON document, as the database writes it");
-  // Inside a document SQLite builds, such a column's value, or one computed from it, is a number of either kind.
-  const either: EngineType = { kind: "union", label: "INTEGER", members: [lite("integer"), lite("real")] };
-  assert.equal(renderType(either, true, "sqlite"), "number");
   for (const kind of ["bool", "int", "float", "int8", "decimal", "text", "date", "timestamp", "timestamptz", "json", "bytes", "unknown"]) assert.notEqual(kindType(kind), "Date", kind);
 });
 
@@ -889,21 +878,20 @@ test("an hstore's text is an object of its keys, and an object goes back in as t
   assert.equal(hstoreText(Object.assign(Object.create(null), { a: "1" }), fail), String.raw`"a"=>"1"`);
 });
 
-test("the text Postgres writes inside JSON for a non-finite float or decimal is that number, where the type says one may stand", () => {
-  const at = { keys: [["n", true], ["xs", { items: true, deep: true }], ["rows", { items: { keys: [["v", true]] } }], ["__proto__", true]] } as const;
-  const v = JSON.parse(`{"n": "NaN", "s": "NaN", "xs": [["Infinity", 1], ["-Infinity", "NaN"]], "rows": [{"v": "Infinity", "w": "NaN"}, {"v": 2.5}], "__proto__": "-Infinity"}`);
+test("inside JSON the run time leaves each value as the database wrote it, and holds each integer that may pass 2^53 - 1, through nested arrays and keys", () => {
+  const at = { keys: [["n", "integer"], ["xs", { items: "integer", deep: true }], ["rows", { items: { keys: [["v", "integer"]] } }], ["__proto__", "integer"]] } as const;
+  const v = JSON.parse(`{"n": 1, "s": "NaN", "xs": [[1, 2], [3]], "rows": [{"v": 2, "w": "NaN"}, {"v": 2.5}], "__proto__": 3}`);
   assert.equal(numbersInJson(v, at), v, "in place");
-  assert.deepEqual(v.n, NaN);
-  assert.equal(v.s, "NaN", "a key the type names no number at keeps its text");
-  assert.deepEqual(v.xs, [[Infinity, 1], [-Infinity, NaN]]);
-  assert.deepEqual(v.rows, [{ v: Infinity, w: "NaN" }, { v: 2.5 }]);
-  assert.equal(Object.getOwnPropertyDescriptor(v, "__proto__")?.value, -Infinity);
-  // Any other text, a number, null and a value of another shape stay as they are.
-  assert.equal(numbersInJson("nan", true), "nan");
+  assert.equal(v.s, "NaN", "the text Postgres writes for NaN stays its text");
+  assert.deepEqual(v.xs, [[1, 2], [3]]);
+  assert.throws(() => numbersInJson({ xs: [[1], [9007199254740993]] }, at), /at \/xs\/1\/0, the integer 9007199254740992/);
+  assert.throws(() => numbersInJson({ rows: [{ v: 9007199254740993 }] }, at), /at \/rows\/0\/v, the integer/);
+  assert.throws(() => numbersInJson(JSON.parse('{"__proto__": 9007199254740993}'), at), /at \/__proto__, the integer/);
+  // Null and a value of another shape stay as they are.
   assert.equal(numbersInJson(null, at), null);
   assert.deepEqual(numbersInJson({ xs: "NaN" }, at), { xs: "NaN" });
   // A Postgres array of JSON arrays reads each array as an element.
-  assert.deepEqual(numbersInJson([["NaN"]], { items: { items: true }, deep: true }), [[NaN]]);
+  assert.throws(() => numbersInJson([[9007199254740993]], { items: { items: "integer" }, deep: true }), /at \/0\/0, the integer/);
 });
 
 test("a value goes into a document as JSON.stringify writes it, but for NaN, the infinities and -0, which go in as each database's JSON reads them, or are refused where it holds none", () => {
@@ -944,7 +932,7 @@ test("a value goes into a document as JSON.stringify writes it, but for NaN, the
 });
 
 test("a row converts each name's last column by that column's own mask, by position beside the columns", () => {
-  const n = { keys: [["n", true]] } as const;
+  const n = { keys: [["n", "integer"]] } as const;
   const columns: Columns = [["x", "json"], ["x", "json"], ["y", "json"], ["y", "json"], ["constructor", "json"], ["__proto__", "json"], ["id", "int4"]];
   // The first `x` has a mask and the last none; the first `y` none and the last one.
   assert.deepEqual(rowMasks(columns, [n, null, null, n, null, n, null]), [["y", n], ["__proto__", n]]);

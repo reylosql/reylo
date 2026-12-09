@@ -325,16 +325,9 @@ export interface SortKey {
   nulls: "first" | "last";
 }
 
-/**
- * A JSON value.
- *   - `content`: what a statement built, described with the same types, each leaf typed by the value it was written from, so a 64-bit integer may pass 2^53.
- *   - `schema`: a JSON Schema every value satisfies, whose `$schema` names the draft it is read by.
- *   - Neither: any JSON, whose numbers may have any length.
- */
+/** A JSON value: the JSON itself, which a reader parses as it is. `schema` is a JSON Schema every value satisfies, whose `$schema` names the draft it is read by: of a document a statement builds, the JSON its database writes there; of a column a CHECK holds to a schema, that schema. With no `schema`, any JSON, whose numbers may have any length. */
 export interface JsonType extends Base {
   kind: "json";
-  /** Where it may be null, the document may be JSON null. */
-  content?: Slot;
   schema?: { $schema: string; [keyword: string]: unknown; };
 }
 

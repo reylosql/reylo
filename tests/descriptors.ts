@@ -120,9 +120,6 @@ export const field = (name: string, type: EngineType, nullable = false, optional
 /** A record of `fields`: a composite under its name, a row, an object a statement builds. */
 export const record = (fields: Field[], name?: string): EngineType => ({ kind: "struct", fields, ...(name === undefined ? {} : { label: name }) });
 
-/** JSON a statement built, of `content`. */
-export const doc = (content: EngineType, nullable = false): EngineType => ({ kind: "json", content: { type: content, ...(nullable ? { nullable: true } : {}) } });
-
 /** JSON every value of which the engine's canonical JSON Schema `source` admits, carrying its draft as the engine writes it. */
 export const checked = (source: unknown): EngineType => ({ kind: "json", schema: { ...(source === false ? { not: {} } : typeof source === "object" && source !== null ? source : {}), $schema: "https://json-schema.org/draft/2020-12/schema" } });
 

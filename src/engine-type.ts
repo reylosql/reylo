@@ -64,7 +64,6 @@ export function withBases(t: Type, domains: Readonly<Record<string, string>> | u
     case "struct": return { ...named, fields: named.fields.map(slot), ...(named.extra && { extra: slot(named.extra) }) };
     case "table": return { ...named, columns: named.columns.map(slot) };
     case "tuple": return { ...named, elements: named.elements.map(slot), ...(named.optional_elements && { optional_elements: named.optional_elements.map(slot) }), ...(named.rest && { rest: slot(named.rest) }) };
-    case "json": return named.content === undefined ? named : { ...named, content: slot(named.content) };
     case "union": case "intersection": return { ...named, members: named.members.map((m) => withBases(m, domains)) };
     case "tagged_union": return { ...named, alternatives: named.alternatives.map(slot) };
     case "map": return { ...named, key: slot(named.key), value: slot(named.value) };
@@ -85,6 +84,38 @@ const NESTS = Symbol("nests");
 /** Whether an array is one the project lets hold arrays of its elements at any depth. */
 export function nestsAnyDeep(t: Type): boolean {
   return (t as { [NESTS]?: true })[NESTS] === true;
+}
+
+/** Whether an array's JSON Schema inside a document is one the project lets hold arrays of its items at any depth. */
+export function schemaNests(schema: object): boolean {
+  return (schema as { [NESTS]?: true })[NESTS] === true;
+}
+
+/** Whether a JSON Schema admits an array at its top, which an array of its items may then hold. */
+export function admitsArray(schema: unknown): boolean {
+  if (schema === false) return false;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
+  const m = schema as Record<string, unknown>;
+  if (Array.isArray(m.anyOf)) return m.anyOf.some(admitsArray);
+  if (Array.isArray(m.enum)) return m.enum.some(Array.isArray);
+  const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];
+  return !kinds.length || kinds.includes("array");
+}
+
+/**
+ * A document's JSON Schema with each array whose items hold no array marked to nest: a Postgres
+ * array Postgres wrote there has as many levels as its value, which the schema can't tell from an
+ * array a statement built, so under `allow_nested_arrays: true` each may hold its items at any depth.
+ */
+function markSchemaNesting(schema: unknown): unknown {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return schema;
+  const m = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...m };
+  if (m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties)) out.properties = Object.fromEntries(Object.entries(m.properties).map(([key, s]) => [key, markSchemaNesting(s)]));
+  for (const key of ["items", "additionalProperties", "not"]) if (key in m) out[key] = markSchemaNesting(m[key]);
+  for (const key of ["anyOf", "allOf", "oneOf", "prefixItems"]) if (Array.isArray(m[key])) out[key] = (m[key] as unknown[]).map(markSchemaNesting);
+  const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];
+  return kinds.includes("array") && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items) ? Object.assign(out, { [NESTS]: true }) : out;
 }
 
 /**
@@ -123,8 +154,9 @@ function markNesting(t: Type, parameter = false): Type {
       return postgresArray(t) && t.element.type.kind !== "json" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
     }
     case "struct": return { ...t, fields: t.fields.map((f) => ({ ...f, type: markNesting(f.type, parameter) })) };
-    // A document a statement builds holds its arrays as the statement's columns do.
-    case "json": return t.content === undefined ? t : { ...t, content: { ...t.content, type: markNesting(t.content.type, parameter) } };
+    // A document a statement builds holds its Postgres arrays as the statement's columns do; a
+    // parameter's JSON is the caller's, whose arrays are what it passes.
+    case "json": return t.schema === undefined || parameter ? t : { ...t, schema: markSchemaNesting(t.schema) as typeof t.schema };
     default: return t;
   }
 }

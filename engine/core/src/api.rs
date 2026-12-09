@@ -299,9 +299,15 @@ pub struct Analysis {
 }
 
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
-/// comment above the statement, and where the statement writes each column's name.
+/// comment above the statement, where the statement writes each column's name, and each JSON
+/// document the statement builds as the JSON Schema of what the database writes there.
 pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
+    // A domain inside a document is written as its base type, whose name the writers' rules key on.
+    let bases = |name: &str| analysis.domains.get(name).cloned();
+    let written = |ty: &mut Type| *ty = std::mem::replace(ty, Type::unknown()).with_documents_written(dialect, &bases);
+    analysis.columns.iter_mut().for_each(|c| written(&mut c.ty));
+    analysis.params.iter_mut().for_each(|p| written(&mut p.ty));
     #[cfg(feature = "reading")]
     {
         let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
