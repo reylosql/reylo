@@ -1,0 +1,10 @@
+case_expr.sql: many () -> { x: varchar }
+either_arm.sql: many () -> { n: text }
+function_call.sql: many () -> { x: varchar? }
+grouped.sql: many () -> { n: text, c: bigint }
+is_null.sql: many () -> { s: bigint? }
+json_path.sql: many () -> { n: text }
+one_arm.sql: many () -> { n: text? }
+other_path.sql: many () -> { n: text? }
+rollup.sql: many () -> { n: text?, c: bigint }
+sum.sql: many () -> { s: bigint }

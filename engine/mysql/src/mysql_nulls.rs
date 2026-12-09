@@ -183,7 +183,9 @@ fn names(factor: &TableFactor) -> Vec<String> {
 }
 
 /// The projection positions of a plain SELECT whose item is a bare column the WHERE is strict in:
-/// such a column is not NULL in a row that passed. Nothing where a wildcard makes the positions
+/// such a column is not NULL in a row that passed. So is an item the WHERE is strict in as written
+/// that is one value wherever the row computes it ([`one_value`]): `doc->>'$.name'` after `WHERE
+/// doc->>'$.name' IS NOT NULL`. Nothing where a wildcard makes the positions
 /// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns.
 pub fn tested(q: &Query) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
@@ -191,8 +193,9 @@ pub fn tested(q: &Query) -> Vec<usize> {
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
     }
+    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none()).collect();
     let strict = strict_in(selection);
-    if strict.is_empty() {
+    if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }
     let from_names = from_names(&select.from);
@@ -200,7 +203,7 @@ pub fn tested(q: &Query) -> Vec<usize> {
     for item in &select.from {
         merged(item, &mut using, &mut natural);
     }
-    let same = |tested: &[String], read: &[String]| -> bool {
+    let same_column = |tested: &[String], read: &[String]| -> bool {
         if tested == read {
             return tested.len() == 1 || names_one(&from_names, &tested[0]);
         }
@@ -221,11 +224,36 @@ pub fn tested(q: &Query) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, item)| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column(e).is_some_and(|read| strict.iter().any(|t| same(t, &read))),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match column(e) {
+                Some(read) => strict.iter().any(|t| same_column(t, &read)),
+                None => one_value(e) && tested_exprs.iter().any(|t| strip(t) == strip(e)),
+            },
             _ => false,
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Whether an expression is one value wherever a row computes it: it reads columns and constants
+/// through operators, CASE, a cast or a COLLATE alone. A function call claims nothing,
+/// since MySQL's catalog says of no built-in whether it is deterministic, and a user variable may
+/// be assigned between the WHERE and the select list.
+fn one_value(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(i) => !i.value.starts_with('@'),
+        Expr::CompoundIdentifier(parts) => parts.iter().all(|p| !p.value.starts_with('@')),
+        // Every placeholder reads `?` here, so two parameters would look alike.
+        Expr::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => one_value(inner),
+        Expr::BinaryOp { left, right, .. } => one_value(left) && one_value(right),
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
+        Expr::InList { expr, list, .. } => one_value(expr) && list.iter().all(one_value),
+        Expr::Between { expr, low, high, .. } => one_value(expr) && one_value(low) && one_value(high),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_none_or(one_value) && conditions.iter().all(|c| one_value(&c.condition) && one_value(&c.result)) && else_result.as_deref().is_none_or(one_value)
+        }
+        _ => false,
+    }
 }
 
 /// The column names USING joins merge, in lower case, and whether a NATURAL join merges any.
@@ -279,28 +307,54 @@ fn column(e: &Expr) -> Option<Vec<String>> {
 /// subquery makes true for NULL); and every column the test is NULL for ([`nulls_with`]), a bare
 /// value taken as a boolean among them.
 pub fn strict_in(e: &Expr) -> Vec<Vec<String>> {
+    columns(strict_all(e))
+}
+
+/// What a predicate is strict in, as [`strict_in`] reads it: its columns, and the expressions on
+/// the way to them ([`answering`]), each of which is NULL where the predicate rejects the row.
+fn strict_all(e: &Expr) -> Vec<&Expr> {
     match e {
-        Expr::Nested(inner) => strict_in(inner),
+        Expr::Nested(inner) => strict_all(inner),
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-            let mut out = strict_in(left);
-            for c in strict_in(right) {
-                if !out.contains(&c) {
+            let mut out = strict_all(left);
+            for c in strict_all(right) {
+                if !out.iter().any(|o| same(o, c)) {
                     out.push(c);
                 }
             }
             out
         }
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
-            let right = strict_in(right);
-            strict_in(left).into_iter().filter(|c| right.contains(c)).collect()
+            let right = strict_all(right);
+            strict_all(left).into_iter().filter(|c| right.iter().any(|r| same(r, c))).collect()
         }
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => match strip(expr) {
-            Expr::IsNull(inner) => nulls_with(inner),
-            other => nulls_with(other),
+            Expr::IsNull(inner) => answering(inner),
+            other => answering(other),
         },
-        Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => nulls_with(inner),
-        Expr::InSubquery { expr, negated: false, .. } => nulls_with(expr),
-        other => nulls_with(other),
+        Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => answering(inner),
+        Expr::InSubquery { expr, negated: false, .. } => answering(expr),
+        other => answering(other),
+    }
+}
+
+/// The columns among expressions, each once.
+fn columns(exprs: Vec<&Expr>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for c in exprs.into_iter().filter_map(column) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether two expressions are one column, or one expression as written.
+fn same(a: &Expr, b: &Expr) -> bool {
+    match (column(a), column(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => strip(a) == strip(b),
+        _ => false,
     }
 }
 
@@ -324,10 +378,25 @@ fn strip(e: &Expr) -> &Expr {
 /// CASE with no ELSE giving NULL where no WHEN holds: `case when c is null then null else c end`
 /// is NULL for `c`, whichever WHEN holds.
 pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
-    let all = |exprs: &[&Expr]| -> Vec<Vec<String>> { exprs.iter().flat_map(|e| nulls_with(e)).collect() };
+    columns(answering(e))
+}
+
+/// The columns an expression is NULL for, as [`nulls_with`] reads them, and the expressions on the
+/// way to them, itself among them: each is NULL wherever the expression is not.
+fn answering(e: &Expr) -> Vec<&Expr> {
+    let mut out = vec![e];
+    out.extend(reaching(e));
+    out
+}
+
+/// What [`answering`] reads beneath an expression.
+fn reaching(e: &Expr) -> Vec<&Expr> {
+    fn all<'e>(exprs: &[&'e Expr]) -> Vec<&'e Expr> {
+        exprs.iter().flat_map(|e| answering(e)).collect()
+    }
     match e {
-        Expr::Nested(inner) => nulls_with(inner),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e).into_iter().collect(),
+        Expr::Nested(inner) => answering(inner),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Vec::new(),
         Expr::BinaryOp {
             left,
             op:
@@ -352,21 +421,21 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
                 | BinaryOperator::Regexp,
             right,
         } => all(&[&**left, &**right]),
-        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => nulls_with(left),
-        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => nulls_with(expr),
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => answering(left),
+        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => answering(expr),
         Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
-        Expr::InList { expr, .. } | Expr::Between { expr, .. } => nulls_with(expr),
+        Expr::InList { expr, .. } | Expr::Between { expr, .. } => answering(expr),
         Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => nulls_with(expr),
-        Expr::Interval(i) => nulls_with(&i.value),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => answering(expr),
+        Expr::Interval(i) => answering(&i.value),
         Expr::Substring { expr, substring_from, substring_for, .. } => {
-            let mut out = nulls_with(expr);
-            out.extend(substring_from.iter().chain(substring_for).flat_map(|x| nulls_with(x)));
+            let mut out = answering(expr);
+            out.extend(substring_from.iter().chain(substring_for).flat_map(|x| answering(x)));
             out
         }
         Expr::Trim { expr, trim_what, trim_characters: None, .. } => {
-            let mut out = nulls_with(expr);
-            out.extend(trim_what.iter().flat_map(|x| nulls_with(x)));
+            let mut out = answering(expr);
+            out.extend(trim_what.iter().flat_map(|x| answering(x)));
             out
         }
         Expr::Position { expr, r#in } => all(&[&**expr, &**r#in]),
@@ -378,10 +447,10 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
                     _ => false,
                 }
             }
-            // Each result's columns, but a NULL's, which is NULL for every column.
-            let results: Vec<Vec<Vec<String>>> = conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).filter(|r| !null(r)).map(|r| nulls_with(r)).collect();
+            // Each result's, but a NULL's, which is NULL for every one.
+            let results: Vec<Vec<&Expr>> = conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).filter(|r| !null(r)).map(|r| answering(r)).collect();
             match results.split_first() {
-                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
+                Some((first, rest)) => first.iter().copied().filter(|c| rest.iter().all(|r| r.iter().any(|x| same(x, c)))).collect(),
                 None => Vec::new(),
             }
         }
@@ -398,7 +467,7 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
                         Last => i + 1 == count,
                     })
                     .flat_map(|(_, a)| match a {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => nulls_with(x),
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => answering(x),
                         _ => Vec::new(),
                     })
                     .collect()

@@ -1395,6 +1395,7 @@ pub(crate) fn belied_labels(catalog: &mut cardinality::Catalog, host: &Host) -> 
         return None;
     }
     catalog.volatile.extend(belied.iter().cloned());
+    catalog.mutable.extend(belied.iter().cloned());
     Some(belied)
 }
 

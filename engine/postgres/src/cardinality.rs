@@ -133,6 +133,12 @@ pub struct Catalog {
     /// Function names with a volatile overload (`provolatile = 'v'`). A volatile call is evaluated
     /// for each row, so `id = random_id()` is no value a key can be pinned to.
     pub volatile: HashSet<String>,
+    /// Function names with an overload that is not immutable (`provolatile <> 'i'`), an aggregate
+    /// whose functions are not included, and those of `volatile`: a call of one may give one row
+    /// two values, as `current_setting('x')` does after a `set_config('x', …)` beside it.
+    pub mutable: HashSet<String>,
+    /// Operator names some function that is not immutable implements, in any schema.
+    pub mutable_operators: HashSet<String>,
     /// Function names with an overload of a user's or an extension's, whose value the build
     /// cannot vouch for: an aggregate's may turn on the order it reads its rows in, and so may a
     /// function's whose body runs one.
@@ -591,7 +597,7 @@ pub const COLUMNS_QUERY: &str = concat!(
 
 /// `$1` is `text[]` of function names: `(proname, has a set-returning overload, has a volatile
 /// overload, has a user's or an extension's `language sql` overload not labelled volatile, has an
-/// overload of a user's or an extension's)`, an
+/// overload of a user's or an extension's, has an overload not immutable, has aggregates alone)`, an
 /// aggregate volatile where a function it runs is, whatever its own label, which Postgres writes as
 /// immutable for every aggregate. The label of a `language sql` function is only its author's word,
 /// which its body may belie ([`crate::bodies::belied_labels`]).
@@ -601,12 +607,21 @@ pub const FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\")), \
     pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" \
       AND EXISTS (SELECT 1 FROM pg_catalog.pg_language l WHERE l.oid OPERATOR(pg_catalog.=) p.prolang AND l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name)), \
-    pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid) \
+    pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid), \
+    pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\" \
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
+        ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
+        WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\")), \
+    NOT pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.<>) 'a'::pg_catalog.\"char\") \
     FROM pg_catalog.pg_proc p WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) GROUP BY p.proname";
 
 /// Every operator some set-returning function implements.
 pub const SET_RETURNING_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
     JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.proretset";
+
+/// Every operator some function that is not immutable implements.
+pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
+    JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\"";
 
 /// Every set-returning function one argument can call, as `(x).f` and `t.f` do.
 pub const SET_RETURNING_ATTRIBUTES_QUERY: &str = "SELECT DISTINCT p.proname::pg_catalog.text FROM pg_catalog.pg_proc p \
@@ -2277,7 +2292,7 @@ fn calls_volatile(node: &protobuf::Node, catalog: &Catalog) -> bool {
 }
 
 /// The operators an `A_Expr` applies, by name: its own, or `<=` and `>=` for a BETWEEN.
-fn operator_names(aexpr: &Value) -> Vec<String> {
+pub(crate) fn operator_names(aexpr: &Value) -> Vec<String> {
     use protobuf::AExprKind;
     let between = [AExprKind::AexprBetween, AExprKind::AexprNotBetween, AExprKind::AexprBetweenSym, AExprKind::AexprNotBetweenSym].map(|k| k as i64);
     if aexpr.get("kind").and_then(Value::as_i64).is_some_and(|k| between.contains(&k)) {
