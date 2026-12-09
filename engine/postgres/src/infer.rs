@@ -472,6 +472,10 @@ pub enum Expr {
     /// The inner expression, which cannot be NULL where it is read: a column inside a CASE arm
     /// that runs only where it is not NULL. Its type is the inner one's.
     Narrowed(Box<Expr>),
+    /// The inner expression, of the type the leaf probe's column at this place has where the rules
+    /// name none: the server's own type of the expression, which the probe selects whole
+    /// ([`Reader::typed_operand`]).
+    TypedAs(Box<Expr>, usize),
     /// An array built from these elements: `ARRAY[a, b]`, `array_agg(x)` whose elements are the
     /// values of `x`, or a literal. The array itself is never NULL when `non_null` says so; its
     /// elements are as these are ([`items_nullable`]), once `ARRAY[…]` has converted them to their
@@ -767,6 +771,13 @@ pub struct Plan {
     pub star: bool,
     /// `SELECT <the leaves> FROM <the statement's FROM>`, when an expression reads a column.
     pub leaves: Option<String>,
+    /// The same probe with each cast operand among the leaves ([`Expr::TypedAs`]) written as
+    /// NULL, for where one of them is no expression the probe can select, as an aggregate beside
+    /// the columns: such a cast then has no type for its operand, as before the probe asked
+    /// (the NULL's own, `text`, is not read).
+    pub plain_leaves: Option<String>,
+    /// The places of those cast operands among the leaves.
+    pub operands: Vec<usize>,
     /// Each leaf as the statement writes it, in order, before a RETURNING's old or new row is
     /// read as the target relation's.
     pub sources: Vec<Node>,
@@ -1075,7 +1086,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
     let fields = row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust), operands: Vec::new() };
     let scope = match top {
         NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => Some(Scope::of(s, &mut reader)),
         _ => None,
@@ -1155,6 +1166,12 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
             _ => None,
         };
         plan.leaves = select_text(version, &leaves, &from, filter, with.as_ref());
+        if !reader.operands.is_empty() {
+            let null = Node { node: Some(NodeEnum::AConst(protobuf::AConst { isnull: true, location: -1, val: None })) };
+            let plain: Vec<Node> = leaves.iter().enumerate().map(|(i, leaf)| if reader.operands.contains(&i) { null.clone() } else { leaf.clone() }).collect();
+            plan.plain_leaves = select_text(version, &plain, &from, filter, with.as_ref());
+            plan.operands = reader.operands.clone();
+        }
     }
     plan
 }
@@ -1453,6 +1470,7 @@ fn unsure_elements(expr: Expr) -> Expr {
         },
         Expr::Nullable(inner) => Expr::Nullable(Box::new(unsure_elements(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(unsure_elements(*inner))),
+        Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(unsure_elements(*inner)), at),
         Expr::Guarded(inner, types) => Expr::Guarded(Box::new(unsure_elements(*inner)), types),
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(unsure_elements(*inner))),
         Expr::NotJsonbItems(inner) => Expr::NotJsonbItems(Box::new(unsure_elements(*inner))),
@@ -1585,6 +1603,11 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
         Expr::Narrowed(inner) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: true, ..fact }, may)
+        }
+        Expr::TypedAs(inner, at) => {
+            let (fact, may) = resolve_may(inner, leaves);
+            let described = leaves.and_then(|l| l.get(*at)).map(|col| col.type_oid).filter(|t| *t != oid::UNKNOWN);
+            (Fact { type_oid: fact.type_oid.or(described), ..fact }, may)
         }
         Expr::NotJsonbItems(inner) => resolve_may(inner, leaves),
         Expr::CastsToPath(inner, types) => {
@@ -1951,7 +1974,7 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
             Some(conversion) if converted_items(items, conversion, leaves, is_array) => Some(true),
             _ => array_items(items, leaves, is_array),
         },
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => items_nullable(inner, leaves, is_array),
         // An array converted element by element through a user's cast function may hold a NULL
         // where it held a value.
         Expr::Converted(c) => {
@@ -2021,7 +2044,7 @@ impl Nesting {
 pub fn nesting(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> Option<bool>) -> Option<Nesting> {
     let nested = match expr {
         Expr::Array { items, .. } => items_nesting(items, leaves, is_array),
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => nesting(inner, leaves, is_array),
         // Converting an array element by element keeps its dimensions.
         Expr::Converted(c) => return nesting(&c.values, leaves, is_array),
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
@@ -2091,7 +2114,7 @@ fn array_items(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &dy
 fn reads_unread(expr: &Expr) -> bool {
     match expr {
         Expr::Unread(_) => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
         Expr::JsonPath { base, .. } => reads_unread(base),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_unread),
         Expr::Array { items, .. } => items.iter().any(reads_unread),
@@ -2107,7 +2130,7 @@ fn reads_unread(expr: &Expr) -> bool {
 pub fn named_types(expr: &Expr, leaves: Option<&[DescribedColumn]>, out: &mut Vec<u32>) {
     out.extend(resolve(expr, leaves).type_oid);
     match expr {
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().for_each(|o| named_types(o, leaves, out)),
         Expr::Array { items, .. } => items.iter().for_each(|i| named_types(i, leaves, out)),
         Expr::Call(call) => call.args.iter().for_each(|a| named_types(a, leaves, out)),
@@ -2156,7 +2179,7 @@ fn spelled_array(expr: &Expr) -> bool {
 fn builds_array(expr: &Expr) -> bool {
     match expr {
         Expr::Array { .. } => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => builds_array(inner),
         Expr::Call(call) => matches!(call.claim, Claim::Array(_)),
         _ => false,
     }
@@ -2407,6 +2430,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
         Expr::Guarded(inner, types) => Expr::Guarded(Box::new(elements_not_jsonb(*inner)), types),
         Expr::NotJsonb(inner) => Expr::NotJsonb(Box::new(elements_not_jsonb(*inner))),
         Expr::Narrowed(inner) => Expr::Narrowed(Box::new(elements_not_jsonb(*inner))),
+        Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(elements_not_jsonb(*inner)), at),
         Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
         Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
         Expr::Call(mut call) => {
@@ -2457,7 +2481,7 @@ fn array_elements(node: &Node) -> Option<Vec<&Node>> {
 /// rows may have ([`row_fields`]), `None` where the caller does not see the whole statement, and
 /// `arg_type` gives the type of a column an argument reads where the caller knows it.
 pub fn aggregates(expr: &Node, dialect: Dialect, trust: &Trust, level: Option<&Level>, fields: Option<&HashSet<String>>, arg_type: &dyn Fn(&Node) -> Option<u32>) -> bool {
-    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false }.aggregates(expr, true, level, arg_type)
+    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false, operands: Vec::new() }.aggregates(expr, true, level, arg_type)
 }
 
 /// The aggregates the rules read that no built-in of takes a row on every server Reylo supports
@@ -2669,6 +2693,9 @@ struct Reader<'a> {
     /// subqueries ([`set_calls`]): the server runs them in step, and a shorter one's value is NULL
     /// in the rows a longer one goes on for.
     lockstep: bool,
+    /// The places among `leaves` of the cast operands the probe selects whole
+    /// ([`Reader::typed_operand`]).
+    operands: Vec<usize>,
 }
 
 /// A column, as written, that a test is strict in, where every check holds: one per call of a
@@ -2807,7 +2834,7 @@ impl Reader<'_> {
                     },
                     Coercion::Value { .. } => match self.dialect {
                         Dialect::Postgres if self.trust.trusts_coercion(&coercion, bounds) => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
                             let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                             Expr::Every(vec![operand], self.cast_type(&name))
                         }
@@ -2817,7 +2844,7 @@ impl Reader<'_> {
                         // A type a user's cast function targets: the cast is a built-in one where the
                         // operand's type is none of that function's sources.
                         Dialect::Postgres => {
-                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                            let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&to) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(self.typed_operand(arg, operand))) } else { operand };
                             let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                             self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                         }
@@ -3439,7 +3466,7 @@ impl Reader<'_> {
             None => level,
         };
         let lockstep = select_lockstep(select, self.dialect, self.trust);
-        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep };
+        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new() };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
         // Its one target is output column 1, by the name it carries.
@@ -4619,6 +4646,28 @@ impl Reader<'_> {
         serde_json::to_value(expr).is_ok_and(|tree| walk(&tree, level))
     }
 
+    /// A cast's operand the rules name no type for, read as of the type the leaf probe describes
+    /// for it, which the probe then selects whole ([`Expr::TypedAs`]): the server's own type of
+    /// that expression over the statement's FROM. A cast of a value to a number or a boolean asks
+    /// it, since a JSON null cast so is NULL and any other value of a type the rules know is not
+    /// (`coalesce(current_setting('x.y', true), 'off')::boolean`). Where the reader keeps no
+    /// leaves, as inside a subquery, or the operand is a column, which is a leaf already, it stays
+    /// as it is; and where it reads a parameter, which the probe writes as a NULL of no type, so
+    /// that the operand may take another type there (`coalesce($1, 'null')` is text, where the
+    /// statement reads `$1` as jsonb).
+    fn typed_operand(&mut self, arg: &Node, operand: Expr) -> Expr {
+        let reads_parameter = || serde_json::to_string(arg).map_or(true, |text| text.contains("\"ParamRef\""));
+        if matches!(operand, Expr::Leaf(_)) || resolve(&operand, None).type_oid.is_some() || reads_parameter() {
+            return operand;
+        }
+        let Some(leaves) = self.leaves.as_mut() else { return operand };
+        leaves.push(arg.clone());
+        self.sources.push(arg.clone());
+        let at = leaves.len() - 1;
+        self.operands.push(at);
+        Expr::TypedAs(Box::new(operand), at)
+    }
+
     /// An operand of a check that stands apart from any call the reader builds: what the SQL says
     /// of its type, or the expression read.
     fn operand(&mut self, node: &Node) -> Arg {
@@ -5123,7 +5172,7 @@ fn holds_current_row(options: i32) -> bool {
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
 fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
     let withs = Withs::default().with(s.with_clause.as_ref(), columns);
-    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     let mut rows: Vec<Vec<Expr>> = Vec::new();
     let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
@@ -5272,7 +5321,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
     let withs = Withs::default().with(with.as_ref(), columns);
     let level = Level::of(&from, &withs, columns);
     let target = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     let scope = Scope::over(&from, filter, &mut reader);
     // The reference's claim, and whose column it reads.
     let mut narrowed = |c: &protobuf::ColumnRef| -> Option<WriteRead> {
@@ -5499,7 +5548,7 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
         }
         out.push(c.as_ref().filter(|_| new).and_then(target_column));
     }
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new() };
     // One value as the rules read it. `excluded` says whether `excluded.<column>` is the row an
     // upsert proposed, and `own` names the column the value is written to.
     let mut value = |node: &Node, excluded: bool, own: &str| -> Option<WrittenValue> {
@@ -5812,7 +5861,7 @@ fn array_literal(text: &str) -> Option<Vec<String>> {
 
 fn reads_leaf(expr: &Expr) -> bool {
     match expr {
-        Expr::Leaf(_) | Expr::Row(..) => true,
+        Expr::Leaf(_) | Expr::Row(..) | Expr::TypedAs(..) => true,
         Expr::Nullable(inner) => reads_leaf(inner),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_leaf),
         Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_leaf(inner),
