@@ -441,8 +441,8 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
-		if f.Pattern != "" {
-			return "", fmt.Errorf("%s has a field for every key %q matches, which no Go struct field names", at.where, f.Pattern)
+		if f.Pattern != nil {
+			return "", fmt.Errorf("%s has a field for every key %q matches, which no Go struct field names", at.where, *f.Pattern)
 		}
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {

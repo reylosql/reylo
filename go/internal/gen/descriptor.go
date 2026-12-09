@@ -33,8 +33,9 @@ type Slot struct {
 	Nullable bool   `json:"nullable"`
 	Optional bool   `json:"optional"`
 	Comment  string `json:"comment"`
-	// A struct's field for every key a pattern matches, in place of a name.
-	Pattern string `json:"pattern"`
+	// A struct's field for every key a pattern matches, in place of a name; nil on a named field,
+	// since an empty pattern is one too.
+	Pattern *string `json:"pattern"`
 }
 
 // Type is a type of the descriptor; Kind says which fields mean anything.

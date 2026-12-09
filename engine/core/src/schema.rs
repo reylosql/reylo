@@ -557,7 +557,7 @@ impl Type {
             // `anyOf` with null in a record with a name (a composite, an anonymous `record`), and is
             // widened as `nullable` widens any value in one without (an object a statement built).
             Kind::Struct(r) => {
-                let mut schema = object(&r.fields, |f| {
+                let mut schema = object(&r.fields, opts.input, |f| {
                     let schema = f.ty.json_schema(opts);
                     match (f.nullable, self.label.is_some()) {
                         (false, _) => schema,
@@ -583,7 +583,7 @@ impl Type {
                 schema
             }
             // A table nested in a value as an array of objects, a row each.
-            Kind::Table(t) => json!({"type": "array", "items": closed(object(&t.columns, |c| slot_schema(&c.slot(), opts)))}),
+            Kind::Table(t) => json!({"type": "array", "items": closed(object(&t.columns, opts.input, |c| slot_schema(&c.slot(), opts)))}),
             // The JSON itself, as the engine wrote its schema: what a statement built, as its
             // database wrote it there, or the values a CHECK's JSON Schema admits; else any JSON,
             // null included.
@@ -650,7 +650,8 @@ impl Type {
             for f in &r.fields {
                 let schema = member_schema(&f.ty, opts);
                 properties.insert(f.name.clone(), if f.nullable { nullable(schema) } else { schema });
-                if !f.optional {
+                // What the caller passes is written, so a read-only key may be left out.
+                if !f.optional && !f.read_only {
                     required.push(json!(f.name));
                 }
             }
@@ -669,7 +670,7 @@ impl Type {
 
 /// An object of `fields`, each spelled by `field` with its title and its comment, every key required
 /// but one the object may leave out; of a name given twice, the last, as JSON reads such an object.
-fn object(fields: &[Field], field: impl Fn(&Field) -> Value) -> Value {
+fn object(fields: &[Field], input: bool, field: impl Fn(&Field) -> Value) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::with_capacity(fields.len());
     for f in fields {
@@ -681,10 +682,19 @@ fn object(fields: &[Field], field: impl Fn(&Field) -> Value) -> Value {
             if let Some(comment) = &f.comment {
                 keywords.insert("description".into(), json!(comment));
             }
+            if f.read_only {
+                keywords.insert("readOnly".into(), Value::Bool(true));
+            }
+            if f.write_only {
+                keywords.insert("writeOnly".into(), Value::Bool(true));
+            }
         }
         properties.insert(f.name.clone(), schema);
         required.retain(|name| name != &json!(f.name));
-        if !f.optional {
+        // A key one direction leaves out is required only in the other: a read-only key in what
+        // is read, a write-only one in what is written.
+        let left_out = if input { f.read_only } else { f.write_only };
+        if !f.optional && !left_out {
             required.push(json!(f.name));
         }
     }
@@ -892,6 +902,20 @@ mod tests {
     /// Outside a document, OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64
     /// bits, which MySQL's BIGINT UNSIGNED and ClickHouse's UInt64 reach, takes no format, nor does
     /// a wider one. Inside one, each width the registry names takes its own, `uint64` among them.
+    /// A key one direction leaves out is required only in the other, and says which it is.
+    #[test]
+    fn a_read_only_or_write_only_field_is_required_in_one_direction() {
+        let user: Type = serde_json::from_value(json!({"kind": "struct", "fields": [
+            {"name": "id", "type": {"kind": "text"}, "read_only": true},
+            {"name": "password", "type": {"kind": "text"}, "write_only": true}
+        ]})).unwrap();
+        let read = user.json_schema(WIRE);
+        assert_eq!((&read["required"], &read["properties"]["id"]["readOnly"]), (&json!(["id"]), &json!(true)));
+        let written = user.json_schema(WIRE.as_input());
+        assert_eq!((&written["required"], &written["properties"]["password"]["writeOnly"]), (&json!(["password"]), &json!(true)));
+        assert_eq!(user.rows_schema(WIRE.as_input())["required"], json!(["password"]));
+    }
+
     #[test]
     fn an_integers_width_is_its_format() {
         let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits: Some(bits), unsigned: true, ..IntegerType::default() }));

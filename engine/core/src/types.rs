@@ -898,26 +898,10 @@ impl Capabilities {
 impl Type {
     /// Each ref this type holds, at any depth, into `out`.
     pub fn refs(&self, out: &mut Vec<String>) {
-        match &self.kind {
-            Kind::Ref(r) => out.push(r.target.clone()),
-            Kind::Enum(e) => e.ty.refs(out),
-            Kind::Array(a) => a.element.ty.refs(out),
-            Kind::Tuple(t) => t.elements.iter().chain(&t.optional_elements).chain(t.rest.as_deref()).for_each(|s| s.ty.refs(out)),
-            Kind::Struct(s) => {
-                s.fields.iter().for_each(|f| f.ty.refs(out));
-                s.patterns.iter().for_each(|p| p.ty.refs(out));
-                s.extra.iter().for_each(|e| e.ty.refs(out));
-            }
-            Kind::Map(m) => {
-                m.key.ty.refs(out);
-                m.value.ty.refs(out);
-            }
-            Kind::Table(t) => t.columns.iter().for_each(|c| c.ty.refs(out)),
-            Kind::Union(u) | Kind::Intersection(u) => u.members.iter().for_each(|m| m.refs(out)),
-            Kind::TaggedUnion(t) => t.alternatives.iter().for_each(|a| a.ty.refs(out)),
-            Kind::Range(r) | Kind::Multirange(r) => r.subtype.refs(out),
-            _ => {}
+        if let Kind::Ref(r) = &self.kind {
+            out.push(r.target.clone());
         }
+        self.inner().into_iter().for_each(|t| t.refs(out));
     }
 
     /// The names this type stands for whole: its own where it is a ref, and its members' where it
@@ -1418,7 +1402,7 @@ impl Type {
             Kind::Enum(e) => vec![&e.ty],
             Kind::Array(a) => vec![&a.element.ty],
             Kind::Tuple(t) => t.elements.iter().chain(&t.optional_elements).chain(t.rest.as_deref()).map(|s| &s.ty).collect(),
-            Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
+            Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.patterns.iter().map(|p| &p.ty)).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
             Kind::Map(m) => vec![&m.key.ty, &m.value.ty],
             Kind::Table(t) => t.columns.iter().map(|c| &c.ty).collect(),
             Kind::Json(JsonType { content: Some(c), .. }) => vec![&c.ty],
