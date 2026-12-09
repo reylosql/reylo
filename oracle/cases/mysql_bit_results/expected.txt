@@ -2,7 +2,7 @@ derived.sql: many () -> { digits: unknown, mask: bit(boolean[64]), most: unknown
 derived_star.sql: many () -> { digits: unknown }
 digits.sql: many () -> { c: unknown, i: unknown, g: unknown, l: unknown, mask: bit(boolean[64]) }
 digits_grouped.sql: many () -> { n: tinyint, a: unknown, m: bit(boolean[64]) }
-doc_digits.sql: many () -> { o: json { c: unknown, m: bit(boolean[64]) } }
+doc_digits.sql: many () -> { o: json { c: any, m: string(/^base64:type[0-9]+:/) } }
 grouped.sql: many () -> { n: tinyint, most: bigint | int?, least: bigint?, flag: unknown? }
 grouped_alias.sql: many () -> { positive: boolean, most: bigint?, flag: unknown? }
 grouped_key.sql: many () -> { n: tinyint, mixed: bigint?, joined: varchar? }

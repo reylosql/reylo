@@ -1,11 +1,11 @@
-agg_limit.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
-agg_no_limit.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
-agg_uncorrelated.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
-derived_join_person.sql: many () -> { id: int, comments: json ({ id: int, author: varchar(≤20)?, deleted: datetime? })[] }
-join_on_correlated.sql: many () -> { id: int, comments: json ({ id: int, author: varchar(≤20) })[] }
+agg_limit.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
+agg_no_limit.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
+agg_uncorrelated.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
+derived_join_person.sql: many () -> { id: int, comments: json ({ id: int32, author: string?, deleted: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? })[] }
+join_on_correlated.sql: many () -> { id: int, comments: json ({ id: int32, author: string })[] }
 lateral_inner_derived.sql: many () -> { id: int, comments: json? }
-lateral_top_grouped.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
-nested_subqueries.sql: many () -> { id: int, posts: json ({ title: varchar(≤20), comments: ({ body: varchar(≤40) })[] })[] }
-object_limit_one.sql: many () -> { id: int, latest: json { id: int, body: varchar(≤40) }? }
-two_levels.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
-with_correlated.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
+lateral_top_grouped.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
+nested_subqueries.sql: many () -> { id: int, posts: json ({ title: string, comments: ({ body: string })[] })[] }
+object_limit_one.sql: many () -> { id: int, latest: json { id: int32, body: string }? }
+two_levels.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
+with_correlated.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }

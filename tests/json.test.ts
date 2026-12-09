@@ -191,7 +191,7 @@ test("Postgres: a float or a numeric inside JSON is the number Postgres writes t
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
     assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
-    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: ({ id: number; rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null })[] | null };`]);
+    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
     // The module converts nothing, and holds the Postgres array inside the document to one level.
     const { code } = await sqlModule(join(root, "built.sql"), built_);

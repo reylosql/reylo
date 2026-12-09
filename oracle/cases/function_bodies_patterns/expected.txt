@@ -5,11 +5,11 @@ p3_filter_narrows.sql: many () -> { id: int8, published_at: timestamptz } key (i
 p3_filters.sql: many (viewer: int8) -> { id: int8, title: text(¬NUL), status: text(¬NUL, 'draft' | 'published') } key (id)
 p4_any_table.sql: many (query: text(¬NUL)) -> { id: int8, title: text(¬NUL) } key (id)
 p4_one_expression.sql: many (needle: text(¬NUL)) -> { id: int8, name: text(¬NUL) } key (id)
-p5_key.sql: at_most_one (id: int8) -> { id: int8, author: jsonb { id: int8, name: text(¬NUL) }?, n: int8 }
-p5_relations.sql: many (viewer: int8) -> { id: int8, title: text(¬NUL), author: jsonb { id: int8, name: text(¬NUL) }?, tags: jsonb ({ id: int8, name: text(¬NUL) })[], comments: jsonb ({ id: int8, body: text(¬NUL), by: { id: int8, name: text(¬NUL) }? })[], comment_count: int8 } key (id) sorted (id nulls last) ordered
+p5_key.sql: at_most_one (id: int8) -> { id: int8, author: jsonb { id: int64, name: string }?, n: int8 }
+p5_relations.sql: many (viewer: int8) -> { id: int8, title: text(¬NUL), author: jsonb { id: int64, name: string }?, tags: jsonb ({ id: int64, name: string })[], comments: jsonb ({ id: int64, body: string, by: { id: int64, name: string }? })[], comment_count: int8 } key (id) sorted (id nulls last) ordered
 p6_keyset.sql: many (at: timestamptz, id: int8) -> { id: int8, title: text(¬NUL), published_at: timestamptz? } key (id) sorted (published_at desc nulls first, id desc nulls first) ordered
 p6_offset.sql: many (size: int8, skip: int8) -> { id: int8, title: text(¬NUL) } key (id) sorted (id nulls last) ordered
 p7_search.sql: many (tag: text(¬NUL), since: timestamptz) -> { id: int8, title: text(¬NUL) } key (id)
-p8_page.sql: many (q: text(¬NUL), skip: int8) -> { id: int8, title: text(¬NUL), author: jsonb { id: int8, name: text(¬NUL) }?, tags: jsonb ({ id: int8, name: text(¬NUL) })[] } key (id) sorted (id nulls last) ordered
+p8_page.sql: many (q: text(¬NUL), skip: int8) -> { id: int8, title: text(¬NUL), author: jsonb { id: int64, name: string }?, tags: jsonb ({ id: int64, name: string })[] } key (id) sorted (id nulls last) ordered
 p8_total.sql: one (q: text(¬NUL)) -> { total: int8 }
-p9_optional.sql: at_most_one (with_comments: bool, id: int8) -> { id: int8, title: text(¬NUL), comments: jsonb ({ id: int8, body: text(¬NUL), by: { id: int8, name: text(¬NUL) }? })[]? }
+p9_optional.sql: at_most_one (with_comments: bool, id: int8) -> { id: int8, title: text(¬NUL), comments: jsonb ({ id: int64, body: string, by: { id: int64, name: string }? })[]? }

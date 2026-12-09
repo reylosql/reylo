@@ -19,4 +19,4 @@ series_lateral.sql: many () -> { name: text(¬NUL), g: int4 }
 series_nulled.sql: many () -> { id: int8, g: int4? }
 series_params.sql: many (a: int4, b: int4) -> { s: int4 }
 split.sql: many () -> { part: text(¬NUL) }
-star.sql: many () -> { id: int8, name: text(¬NUL), tags: text(¬NUL)?[], prefs: jsonb {"type":"object"}, list: jsonb {"type":"array"}, csv: text(¬NUL), n: int4, key: text(¬NUL), value: jsonb, ordinality: int8 }
+star.sql: many () -> { id: int8, name: text(¬NUL), tags: text(¬NUL)?[], prefs: jsonb object, list: jsonb any[], csv: text(¬NUL), n: int4, key: text(¬NUL), value: jsonb, ordinality: int8 }

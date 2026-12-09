@@ -10,7 +10,7 @@ create_table.sql: none () -> {  }
 delete_all.sql: none () -> {  }
 describe.sql: many () -> { Field: varchar?, Type: text?, Null: varchar?, Key: enum?, Default: text?, Extra: varchar? }
 do_statement.sql: none () -> {  }
-double_quoted_key.sql: many () -> { o: json { id: int, name: varchar(≤20) } }
+double_quoted_key.sql: many () -> { o: json { id: int32, name: string } }
 double_quoted_string.sql: at_most_one () -> { id: int }
 drop_table.sql: none () -> {  }
 empty_second.sql: at_most_one (id: int32) -> { id: int }

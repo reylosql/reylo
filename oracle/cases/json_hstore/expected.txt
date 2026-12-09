@@ -1,3 +1,3 @@
-aggregated.sql: one () -> { j: json public.hstore(text(¬NUL) => text(¬NUL)?)[]? }
-object.sql: many () -> { j: json { prefs: public.hstore(text(¬NUL) => text(¬NUL)?), extra: public.hstore(text(¬NUL) => text(¬NUL)?)? } }
+aggregated.sql: one () -> { j: json ({ *: string? })[]? }
+object.sql: many () -> { j: json { prefs: { *: string? }, extra: { *: string? }? } }
 plain.sql: many () -> { prefs: public.hstore(text(¬NUL) => text(¬NUL)?), extra: public.hstore(text(¬NUL) => text(¬NUL)?)? }

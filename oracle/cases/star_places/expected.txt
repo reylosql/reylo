@@ -1,26 +1,26 @@
-bare_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8, j: jsonb ({ id: int8 })[] } key (id), (dag_id)
-bare_star_derived.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8, j: jsonb ({ id: int8 })[] } key (id), (dag_id)
-bare_star_empty_item.sql: many () -> { dag_id: int8, j: jsonb ({ id: int8 })[], payload: jsonb, note: text(¬NUL)? }
-bare_star_function.sql: many () -> { payload: jsonb, note: text(¬NUL)?, dag_id: int8, j: jsonb ({ id: int8 })[] }
-bare_star_lateral.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[]? } key (id)
-bare_star_left_join.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8?, j: jsonb ({ id: int8 })[]? } key (id)
+bare_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8, j: jsonb ({ id: int64 })[] } key (id), (dag_id)
+bare_star_derived.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8, j: jsonb ({ id: int64 })[] } key (id), (dag_id)
+bare_star_empty_item.sql: many () -> { dag_id: int8, j: jsonb ({ id: int64 })[], payload: jsonb, note: text(¬NUL)? }
+bare_star_function.sql: many () -> { payload: jsonb, note: text(¬NUL)?, dag_id: int8, j: jsonb ({ id: int64 })[] }
+bare_star_lateral.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[]? } key (id)
+bare_star_left_join.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8?, j: jsonb ({ id: int64 })[]? } key (id)
 bare_star_using.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb? }
-bare_star_with_first.sql: many () -> { dag_id: int8, j: jsonb ({ id: int8 })[], id: int8, inserted_at: timestamptz, payload: jsonb? } key (dag_id), (id)
-column_then_star.sql: many () -> { j: jsonb ({ id: int8 })[]?, id: int8, inserted_at: timestamptz, payload: jsonb? } key (id)
-derived_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[] } key (id)
-empty_star_shifts.sql: many () -> { j: jsonb ({ id: int8 })[], payload: jsonb, note: text(¬NUL)? }
+bare_star_with_first.sql: many () -> { dag_id: int8, j: jsonb ({ id: int64 })[], id: int8, inserted_at: timestamptz, payload: jsonb? } key (dag_id), (id)
+column_then_star.sql: many () -> { j: jsonb ({ id: int64 })[]?, id: int8, inserted_at: timestamptz, payload: jsonb? } key (id)
+derived_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[] } key (id)
+empty_star_shifts.sql: many () -> { j: jsonb ({ id: int64 })[], payload: jsonb, note: text(¬NUL)? }
 grouping_after_star.sql: many () -> { a: int4?, b: int4?, inserted_at: timestamptz? }
-item_star_then_column.sql: many () -> { dag_id: int8, j: jsonb ({ id: int8 })[], id: int8 } key (id), (dag_id)
-lateral_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[]? } key (id)
-lateral_star_where.sql: many () -> { o: jsonb { id: int8 }, payload: jsonb?, id: int8 } key (id)
+item_star_then_column.sql: many () -> { dag_id: int8, j: jsonb ({ id: int64 })[], id: int8 } key (id), (dag_id)
+lateral_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[]? } key (id)
+lateral_star_where.sql: many () -> { o: jsonb { id: int64 }, payload: jsonb?, id: int8 } key (id)
 merge_returning_star.sql: many () -> { dag_id: int8, j: jsonb?, id: int8, inserted_at: timestamptz, payload: jsonb? }
-renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int8 } }
-returning_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[] }
-row_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[] }
-star_then_built.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, built: jsonb { id: int8 } } key (id)
-star_then_column.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int8 })[]? } key (id)
-two_stars.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8?, j: jsonb ({ id: int8 })[]? } key (id)
-unnamed_subquery_beside.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb { id: int4 } } key (id)
-unnamed_subquery_star.sql: one () -> { j: jsonb { id: int4 } }
+renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int64 } }
+returning_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[] }
+row_star.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[] }
+star_then_built.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, built: jsonb { id: int64 } } key (id)
+star_then_column.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb ({ id: int64 })[]? } key (id)
+two_stars.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8?, j: jsonb ({ id: int64 })[]? } key (id)
+unnamed_subquery_beside.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb { id: int32 } } key (id)
+unnamed_subquery_star.sql: one () -> { j: jsonb { id: int32 } }
 values_row_star.sql: at_most_one () -> { column1: text(¬NUL)?, column2: text(¬NUL)?, column3: text(¬NUL)? }
-with_renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int8 } }
+with_renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int64 } }

@@ -45,7 +45,7 @@ param_group_by_alias.sql: many (n: int32) -> { bucket: bigint | double | decimal
 param_if.sql: many (a: int32) -> { picked: bigint | double | decimal? }
 param_in.sql: many (a: int32, b: int32) -> { id: int }
 param_in_insert_select.sql: none (suffix: varchar, fallback: int32, bump: int32) -> {  }
-param_in_json.sql: one (n: int32, s: varchar, h: int32) -> { o: json { n: bigint | double | decimal?, s: varchar?, half: bigint | double | decimal? } }
+param_in_json.sql: one (n: int32, s: varchar, h: int32) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, half: (int64 | number(double) | number(decimal))? } }
 param_in_json_array.sql: one (a: varchar, b: int32) -> { a: json? }
 param_in_where_arithmetic.sql: many (n: int32, m: int32) -> { id: int, whole: int }
 param_integer.sql: many (n: int32) -> { id: int }

@@ -22,7 +22,7 @@ own_schema_update.sql: none (name: varchar(≤20), id: bigint) -> {  }
 qualified_coalesce.sql: many () -> { o: json? }
 qualified_column.sql: at_most_one (id: bigint) -> { id: bigint, name: varchar(≤20) }
 qualified_count.sql: many () -> { n: bigint? }
-qualified_count_in_object.sql: many () -> { o: json { n: unknown? } }
+qualified_count_in_object.sql: many () -> { o: json { n: any } }
 qualified_count_subquery.sql: many () -> { id: bigint, n: bigint? }
 qualified_json_arrayagg.sql: many () -> { o: json? }
 qualified_json_object.sql: many () -> { o: json? }
