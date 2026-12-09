@@ -31,6 +31,10 @@ mod add_post {}
 #[reylo::query("update users set nickname = :nickname where id = :id")]
 mod set_nickname {}
 
+/// A parameter written twice, bound at each `?`.
+#[reylo::query("select title from posts where author_id = :author and id > (select min(id) from posts where author_id = :author)")]
+mod later_posts {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
@@ -67,5 +71,9 @@ async fn main() -> Result<(), sqlx::Error> {
     let renamed: u64 = set_nickname::Query { nickname: Some("b"), id: 2 }.run(&mut *tx).await?;
     tx.rollback().await?;
     println!("8. writes       {post:?}, {renamed} renamed");
+
+    let later: Vec<String> = later_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
+    assert_eq!(later, ["again"]);
+    println!("9. twice        {later:?}");
     Ok(())
 }
