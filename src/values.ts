@@ -27,7 +27,7 @@
 //
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
-import { bareName, holdsWholeArrays, isMysqlSet, type EngineType } from "./engine-type.ts";
+import { bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
 import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
@@ -450,7 +450,8 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
     case "integer":
       if (dialect === "sqlite") return sqliteWide(name) ? "int8" : "int";
       if (dialect === "mysql" && name === "tinyint(1)") return "bool";
-      return t.bits > 32 ? "int8" : "int";
+      // An integer of no stated width may be past 32 bits.
+      return (t.bits ?? Infinity) > 32 ? "int8" : "int";
     case "float":
       return "float";
     case "decimal":
@@ -506,7 +507,7 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       const shape = geometric(t);
       if (shape !== undefined) return shape;
       // Its type's name, by which the run time reads the order of its fields in the live database (src/decode.ts, `liveRowKind`).
-      return rowKind("label" in t ? t.label : undefined, t.fields.map((f) => {
+      return rowKind("label" in t ? t.label : undefined, namedFields(t).map((f) => {
         const kind = columnKind(f.type, dialect);
         const delim = f.type.kind === "array" && kind.endsWith("[]") ? delimiterOf(f.type.element.type) : undefined;
         return [f.name, kind, delim] as const;
@@ -1161,12 +1162,13 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
   const kind = columnKind(t, "postgres");
   if (t.kind === "struct" && isRowKind(kind)) {
     const name = t.label ?? "a row value";
-    if (!isObject(v)) return fail(`${name}, an object of its fields (${t.fields.map((f) => f.name).join(", ")}); got ${describe(v)}.`);
-    const names = new Set(t.fields.map((f) => f.name));
+    const fields = namedFields(t);
+    if (!isObject(v)) return fail(`${name}, an object of its fields (${fields.map((f) => f.name).join(", ")}); got ${describe(v)}.`);
+    const names = new Set(fields.map((f) => f.name));
     const extra = Object.keys(v).find((key) => !names.has(key));
-    if (extra !== undefined) fail(`${name}, which has no field ${JSON.stringify(extra)}; its fields are ${t.fields.map((f) => f.name).join(", ")}.`);
+    if (extra !== undefined) fail(`${name}, which has no field ${JSON.stringify(extra)}; its fields are ${fields.map((f) => f.name).join(", ")}.`);
     // A field left out, or undefined, is NULL, as an empty field is in the text.
-    return `(${t.fields.map((f) => {
+    return `(${fields.map((f) => {
       const field = Object.prototype.hasOwnProperty.call(v, f.name) ? v[f.name] : undefined;
       return field === null || field === undefined ? "" : quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
     }).join(",")})`;

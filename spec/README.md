@@ -36,7 +36,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 ## Rules
 
-1. **A consumer reads `kind`, the fields its kind requires (an integer's `bits`, a float's widths, a time's `tick`, a duration's `max`, an enum's `type` and `values`, a table's `cardinality` and `columns`) and the widening fields, and may ignore the rest.** That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it, leaving which values it holds as they are, as a `title`, a `comment` and a text's `format` do. Each does so on its own, so any combination is valid, and a text's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
+1. **A consumer reads `kind`, the fields its kind requires (a float's widths, an enum's `type` and `values`, a table's `cardinality` and `columns`, a `ref`'s `ref`), its optional bounds (an integer's `bits`, a time's `tick`, a duration's `max`), and the widening fields, and may ignore the rest.** When a source states no bound, it leaves that field out, which reads as unbounded: an integer of any size, a time of any step, or a duration of any part. That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it without changing which values it holds, as `title`, `comment`, `format`, and `ext` do (a reader ignores any unknown namespace inside `ext`). Each does so on its own, so any combination is valid, and a text's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
      - `nullable` on a slot, and `optional` on a field and a parameter;
      - a tuple's `optional_elements` and `rest`;
      - `unsigned` on an integer;
@@ -53,7 +53,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a driver or wire protocol encodes a value, leaving decoding to the driver; rule 9 defines the format's own JSON encoding for a value.
 
-4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, nullability on the slot. Defaults are omitted, and so is a bound other fields imply. A fixed list of values is one `enum` over its type, never a union of enums, and a value that is always null is the `null` kind in a nullable slot. Unions and intersections are flat, of two members or more, none of them `null`; an intersection one struct can write is written as that struct. A union lists its members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
+4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, and nullability on the slot. Defaults are omitted, and so is any bound other fields imply. A fixed list of values is one `enum` over its type (or over a union of kinds when its values span several), never a union of enums. A value that is always null is the `null` kind in a nullable slot. Unions and intersections are flat, of two or more members, none of them `null`; an intersection one struct can express is written as that struct. A union lists its members in the source's order, which is the order a reader tries them in, so a value two members match belongs to the first: in an enum over a union, each value belongs to the first member whose canonical text it matches. A database's union still lists members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
 
 5. **Values inside the format are strings** in the kind's canonical text, so a 64-bit bound or a date survives any serialization; counts (`bits`, a size, a precision or scale), versions and code points are integers. A boolean's text is `true` or `false`, a number's is decimal with no exponent and no zero it needs not (`1.5`, `-0.25`), and bytes' is base64 (RFC 4648, padded). Dates and times are ISO 8601, with a sign and more than four digits where a year needs them (`-4713-11-24`, `+5874897-12-31`), which RFC 3339 cannot write. Durations are ISO 8601 durations, with a sign on each part where the parts' signs differ, as Postgres writes them (`P1M-1D`).
 
@@ -64,15 +64,16 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - a size's `exact` never sits beside its `min` or `max`, and its `min` never equals its `max`;
      - a text's `ill_formed` and its size's `unit` appear only beside its `encoding`, and a Unicode encoding appears only beside one of them; its code points are sorted, disjoint, never adjacent, and at most 1114111;
      - a tick is positive, and so are a float's widths;
-     - an enum's type is a kind whose values have canonical text, and no enum; its values are one or more distinct values of that type, and never both booleans;
+     - an enum's type is a kind whose values have canonical text, or a union of such kinds, and never an enum; its values are one or more distinct values of that type (over a union, of the member each belongs to, so `1` and `"1"` cannot both appear), and never both booleans;
      - the `null` kind stands only in a nullable slot;
      - a struct with `extra` has a field, since one with none is a map;
      - a tuple has an element or an optional one;
      - a table of capabilities names each table it lists;
      - a table's columns are never optional, and `unique` and `order` appear only where its cardinality is `many`, each naming its columns, and `order` each once;
      - a UUID's versions are 1 to 8, in order, each once;
-     - a field's `default` appears only beside `optional`;
-     - a duration's `max` writes each part above zero, with no leading zero, and its minutes and seconds below 60, and the duration has a `tick` exactly when that `max` has a time part.
+     - a field's `default` appears only beside `optional`, and a field is never both `read_only` and `write_only`;
+     - a `ref` names a type in the document's `types`, and no chain of refs alone leads back to where it starts;
+     - a duration's `max` writes each part above zero, with no leading zero, and its minutes and seconds below 60, and a duration with a `max` has a `tick` exactly when that `max` has a time part.
 
 8. **Versions are semantic, from 1.0.0.** Until then the format is a preview with no version number: it changes in place, and a descriptor names it in `$schema` as `https://reylo.dev/typedefs/preview.json`. From 1.0.0 a descriptor names its version there: a patch version changes no descriptor; a minor version may add a kind, or a field that narrows or describes, which a consumer of the version before stays sound ignoring (rules 1 and 6); a major version may change anything.
 
@@ -82,7 +83,8 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - an `array`, `tuple`, or `table`'s rows: a JSON array of each part's JSON;
      - a `struct`, or a `map` whose keys are text: a JSON object of each field's or entry's JSON (any other `map` is an array of `[key, value]` pairs);
      - `null`: `null`;
-     - a `union`: the chosen member's JSON;
+     - a `union`: the chosen member's JSON; for an `enum` over a union, the JSON of the member the value belongs to;
+     - a `ref`: the JSON of the type it names;
      - a `tagged_union`: an object with `tag` and `value` fields carrying the tag and the value's JSON;
      - a `geometry`: GeoJSON;
      - every other value (including `NaN` and the infinities): a string of its canonical text (rule 5) where it has one, or otherwise the database's text for it (such as `"[1,5)"` for a range).

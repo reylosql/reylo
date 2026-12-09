@@ -130,6 +130,8 @@ pub fn postgres_text_in_json(ty: &Type) -> bool {
 /// needing a bit more, and none past 64 bits, as an unsigned 64-bit integer reaches.
 fn integer_format(i: &IntegerType) -> Option<&'static str> {
     match i.bits + u32::from(i.unsigned) {
+        // An integer of no stated width has no format.
+        _ if i.bits == 0 => None,
         ..=32 => Some("int32"),
         ..=64 => Some("int64"),
         _ => None,
@@ -862,7 +864,7 @@ mod tests {
     fn a_tuple_struct_extra_and_pattern_read_as_json_schema_writes_them() {
         let tuple = Type::new(Kind::Tuple(crate::types::TupleType { elements: vec![Slot::non_null(Type::text())], optional_elements: vec![Slot::nullable(Type::integer(32))], rest: None }));
         assert_eq!(tuple.json_schema(WIRE), json!({"type": "array", "prefixItems": [{"type": "string"}, {"anyOf": [{"type": "integer", "format": "int32"}, {"type": "null"}]}], "items": false, "minItems": 1, "maxItems": 2}));
-        let open = Type::new(Kind::Struct(StructType { fields: vec![field("a", Type::integer(32), false)], extra: Some(Box::new(Slot::non_null(Type::text()))) }));
+        let open = Type::new(Kind::Struct(StructType { fields: vec![field("a", Type::integer(32), false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::text()))) }));
         assert_eq!(open.json_schema(WIRE)["additionalProperties"], json!({"type": "string"}));
         assert_eq!(ecma_pattern("a.b[.]\\."), "^(?:a[^\\n\\r]b[.]\\.)$");
         assert_eq!(ecma_pattern("$5[^a]"), "^(?:\\$5[^a])$");

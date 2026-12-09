@@ -344,7 +344,8 @@ fn column_kind(t: &Value, dialect: Dialect) -> String {
             if dialect == Dialect::Mysql && name == "tinyint(1)" {
                 return "bool".into();
             }
-            if t["bits"].as_f64().unwrap_or(0.0) > 32.0 { "int8" } else { "int" }.into()
+            // An integer of no stated width may be past 32 bits.
+            if t["bits"].as_f64().is_none_or(|bits| bits > 32.0) { "int8" } else { "int" }.into()
         }
         "float" => "float".into(),
         "decimal" => "decimal".into(),

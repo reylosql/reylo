@@ -1131,7 +1131,7 @@ mod tests {
     /// A Postgres jsonb column a CHECK holds to `schema` (in the canonical vocabulary the engine
     /// writes), as its Rust type and the items it declares, each as Rust source.
     fn checked(schema: serde_json::Value) -> (String, Vec<String>) {
-        let t = Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None };
+        let t = Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
         let shape = types.column(&t, false, "prefs").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -1254,7 +1254,7 @@ mod tests {
         let numeric = Type::decimal(reylo_engine_core::types::DecimalType { precision: Some(20), min_scale: Some(2), max_scale: Some(2), nan: true, ..Default::default() });
         assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, row(numeric))).unwrap_err().contains("holds a decimal inside JSON"));
         // And one narrowed to its values; an integer's values past i64 are a u64.
-        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None };
+        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None };
         assert!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }))).unwrap_err().contains("holds a decimal inside JSON"));
         assert_eq!(column(Dialect::Mysql, narrowed(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] }))).unwrap().0, "::reylo::sqlx::types::Json<u64>");
         // A timestamp is its text, `infinity` among it, and a float beside the text of its NaN any JSON.

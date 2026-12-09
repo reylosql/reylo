@@ -2,12 +2,18 @@
 // every parameter and column with. Apart from the engine's host so that the run time and the
 // modules a build writes can name it without Node's types: `src/execute.ts` reads a parameter's
 // type from a module's `inputs`.
-import type { Type } from "../spec/index.ts";
+import type { Field, StructType, Type } from "../spec/index.ts";
 
 export type { Alternative, ArrayType, EnumType, Field, IntersectionType, JsonType, Slot, StructType, TableType, TaggedUnionType, TupleType, Type, UnionType } from "../spec/index.ts";
 
 /** A parameter's or a column's type as the engine writes it. */
 export type EngineType = Type;
+
+/**
+ * A struct's named fields. A database's row, composite or structured parameter names each of
+ * its fields, so the engine writes no pattern field, which only a JSON source's object has.
+ */
+export const namedFields = (t: StructType): Field[] => t.fields.filter((f): f is Field => "name" in f);
 
 /**
  * The engine's canonical JSON Schema of a JSON value: `true`, `false`, `{}`, `type` (one name or a

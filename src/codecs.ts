@@ -25,7 +25,7 @@
 //
 // This module runs in every generated module's process, so it names no Node type, and it reaches
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
-import { bareName, type EngineType } from "./engine-type.ts";
+import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { columnKind, DecodeError, describe, isoYear, ParameterError, type Dialect } from "./values.ts";
 
@@ -215,7 +215,7 @@ export function planOf(t: EngineType, dialect: Dialect, codecs: Codecs, param = 
     case "struct": {
       // A Postgres row value, a ClickHouse tuple with names and a structured parameter are objects of their fields.
       if (dialect !== "postgres" && dialect !== "clickhouse" && !param) return undefined;
-      const fields = Object.fromEntries(t.fields.flatMap((f) => {
+      const fields = Object.fromEntries(namedFields(t).flatMap((f) => {
         const plan = planOf(f.type, dialect, codecs, param);
         return plan === undefined ? [] : [[f.name, plan]];
       }));

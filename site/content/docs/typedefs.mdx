@@ -18,12 +18,13 @@ Most other fields narrow the kind: a size, bounds, a pattern, a character set. A
 { "kind": "integer", "bits": 32, "min": "0", "max": "150", "label": "int4" }
 ```
 
-Four rules hold for every type:
+Five rules hold for every type:
 
 - **Values inside a type are strings**, in the kind's canonical text. So a 64-bit bound or a date survives any encoding. Counts, such as `bits`, and code points are integers.
 - **A flag appears only when it's true.** Its absence means false.
 - **A label is the database's name** for the type, where it has one. It never changes what the type means.
 - **A comment** is the source's documentation of a named type. **A title** is a short name for a reader, as in JSON Schema. The label is the database's name for the type. Neither says anything of the values.
+- **Tool metadata goes in `ext`.** Any type or field may carry an `ext` object keyed by tool namespace, as in `{ "ext": { "heyapi": { … } } }`. It never changes which values the type holds, and readers ignore unknown namespaces.
 
 ## Slots
 
@@ -43,7 +44,7 @@ Every type has one of these kinds:
 | Kind | What it holds |
 | --- | --- |
 | [`boolean`](#boolean) | A truth value |
-| [`integer`](#integer) | A whole number of a fixed width |
+| [`integer`](#integer) | A whole number |
 | [`float`](#float) | An IEEE 754 binary float |
 | [`decimal`](#decimal) | An exact decimal |
 | [`text`](#text) | Text |
@@ -65,6 +66,7 @@ Every type has one of these kinds:
 | [`union`](#union) | One of several types |
 | [`intersection`](#intersection) | Values of every member at once |
 | [`tagged_union`](#tagged_union) | One of several alternatives, named by a tag |
+| [`ref`](#ref) | A reference to a named type |
 | [`range`](#range) | A range of an ordered type |
 | [`multirange`](#multirange) | Non-overlapping ranges |
 | [`geometry`](#geometry) | An OGC simple feature |
@@ -90,13 +92,16 @@ A comparison's result is one on every database, though MySQL and SQLite deliver 
 
 ### `integer`
 
-A whole number of a fixed width.
+A whole number.
 
-Its range follows from `bits`, two's complement unless `unsigned`. A bound is always inclusive, since `x > 0` is `x >= 1`.
+When `bits` is set, its range is two's complement unless `unsigned`. Without `bits`, the integer has no size bound, though Reylo's engine always writes `bits`. A bound is always inclusive, since `x > 0` is `x >= 1`.
 
 <TypeDef holds={["-2147483648", "0", "2147483647"]} types={{"postgres": ["smallint", "integer", "bigint", "oid"], "mysql": ["tinyint", "smallint", "mediumint", "int", "bigint", "year", "boolean"], "sqlite": ["integer"], "clickhouse": ["Int8", "Int16", "Int32", "Int64", "Int128", "Int256", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "UInt256"], "sqlserver": ["tinyint", "smallint", "int", "bigint"]}}>
 
 ```jsonc
+// Any whole number, with no size bound
+{ "kind": "integer" }
+
 // A 32-bit integer
 { "kind": "integer", "bits": 32 }
 
@@ -220,7 +225,7 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 One of a list of values.
 
-Its `type` is the type of every value. Each of its `values` is an object, whose `value` is written in that type's canonical text. One value makes a literal, which a constant the statement writes is: `select 'user' as kind` gives the enum of `"user"`.
+Its `type` is the type of every value, or a union of kinds with canonical text. Each entry in `values` writes its `value` as canonical text and belongs to the first matching union member. Values are unique by text, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
 
 <TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"], "clickhouse": ["Enum8", "Enum16"]}}>
 
@@ -233,6 +238,9 @@ Its `type` is the type of every value. Each of its `values` is an object, whose 
 
 // The literal true
 { "kind": "enum", "type": { "kind": "boolean" }, "values": [{ "value": "true" }] }
+
+// Mixed values: integer 1 or text "a"
+{ "kind": "enum", "type": { "kind": "union", "members": [{ "kind": "integer", "bits": 32 }, { "kind": "text" }] }, "values": [{ "value": "1" }, { "value": "a" }] }
 ```
 
 </TypeDef>
@@ -259,7 +267,7 @@ Its bounds are [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) text, with a s
 
 A time of day.
 
-Its `tick` is its smallest step, in seconds. It holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
+Its optional `tick` is its smallest step, in seconds; leaving it out means any step. Reylo's engine always writes `tick`. It holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
 
 <TypeDef holds={["09:30:00", "24:00:00"]} types={{"postgres": ["time", "timetz"], "sqlserver": ["time"]}}>
 
@@ -277,7 +285,7 @@ Its `tick` is its smallest step, in seconds. It holds 24:00:00 only where its bo
 
 A date and time as a wall clock reads it.
 
-With no zone, it can't be read as an instant.
+With no zone, it can't be read as an instant. Leaving `tick` out allows any step.
 
 <TypeDef holds={["2026-11-04T09:30:00.123"]} types={{"postgres": ["timestamp"], "mysql": ["datetime"], "sqlserver": ["datetime2", "datetime", "smalldatetime"]}}>
 
@@ -292,11 +300,14 @@ With no zone, it can't be read as an instant.
 
 A point on the timeline.
 
-It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC.
+It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC. Leaving `tick` out allows any step, though Reylo's engine always writes it.
 
 <TypeDef holds={["2026-11-04T17:30:00.123456Z"]} types={{"postgres": ["timestamptz"], "mysql": ["timestamp"], "clickhouse": ["DateTime", "DateTime64"]}}>
 
 ```jsonc
+// Any instant, with no step bound
+{ "kind": "instant" }
+
 // To the microsecond, and infinity and -infinity too
 { "kind": "instant", "tick": "1/1000000", "infinity": true }
 ```
@@ -307,7 +318,7 @@ It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/inst
 
 A point on the timeline, with the time zone it was written in.
 
-Each value keeps its zone, a region or a UTC offset, as [Temporal](https://tc39.es/proposal-temporal/docs/zoneddatetime.html)'s `ZonedDateTime` does. It's written in [RFC 9557](https://www.rfc-editor.org/rfc/rfc9557)'s form. With `offset_only`, every zone is an offset.
+Each value keeps its zone, a region or a UTC offset, as [Temporal](https://tc39.es/proposal-temporal/docs/zoneddatetime.html)'s `ZonedDateTime` does. It's written in [RFC 9557](https://www.rfc-editor.org/rfc/rfc9557)'s form. With `offset_only`, every zone is an offset. Leaving `tick` out allows any step.
 
 <TypeDef holds={["2026-11-04T09:30:00-08:00[America/Los_Angeles]", "2026-11-04T09:30:00-08:00[-08:00]"]} types={{"sqlserver": ["datetimeoffset"]}}>
 
@@ -325,7 +336,7 @@ Each value keeps its zone, a region or a UTC offset, as [Temporal](https://tc39.
 
 A length of time.
 
-Its parts are months, days and a time, each signed on its own. So 1 month and 30 days are two values. Its `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude.
+Its parts are months, days and a time, each signed on its own. So 1 month and 30 days are two values. Its optional `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude. Leaving `max` out allows any part, though Reylo's engine always writes it.
 
 <TypeDef holds={["P1M3D", "PT1H30M", "P-2D"]} types={{"postgres": ["interval"], "mysql": ["time"]}}>
 
@@ -382,7 +393,7 @@ Its `elements` are always there. Its `optional_elements` may be missing from the
 
 Named fields, in order.
 
-Each field is a slot with a `name`. It may be `optional`, its key left out, with a `default` the key takes when it is. A struct holds exactly its fields, unless `extra` lets it hold other keys too, each a value in its slot. A field may have a `title`.
+Each field is a slot with a `name`, or a `pattern` matching any key of that regex. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. A pattern field is never optional and has no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
 
 <TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"], "clickhouse": ["a Tuple with names"]}}>
 
@@ -405,10 +416,22 @@ Each field is a slot with a `name`. It may be `optional`, its key left out, with
   ]
 }
 
-// An open object, whose other keys hold text
+// Read-only and write-only fields
 {
   "kind": "struct",
-  "fields": [{ "name": "id", "type": { "kind": "integer", "bits": 64 } }],
+  "fields": [
+    { "name": "id", "read_only": true, "type": { "kind": "integer", "bits": 64 } },
+    { "name": "password", "write_only": true, "type": { "kind": "text" } }
+  ]
+}
+
+// Pattern fields for prefixed keys, with extra for anything else
+{
+  "kind": "struct",
+  "fields": [
+    { "name": "id", "type": { "kind": "integer", "bits": 64 } },
+    { "pattern": "^x-", "type": { "kind": "text" } }
+  ],
   "extra": { "type": { "kind": "text" } }
 }
 
@@ -505,7 +528,7 @@ Its `schema` is a JSON Schema (with `$schema` naming its draft) that every value
 
 One of several types.
 
-A union is flat, of two members or more, and lists its members in the order of the kinds. A union of structs that each give one field a different literal is a discriminated union. Each value says which member it is by that field.
+A union is flat, with two or more members, in the source's order. Readers try members in that order, so a value matching two members belongs to the first. A database's union still lists members in the order of the kinds. A union of structs giving one field a different literal is a discriminated union.
 
 <TypeDef holds={["12", "\"abc\""]} types={{"postgres": ["inet", "cidr"], "sqlite": ["any column outside a strict table"], "clickhouse": ["Variant"]}}>
 
@@ -572,6 +595,36 @@ Every value carries its tag beside the value, even where the value is null. Unli
 ```
 
 </TypeDef>
+
+### `ref`
+
+A reference to a named type.
+
+Its `ref` is a JSON Pointer from the document's root into its top-level `types` object, beside `params` and `result`. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must name an entry in `types`, and no chain of refs alone may cycle back to itself. Reylo's engine doesn't emit refs yet.
+
+<TypeDef holds={["{ \"body\": \"hi\", \"replies\": [] }"]} types={{}}>
+
+```jsonc
+// A reference to a named type
+{ "kind": "ref", "ref": "#/types/comment" }
+```
+
+</TypeDef>
+
+```jsonc
+// A recursive comment type, under the document's top-level types
+{
+  "types": {
+    "comment": {
+      "kind": "struct",
+      "fields": [
+        { "name": "body", "type": { "kind": "text" } },
+        { "name": "replies", "type": { "kind": "array", "element": { "type": { "kind": "ref", "ref": "#/types/comment" } } } }
+      ]
+    }
+  }
+}
+```
 
 ### `range`
 
@@ -703,7 +756,8 @@ Unlike a [`json`](#json) value, a reader uses the value's type to interpret each
 | `boolean`, `null` | `true`, `false`, or `null` |
 | `array`, `tuple`, `table` | JSON array of parts |
 | `struct`, text-keyed `map` | JSON object (`[key, value]` array for non-text map keys) |
-| `union`, `tagged_union` | The member's JSON, or `{ "tag": ..., "value": ... }` |
+| `union`, `tagged_union` | The member's JSON (and for an enum over a union, its matching member's), or `{ "tag": ..., "value": ... }` |
+| `ref` | The JSON of the type it names |
 | `geometry` | GeoJSON |
 | Everything else (including `NaN`, infinities) | String of canonical text, or database text when none exists |
 

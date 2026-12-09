@@ -418,6 +418,7 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
                 comment: None,
                 params: Vec::new(),
                 result: ResultRows::new(Cardinality::Many, Vec::new(), Vec::new(), Vec::new()),
+                types: Default::default(),
                 capabilities: None,
                 diagnostics: vec![Diagnostic { message, start: 0, end: utf16_offset(sql, sql.len()), code: None }],
             },

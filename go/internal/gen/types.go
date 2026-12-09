@@ -125,7 +125,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		bits := t.Bits
-		if bits > 64 {
+		// An integer of no stated width, or past 64 bits, has no Go integer.
+		if bits > 64 || bits == 0 {
 			break
 		}
 		switch {
