@@ -24,7 +24,7 @@ Supported setups:
 | Postgres versions | 14 to 19 |
 | Connection | Direct Postgres URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), never a transaction pooler |
 | Shadow databases | `CREATE DATABASE` on your server (cached up to 32), or [`shadow_url`](/docs/configuration#shadow_url) |
-| Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
+| Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Prisma Postgres](/docs/prisma-postgres), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
 | Programmatic API | Optional in-process WebAssembly `migrate(client)` for JS/TS (`pg` or postgres.js 4+), or CLI-backed `migrate()` |
 | Query typing | Optional TypeScript type inference for `.sql` queries ([Postgres queries](/docs/postgres)) |
 
@@ -517,6 +517,7 @@ Reylo Migrate accounts for the differences across hosted Postgres providers:
 
 - **[Supabase](/docs/supabase):** Excludes Supabase's built-in platform objects while tracking your `auth.users` foreign keys and `supabase_realtime` publication changes. Connect via the direct connection or session pooler on port 5432, never the transaction pooler on port 6543. Creating `pg_cron` requires the direct connection so the shadow can use `contrib_regression` briefly.
 - **[Neon](/docs/neon):** Neon roles include `CREATEDB` for shadow databases. Point `direct_url` at `DATABASE_URL_UNPOOLED` instead of a `-pooler` host.
+- **[Prisma Postgres](/docs/prisma-postgres):** Leaves the platform's `prisma_postgres` extension alone, and its role can create shadow databases. Point `direct_url` at `db.prisma.io` instead of `pooled.db.prisma.io`.
 - **[Aurora DSQL](/docs/aurora-dsql#shadow-clusters):** Creates temporary shadow clusters in your region, splits DDL into one statement per file, and builds indexes with `create index async`.
 - **Azure Database for PostgreSQL:** List each extension your migrations create in the server's `azure.extensions` parameter.
 - **Timescale Cloud:** Refuses `create database`, so point `shadow_url` at a `timescale/timescaledb-ha` server.
@@ -586,7 +587,7 @@ The same deploy engine runs in WebAssembly across Node, Bun, and Deno. Your depl
 
 What to know when passing a Postgres client:
 
-- **Direct connection required:** A deploy holds a session advisory lock, so connect directly rather than through a transaction pooler. Neon `-pooler` hosts and Supabase port 6543 are refused before connecting.
+- **Direct connection required:** A deploy holds a session advisory lock, so connect directly instead of through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 - **Bundled migrations:** Reylo bundles migrations with Vite, Rollup, and Rolldown. Plugins for esbuild, Next.js `withReylo`, and `reylo/webpack` on webpack or Rspack bundle them too.
 - **Client limits:** Pass a standard `pg` client, never `pg-native`, and a postgres.js client without `transform.column` or `transform.row`.
 - **Rollback-safe startup:** Concurrent app instances take turns behind the advisory lock. An older release warns and runs nothing if newer migrations already ran.

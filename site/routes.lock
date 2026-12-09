@@ -46,6 +46,7 @@
 /docs/planetscale
 /docs/postgres
 /docs/prisma
+/docs/prisma-postgres
 /docs/railway
 /docs/render
 /docs/reylo/cli

@@ -854,7 +854,7 @@ const db = await connect("app.db");
 await migrate(db);
 ```
 
-It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting [Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api) clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, Neon's `-pooler` hosts and Supabase's port 6543 are refused.
+It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting [Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api) clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 
 Reylo's Vite, Rollup, Rolldown, and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL, SQLite, and SQL Server (in preview) alike.
 
@@ -875,7 +875,7 @@ if !status.is_current() {
 }
 ```
 
-A run holds a session, so connect this pool directly, never through a transaction pooler. Neon's `-pooler` hosts and Supabase's port 6543 are refused; any other transaction pooler goes undetected.
+A run holds a session, so connect this pool directly, never through a transaction pooler. Known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
 
 The crate compiles again when a migration, the lock or `reylo/schema.sql` changes. The lock lists each new migration, so without one, have a build script watch the directory:
 
