@@ -124,7 +124,7 @@ test("batch() publishes each query on the tracing channel, as .run() does", asyn
 
 test("batch() takes only bound queries, and refuses a client whose driver runs no batch", async () => {
   const { db } = fakeD1(() => []);
-  await assert.rejects(batch(db, [{ query: {}, params: {} } as unknown as BoundQuery<{}, never, "none", "sqlite">]), /^TypeError: batch\(\) takes queries with their parameters bound, as query\.bind\(params\) returns them\.$/);
+  await assert.rejects(batch(db, [{ query: {}, params: {} } as unknown as BoundQuery<{}, never, "none", "sqlite">]), /^TypeError: batch\(\) takes queries with their parameters bound, as query\.bindParams\(params\) returns them\.$/);
   const sync = defineSqliteQuery<{}, { n: number }, "one">({ sql: "select 1 as n", params: [], cardinality: "one", drivers: [syncSqliteDriver, d1Driver] });
   const local = new DatabaseSync(":memory:");
   await assert.rejects(batch(local as never, [sync.bindParams()]), /^TypeError: batch\(\) takes prepare\(sql\) as on Cloudflare D1; a Drizzle database over one of them, whose batch runs the statements as one\. On any other client, run each query with \.run\(\) inside the driver's own transaction\.$/);
