@@ -106,4 +106,19 @@ test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuild
   listeners.add!(join(root, "get_user.sql"));
   listeners.addDir!(join(root, "src"));
   assert.deepEqual(changed, [placeholder, placeholder, placeholder, placeholder, placeholder]);
+  // A project with no migrations directory yet, reached through another name: its first migration,
+  // which makes the directory, is still one of the placeholder's.
+  const fresh = mkdtempSync(join(tmpdir(), "reylo-vite-first-"));
+  writeFileSync(join(fresh, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
+  const freshAlias = `${fresh}-alias`;
+  symlinkSync(fresh, freshAlias, "junction");
+  const first = reylo();
+  first.configResolved({ root: freshAlias });
+  const firstListeners: Record<string, (file: string) => void> = {};
+  const firstChanged: string[] = [];
+  first.configureServer({ watcher: { on: (event, listener) => (firstListeners[event] = listener), emit: (_, file) => firstChanged.push(file) > 0 } });
+  await first.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder);
+  mkdirSync(join(fresh, "reylo", "migrations"), { recursive: true });
+  firstListeners.add!(join(freshAlias, "reylo", "migrations", "20260101000000_users.sql"));
+  assert.deepEqual(firstChanged, [placeholder]);
 });

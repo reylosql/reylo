@@ -9,7 +9,7 @@
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 
@@ -24,12 +24,16 @@ function makes(id: string): boolean {
   return id.endsWith(".sql") || isPlaceholder(id.replace(/\?.*$/, ""));
 }
 
-/** A directory's path as the file system names it, since a watcher may name it another way than the project's root does (on Windows, by its short 8.3 name or with another drive letter's case). */
+/** A directory's path as the file system names it, since a watcher may name it another way than the project's root does (on Windows, by its short 8.3 name or with another drive letter's case). A directory not made yet is named through its nearest existing ancestor, so that its name holds once it is made. */
 function canonical(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return resolve(path);
+  const rest: string[] = [];
+  for (let at = resolve(path); ; at = dirname(at)) {
+    try {
+      return join(realpathSync.native(at), ...rest);
+    } catch {
+      if (dirname(at) === at) return resolve(path);
+      rest.unshift(basename(at));
+    }
   }
 }
 
