@@ -158,7 +158,7 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
   };
   const dialect: Dialect = query.dialect;
   // The clauses write Postgres's, MySQL's and SQLite's placeholders and paging, and no other dialect's.
-  if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") refuse(`A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging they write, and this is a ${dialect === "clickhouse" ? "ClickHouse" : "SQL Server"} statement.`);
+  if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") return refuse(`A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging they write, and this is a ${dialect === "clickhouse" ? "ClickHouse" : "SQL Server"} statement.`);
   // The rows the clauses filter are the statement's, so its cardinality is theirs.
   if (query.cardinality !== "many") refuse(`A query takes clauses where it returns a list of rows, and this statement returns ${query.cardinality === "none" ? "none" : "one row at most"}.`);
   // The engine says what about a query a query around it would undo, for a statement it read as a
@@ -229,9 +229,18 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     inputs[bound] = { type: { kind: kind === "int" ? "integer" : "unknown", bits: 64 } as unknown as EngineType, kind, nullable: true };
     return STAND_IN;
   };
-  // A fragment that may end in a line comment ends its line, so the comment takes in none of the
-  // SQL written after it, its parent fragment's or the query's.
-  const ended = (text: string) => (/--|#/.test(text) ? `${text}\n` : text);
+  // A fragment's text read as its database reads it: a value written inside a string, a quoted name
+  // or a comment would be text there, which a driver that writes values into the statement writes
+  // in as SQL, so it is refused, as is a fragment that leaves one open. One that ends in a line
+  // comment ends its line, so the comment takes in none of the SQL written after it.
+  const closed = (fragment: string, stage: string): string => {
+    const read = readText(fragment, dialect);
+    for (let at = fragment.indexOf(STAND_IN); at !== -1; at = fragment.indexOf(STAND_IN, at + 1)) {
+      if (!read.code[at]) reject(`A ${stage} binds a value inside a string, a quoted name or a comment, where it would be text: write the value outside the quotes, as \`like \${"%" + text + "%"}\`.`);
+    }
+    if (read.end === "open") reject(`A ${stage} leaves a string, a quoted name or a comment open: close it within the fragment.`);
+    return read.end === "line" ? `${fragment}\n` : fragment;
+  };
   // A fragment's SQL: its text as written, a column as its name, a nested fragment as its own SQL,
   // and any other value bound. A value left undefined is the app's to leave out with its clause.
   const write = (fragment: Fragment, stage: string): string => {
@@ -241,25 +250,35 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
       if (isColumn(v)) {
         if (!names.has(v[COLUMN])) reject(`A ${stage} names the column "${v[COLUMN]}", which this query doesn't return: it returns ${[...names].map((n) => `"${n}"`).join(", ")}.`);
         out += `reylo_query.${quote(v[COLUMN])}`;
-      } else if (isFragment(v)) out += ended(write(v, stage));
+      } else if (isFragment(v)) out += closed(write(v, stage), stage);
       else if (v === undefined) reject(`A ${stage} binds undefined at its value ${i + 1}: give the clause only where its value is defined.`);
-      // A fragment's value has no SQL type of its own, and each driver writes a Date as one of its
-      // own choosing (SQLite's as no value at all), so the app writes the text it means.
-      else if (v instanceof Date) reject(`A ${stage} binds a Date at its value ${i + 1}, which a clause can't say the SQL type of: bind its text, as date.toISOString(), and cast it in the fragment where the database needs a type.`);
+      // A fragment's value has no SQL type of its own, so a value of a class (a Date, a decimal, a
+      // Temporal) reaches each driver as one of its own choosing, a Date on SQLite as no value at
+      // all: the app writes the text it means.
+      else if (!plain(v)) reject(`A ${stage} binds ${v instanceof Date ? "a Date" : "an object of a class"} at its value ${i + 1}, which a clause can't say the SQL type of: bind its text, as date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
       else out += bind(v, "unknown", `${stage}.${i + 1}`);
       out += strings[i + 1] ?? "";
     });
     return out;
   };
-  const own = (fragment: Fragment, stage: string) => ended(write(fragment, stage));
+  const own = (fragment: Fragment, stage: string) => closed(write(fragment, stage), stage);
   const filters = clauses.filter((c) => c[CLAUSE].stage === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
   if (filters.length) text += ` where ${filters.join(" and ")}`;
-  // A sort leaves the count of the rows as it is, so a count takes none.
-  const sorts = clauses.filter((c) => !counting && c[CLAUSE].stage === "order").map((c) => own(c[CLAUSE].fragment!, "sort"));
+  // A sort leaves the count of the rows as it is, so a count takes none. A value that is a whole
+  // sort key is the same for every row, so it sorts nothing: the database's own analysis refuses one
+  // in a statement, and a clause does too.
+  const sorts = clauses
+    .filter((c) => !counting && c[CLAUSE].stage === "order")
+    .map((c) => {
+      const sort = own(c[CLAUSE].fragment!, "sort");
+      if (sortKeys(sort, dialect).some((key) => key === STAND_IN)) reject("A sort binds a value as a whole sort key, which is the same for every row and sorts nothing: sort by a column, or choose a sql fragment by the value.");
+      return sort;
+    });
   if (sorts.length) text += ` order by ${sorts.join(", ")}`;
   const rows = (n: number | undefined, what: string): number => {
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) reject(`${what} takes a whole number of rows, 0 or more; got ${typeof n === "string" ? JSON.stringify(n) : String(n)}.`);
-    return n!;
+    // -0 is 0, which a driver that writes values into the text writes as `-0e0`.
+    return n! + 0;
   };
   // The page is bound, as a statement's own `limit :n` is, so that every page is one statement,
   // which a driver prepares once.
@@ -301,3 +320,109 @@ function beforeSemicolons(text: string): string {
 
 // What a bound value's SQL is until the text is whole: a character no statement's text holds.
 const STAND_IN = "\u0000";
+
+/** A value a clause binds as it is: a string, a number, a bigint, a boolean or null, bytes, an array of these, or a plain object, which drivers write as JSON. Any other object is of a class, each driver's to write as it chooses. */
+function plain(v: unknown): boolean {
+  if (v === null || typeof v !== "object") return typeof v !== "symbol" && typeof v !== "function";
+  if (v instanceof Uint8Array) return true;
+  if (Array.isArray(v)) return v.every(plain);
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/** What a reading of SQL text found: which characters are code, the comments, and whether it ends in code, in a line comment, or inside a string, a quoted name or a block comment. */
+export type Reading = { readonly code: Uint8Array; readonly comments: readonly (readonly [number, number])[]; readonly end: "code" | "line" | "open" };
+
+/**
+ * `text` read as `dialect` reads its strings, quoted names and comments, the rules of
+ * engine/core/src/lexical.rs, which engine/core/tests/lexical.json holds this to. MySQL's text is
+ * read both ways a session's sql_mode reads a backslash in a string, and a character is code only
+ * where both read it so: a clause can't know the session's mode.
+ */
+export function readText(text: string, dialect: "postgres" | "mysql" | "sqlite"): Reading {
+  if (dialect !== "mysql") return readMode(text, dialect, false);
+  const [a, b] = [readMode(text, "mysql", true), readMode(text, "mysql", false)];
+  return { code: a.code.map((c, i) => c & b.code[i]!), comments: a.comments, end: a.end === "open" || b.end === "open" ? "open" : a.end === "line" || b.end === "line" ? "line" : "code" };
+}
+
+/** `text` read as `dialect` reads it, a backslash in a MySQL string escaping the next character where `escapes` (no NO_BACKSLASH_ESCAPES); a double-quoted MySQL name (ANSI_QUOTES) reads as a string without escapes does. */
+export function readMode(text: string, dialect: "postgres" | "mysql" | "sqlite", escapes: boolean): Reading {
+  const code = new Uint8Array(text.length);
+  const comments: [number, number][] = [];
+  const word = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_$]/u.test(c);
+  let i = 0;
+  // Past a quote that opens at `i`: a doubled quote stays inside, and a backslash escapes the next character where `slash`. False where it never closes.
+  const quoted = (q: string, slash: boolean): boolean => {
+    for (i++; i < text.length; i++) {
+      if (slash && text[i] === "\\") i++;
+      else if (text[i] === q) {
+        if (text[i + 1] !== q) return ++i > 0;
+        i++;
+      }
+    }
+    return false;
+  };
+  const open = (): Reading => ({ code, comments, end: "open" });
+  while (i < text.length) {
+    const c = text[i]!;
+    const start = i;
+    // `--` begins a comment on MySQL only before whitespace or a control character; `#` does too there.
+    if ((c === "-" && text[i + 1] === "-" && (dialect !== "mysql" || !/[^\s\x00-\x1f\x7f]/.test(text[i + 2] ?? " "))) || (c === "#" && dialect === "mysql")) {
+      while (i < text.length && text[i] !== "\n" && !(dialect === "postgres" && text[i] === "\r")) i++;
+      comments.push([start, i]);
+      if (i === text.length) return { code, comments, end: "line" };
+    } else if (c === "/" && text[i + 1] === "*") {
+      // Postgres nests block comments; MySQL and SQLite end one at the first `*/`.
+      let depth = 1;
+      for (i += 2; i < text.length && depth > 0; ) {
+        if (text[i] === "*" && text[i + 1] === "/") (depth--, (i += 2));
+        else if (dialect === "postgres" && text[i] === "/" && text[i + 1] === "*") (depth++, (i += 2));
+        else i++;
+      }
+      comments.push([start, i]);
+      if (depth > 0) return open();
+    } else if (c === "'") {
+      // A Postgres string escapes with a backslash only as E'…'.
+      const slash = dialect === "mysql" ? escapes : dialect === "postgres" && (text[i - 1] === "e" || text[i - 1] === "E") && !word(text[i - 2]);
+      if (!quoted("'", slash)) return open();
+    } else if (c === '"') {
+      if (!quoted('"', dialect === "mysql" && escapes)) return open();
+    } else if (c === "`" && dialect !== "postgres") {
+      if (!quoted("`", false)) return open();
+    } else if (c === "[" && dialect === "sqlite") {
+      const close = text.indexOf("]", i + 1);
+      if (close === -1) return open();
+      i = close + 1;
+    } else {
+      const tag = c === "$" && dialect === "postgres" && !word(text[i - 1]) ? /^\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(text.slice(i)) : null;
+      if (tag) {
+        const close = text.indexOf(tag[0], i + tag[0].length);
+        if (close === -1) return open();
+        i = close + tag[0].length;
+      } else code[i++] = 1;
+    }
+  }
+  return { code, comments, end: "code" };
+}
+
+/** A sort's keys, its code split at its commas outside parentheses, each without its direction and where its NULLs sort, and without what isn't code. */
+export function sortKeys(sort: string, dialect: "postgres" | "mysql" | "sqlite"): string[] {
+  const { code } = readText(sort, dialect);
+  const keys: string[] = [];
+  let key = "";
+  let depth = 0;
+  for (let i = 0; i < sort.length; i++) {
+    if (!code[i]) continue;
+    const c = sort[i]!;
+    if (c === "," && depth === 0) {
+      keys.push(key);
+      key = "";
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+    key += c;
+  }
+  keys.push(key);
+  return keys.map((k) => k.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "").trim());
+}

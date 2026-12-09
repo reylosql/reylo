@@ -642,8 +642,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // the statement as the server does: its errors, whether it writes nothing and its capabilities
     // read it.
     let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
-    // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters them.
-    let locks = read_does.as_ref().is_some_and(|read| read.locks);
+    // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
+    // them; a statement whose locks the reading could not give takes no clauses.
+    let locks = read_does.as_ref().map(|read| read.locks);
     let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
@@ -657,8 +658,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
-        outer: match &parsed {
-            Some(Statement::Query(q)) => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
+        outer: match (&parsed, locks) {
+            (Some(Statement::Query(q)), Some(locks)) => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
             _ => None,
         },
         value: false,

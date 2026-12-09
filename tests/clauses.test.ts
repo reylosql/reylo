@@ -2,10 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query } from "../src/index.ts";
+import { readMode } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
 
@@ -86,6 +88,35 @@ function refusals(q: Posts) {
   assert.throws(() => q.extend(offset(1)).extend(offset(2)), /A query takes one offset\(\)\./);
   // A clause given twice is two filters, each held.
   assert.match(q.extend(filter, filter).sql, /where \(reylo_query\.\S+ > \S+\) and \(reylo_query\.\S+ > \S+\)$/);
+  // A value inside a string, a quoted name or a comment would be text there, written in as SQL by a
+  // driver that writes values into the statement; and a fragment leaves none of them open.
+  const inside = /A filter binds a value inside a string, a quoted name or a comment, where it would be text/;
+  assert.throws(() => q.extend(where`${points} like '%${"x"}%'`), inside);
+  assert.throws(() => q.extend(where`${points} = "${1}"`), inside);
+  assert.throws(() => q.extend(where`${points} > 1 -- ${1}`), inside);
+  assert.throws(() => q.extend(where`${points} > /* ${1} */ 0`), inside);
+  assert.throws(() => q.extend(where`${sql`${points} = '${1}'`} or ${points} > 2`), inside);
+  assert.throws(() => q.extend(where`${points} = 'open`), /A filter leaves a string, a quoted name or a comment open: close it within the fragment\./);
+  // A quote doubled inside a string, and a comment's marks inside one, are the string's.
+  assert.match(q.extend(where`${points} <> '--''/*' and ${points} > ${1}`).sql, /> (\?|\$2)\)$/);
+  // A backslash ends a MySQL string or escapes its quote, by the session's mode, which a clause can't know.
+  const slashed = () => q.extend(where`${points} = 'a\\' or ${points} > ${1}`);
+  if (q.dialect === "mysql") assert.throws(slashed, inside);
+  else slashed();
+  if (q.dialect === "postgres") assert.throws(() => q.extend(where`${points}::text = $$${1}$$`), inside);
+  // A value that is a whole sort key is the same for every row; one inside a key sorts.
+  assert.throws(() => q.extend(orderBy`${"title"} desc`), /A sort binds a value as a whole sort key, which is the same for every row and sorts nothing/);
+  assert.throws(() => q.extend(orderBy`${points}, ${1} nulls last`), /as a whole sort key/);
+  q.extend(orderBy`abs(${points} - ${5}), ${id}`);
+  // A value of a class has no SQL type a clause can say; a plain object is JSON.
+  class Money {
+    text = "1.50";
+  }
+  assert.throws(() => q.extend(where`${points} > ${new Money()}`), /A filter binds an object of a class at its value 2, which a clause can't say the SQL type of/);
+  q.extend(where`${points} > ${{ at: 1 }}`);
+  // -0 rows is 0 rows.
+  const fixedOf = (query: object) => (query as Record<symbol, { fixed: Record<string, unknown> }>)[Symbol.for("reylo.module")]!.fixed;
+  assert.ok(Object.is(fixedOf(q.extend(limit(-0)))["with.limit"], 0));
 }
 
 test("clauses filter, sort, page and count a SQLite query's rows, and a filter reaches the table's index", async () => {
@@ -272,11 +303,27 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
   assert.deepEqual((await q.extend(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
   assert.deepEqual((await q.extend(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
   // A Date's SQL type is the app's to write, so a fragment takes its text.
-    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\), and cast it in the fragment where the database needs a type\./);
+    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();
     await closeSessions();
   }
+});
+
+test("clauses read a fragment's strings, quoted names and comments as each database reads them", async () => {
+  // engine/core/tests/lexical.json: each input with its reading on each dialect, which the engine's own tests run too.
+  const corpus = JSON.parse(await readFile(new URL("../engine/core/tests/lexical.json", import.meta.url), "utf8")) as { cases: { about: string; text: string; readings: Partial<Record<string, { comments?: string[] }>> }[] };
+  let held = 0;
+  for (const c of corpus.cases) {
+    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+      const comments = c.readings[dialect]?.comments;
+      if (comments === undefined) continue;
+      const read = readMode(c.text, dialect, true);
+      assert.deepEqual(read.comments.map(([start, end]) => c.text.slice(start, end)), comments, `${dialect}: ${c.about}`);
+      held++;
+    }
+  }
+  assert.ok(held > 10, `the corpus holds ${held} readings of comments`);
 });
 
 test("clauses' placeholders are marked where they are written, not inside a column's name", () => {

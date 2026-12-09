@@ -1332,7 +1332,7 @@ impl<'a> Engine<'a> {
             unique,
             order,
             ordered,
-            outer: cardinality::outer(&rewritten.sql, parsed.as_ref().is_some_and(|p| p.has_locking)),
+            outer: cardinality::outer(&rewritten.sql, parsed.as_ref().map(|p| p.has_locking)),
             value: false,
             rewritten,
             sql_mode: None,
