@@ -1,7 +1,8 @@
-//! pgvector's `vector` on the sqlx the queries run on. A query's field is the crate's own
-//! `pgvector::Vector`, of whatever version its `Cargo.toml` names, made from the `Vec<f32>` of
+//! pgvector's `vector` and `halfvec` on the sqlx the queries run on. A query's field is the crate's
+//! own `pgvector::Vector`, of whatever version its `Cargo.toml` names, made from the `Vec<f32>` of
 //! [`PgVector`] with `From` and giving it back with `.to_vec()`, which every release of the crate
-//! has, while [`PgVector`] reads and writes the type's binary form itself. So reylo
+//! has, while [`PgVector`] reads and writes the type's binary form itself; and its
+//! `pgvector::HalfVector` the same way, from the `Vec<half::f16>` of [`PgHalfVector`]. So reylo
 //! depends on no version of the `pgvector` crate, and none of that crate's sqlx support, which may
 //! resolve to another sqlx than the project's, is in the path.
 
@@ -9,6 +10,7 @@ use crate::sqlx::encode::IsNull;
 use crate::sqlx::error::BoxDynError;
 use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgValueFormat, PgValueRef, Postgres};
 use crate::sqlx::{Decode, Encode, Type, TypeInfo};
+use half::f16;
 
 /// A vector's values, as a query decodes and binds them.
 #[doc(hidden)]
@@ -67,6 +69,68 @@ impl Encode<'_, Postgres> for PgVector {
         buf.extend_from_slice(&0u16.to_be_bytes());
         for v in values {
             buf.extend_from_slice(&v.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+}
+
+/// A halfvec's values, as a query decodes and binds them.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgHalfVector(pub Vec<f16>);
+
+impl Type<Postgres> for PgHalfVector {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_name("halfvec")
+    }
+
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        ty.name() == "halfvec"
+    }
+}
+
+impl PgHasArrayType for PgHalfVector {
+    fn array_type_info() -> PgTypeInfo {
+        PgTypeInfo::with_name("_halfvec")
+    }
+
+    fn array_compatible(ty: &PgTypeInfo) -> bool {
+        ty.name() == "_halfvec" || ty.name() == "halfvec[]"
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for PgHalfVector {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let values = match value.format() {
+            // The dimension count, a reserved u16, then each element as a big-endian half.
+            PgValueFormat::Binary => {
+                let bytes = value.as_bytes()?;
+                let (head, rest) = bytes.split_at_checked(4).ok_or("a halfvec's binary value is shorter than its header")?;
+                let dimensions = usize::from(u16::from_be_bytes([head[0], head[1]]));
+                if rest.len() != dimensions * 2 {
+                    return Err(format!("a halfvec of {dimensions} dimensions arrived with {} bytes of values", rest.len()).into());
+                }
+                rest.chunks_exact(2).map(|c| f16::from_bits(u16::from_be_bytes([c[0], c[1]]))).collect()
+            }
+            // `[1,2.5,-3]`, each the shortest text that reads back as the same half, which an f32 holds exactly.
+            PgValueFormat::Text => {
+                let text = value.as_str()?;
+                let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).ok_or_else(|| format!("{text:?} is no halfvec"))?;
+                inner.split(',').map(|v| v.trim().parse::<f32>().map(f16::from_f32).map_err(|_| format!("{text:?} is no halfvec"))).collect::<Result<Vec<f16>, String>>()?
+            }
+        };
+        Ok(PgHalfVector(values))
+    }
+}
+
+impl Encode<'_, Postgres> for PgHalfVector {
+    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        let values = &self.0;
+        let dimensions = u16::try_from(values.len()).map_err(|_| format!("a halfvec of {} dimensions is past pgvector's 16,000", values.len()))?;
+        buf.extend_from_slice(&dimensions.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        for v in values {
+            buf.extend_from_slice(&v.to_bits().to_be_bytes());
         }
         Ok(IsNull::No)
     }

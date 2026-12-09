@@ -16,7 +16,7 @@
 //! ([`Types::finish`]).
 
 use crate::names;
-use crate::{Dates, Decimals, Dialect, Options};
+use crate::{Dates, Decimals, Dialect, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::types::{Kind, Type};
@@ -31,10 +31,32 @@ pub enum Leaf {
     Exact,
     /// One of a list of values: decoded as text and read as the enum's variant, bound as its value.
     Label,
-    /// Decoded and bound through a wrapper of reylo's (`reylo::__private::PgVector`) of a `Vec<f32>`:
-    /// the field's type is made from it with `From` and gives it back with `.to_vec()`, which every
+    /// Decoded and bound through a wrapper of reylo's of the vector's values
+    /// (`reylo::__private::PgVector` of a `Vec<f32>`, `PgHalfVector` of a `Vec<half::f16>`): the
+    /// field's type is made from them with `From` and gives them back with `.to_vec()`, which every
     /// release of the `pgvector` crate has, and a `Vec<f32>` too.
-    Via(TokenStream2),
+    Via(Codec),
+    /// A parameter bound through a wrapper of reylo's (`reylo::__private::PgCidr`) that declares the
+    /// parameter's own type around the field's value, where sqlx would declare another that the server
+    /// converts into it with a cast that changes the value.
+    Declared(TokenStream2),
+}
+
+/// Which of pgvector's types a `Leaf::Via` is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    Vector,
+    HalfVector,
+}
+
+impl Codec {
+    /// The wrapper of reylo's the values are decoded and bound through.
+    pub fn wrapper(self) -> TokenStream2 {
+        match self {
+            Codec::Vector => quote!(::reylo::__private::PgVector),
+            Codec::HalfVector => quote!(::reylo::__private::PgHalfVector),
+        }
+    }
 }
 
 /// An enum the module holds, as a column's or a parameter's value: its name in the module (a
@@ -74,7 +96,7 @@ impl Shape {
         match self {
             Shape::Leaf { ty, leaf: Leaf::Exact, .. } => quote!(::reylo::Exact<#ty>),
             Shape::Leaf { leaf: Leaf::Label, .. } => quote!(::std::string::String),
-            Shape::Leaf { leaf: Leaf::Via(wrapper), .. } => wrapper.clone(),
+            Shape::Leaf { leaf: Leaf::Via(codec), .. } => codec.wrapper(),
             Shape::Leaf { ty, .. } => ty.clone(),
             Shape::Option(s) => {
                 let t = s.decode_ty();
@@ -95,18 +117,27 @@ impl Shape {
         }
     }
 
-    /// Whether the value is bound through a wrapper of reylo's, whatever type the crate writes for it.
-    pub fn bound_via(&self) -> bool {
+    /// The codec a vector is bound through, whatever type the crate writes for it.
+    pub fn bound_via(&self) -> Option<Codec> {
         match self {
-            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Via(_)),
+            Shape::Leaf { leaf: Leaf::Via(codec), .. } => Some(*codec),
+            Shape::Leaf { .. } => None,
             Shape::Option(s) | Shape::Vec(s) => s.bound_via(),
+        }
+    }
+
+    /// Whether the value is bound inside a wrapper that declares the parameter's own type.
+    pub fn declared(&self) -> bool {
+        match self {
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Declared(_)),
+            Shape::Option(s) | Shape::Vec(s) => s.declared(),
         }
     }
 
     /// Whether a value of the decode type is already the field's value.
     pub fn decoded_as_is(&self) -> bool {
         match self {
-            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain),
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
         }
     }
@@ -138,7 +169,11 @@ impl Shape {
     pub fn encode(&self, v: TokenStream2) -> TokenStream2 {
         self.encode_leaves(v, &|leaf, ty, v| match leaf {
             Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(*#v)),
-            Leaf::Via(wrapper) => quote!(#wrapper((#v).to_vec())),
+            Leaf::Via(codec) => {
+                let wrapper = codec.wrapper();
+                quote!(#wrapper((#v).to_vec()))
+            }
+            Leaf::Declared(wrapper) => quote!(#wrapper(::core::clone::Clone::clone(#v))),
             _ => quote!(::core::clone::Clone::clone(#v)),
         })
     }
@@ -342,12 +377,19 @@ impl Types {
                 return Ok(Shape::Vec(Box::new(if nullable { Shape::Option(Box::new(element)) } else { element })));
             }
         }
-        // pgvector's `vector`, in whatever schema the extension was created in, read and bound
-        // through reylo's own codec.
-        if self.dialect == Dialect::Postgres && matches!(t.kind, Kind::Array(_)) && t.label.as_deref().map(bare) == Some("vector") {
-            // Its serde support is a feature of the crate's own `pgvector`, which the row can't see.
-            self.serialize = false;
-            return Ok(Shape::Leaf { ty: self.pgvector(label)?, leaf: Leaf::Via(quote!(::reylo::__private::PgVector)), enumeration: None });
+        // pgvector's `vector` and `halfvec`, in whatever schema the extension was created in, read
+        // and bound through reylo's own codec.
+        if self.dialect == Dialect::Postgres && matches!(t.kind, Kind::Array(_)) {
+            let codec = match t.label.as_deref().map(bare) {
+                Some("vector") => Some(Codec::Vector),
+                Some("halfvec") => Some(Codec::HalfVector),
+                _ => None,
+            };
+            if let Some(codec) = codec {
+                // Its serde support is a feature of the crate's own `pgvector`, which the row can't see.
+                self.serialize = false;
+                return Ok(Shape::Leaf { ty: self.pgvector(codec, label)?, leaf: Leaf::Via(codec), enumeration: None });
+            }
         }
         if let Kind::Enum(e) = &t.kind {
             if self.is_postgres_enum(t) {
@@ -367,7 +409,14 @@ impl Types {
             Dialect::Sqlite => self.sqlite(t, label)?,
             Dialect::Mysql => self.mysql(t, label)?,
         };
-        Ok(Shape::Leaf { ty, leaf: if exact && at == Use::Column { Leaf::Exact } else { Leaf::Plain }, enumeration: None })
+        let leaf = match at {
+            Use::Column if exact => Leaf::Exact,
+            // sqlx declares an `IpNetwork` or an `IpNet` an inet, which the server casts into a cidr
+            // by zeroing the bits past the prefix: bound as a cidr, a value with any set is refused.
+            Use::Param if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
+            _ => Leaf::Plain,
+        };
+        Ok(Shape::Leaf { ty, leaf, enumeration: None })
     }
 
     /// Whether a list's values are text, which a Rust enum can stand for.
@@ -409,6 +458,14 @@ impl Types {
         if let Some(ty) = geometric {
             self.serialize = false;
             return Ok((quote!(::reylo::sqlx::postgres::types::#ty), false));
+        }
+        // The network addresses and bit strings of `pg_catalog`, labelled bare too, as the crate
+        // whose feature sqlx's support for the type is.
+        match t.label.as_deref() {
+            Some("inet" | "cidr") => return Ok((self.network(label)?, false)),
+            Some("macaddr") => return Ok((self.mac_address(label)?, false)),
+            Some("bit" | "varbit") => return Ok((self.bit_vec(label)?, false)),
+            _ => {}
         }
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), false),
@@ -744,11 +801,44 @@ impl Types {
         }
     }
 
-    fn pgvector(&self, label: &str) -> syn::Result<TokenStream2> {
-        if self.options.pgvector {
-            Ok(quote!(::pgvector::Vector))
+    fn pgvector(&self, codec: Codec, label: &str) -> syn::Result<TokenStream2> {
+        match (self.options.pgvector, codec) {
+            (true, Codec::Vector) => Ok(quote!(::pgvector::Vector)),
+            (true, Codec::HalfVector) => Ok(quote!(::pgvector::HalfVector)),
+            (false, Codec::Vector) => Err(syn::Error::new(self.span, format!("{label} is a pgvector vector: enable reylo's pgvector feature, and depend on the pgvector crate"))),
+            (false, Codec::HalfVector) => Err(syn::Error::new(self.span, format!("{label} is a pgvector halfvec: enable reylo's pgvector feature, and depend on the pgvector crate with its halfvec feature"))),
+        }
+    }
+
+    /// An inet or a cidr. ipnetwork's version differs between sqlx 0.8 and 0.9, so reylo can't turn on
+    /// its serde support for the one sqlx names.
+    fn network(&mut self, label: &str) -> syn::Result<TokenStream2> {
+        match self.options.networks {
+            Some(Networks::IpNetwork) => {
+                self.serialize = false;
+                Ok(quote!(::reylo::sqlx::types::ipnetwork::IpNetwork))
+            }
+            Some(Networks::IpNet) => Ok(quote!(::reylo::sqlx::types::ipnet::IpNet)),
+            None => Err(syn::Error::new(self.span, format!("{label} is a network address: enable reylo's ipnetwork or ipnet feature"))),
+        }
+    }
+
+    fn mac_address(&self, label: &str) -> syn::Result<TokenStream2> {
+        if self.options.mac_address {
+            Ok(quote!(::reylo::sqlx::types::mac_address::MacAddress))
         } else {
-            Err(syn::Error::new(self.span, format!("{label} is a pgvector vector: enable reylo's pgvector feature, and depend on the pgvector crate")))
+            Err(syn::Error::new(self.span, format!("{label} is a MAC address: enable reylo's mac_address feature")))
+        }
+    }
+
+    /// A bit string. bit-vec's version differs between sqlx 0.8 and 0.9, so reylo can't turn on its
+    /// serde support for the one sqlx names.
+    fn bit_vec(&mut self, label: &str) -> syn::Result<TokenStream2> {
+        if self.options.bit_vec {
+            self.serialize = false;
+            Ok(quote!(::reylo::sqlx::types::BitVec))
+        } else {
+            Err(syn::Error::new(self.span, format!("{label} is a bit string: enable reylo's bit-vec feature")))
         }
     }
 
@@ -1272,6 +1362,76 @@ mod tests {
         let shape = types.column(&vector, false, "embedding").unwrap();
         assert_eq!((shape.ty().to_string().replace(' ', ""), types.serialize), ("::pgvector::Vector".to_string(), false));
         assert!(column(Dialect::Postgres, vector).unwrap_err().contains("enable reylo's pgvector feature"));
+        // A halfvec, the pgvector crate's `HalfVector`, bound through reylo's codec too.
+        let half = Type::array(Slot::non_null(Type::float(5, 10))).named("public.halfvec");
+        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(&half, true, "embedding").unwrap();
+        assert_eq!((shape.ty().to_string().replace(' ', ""), types.serialize), ("::core::option::Option<::pgvector::HalfVector>".to_string(), false));
+        assert_eq!(shape.decode_ty().to_string().replace(' ', ""), "::core::option::Option<::reylo::__private::PgHalfVector>");
+        let (param, _) = types.param(&Type::array(Slot::non_null(half.clone())).named("_halfvec"), false, "near").unwrap();
+        assert_eq!(param.bound_via(), Some(Codec::HalfVector));
+        assert_eq!(param.encode(quote!(&self.near)).to_string().replace(' ', ""), "(&self.near).iter().map(|v|::reylo::__private::PgHalfVector((v).to_vec())).collect::<::std::vec::Vec<_>>()");
+        assert!(column(Dialect::Postgres, half).unwrap_err().contains("enable reylo's pgvector feature, and depend on the pgvector crate with its halfvec feature"));
+    }
+
+    /// A column of `t` on `dialect` under `options`, as its Rust type and whether the row can derive
+    /// `Serialize`; or the error.
+    fn column_with(dialect: Dialect, options: Options, t: &Type) -> Result<(String, bool), String> {
+        let mut types = Types::new(dialect, options, BTreeMap::new(), Span::call_site(), false);
+        let shape = types.column(t, false, "c").map_err(|e| e.to_string())?;
+        Ok((shape.ty().to_string().replace(' ', ""), types.serialize))
+    }
+
+    #[test]
+    fn network_addresses_are_ipnetworks_or_ipnets_behind_their_features() {
+        use reylo_engine_core::types::Slot;
+        let inet = Type::union(vec![Type::bytes(), Type::bytes()]).named("inet");
+        let cidr = Type::union(vec![Type::bytes(), Type::bytes()]).named("cidr");
+        let ipnetwork = Options { networks: Some(Networks::IpNetwork), ..Options::default() };
+        let ipnet = Options { networks: Some(Networks::IpNet), ..Options::default() };
+        for t in [&inet, &cidr] {
+            assert_eq!(column_with(Dialect::Postgres, ipnetwork, t), Ok(("::reylo::sqlx::types::ipnetwork::IpNetwork".into(), false)));
+            assert_eq!(column_with(Dialect::Postgres, ipnet, t), Ok(("::reylo::sqlx::types::ipnet::IpNet".into(), true)));
+            assert!(column(Dialect::Postgres, t.clone()).unwrap_err().contains("is a network address: enable reylo's ipnetwork or ipnet feature"));
+        }
+        // An array of them, and a network address type a schema names `inet`, which is none of them.
+        let inets = Type::array(Slot::nullable(inet.clone())).named("_inet");
+        assert_eq!(column_with(Dialect::Postgres, ipnet, &inets).unwrap().0, "::std::vec::Vec<::core::option::Option<::reylo::sqlx::types::ipnet::IpNet>>");
+        assert!(column_with(Dialect::Postgres, ipnet, &Type::opaque("public.inet")).unwrap_err().contains("no Rust type for public.inet"));
+        // A cidr parameter is declared a cidr, its value the field's as it is, and an inet one is bound as it is.
+        let mut types = Types::new(Dialect::Postgres, ipnet, BTreeMap::new(), Span::call_site(), false);
+        let (net, _) = types.param(&cidr, true, "net").unwrap();
+        assert!(net.declared() && net.decoded_as_is());
+        assert_eq!(net.ty().to_string().replace(' ', ""), "::core::option::Option<::reylo::sqlx::types::ipnet::IpNet>");
+        assert_eq!(net.encode(quote!(&self.net)).to_string().replace(' ', ""), "match&self.net{::core::option::Option::Some(v)=>::core::option::Option::Some(::reylo::__private::PgCidr(::core::clone::Clone::clone(v))),::core::option::Option::None=>::core::option::Option::None}");
+        let (nets, _) = types.param(&Type::array(Slot::non_null(cidr.clone())).named("_cidr"), false, "nets").unwrap();
+        assert!(nets.declared());
+        let (addr, _) = types.param(&inet, false, "addr").unwrap();
+        assert!(!addr.declared());
+        assert_eq!(addr.encode(quote!(&self.addr)).to_string().replace(' ', ""), "::core::clone::Clone::clone(&self.addr)");
+        // A cidr column is read as it is.
+        assert!(!types.column(&cidr, false, "net").unwrap().declared());
+    }
+
+    #[test]
+    fn mac_addresses_and_bit_strings_are_sqlxs_behind_their_features() {
+        use reylo_engine_core::types::Slot;
+        let macaddr = Type::bytes().named("macaddr");
+        let on = Options { mac_address: true, bit_vec: true, ..Options::default() };
+        assert_eq!(column_with(Dialect::Postgres, on, &macaddr), Ok(("::reylo::sqlx::types::mac_address::MacAddress".into(), true)));
+        assert!(column(Dialect::Postgres, macaddr).unwrap_err().contains("is a MAC address: enable reylo's mac_address feature"));
+        // sqlx reads no macaddr8.
+        assert!(column_with(Dialect::Postgres, on, &Type::bytes().named("macaddr8")).unwrap_err().contains("no Rust type for macaddr8 yet: cast it to text"));
+        let bits = |label: &str| Type::array(Slot::non_null(Type::boolean())).named(label);
+        for label in ["bit", "varbit"] {
+            assert_eq!(column_with(Dialect::Postgres, on, &bits(label)), Ok(("::reylo::sqlx::types::BitVec".into(), false)));
+            assert!(column(Dialect::Postgres, bits(label)).unwrap_err().contains("is a bit string: enable reylo's bit-vec feature"));
+        }
+        assert_eq!(column_with(Dialect::Postgres, on, &Type::array(Slot::non_null(bits("varbit"))).named("_varbit")).unwrap().0, "::std::vec::Vec<::reylo::sqlx::types::BitVec>");
+        // MySQL's BIT is still a truth value or its bits as a u64.
+        let mysql_bit = |n: u64| Type { kind: Kind::Array(reylo_engine_core::types::ArrayType { size: Some(reylo_engine_core::types::Size::exact(n)), ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::boolean())) }), ..Type::boolean() }.named("bit");
+        assert_eq!(column_with(Dialect::Mysql, on, &mysql_bit(1)), Ok(("bool".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, on, &mysql_bit(8)), Ok(("u64".into(), true)));
     }
 
     #[test]

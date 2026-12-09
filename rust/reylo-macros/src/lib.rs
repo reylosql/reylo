@@ -29,7 +29,7 @@
 //! The run time is sqlx's: the query runs on the caller's sqlx pool, connection or transaction.
 //! Postgres, SQLite and MySQL, whichever the URL's scheme names.
 
-use reylo_build::{Dates, Decimals, Dialect, Options, Overrides, Partial, PartialField, RowOverride};
+use reylo_build::{Dates, Decimals, Dialect, Networks, Options, Overrides, Partial, PartialField, RowOverride};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -304,6 +304,16 @@ fn options() -> Options {
         },
         uuid: cfg!(feature = "uuid"),
         pgvector: cfg!(feature = "pgvector"),
+        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
+        networks: if cfg!(feature = "ipnetwork") {
+            Some(Networks::IpNetwork)
+        } else if cfg!(feature = "ipnet") {
+            Some(Networks::IpNet)
+        } else {
+            None
+        },
+        mac_address: cfg!(feature = "mac_address"),
+        bit_vec: cfg!(feature = "bit-vec"),
         decimals: if cfg!(feature = "rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if cfg!(feature = "bigdecimal") {

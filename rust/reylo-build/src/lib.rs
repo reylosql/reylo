@@ -101,6 +101,13 @@ pub enum Decimals {
     BigDecimal,
 }
 
+/// Which crate's type the items use for an inet or a cidr.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Networks {
+    IpNetwork,
+    IpNet,
+}
+
 /// The crates the generated items may name beside sqlx, each enabled in `reylo` by the feature of
 /// the same name. A statement whose types need one that is off fails, saying which to enable.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -108,8 +115,11 @@ pub struct Options {
     pub dates: Option<Dates>,
     pub uuid: bool,
     pub decimals: Option<Decimals>,
-    /// pgvector's `vector` as the crate's own `pgvector::Vector`.
+    /// pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`.
     pub pgvector: bool,
+    pub networks: Option<Networks>,
+    pub mac_address: bool,
+    pub bit_vec: bool,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -245,6 +255,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     }
     let mut param_fields = Vec::new();
     let mut vector_binds = false;
+    let mut halfvec_binds = false;
     let mut encodes = std::collections::HashMap::new();
     let mut borrows = false;
     for param in &params {
@@ -267,9 +278,15 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                     // `Vec<f32>`, in any `Option`s and `Vec`s, is bound through reylo's codec; a field of another type,
                     // as `String` for `:v::vector::text`, as it is. The compiler picks which by the
                     // field's type, through the items `vector_binds` writes into the module.
-                    None if shape.bound_via() => {
+                    None if shape.bound_via().is_some() => {
                         vector_binds = true;
+                        halfvec_binds |= shape.bound_via() == Some(types::Codec::HalfVector);
                         quote!((&&__ReyloBind(::core::clone::Clone::clone(#this))).reylo_bind())
+                    }
+                    // A cidr in the crate's own type, bound inside the wrapper that declares it a cidr.
+                    None if shape.declared() => {
+                        shape.leaf_of(written, &param.name)?;
+                        shape.encode(this)
                     }
                     None => quote!(::core::clone::Clone::clone(#this)),
                 };
@@ -381,7 +398,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let finished = types.finish(&overrides.taken)?;
     let nested = &finished.items;
     let converts = &conversions.tokens;
-    let vector_binds = vector_binds.then(vector_bind_items);
+    let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
@@ -454,11 +471,24 @@ impl Conversions {
 
 /// The items a `Params` field the crate declares for a vector parameter is bound through:
 /// `(&&__ReyloBind(v)).reylo_bind()` takes the codec's method where `v` is the crate's own
-/// `pgvector::Vector` or a `Vec<f32>`, in any `Option`s and `Vec`s, and binds any other value as
-/// it is, one dereference further on. They are written in the module, against the crate's own `pgvector`,
-/// since reylo depends on no version of it.
-fn vector_bind_items() -> TokenStream {
+/// `pgvector::Vector` or a `Vec<f32>`, or with `halfvec` its `pgvector::HalfVector` too, in any
+/// `Option`s and `Vec`s, and binds any other value as it is, one dereference further on. They are
+/// written in the module, against the crate's own `pgvector`, since reylo depends on no version of
+/// it; `HalfVector` only where a statement binds one, since the pgvector crate has it only with its
+/// halfvec feature.
+fn vector_bind_items(halfvec: bool) -> TokenStream {
+    let halfvec = halfvec.then(|| {
+        quote! {
+            impl __ReyloVectorCodec for ::pgvector::HalfVector {
+                type Bound = ::reylo::__private::PgHalfVector;
+                fn bound(&self) -> Self::Bound {
+                    ::reylo::__private::PgHalfVector(self.to_vec())
+                }
+            }
+        }
+    });
     quote! {
+        #halfvec
         #[doc(hidden)]
         struct __ReyloBind<T>(T);
         #[doc(hidden)]

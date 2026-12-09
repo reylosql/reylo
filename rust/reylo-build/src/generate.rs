@@ -13,7 +13,7 @@
 //! each query's module names it as its own (`get_user::Mood`), so every query's value of it is one
 //! type.
 
-use crate::{analysis, files, Dates, Decimals, Options, Overrides, SharedEnum};
+use crate::{analysis, files, Dates, Decimals, Networks, Options, Overrides, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
 use serde_json::Value;
@@ -278,7 +278,8 @@ fn package_dir(file: &Path) -> PathBuf {
     parent.ancestors().find(|d| d.join("Cargo.toml").is_file()).unwrap_or(parent).to_path_buf()
 }
 
-/// The crates the modules may name for dates and times, uuids, decimals and vectors: the features
+/// The crates the modules may name for dates and times, uuids, decimals, vectors, network and MAC
+/// addresses and bit strings: the features
 /// the crate turns on in its `reylo` dependency, as the macro reads them from its own. In the crate's
 /// own build script, so are those its features turned on for this build forward to `reylo`
 /// (`vector = ["reylo/pgvector"]`), as Cargo says through `CARGO_FEATURE_<NAME>`.
@@ -315,6 +316,16 @@ fn crate_options(package: &Path) -> Options {
         },
         uuid: has("uuid"),
         pgvector: has("pgvector"),
+        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
+        networks: if has("ipnetwork") {
+            Some(Networks::IpNetwork)
+        } else if has("ipnet") {
+            Some(Networks::IpNet)
+        } else {
+            None
+        },
+        mac_address: has("mac_address"),
+        bit_vec: has("bit-vec"),
         decimals: if has("rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if has("bigdecimal") {

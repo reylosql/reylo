@@ -20,6 +20,8 @@ mod enums;
 mod exact;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 mod vector;
+#[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
+mod network;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
 
@@ -52,7 +54,9 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
-    pub use crate::vector::PgVector;
+    pub use crate::vector::{PgHalfVector, PgVector};
+    #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
+    pub use crate::network::PgCidr;
 
     /// Whether a value of the enum of `a_type` and `a_labels` casts into the enum of `b_type` and
     /// `b_labels`, in a constant: a Postgres enum type's into the same type with the same values in

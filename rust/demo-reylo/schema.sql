@@ -18,3 +18,8 @@ insert into items values (1, '[1,2.5,-3]'), (2, '[0,0,1]');
 -- An enum type whose name is quoted mixed case, as Prisma writes every enum type.
 create type "ResourceKind" as enum ('MOVIE', 'BOOK');
 create table resources (id serial primary key, kind "ResourceKind" not null default 'BOOK');
+-- Network and MAC addresses and bit strings, each sqlx's own type, and pgvector's halfvecs.
+create table hosts (id int primary key, addr inet not null, net cidr, mac macaddr not null, flags bit(3) not null, mask varbit, nets cidr[] not null default '{}');
+insert into hosts values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '{192.168.0.0/16}'), (2, '::1', null, '00:00:00:00:00:01', B'000', null, '{}');
+create table halves (id int primary key, half halfvec(3) not null);
+insert into halves values (1, '[1,2.5,-3]'), (2, '[0,0,1]');

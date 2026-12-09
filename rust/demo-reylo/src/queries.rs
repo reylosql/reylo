@@ -231,3 +231,44 @@ pub mod nearest_item_by_values {
         pub near: Vec<f32>,
     }
 }
+
+/// Network and MAC addresses and bit strings, each sqlx's own type, behind reylo's feature for it.
+#[reylo::query("select id, addr, net, mac, flags, mask, nets from hosts where id = :id")]
+pub mod get_host {}
+
+/// An inet, a macaddr and a bit string bound.
+#[reylo::query("select id from hosts where addr <<= :within and mac = :mac and flags = :flags")]
+pub mod hosts_matching {}
+
+/// A cidr parameter, and an array of them, each bound as a cidr: one with bits set past its prefix
+/// is refused, where the server would zero them in a value bound as an inet.
+#[reylo::query("update hosts set net = :net, nets = :nets where id = :id")]
+pub mod set_networks {}
+
+/// A cidr parameter the crate declares itself, bound as a cidr too.
+#[reylo::query("select :net::cidr::text as shown")]
+pub mod cidr_text {
+    pub struct Params {
+        pub net: reylo::sqlx::types::ipnetwork::IpNetwork,
+    }
+}
+
+/// A MAC address beside columns that serde can write: the row derives `Serialize`.
+#[reylo::query("select id, mac from hosts order by id")]
+pub mod macs {}
+
+/// pgvector's `halfvec`, read and bound as the crate's own `pgvector::HalfVector`.
+#[reylo::query("select id, half from halves order by half <-> :near limit 1")]
+pub mod nearest_half {}
+
+/// A halfvec parameter the crate declares itself, bound through the same codec.
+#[reylo::query("select :near::halfvec::text as shown")]
+pub mod halfvec_text {
+    pub struct Params {
+        pub near: pgvector::HalfVector,
+    }
+}
+
+/// A nullable array of halfvecs, each bound through the codec.
+#[reylo::query("select :near::nullable(halfvec[])::text as shown")]
+pub mod halfvecs_text {}

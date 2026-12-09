@@ -166,5 +166,43 @@ async fn main() -> Result<(), sqlx::Error> {
     println!("26. dimensions  {}", serde_json::to_string(&row).expect("json"));
     let by_values = nearest_item_by_values::Query { near: vec![0.0, 0.0, 1.0] }.run(&pool).await?;
     assert_eq!(by_values.map(|r| r.id), Some(2));
+
+    use reylo::sqlx::types::{ipnetwork::IpNetwork, mac_address::MacAddress, BitVec};
+    let host = get_host::Query { id: 1 }.run(&pool).await?.expect("host 1");
+    let (addr, net, mac): (IpNetwork, Option<IpNetwork>, MacAddress) = (host.addr, host.net, host.mac);
+    let (flags, mask, nets): (&BitVec, &Option<BitVec>, &Vec<Option<IpNetwork>>) = (&host.flags, &host.mask, &host.nets);
+    assert_eq!((addr.to_string(), net.map(|n| n.to_string()), mac.to_string()), ("10.0.0.5/8".into(), Some("10.0.0.0/8".into()), "08:00:2B:01:02:03".into()));
+    assert_eq!((flags.iter().collect::<Vec<_>>(), mask.as_ref().map(|m| m.len())), (vec![true, false, true], Some(2)));
+    assert_eq!(nets.iter().map(|n| n.map(|n| n.to_string())).collect::<Vec<_>>(), [Some("192.168.0.0/16".to_string())]);
+    println!("27. inet        {host:?}");
+    let within: IpNetwork = "10.0.0.0/8".parse().expect("a network");
+    let found = hosts_matching::Query { within, mac, flags: flags.clone() }.run(&pool).await?;
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+    let mut tx = pool.begin().await?;
+    let net: IpNetwork = "172.16.0.0/12".parse().expect("a network");
+    let changed = set_networks::Query { net: Some(net), nets: vec![net, within], id: 2 }.run(&mut *tx).await?;
+    let set = get_host::Query { id: 2 }.run(&mut *tx).await?.expect("host 2");
+    assert_eq!((changed, set.net, set.nets), (1, Some(net), vec![Some(net), Some(within)]));
+    // A cidr with bits set past its prefix: refused, not stored as 172.16.0.0/12.
+    let host_bits: IpNetwork = "172.16.0.1/12".parse().expect("a network");
+    assert!(set_networks::Query { net: Some(host_bits), nets: vec![], id: 2 }.run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    assert!(set_networks::Query { net: None, nets: vec![host_bits], id: 2 }.run(&pool).await.is_err());
+    assert!(cidr_text::Query { net: host_bits }.run(&pool).await.is_err());
+    let shown = cidr_text::Query { net }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("\"172.16.0.0/12\""), "{shown:?}");
+    let macs = macs::Query.run(&pool).await?;
+    println!("28. macaddr     {}", serde_json::to_string(&macs).expect("json"));
+
+    let near = pgvector::HalfVector::from_f32_slice(&[1.0, 2.0, -3.0]);
+    let row = nearest_half::Query { near: near.clone() }.run(&pool).await?.expect("a halfvec");
+    let half: pgvector::HalfVector = row.half;
+    assert_eq!((row.id, half.to_vec().into_iter().map(f32::from).collect::<Vec<_>>()), (1, vec![1.0, 2.5, -3.0]));
+    let shown = halfvec_text::Query { near: near.clone() }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("\"[1,2,-3]\""), "{shown:?}");
+    let none = halfvecs_text::Query { near: None }.run(&pool).await?.shown;
+    let some = halfvecs_text::Query { near: Some(vec![near]) }.run(&pool).await?.shown;
+    assert!(none.is_none() && format!("{some:?}").contains("[1,2,-3]"), "{none:?} {some:?}");
+    println!("29. halfvec     {:?}", half.to_vec());
     Ok(())
 }
