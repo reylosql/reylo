@@ -330,7 +330,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -368,6 +368,21 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         };
         return SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys: HashMap::new(), booleans: vec![false; t.columns.len()] };
     }
+    // The parameters first: a column that hands one back is the type it is bound as, which may be
+    // what another place gives it (`coalesce(name, :d), coalesce(score, :d)` binds :d as text). The
+    // columns are then typed afresh, with no answer kept from typing the parameters.
+    let (params, refused, bound) = a.params(lexed);
+    let a = Analyzer {
+        bound: std::cell::RefCell::new(bound),
+        written: std::cell::RefCell::new(HashSet::new()),
+        level: std::cell::RefCell::new(Level::default()),
+        shapes: std::cell::RefCell::new(HashMap::new()),
+        recursion: std::cell::RefCell::new(Vec::new()),
+        settled: std::cell::RefCell::new(HashMap::new()),
+        proofs: std::cell::RefCell::new(HashMap::new()),
+        keys: std::cell::RefCell::new(HashMap::new()),
+        ..a
+    };
     let (facts, kind) = a.columns();
     let booleans = a.booleans();
     let literals = a.literals();
@@ -391,7 +406,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             Column::new(name, ty, !fact.non_null)
         })
         .collect();
-    let (params, refused) = a.params(lexed);
     // A parameter cast to `nullable(…)` and written whole to a column that refuses null would be
     // refused at run time for the null its type allows: an error at the parameter.
     for (numbered, table, column) in refused {
@@ -1272,6 +1286,9 @@ struct Analyzer<'a> {
     proofs: std::cell::RefCell<HashMap<(usize, bool), Result<(), String>>>,
     /// Each SELECT's [`Analyzer::output_keys`], by its node.
     keys: std::cell::RefCell<HashMap<usize, Vec<Vec<i64>>>>,
+    /// Each parameter's (`?n`) type as it is bound ([`Analyzer::params`]), which is what its value
+    /// is wherever the statement hands it back; empty while the parameters are being typed.
+    bound: std::cell::RefCell<HashMap<String, Ty>>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -2055,7 +2072,7 @@ impl Analyzer<'_> {
             "blob" => Fact::new("blob", true),
             "null" => Fact::unknown(),
             // A parameter is a non-null value unless the statement means to take NULL for it.
-            "variable" => Fact { ty: Ty::Unknown, non_null: n.name.as_ref().is_some_and(|name| !self.nullable_values.contains(name)) },
+            "variable" => Fact { ty: n.name.as_ref().and_then(|name| self.bound.borrow().get(name).cloned()).unwrap_or(Ty::Unknown), non_null: n.name.as_ref().is_some_and(|name| !self.nullable_values.contains(name)) },
             "function" => {
                 self.aggregated(n, || self.call(n, scope))
             }
@@ -2196,14 +2213,8 @@ impl Analyzer<'_> {
         let numbers = all_non_null && args.iter().all(|a| matches!(scalar_name(&a.ty), Some("integer" | "int8" | "real" | LAX | "number")));
         match name {
             // An argument after one that is never NULL is never reached: `coalesce((select
-            // json_group_array(…) …), '[]')` is the array. A parameter it reaches is bound as the
-            // type every other argument gives it, reached or not, so then the value is of any of
-            // them: `coalesce(NULL + 1.5, :p, cast(:q as numeric))` hands back :p as its NUMERIC.
-            "coalesce" | "ifnull" => {
-                let reached = reached(args);
-                let over = if n.args.iter().zip(reached).any(|(e, _)| e.op == "variable") { args } else { reached };
-                Fact { ty: values_type(&n.args.iter().zip(over).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) }
-            }
+            // json_group_array(…) …), '[]')` is the array.
+            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(args)).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) },
             "nullif" => Fact { ty: first.ty.clone(), non_null: false },
             // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
             // an even count of arguments.
@@ -2851,8 +2862,8 @@ impl Analyzer<'_> {
 
     /// Every parameter, typed by the context SQLite placed it in; the first typed context wins.
     /// Beside them, each parameter cast to `nullable(…)` that is written whole to a column refusing
-    /// NULL, as `(?n, table, column)`.
-    fn params(&self, lexed: &Lexed) -> (Vec<Param>, Vec<(String, String, String)>) {
+    /// NULL, as `(?n, table, column)`, and each parameter's type as it is bound, by its `?n`.
+    fn params(&self, lexed: &Lexed) -> (Vec<Param>, Vec<(String, String, String)>, HashMap<String, Ty>) {
         let mut found: Vec<(String, Fact)> = Vec::new();
         let t = self.tree;
         let checked = |c: Option<&str>| t.dml.as_ref().zip(c).is_some_and(|(dml, c)| self.checked_not_null(&dml.table, c));
@@ -2924,6 +2935,7 @@ impl Analyzer<'_> {
         for (name, fact) in found.iter().filter(|(_, f)| !matches!(f.ty, Ty::Unknown)) {
             typed.entry(name.as_str()).or_insert(fact);
         }
+        let mut bound = HashMap::new();
         let params = lexed
             .params
             .iter()
@@ -2934,13 +2946,14 @@ impl Analyzer<'_> {
                 // A parameter compared with built JSON is bound as the text it is compared with, and
                 // one where an INTEGER or a REAL serves (`coalesce(:n, 1.5)`) as a REAL's number.
                 let ty = if scalar_name(&fact.ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(&fact.ty)) };
+                bound.insert(numbered.clone(), ty.clone());
                 let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
                 let ty = if scalar_name(&fact.ty) == Some("int8") { int64().named("BIGINT") } else { descriptor(&fact.ty, None, false, false) };
                 Param { nullable, ..Param::new(name.clone(), ty) }
             })
             .collect();
-        (params, refused)
+        (params, refused, bound)
     }
 
     /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`). A view
