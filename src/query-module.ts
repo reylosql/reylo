@@ -54,7 +54,19 @@ export function queryName(fileName: string): string {
 export function reyloImport(...types: string[]): string {
   const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
   const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
+  return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";`;
+}
+
+/**
+ * A module's parameters, row and cardinality, read back from the text `queryModuleAt` writes, which
+ * the docs site shows beside a statement: here beside the writer, so the two change together.
+ * Undefined where the text is no such module.
+ */
+export function readQueryModule(text: string): { params: string; row: string; cardinality: string } | undefined {
+  const params = /^export type Params = (.*);$/m.exec(text)?.[1];
+  const row = /^export type Row = (.*);$/m.exec(text)?.[1];
+  const cardinality = /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", [\s\S]*?> & QueryColumns<Row>/m.exec(text)?.[1];
+  return params === undefined || row === undefined || cardinality === undefined ? undefined : { params, row, cardinality };
 }
 
 export type QueryModule = {
@@ -78,6 +90,8 @@ export type QueryModule = {
     raw: string;
     /** The parameters' names in order of first use. */
     names: string[];
+    /** The doc comment of the query's `sql`, the statement it sends, written (src/doc-comment.ts) and indented as a member's, or empty. */
+    sqlDoc?: string;
   };
   /** The Standard Query's `columns` (src/module-types.ts). */
   columns?: string | undefined;
@@ -128,13 +142,15 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
         ]),
   ];
   const tail = [
+    // The query's columns, each as `$` and its name, for a filter or a sort (`.extend`).
     ...(m.texts === undefined
-      ? [`${query};`]
+      ? [`${query} & QueryColumns<Row>;`]
       : [
-          // The two texts go in by `typeof`, so a hover over the query names them and one over its
-          // `sql` shows the statement.
-          `${query} & {`,
-          `  readonly sql: typeof sql;`,
+          // The query's `raw` goes in by `typeof`, so a hover over the query names it. Its `sql` is a
+          // string, since a query with clauses (`.extend`) sends other SQL, with the statement this
+          // one sends in its doc comment.
+          `${query} & QueryColumns<Row> & {`,
+          `${m.texts.sqlDoc ?? ""}  readonly sql: string;`,
           `  readonly raw: typeof raw;`,
           // Every build step writes the file's path into the module, so an import's source is never
           // missing. Its text is not given: the build reads the root from the file's own project,

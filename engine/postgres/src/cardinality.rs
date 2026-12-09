@@ -3141,6 +3141,24 @@ fn ordered_select(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(
     from_ordered(s, &from, &sorted_inputs, trust, catalog)
 }
 
+/// What about a SELECT a query written around it would undo or could not take
+/// ([`reylo_engine_core::api::Outer`]): its outermost sort clause, its LIMIT or OFFSET (a FETCH is
+/// parsed as a LIMIT), a lock anywhere in it (`locks`, the parse's own reading: a WITH's or a
+/// subquery's lock takes rows before a query around it filters them too), and a WITH query that
+/// writes. None for any other statement, one that does not parse, and one whose locks were not read,
+/// which takes no clauses rather than lock rows a query around it would not have kept.
+pub fn outer(sql: &str, locks: Option<bool>) -> Option<reylo_engine_core::api::Outer> {
+    let locks = locks?;
+    crate::stack::run(|| {
+        let s = one_select(sql, Dialect::Postgres).ok()?;
+        let writes = s.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| match c.node.as_ref() {
+            Some(NodeEnum::CommonTableExpr(cte)) => !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_))),
+            _ => false,
+        }));
+        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: locks || !s.locking_clause.is_empty(), writes, ..Default::default() })
+    })
+}
+
 /// The columns of one rewritten SELECT's result its ORDER BY sorts on, in order, with each one's
 /// direction and where its NULLs sort: ascending and last unless the key says otherwise, and
 /// descending first. The list ends at the first key that is no output column of a name of its own,

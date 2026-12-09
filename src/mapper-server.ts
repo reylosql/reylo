@@ -149,13 +149,14 @@ export function mapperHandlers(): MapperHandlers {
       // `compiled` is the engine's rewritten text, the query's `sql`, which an analysis that failed
       // has not given: then `sql` is any string. The comment at the top of the file and the statement
       // go into the query's doc comment, so a hover over the import shows the prose and the
-      // statement as written. `sql` and `raw` are declared as their own texts, which a hover over
-      // either shows once, with no doc comment to repeat it.
+      // statement as written. The module's `sql` and `raw` exports are declared as their own texts,
+      // which a hover over either shows once, with no doc comment to repeat it; the query's `raw`
+      // is its text too, and its `sql` a string with the statement in its doc comment.
       const leading = leadingComment(sql, dialect);
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(sql, leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
-        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names }, columns, ordered });
+        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
         // (src/intellisense.ts).
         const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined, size);

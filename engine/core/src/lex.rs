@@ -482,6 +482,35 @@ pub enum Named {
     Colon,
 }
 
+/// Where a statement's last token ends, as a byte offset: before the whitespace, comments and
+/// semicolons that follow it, which the lexer's spans tell from a string or a name that holds the
+/// same characters, read as the session the statement was analyzed on reads its strings (`text`,
+/// MySQL's alone). None where only whitespace follows it, or where the statement does not lex.
+/// Whitespace is ASCII's with the vertical tab, as every dialect here reads it and the loader trims it.
+pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<usize> {
+    let lexed = lex_text(sql, dialect, Named::Dialect, text.unwrap_or_default()).ok()?;
+    let b = sql.as_bytes();
+    let space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    let trimmed = sql.trim_end_matches(|c: char| c.is_ascii() && space(c as u8)).len();
+    let comment = |text: &str| text.starts_with("--") || text.starts_with("/*") || (dialect == Dialect::Mysql && text.starts_with('#'));
+    let mut end = trimmed;
+    loop {
+        while end > 0 && space(b[end - 1]) {
+            end -= 1;
+        }
+        if end > 0 && b[end - 1] == b';' {
+            end -= 1;
+            continue;
+        }
+        // A comment that ends here, or one left open to the end of the text, which holds `end`.
+        match lexed.opaque.iter().find(|&&(start, stop)| start < end && end <= stop && comment(&sql[start..stop])) {
+            Some(&(start, _)) => end = start,
+            None => break,
+        }
+    }
+    (end < trimmed).then_some(end)
+}
+
 pub fn lex(sql: &str, dialect: Dialect) -> Result<Lexed, LexError> {
     lex_with(sql, dialect, Named::Dialect)
 }
@@ -1877,5 +1906,28 @@ mod tests {
         // A misspelt keyword is a syntax error the database reports, not a statement of another kind.
         assert_eq!(check("selec id from users"), Ok(Statement::Query));
         assert_eq!(refused_command("table t already exists"), "table t already exists, so if it is a migration or a schema file, leave it out of the type check with \"exclude\" in tsconfig.json, as in \"exclude\": [\"db/**\"].");
+    }
+
+    #[test]
+    fn a_statement_ends_at_its_last_token_before_semicolons_and_comments() {
+        fn end(sql: &str, dialect: Dialect) -> Option<&str> {
+            body_end(sql, dialect, None).map(|at| &sql[..at])
+        }
+        assert_eq!(end("select 1", Dialect::Postgres), None);
+        assert_eq!(end("select 1  \n", Dialect::Postgres), None);
+        assert_eq!(end("select 1;", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1; -- a note\n", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1 /* a */ ; /* b */", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1; # a note", Dialect::Mysql), Some("select 1"));
+        // A semicolon or a comment inside a string or a name is the statement's own.
+        assert_eq!(end("select ';--' as t", Dialect::Postgres), None);
+        assert_eq!(end("select 1 as \";\"", Dialect::Postgres), None);
+        assert_eq!(end("select ';' as t; -- x", Dialect::Sqlite), Some("select ';' as t"));
+        // SQLite reads a block comment left open to the end of the text.
+        assert_eq!(end("select 1 /* a note  ", Dialect::Sqlite), Some("select 1"));
+        assert_eq!(end("select 1;\x0b", Dialect::Postgres), Some("select 1"));
+        // A string ending in a backslash ends there where the session's mode has NO_BACKSLASH_ESCAPES.
+        let plain = MysqlText { backslash_escapes: false, ansi_quotes: false };
+        assert_eq!(body_end("select '\\' as t;", Dialect::Mysql, Some(plain)).map(|at| &"select '\\' as t;"[..at]), Some("select '\\' as t"));
     }
 }

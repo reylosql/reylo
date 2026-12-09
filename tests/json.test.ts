@@ -18,11 +18,11 @@ import { closeSessions, declarations, driver, DRIVERS, INDEX, MODULE, mysqlDatab
 // TypeScript's own launcher, run by this Node: node_modules/.bin holds a shell script, which Windows cannot start.
 const TSC = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 
-const QUERY_ONLY = `import type { Query } from "reylo";`;
-const WITH_JSON = `import type { Json, Query } from "reylo";`;
+const QUERY_ONLY = `import type { Query, QueryColumns } from "reylo";`;
+const WITH_JSON = `import type { Json, Query, QueryColumns } from "reylo";`;
 // A JSON parameter with no schema takes whatever JSON.stringify writes: JsonInput.
-const WITH_INPUT = `import type { JsonInput, Query } from "reylo";`;
-const WITH_BOTH = `import type { Json, JsonInput, Query } from "reylo";`;
+const WITH_INPUT = `import type { JsonInput, Query, QueryColumns } from "reylo";`;
+const WITH_BOTH = `import type { Json, JsonInput, Query, QueryColumns } from "reylo";`;
 
 test("a module imports Json from reylo only where one of its types names it", () => {
   assert.equal(reyloImport("{ stage: Json }", "{ id: number }"), WITH_JSON);

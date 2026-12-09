@@ -38,7 +38,7 @@ async function built(root: string, name: string, raw: string) {
 
 /** The declaration's lines that carry the two texts, their doc comments left out. */
 function texts(declaration: string): string[] {
-  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || /^declare const [\w$]+: /.test(line)).map((line) => line.replace(/^(declare const [\w$]+): Query<.*> & /, "$1: Query<…> & "));
+  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || /^declare const [\w$]+: /.test(line)).map((line) => line.replace(/^(declare const [\w$]+): Query<.*> & QueryColumns<Row> & /, "$1: Query<…> & QueryColumns<Row> & "));
 }
 
 const GET_USER = "select id, name, email from users where id = :id\n";
@@ -99,15 +99,17 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);
-    // The query's doc comment is the statement as written; `sql` and `raw` carry none, so a hover
-    // over either shows its text once, as its type.
+    // The query's doc comment is the statement as written; `raw` carries none, so a hover over it
+    // shows its text once, as its type. `sql` is a string, which a query with clauses writes again,
+    // and its doc comment the statement this one sends.
     assert.ok(declared["get_user.sql"]!.includes("/**\n * ```sql\n * select id, name, email from users where id = :id\n * ```\n */\ndeclare const getUser:"), declared["get_user.sql"]!);
-    assert.equal(declared["get_user.sql"]!.split("/**").length, 2, declared["get_user.sql"]!);
+    assert.ok(declared["get_user.sql"]!.includes("  /**\n   * ```sql\n   * select id, name, email from users where id = ?\n   * ```\n   */\n  readonly sql: string;"), declared["get_user.sql"]!);
+    assert.equal(declared["get_user.sql"]!.split("/**").length, 3, declared["get_user.sql"]!);
     // The parameters are one object type, with no tuple beside it.
     const lines = declared["get_user.sql"]!.split("\n");
     assert.ok(lines.includes("export type Params = { id: number };"), declared["get_user.sql"]!);
@@ -172,8 +174,8 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = $1";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);
@@ -292,7 +294,7 @@ test("Postgres: a statement that runs only the server's own code declares its Qu
     ].join("\n"));
     assert.equal(queryError("insert_audited.sql"), `import("reylo").QueryError<"postgres">`);
     assert.equal(queryError("list_users.sql"), `import("reylo").PostgresQueryError<{}>`);
-    assert.match(declared["insert_user.sql"]!, /^declare const insertUser: Query<.*, "none", "postgres", QueryError> & \{$/m);
+    assert.match(declared["insert_user.sql"]!, /^declare const insertUser: Query<.*, "none", "postgres", QueryError> & QueryColumns<Row> & \{$/m);
   } finally {
     await closeSessions();
     await own.drop();
@@ -323,8 +325,8 @@ test("MySQL: `sql` has `?` placeholders and writes a typed JSON parameter's cast
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
-      `  readonly sql: typeof sql;`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
+      `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
     ]);

@@ -154,15 +154,21 @@ enum Round {
     Needs(Vec<Need>),
 }
 
-/// One round over the answers so far, on the engine's stack.
+/// One round over the answers so far, on the engine's stack, its analysis finished there too:
+/// finishing reads the statement again, as deep as it nests, which the host's own thread (a
+/// Windows main thread's 1 MB) may not hold.
 fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
     Db::unbundle(answers);
     let answers: &Answers<Db::Describe> = answers;
-    match crate::stack::run(move || Db::round(sql, answers)) {
+    let finished = move || match Db::round(sql, answers) {
         Response::Analysis { mut analysis } => {
             crate::api::finish(&mut analysis, sql, Db::DIALECT);
-            Ok(Round::Done(Box::new(analysis)))
+            Response::Analysis { analysis }
         }
+        other => other,
+    };
+    match crate::stack::run(finished) {
+        Response::Analysis { analysis } => Ok(Round::Done(Box::new(analysis))),
         Response::Need { needs } => Ok(Round::Needs(needs)),
         Response::Error { message } => Err(message),
         other => Err(format!("the engine answered a request for an analysis with {other:?}")),
