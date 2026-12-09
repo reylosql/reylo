@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_analysis_runs_on_the_engine_s_stack_whatever_thread_replays_it() {
+    fn a_round_and_its_finish_run_on_the_engine_s_stack_whatever_thread_replays_them() {
         // A Windows main thread's stack: a host may replay from one. Writing the document as JSON
         // Schema walks it as deep as it nests, as the engine's passes over the statement do.
         let analysis = std::thread::scope(|s| {
