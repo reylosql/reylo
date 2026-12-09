@@ -45,7 +45,7 @@ export function queryName(fileName: string): string {
 }
 
 /**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
+ * The module's import from `reylo`: `Query`, and `Cardinality`, `Json`, `JsonInput` and `NestedArray` where one of `types` names
  * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
  * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
  * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
@@ -53,8 +53,21 @@ export function queryName(fileName: string): string {
  */
 export function reyloImport(...types: string[]): string {
   const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
+  const names = ["Cardinality", "Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
   return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
+}
+
+/**
+ * The types of a statement nothing typed: one the database or the engine refused, or one no
+ * analysis reached. Each is `any`, as TypeScript types an import it cannot resolve, so the file's
+ * own error is the one the type check reports, and no read of the query's result is an error of
+ * its own; it may return any number of rows.
+ */
+export const UNTYPED = { params: "any", row: "any", cardinality: undefined } as const;
+
+/** A row count as the query's type names it: a literal, or `Cardinality`, any of them, where nothing typed the statement. */
+export function cardinalityType(cardinality: string | undefined): string {
+  return cardinality === undefined ? "Cardinality" : JSON.stringify(cardinality);
 }
 
 export type QueryModule = {
@@ -62,7 +75,8 @@ export type QueryModule = {
   fileName: string;
   params: string;
   row: string;
-  cardinality: string;
+  /** How many rows the statement returns, or undefined where nothing typed it (`UNTYPED`). */
+  cardinality: string | undefined;
   dialect: string;
   /** The module's `QueryError`. */
   queryError: string;
@@ -111,10 +125,11 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
   // The literal types go in the Query type directly rather than through the aliases, so a hover
   // shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`.
   const before = `${m.doc}declare const ${name}: Query<${m.params}, `;
-  const query = `${before}${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
+  const count = cardinalityType(m.cardinality);
+  const query = `${before}${m.row}, ${count}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
   // The lines before the query's, and the query's with the lines after it.
   const head = [
-    reyloImport(m.params, m.row, m.columns ?? ""),
+    reyloImport(m.params, m.row, m.columns ?? "", count),
     `export type Params = ${m.params};`,
     `export type Row = ${m.row};`,
     `export type QueryError = ${m.queryError};`,

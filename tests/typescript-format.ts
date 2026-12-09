@@ -31,13 +31,16 @@ export function typescriptText(params: string, row: string, cardinality: string)
 export function typescriptOf(sql: string, analysis: Analysis | undefined, dialect: Dialect, codecs: Codecs, allowNestedArrays: boolean): string {
   if (analysis === undefined) return typescriptText("unknown", "unknown", "many");
   const types = moduleTypes(sql, analysis, dialect, undefined, false, undefined, codecs, allowNestedArrays && dialect === "postgres");
+  if (types.cardinality === undefined) return typescriptText("unknown", "unknown", "many");
   return typescriptText(types.params, types.row, types.cardinality);
 }
 
 /** The text for the module the content mapper wrote for a statement, read off its declarations; undefined for a module of no statement. */
 export function typescriptOfModule(text: string): string | undefined {
   const types = /^export type Params = ([\s\S]*?);\nexport type Row = ([\s\S]*?);\nexport type QueryError = /m.exec(text);
-  const cardinality = /declare const [\w$]+: Query<[\s\S]*, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse)"/.exec(text);
+  const cardinality = /declare const [\w$]+: Query<[\s\S]*, (?:"(one|maybeOne|many|none)"|Cardinality), "(?:postgres|mysql|sqlite|clickhouse)"/.exec(text);
   if (!types || !cardinality) return undefined;
-  return typescriptText(types[1]!, types[2]!, cardinality[1]!);
+  // A statement nothing typed names every row count.
+  if (cardinality[1] === undefined) return typescriptText("unknown", "unknown", "many");
+  return typescriptText(types[1]!, types[2]!, cardinality[1]);
 }

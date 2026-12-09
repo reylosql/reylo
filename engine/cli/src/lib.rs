@@ -77,6 +77,7 @@ pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.s
                       -- <command> [<args>...]
        reylo generate <typescript | rust-sqlx>
                       [<file.sql | directory | 'glob'> ...] --out <file>
+                      [--url <url>]
 
 Runs generators configured under `generators:` in .reylo.yaml, a command passed
 after `--`, or a built-in generator.
@@ -642,6 +643,22 @@ fn generate_command(args: &[String]) -> i32 {
             }
         } else if let Some(file) = arg.strip_prefix("--out=") {
             builder = builder.out(file);
+        } else if arg == "--url" || arg.starts_with("--url=") {
+            let url = match arg.strip_prefix("--url=") {
+                Some(url) => Some(url.to_string()),
+                None => rest.next().cloned(),
+            };
+            match url.filter(|u| !u.is_empty() && !u.starts_with('-')).map(|u| named_url(&u)) {
+                Some(Ok(url)) => builder = builder.url(url),
+                Some(Err(why)) => {
+                    eprintln!("reylo generate: {why} (reylo generate --help)");
+                    return 2;
+                }
+                None => {
+                    eprintln!("reylo generate: --url takes a database URL (reylo generate --help)");
+                    return 2;
+                }
+            }
         } else if arg.starts_with('-') {
             eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
             return 2;
@@ -670,6 +687,20 @@ fn generate_command(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// The database `--url` names, as the generator reads it: a relative SQLite path in it is the
+/// shell's, from the working directory, as `reylo analyze --url` reads one, so it is written out in
+/// full, which no project's root then moves.
+fn named_url(url: &str) -> Result<String, String> {
+    match project::dialect_of(url) {
+        None => return Err(format!("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {url:?}")),
+        Some(reylo_engine_core::dialect::Dialect::Sqlite) => {}
+        Some(_) => return Ok(url.to_string()),
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
+    let path = project::sqlite_path(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
+    Ok(if path == ":memory:" { url.to_string() } else { format!("file:{path}") })
 }
 
 fn run_command(args: &[String]) -> Result<i32, String> {
@@ -810,6 +841,14 @@ mod tests {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }
         }
+    }
+
+    #[test]
+    fn a_named_url_is_checked_and_a_relative_sqlite_path_read_from_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(super::named_url("file:x.db").unwrap(), format!("file:{}", cwd.join("x.db").display()));
+        assert_eq!(super::named_url("postgres://h/db").unwrap(), "postgres://h/db");
+        assert!(super::named_url("redis://x").is_err());
     }
 
     #[test]

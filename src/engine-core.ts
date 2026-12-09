@@ -32,8 +32,8 @@ export const DIAGNOSTIC = {
   refused: 6,
   /** The content mapper has no project for the file (src/mapper-server.ts). */
   noProject: 9,
-  /** A statement a typed .sql file cannot hold: none, several, or one of a kind its database's engine refuses, as a `COPY` through the connection or MySQL's `CALL` (engine/core/src/lex.rs; each database's engine). */
-  untypable: 10,
+  /** A statement a typed `.sql` file cannot hold, which the engine leaves untyped: none or several statements in one file, a Postgres `COPY` through the connection, and each database's own (each database's engine). */
+  cannotHold: 10,
   /** The project cannot be used as it is set up: its file does not read, there is no engine to run, or a library `js.codecs` names is not installed (src/project.ts). */
   project: 11,
   /** A parameter nothing in the statement types, where the project file leaves `allow_untyped_params` off (src/module-types.ts). */
@@ -47,6 +47,24 @@ export const DIAGNOSTIC = {
   /** An option given to the content mapper in tsconfig.json, where the project file holds every setting (src/mapper-server.ts). */
   mapperOption: 104,
 } as const;
+
+/**
+ * The codes of the diagnostics that leave a statement untyped, which the engine gives with its bare
+ * analysis (`analysis::bare`, engine/core/src/analysis.rs): its placeholders unread, mixed or
+ * repeated, SQLite's schema unread, the database's refusal, and a statement a typed file cannot
+ * hold. A build refuses each, so a statement that has one never runs. The `reylo` command's
+ * TypeScript reads the same list (engine/cli/src/typescript.rs, `UNTYPED`).
+ */
+export const UNTYPED_CODES: readonly number[] = [DIAGNOSTIC.unreadPlaceholders, DIAGNOSTIC.mixedPlaceholders, DIAGNOSTIC.repeatedParameter, DIAGNOSTIC.unreachable, DIAGNOSTIC.refused, DIAGNOSTIC.cannotHold];
+
+/**
+ * The diagnostic by which the engine typed nothing of the statement (`UNTYPED_CODES`). Its analysis
+ * has no columns and any number of rows, so the type check leaves its query untyped
+ * (src/module-types.ts) and a build fails on it (src/loader.ts).
+ */
+export function untypedBy(analysis: Pick<Analysis, "diagnostics">): Diagnostic | undefined {
+  return analysis.diagnostics.find((d) => UNTYPED_CODES.includes(d.code));
+}
 
 /**
  * What the engine answers for a statement: the format's statement descriptor (spec/index.ts,

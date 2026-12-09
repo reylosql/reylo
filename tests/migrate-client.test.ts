@@ -29,7 +29,7 @@ function project(dev: string): { root: string; migration: string } {
   writeFileSync(join(root, "reylo", "schema.sql"), "create table users (id integer primary key, name text not null);\n");
   const env = { ...process.env };
   delete env.CI;
-  for (const args of [["new", "users"], ["dev"], ["lock"]]) {
+  for (const args of [["new", "users"], ["dev"]]) {
     const r = spawnSync(nativeBinary(), ["migrate", ...args], { cwd: root, encoding: "utf8", env });
     assert.equal(r.status, 0, r.stdout + r.stderr);
   }

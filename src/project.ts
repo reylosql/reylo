@@ -404,9 +404,11 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
  * The project `projectDir` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
- * and neither a command in `direct_url` nor a variable it names can fail.
+ * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
+ * is the project's, its source named in messages as `url.source` names it.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string } } = {}): ResolvedProject {
+  const given = options.urlGiven || options.url !== undefined;
   const file = findProjectFile(projectDir, env);
   const root = file ? dirname(file) : packageDir(projectDir, env);
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
@@ -457,8 +459,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
-  const shadow = options.urlGiven ? undefined : env[ANALYSIS_URL] || undefined;
-  const written = options.urlGiven || shadow ? undefined : config.direct_url;
+  const shadow = given ? undefined : env[ANALYSIS_URL] || undefined;
+  const written = given || shadow ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
     const missing: string[] = [];
@@ -521,7 +523,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   } else if (shadow) {
     url = shadow;
     urlSource = "the shadow database of reylo migrate deploy --dry-run";
-  } else if (!options.urlGiven) {
+  } else if (options.url) {
+    url = options.url.value;
+    urlSource = options.url.source;
+  } else if (!given) {
     const hit = lookup("DATABASE_URL");
     url = hit?.value;
     if (hit) urlSource = hit.source;

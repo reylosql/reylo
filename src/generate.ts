@@ -5,28 +5,29 @@
 // runs with no build step of Reylo's and type-checks on any TypeScript, with no content mapper.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { basename, dirname, extname, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment, withoutMark } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, place, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
-import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
-import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
-import type { Lexed } from "./engine.ts";
+import { cardinalityType, exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
+import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem } from "./project.ts";
+import { anyEngine, MissingEngine, type Engine, type Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
 export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file.sql | directory | 'glob'> ...
-                                 --out <file.ts>
+                                 --out <file.ts> [--url <url>]
 
 Writes every .sql file's query into one TypeScript module, typed by the
-project's database. Each is an export named after its file in camelCase:
-get_user.sql is getUser, with getUser.Params and getUser.Row as its types. Two
-files with one name fail.
+project's database, or the one --url names. Each is an export named after its
+file in camelCase: get_user.sql is getUser, with getUser.Params and
+getUser.Row as its types. Two files with one name fail.
 
 A directory is searched for .sql files, skipping node_modules, dist, build, out,
-target, coverage, hidden directories and what git ignores (unless git ignores
-the directory itself). A glob in quotes is expanded by Reylo.
+target, coverage, hidden directories, the project's reylo directory and what
+git ignores, unless the directory named is one of them. A glob in quotes is
+expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
 It takes the drivers the package it is written into, or any other package of its
@@ -51,22 +52,26 @@ export async function generateTypescript(args: string[]): Promise<number> {
     return 0;
   }
   const inputs: string[] = [];
-  let out: string | undefined;
+  const values: { out?: string; url?: string } = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === "--out" || arg === "-o") {
-      out = args[++i];
-      if (out === undefined) return usage("--out takes a file");
-    } else if (arg.startsWith("--out=")) out = arg.slice("--out=".length);
-    else if (arg.startsWith("-")) return usage(`unknown option ${arg}`);
+    const flag = arg === "-o" ? "out" : /^--(out|url)(=|$)/.exec(arg)?.[1];
+    if (flag === "out" || flag === "url") {
+      const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
+      if (!value || (flag === "url" && value.startsWith("-"))) return usage(`--${flag} takes ${flag === "out" ? "a file" : "a database URL"}`);
+      values[flag] = value;
+    } else if (arg.startsWith("-")) return usage(`unknown option ${arg}`);
     else inputs.push(arg);
   }
+  const { out } = values;
   if (!inputs.length) return usage("name the .sql files, the directories or a glob to read, as 'src/**/*.sql'");
   if (out === undefined) return usage("name the file to write with --out, as --out src/queries.ts");
   if (![".ts", ".mts"].includes(extname(out))) return usage(`--out names a .ts or .mts file, not ${out}`);
 
   const base = process.cwd();
-  const result = await generate(inputs, resolve(base, out), base);
+  const url = values.url === undefined ? undefined : namedUrl(values.url, base);
+  if (typeof url === "object") return usage(url.problem);
+  const result = await generate(inputs, resolve(base, out), base, url);
   for (const session of Session.opened()) await session.close();
   if (!result.ok) {
     for (const line of result.errors) console.error(`${paint(["bold", "red"], "✗")} ${line}`);
@@ -77,6 +82,21 @@ export async function generateTypescript(args: string[]): Promise<number> {
   return 0;
 }
 
+/**
+ * The database `--url` names, as every session reads it: a relative SQLite path in it is the
+ * shell's, from the working directory, as `reylo analyze --url` reads one, so it is written out in
+ * full, which no project's root then moves.
+ */
+function namedUrl(url: string, cwd: string): string | { problem: string } {
+  const dialect = dialectOf(url);
+  if (!dialect) return { problem: `--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://` };
+  if (dialect !== "sqlite") return url;
+  const unusable = sqliteUrlProblem(url);
+  if (unusable) return { problem: `--url ${url} is no SQLite file Reylo reads: ${unusable}` };
+  const path = sqlitePath(url, cwd);
+  return path === ":memory:" ? url : `file:${path}`;
+}
+
 function usage(message: string): number {
   console.error(`reylo generate: ${message} (reylo generate typescript --help)`);
   return 2;
@@ -85,11 +105,12 @@ function usage(message: string): number {
 export type Generated = { ok: true; path: string; changed: boolean } | { ok: false; errors: string[] };
 
 /**
- * Writes the module of every `.sql` file `inputs` name, from `base`, to `out`: all of them, or
- * nothing where any file cannot be read, named or typed, with every reason, each naming its file.
+ * Writes the module of every `.sql` file `inputs` name, from `base`, to `out`, typed by each file's
+ * project's database or the one `url` names: all of them, or nothing where any file cannot be read,
+ * named or typed, with every reason, each naming its file.
  */
-export async function generate(inputs: string[], out: string, base: string): Promise<Generated> {
-  const found = gather(inputs, base);
+export async function generate(inputs: string[], out: string, base: string, url?: string): Promise<Generated> {
+  const found = await gather(inputs, base);
   if (!Array.isArray(found)) return { ok: false, errors: found.errors };
   const errors: string[] = [];
 
@@ -107,7 +128,7 @@ export async function generate(inputs: string[], out: string, base: string): Pro
 
   const queries: Query[] = [];
   for (const [name, file] of [...named].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const query = await queryOf(name, file, base, out);
+    const query = await queryOf(name, file, base, out, url);
     if (Array.isArray(query)) errors.push(...query);
     else queries.push(query);
   }
@@ -122,7 +143,13 @@ export async function generate(inputs: string[], out: string, base: string): Pro
   ].filter((problem) => problem !== undefined);
   if (problems.length) return { ok: false, errors: problems.map((problem) => `${shown(base, out)}: ${problem}`) };
 
-  const from = inputs.map((input) => shown(dirname(out), resolve(base, input))).map((p) => (p === "." ? "its own directory" : p));
+  // From the package the file is written into, where its command is run again: so every checkout,
+  // wherever it ran the command, writes the same line.
+  // A glob that ends in a separator matches directories alone, so it keeps it.
+  const from = inputs.map((input) => {
+    const path = shown(packageDir(dirname(out)), resolve(base, input));
+    return SEPARATOR.test(input.at(-1) ?? "") && path !== "." ? `${path}/` : path;
+  });
   const text = [
     `${MARK} from ${from.join(", ")}: edit the queries and run it again, never this file.`,
     `import * as reylo from "reylo/module";`,
@@ -142,7 +169,7 @@ type Query = { text: string; types: string[]; imports: string[]; libraries: Libr
  * is written into, and of every package of its workspace, any of which may import it
  * (src/installed-drivers.ts).
  */
-async function queryOf(name: string, file: string, base: string, out: string): Promise<Query | string[]> {
+async function queryOf(name: string, file: string, base: string, out: string, url: string | undefined): Promise<Query | string[]> {
   const where = shown(base, file);
   let sql: string;
   try {
@@ -153,7 +180,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   let input: ModuleInput;
   let session: Session;
   try {
-    ({ input, session } = await moduleInputOf(file, sql, out, true));
+    ({ input, session } = await moduleInputOf(file, sql, out, true, url));
   } catch (e) {
     // The build's errors start with the file's absolute path.
     const message = (e as Error).message;
@@ -175,7 +202,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
-    `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
+    `Query<${types.params}, ${types.row}, ${cardinalityType(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
     ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
@@ -195,7 +222,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   // column's database comment writes, read in one pass with the strings as reyloImport reads them.
   const code = (t: string) => t.replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? m : ""));
   const geojson = project.codecs.geometry !== undefined && [types.params, types.row, types.columns ?? ""].some((t) => code(t).includes(`import("geojson")`));
-  return { text, types: [types.params, types.row, types.columns ?? ""], imports, libraries: [...moduleLibraries(input)], geojson };
+  return { text, types: [types.params, types.row, types.columns ?? "", cardinalityType(types.cardinality)], imports, libraries: [...moduleLibraries(input)], geojson };
 }
 
 /** `type` indented to sit inside the namespace, its first line where it starts. */
@@ -212,12 +239,13 @@ export type Found = { files: string[]; ignored: string[] };
  * `reylo analyze` read them (rust/reylo-build/src/files.rs, `gather`): both are held to
  * rust/reylo-build/src/file-cases.json.
  */
-export function gather(inputs: string[], base: string): string[] | { errors: string[] } {
+export async function gather(inputs: string[], base: string): Promise<string[] | { errors: string[] }> {
+  const isHome = homes(await anyEngine());
   const files = new Set<string>();
   const ignored = new Set<string>();
   const errors: string[] = [];
   for (const input of inputs) {
-    const found = sqlFiles(input, base);
+    const found = sqlFiles(input, base, isHome);
     if (typeof found === "string") errors.push(found);
     else {
       for (const file of found.files) files.add(file);
@@ -238,18 +266,46 @@ function noneFound(inputs: string[], ignored: string[], base: string): string {
   return `${under}: git ignores every one found (${listed.join(", ")}); name a file to read it`;
 }
 
+/** Whether a directory is a project's Reylo directory (`homes`). */
+type IsHome = (dir: string) => boolean;
+
+/**
+ * Whether a directory is the Reylo directory of the project its parent belongs to (`reylo/`, or the
+ * one the project file's `dir` names), as `home` in rust/reylo-build/src/analysis.rs finds it: it
+ * holds the schema, the migrations, the lock and the cache, none of them a query, so a search
+ * leaves it out as it does `node_modules`.
+ */
+function homes(engine: Pick<Engine, "call"> | MissingEngine): IsHome {
+  const of = new Map<string, string | null>();
+  return (dir) => {
+    const parent = dirname(dir);
+    // A directory is a project's only where a project file or a package's manifest names one, so a
+    // folder named reylo in a tree with neither is read.
+    const root = packageDir(parent);
+    const key = findProjectFile(parent) ?? (existsSync(join(root, "package.json")) || existsSync(join(root, "Cargo.toml")) ? root : undefined);
+    if (key === undefined) return false;
+    if (!of.has(key)) {
+      const project = resolveProject(engine, parent, process.env, { urlGiven: true });
+      // A project file that can't be read names no directory, as rust/reylo-build reads it.
+      of.set(key, project.unread ? null : dirname(project.cache));
+    }
+    return of.get(key) === dir;
+  };
+}
+
 /**
  * The `.sql` files `path` names, from `base`: the file itself, every `.sql` file under a directory
- * (leaving out dependencies, build output, hidden directories and what git ignores below it), or
- * what a glob in quotes matches, as a shell expands it but without regard to case and passing over
- * build output, each directory it matches searched the same way; or why there are none. A path that
- * exists is itself, whatever characters it holds, as a directory named `[slug]` is.
+ * (leaving out dependencies, build output, hidden directories, the project's Reylo directory and
+ * what git ignores below it), or what a glob in quotes matches, as a shell expands it but without
+ * regard to case and passing over what a search leaves out, each directory it matches searched the
+ * same way; or why there are none. A path that exists is itself, whatever characters it holds, as a
+ * directory named `[slug]` is, and so is a directory below one a search leaves out.
  */
-export function sqlFiles(path: string, base: string): Found | string {
+export function sqlFiles(path: string, base: string, isHome: IsHome): Found | string {
   const found: Found = { files: [], ignored: [] };
   const full = resolve(base, path);
   const stat = statOf(full);
-  if (stat?.isDirectory()) search(full, found);
+  if (stat?.isDirectory()) search(full, found, isHome);
   else if (stat) found.files.push(full);
   else if (/[*?[]/.test(path)) {
     const problem = globProblem(path);
@@ -258,13 +314,14 @@ export function sqlFiles(path: string, base: string): Found | string {
     const parts = path.slice(globRoot(path).length).split(SEPARATOR).filter(Boolean);
     // A glob that ends in a separator matches directories alone, as a shell's does.
     const directories = SEPARATOR.test(path.at(-1)!);
-    for (const match of expand(root, parts)) {
+    for (const match of expand(root, parts, isHome)) {
       // A wildcard passes over what a directory's search leaves out, as `**` would otherwise reach
       // into `target/`, and over `.` and `..`.
       if (relative(root, match).split(sep).some((part) => SKIPPED.has(part) || part === "." || part === "..")) continue;
       // A link to a directory is passed over, as a directory's search passes over one, so that a directory reached by a link too is read once.
       if (linked(root, match)) continue;
-      if (isDirectory(match)) search(match, found);
+      if (below(root, match).some(isHome)) continue;
+      if (isDirectory(match)) search(match, found, isHome);
       else if (!directories && extname(match).toLowerCase() === ".sql") found.files.push(match);
     }
   } else return `${path} does not exist`;
@@ -292,6 +349,13 @@ const lstatOf = (path: string) => {
   }
 };
 
+/** `path` and each directory it is in, below `root`. */
+function below(root: string, path: string): string[] {
+  const out: string[] = [];
+  for (let at = path; at.length > root.length && at.startsWith(root); at = dirname(at)) out.push(at);
+  return out;
+}
+
 /** Whether `path`, or a directory it is in below `root`, is a link to a directory. */
 function linked(root: string, path: string): boolean {
   for (let at = path; at.length > root.length && at.startsWith(root); at = dirname(at)) {
@@ -306,7 +370,7 @@ function linked(root: string, path: string): boolean {
  * reads the directory and matches no name that starts with `.`, `**` is any number of directories,
  * and a glob that ends in `**` matches directories alone.
  */
-function expand(dir: string, parts: string[]): string[] {
+function expand(dir: string, parts: string[], isHome: IsHome): string[] {
   const out: string[] = [];
   const children = (at: string) => {
     try {
@@ -315,7 +379,7 @@ function expand(dir: string, parts: string[]): string[] {
       return readdirSync(at)
         .filter((name) => !name.startsWith(".") && !SKIPPED.has(name))
         .map((name) => resolve(at, name))
-        .filter((path) => !(lstatOf(path)?.isSymbolicLink() && isDirectory(path)));
+        .filter((path) => !(lstatOf(path)?.isSymbolicLink() && isDirectory(path)) && !isHome(path));
     } catch {
       return [];
     }
@@ -449,34 +513,34 @@ function globRoot(path: string): string {
  * command names is read whole, as a file it names is. A repository inside it, a submodule or a
  * clone, is searched by its own rules, since git answers for no path inside a submodule.
  */
-function search(dir: string, found: Found): void {
+function search(dir: string, found: Found, isHome: IsHome): void {
   const files: string[] = [];
   const nested: string[] = [];
-  walk(dir, files, nested);
+  walk(dir, files, nested, isHome);
   let ignored = gitIgnored(dir, [...files, ...nested]);
   // Git ignores a directory that holds a tracked file only without its index.
   if (ignored.size && gitIgnored(dir, [dir], true).size) ignored = new Set();
   for (const file of files) (ignored.has(file) ? found.ignored : found.files).push(file);
   for (const repository of nested) {
-    if (ignored.has(repository)) found.ignored.push(...everyFile(repository));
-    else search(repository, found);
+    if (ignored.has(repository)) found.ignored.push(...everyFile(repository, isHome));
+    else search(repository, found, isHome);
   }
 }
 
 /** Every `.sql` file under `dir`, the repositories inside it included, as `walk` reads one. */
-function everyFile(dir: string): string[] {
+function everyFile(dir: string, isHome: IsHome): string[] {
   const files: string[] = [];
   const nested: string[] = [];
-  walk(dir, files, nested);
-  return [...files, ...nested.flatMap(everyFile)];
+  walk(dir, files, nested, isHome);
+  return [...files, ...nested.flatMap((repository) => everyFile(repository, isHome))];
 }
 
 /**
- * Every `.sql` file under `dir` into `out`, leaving out the directories `SKIPPED` names and hidden
- * ones but `.server`, whose queries a framework keeps there; and each directory below it that is a
- * repository of its own into `nested`, unread.
+ * Every `.sql` file under `dir` into `out`, leaving out the directories `SKIPPED` names, hidden
+ * ones but `.server`, whose queries a framework keeps there, and each project's Reylo directory;
+ * and each directory below it that is a repository of its own into `nested`, unread.
  */
-function walk(dir: string, out: string[], nested: string[]): void {
+function walk(dir: string, out: string[], nested: string[], isHome: IsHome): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -486,9 +550,9 @@ function walk(dir: string, out: string[], nested: string[]): void {
   for (const entry of entries) {
     const path = resolve(dir, entry.name);
     if (entry.isDirectory()) {
-      if (SKIPPED.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".server")) continue;
+      if (SKIPPED.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".server") || isHome(path)) continue;
       if (existsSync(resolve(path, ".git"))) nested.push(path);
-      else walk(path, out, nested);
+      else walk(path, out, nested, isHome);
     } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".sql") out.push(path);
   }
 }
