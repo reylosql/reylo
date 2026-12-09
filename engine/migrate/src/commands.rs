@@ -10338,6 +10338,12 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
         std::fs::write(&file, text)?;
         written.push(shown(&file));
     }
+    // A project's first migration starts its lock, empty, as init does on an empty database, for
+    // `migrate dev` to fill. Only a lock deleted later leaves a project lock-free.
+    let starts_lock = files.is_empty() && !written.is_empty() && lock_free(opts);
+    if starts_lock {
+        lock::write(&opts.lock, &lock::Lock::default())?;
+    }
     match written.as_slice() {
         // With schema.sql, any schema change goes there, so an empty migration is for data; with
         // none, it is as much for a schema change written by hand.
@@ -10365,6 +10371,9 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     for note in &drafted.notes {
         log(note);
+    }
+    if starts_lock {
+        log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));
     }
     Ok(drafted.code)
 }

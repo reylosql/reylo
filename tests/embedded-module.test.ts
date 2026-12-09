@@ -47,7 +47,6 @@ async function change(root: string, name: string, schema: string, run = true) {
 test("the bundle carries the locked migrations in the lock's order, and a draft gives migrate the deploy's refusal", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
-  migrate(root, "lock");
   await change(root, "bio", "create table users (id integer primary key, name text not null, bio text);\n");
   const [users, bio] = readdirSync(join(root, "reylo", "migrations")).sort();
   assert.deepEqual(await names(root), [users, bio]);
@@ -68,7 +67,6 @@ test("the bundle carries the locked migrations in the lock's order, and a draft 
 test("a file that isn't a migration, or a schema.sql the lock's checksum isn't of, gives migrate the deploy's refusal", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
-  migrate(root, "lock");
   const [users] = readdirSync(join(root, "reylo", "migrations"));
   const schema = join(root, "reylo", "schema.sql");
   const text = readFileSync(schema, "utf8");
@@ -91,7 +89,6 @@ test("a file that isn't a migration, or a schema.sql the lock's checksum isn't o
 test("a lock with a merge's conflict markers, or one that lists a file the folder lacks, gives migrate the error to throw", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
-  migrate(root, "lock");
   const [users] = readdirSync(join(root, "reylo", "migrations"));
   const lock = join(root, "reylo", "reylo.lock");
   const text = readFileSync(lock, "utf8");
@@ -110,7 +107,6 @@ test("a migration edited after it was locked, or lines merged out of order, give
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
   await change(root, "bio", "create table users (id integer primary key, name text not null, bio text);\n");
-  migrate(root, "lock");
   const [users, bio] = readdirSync(join(root, "reylo", "migrations")).sort();
   const file = join(root, "reylo", "migrations", bio!);
   const text = readFileSync(file, "utf8");
@@ -135,7 +131,6 @@ test("a lock written up to 0.8.2, each entry one line, gives the same migrations
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
   await change(root, "bio", "create table users (id integer primary key, name text not null, bio text);\n");
-  migrate(root, "lock");
   const lock = join(root, "reylo", "reylo.lock");
   const text = readFileSync(lock, "utf8");
   assert.match(text, /^migrations:\n  - name: \d{14}_users\.sql\n    checksum: '?[0-9a-f]{8}'?\n  - name: \d{14}_bio\.sql\n/m);
@@ -190,7 +185,6 @@ test("a lock a newer Reylo wrote is refused by its version, whatever the rest ho
 test("a lock the command line refuses gives migrate its error, and a quoted schema checksum is still held to schema.sql", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
-  migrate(root, "lock");
   const lock = join(root, "reylo", "reylo.lock");
   const text = readFileSync(lock, "utf8");
   // A name that isn't a migration file, a directory's included.
@@ -220,7 +214,6 @@ test("with no lock, the migrations run in name order, init.sql first", async () 
 test("the lock under its old name, alone or beside the lock, gives migrate the error to throw, never the migrations in name order", async () => {
   const root = project();
   await change(root, "users", "create table users (id integer primary key, name text not null);\n");
-  migrate(root, "lock");
   const lock = join(root, "reylo", "reylo.lock");
   const old = join(root, "reylo", "reylo-lock.yaml");
   const text = readFileSync(lock, "utf8");

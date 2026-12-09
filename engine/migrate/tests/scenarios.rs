@@ -699,6 +699,7 @@ for_each_dialect!(
     dev_says_schema_sql_is_ahead_once_a_changed_object_is_pushed,
     deploy_refuses_any_schema_with_no_history,
     init_on_an_empty_database_writes_an_empty_schema_and_lock,
+    new_starts_the_lock_with_a_projects_first_migration,
     a_broken_draft_keeps_what_sync_made,
     a_migrations_directory_that_isnt_there_is_refused,
     a_run_cut_off_goes_on_where_its_schema_is_unchanged,
@@ -3806,6 +3807,26 @@ async fn init_on_an_empty_database_writes_an_empty_schema_and_lock(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "t", &Default::default(), log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.history().await.len(), 1);
+}
+
+async fn new_starts_the_lock_with_a_projects_first_migration(mut p: P) {
+    let int = p.t.int;
+    let lock = p.dir.join(reylo_migrate::lock::LOCK);
+    // A project begun from schema.sql: its first migration writes the lock, empty, and dev fills it.
+    p.schema(&format!("create table a (id {int});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "a", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"✓ Wrote \S*reylo\.lock");
+    assert!(p.locked().is_empty());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert_eq!(p.locked(), p.files());
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"The migration files match \S*reylo\.lock");
+    // Deleting it is lock-free mode, which the next migration keeps.
+    std::fs::remove_file(&lock).unwrap();
+    p.schema(&format!("create table a (id {int});\ncreate table b (id {int});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "b", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert!(!lock.exists(), "a deleted lock stays deleted");
 }
 
 async fn deploy_refuses_any_schema_with_no_history(mut p: P) {
