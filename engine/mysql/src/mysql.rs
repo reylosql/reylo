@@ -1077,12 +1077,20 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
-/// Whether a SELECT is an aggregate with no GROUP BY: its select list or its HAVING calls one, or
-/// a subquery's WHERE there does, where an aggregate is an outer query's ([`calls_aggregate`]).
+/// Whether a SELECT is an aggregate with no GROUP BY: its select list, its HAVING or a window it
+/// names calls one, or a subquery's WHERE there does, where an aggregate is an outer query's
+/// ([`calls_aggregate`]).
 /// An aggregate in an ORDER BY alone is an error.
 pub(crate) fn lone_aggregate(s: &Select) -> bool {
+    let windows = s.named_window.iter().any(|w| matches!(&w.1, ast::NamedWindowExpr::WindowSpec(spec) if window_aggregates(spec)));
     matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty())
-        && (s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
+        && (windows || s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
+}
+
+/// Whether a window's PARTITION BY or ORDER BY calls an aggregate, which is the query's own: a
+/// window is computed over the query's groups (`row_number() over (order by count(*))`).
+fn window_aggregates(spec: &ast::WindowSpec) -> bool {
+    spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate)
 }
 
 /// The subqueries an expression holds, outside any subquery of them: scalar ones, EXISTS, IN and a
@@ -1171,7 +1179,10 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => false,
         Expr::Function(f) => {
-            (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str())) || call_args(f).0.into_iter().any(calls_aggregate) || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
+            (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str()))
+                || call_args(f).0.into_iter().any(calls_aggregate)
+                || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
+                || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if window_aggregates(spec))
         }
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
         Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
