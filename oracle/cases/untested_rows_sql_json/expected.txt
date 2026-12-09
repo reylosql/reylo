@@ -1,11 +1,12 @@
-derived_json_const.sql: one () -> { j: jsonb { v: text(¬NUL)? } }
+derived_json_const.sql: one () -> { j: jsonb { v: string? } }
 grouped_rollup_tail.sql: many () -> { a: text(¬NUL), c: int8 }
 jsonagg_filter_sublink_const.sql: many () -> { v: text(¬NUL)?, m: json? }
 jsonagg_filter_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
 jsonagg_order_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
 objectagg_filter_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
-rows_passed_json.sql: many () -> { j: jsonb { x: text(¬NUL) } }
+rows_passed_json.sql: many () -> { j: jsonb { x: string } }
 window_array_agg_having_lateral.sql: many () -> { xs: text(¬NUL)?[] }
-window_jsonb_agg_count_lateral.sql: many () -> { j: jsonb ({ x: text(¬NUL)? })[]? }
-window_jsonb_agg_having_const.sql: many () -> { j: jsonb ({ v: text(¬NUL)? })[] }
-window_jsonb_agg_having_lateral.sql: many () -> { j: jsonb ({ x: text(¬NUL)? })[]? }
+window_filter_kept_lateral.sql: many () -> { j: jsonb ({ x: string })[]? }
+window_jsonb_agg_count_lateral.sql: many () -> { j: jsonb ({ x: string? })[]? }
+window_jsonb_agg_having_const.sql: many () -> { j: jsonb ({ v: string? })[] }
+window_jsonb_agg_having_lateral.sql: many () -> { j: jsonb ({ x: string? })[]? }

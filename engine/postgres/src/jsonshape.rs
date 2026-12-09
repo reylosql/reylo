@@ -196,7 +196,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         NodeEnum::SelectStmt(s) if crate::infer::untested(s, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
         _ => std::collections::HashSet::new(),
     };
-    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, own_aggregates: 0 };
+    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), own_aggregates: 0 };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -462,6 +462,9 @@ struct Builder<'a> {
     /// ([`crate::infer::untested`]): their WHERE filters only the probes of what they read inside
     /// their aggregates.
     untested: std::collections::HashSet<usize>,
+    /// The contexts of a window's FILTER in an untested one, whose condition is the FILTER alone,
+    /// which every row the window reads passed.
+    window_filters: std::collections::HashSet<usize>,
     /// How many of its context's own aggregates the walk stands in, windows left out: a window's
     /// argument is read in the rows the group gives, which the WHERE of an untested context never
     /// tested.
@@ -849,9 +852,11 @@ impl Builder<'_> {
             None => filter.clone(),
         };
         self.next_ctx += 1;
-        // A window's FILTER context reads the untested context's rows, as the window does.
+        // A window's FILTER context reads the untested context's rows, as the window does, with
+        // its FILTER alone to narrow them.
         if own == 0 && self.untested.contains(&ctx) {
             self.untested.insert(self.next_ctx);
+            self.window_filters.insert(self.next_ctx);
         }
         self.stack.push((self.next_ctx, from, Some(both)));
         self.withs.push(self.withs.last().cloned().unwrap_or_default());
@@ -1208,15 +1213,18 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let (ctx, from, filter) = self.stack[depth].clone();
         let tested = self.tested();
-        let filter = filter.filter(|_| tested);
+        let filter = filter.filter(|_| tested || self.window_filters.contains(&ctx));
         // The FROMs around come first, outermost first, and each subquery of one inside the top
         // statement's is LATERAL: one may read a query around it (`(SELECT … FROM (SELECT … WHERE
         // c.post_id = p.id) c)`), which in the probe is an item left of it. An aggregate's FILTER
         // reads its FROM again, which is no FROM around it.
         let mut wider: Vec<Node> = Vec::new();
-        for (d, (_, around, _)) in self.stack[..depth].iter().enumerate() {
+        for (d, (around_ctx, around, _)) in self.stack[..depth].iter().enumerate() {
             if *around != from {
-                wider.extend(around.iter().cloned().map(|item| if d == 0 { item } else { lateral_item(item) }));
+                // An untested context around reads its inner joins as LEFT ones here too: what
+                // stands inside it may stand outside its aggregates.
+                let untested = self.untested.contains(around_ctx);
+                wider.extend(around.iter().cloned().map(|item| if untested { untested_joins(item) } else { item }).map(|item| if d == 0 { item } else { lateral_item(item) }));
             }
         }
         // Wrapped, the FROM keeps its subqueries as they are: one made LATERAL there would read an

@@ -1,20 +1,21 @@
-agg_elements.sql: one () -> { xs: jsonb text(¬NUL)[]? }
-agg_then_outer.sql: many () -> { j: jsonb { xs: text(¬NUL)[]?, x: text(¬NUL)? } }
-cte_count.sql: one () -> { j: jsonb { v: text(¬NUL)? } }
-lateral_build_array.sql: many () -> { j: jsonb {"type":"array","prefixItems":[{"type":["string","null"]}],"items":false,"minItems":1} }
-lateral_count.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+agg_elements.sql: one () -> { xs: jsonb string[]? }
+agg_then_outer.sql: many () -> { j: jsonb { xs: string[]?, x: string? } }
+cte_count.sql: one () -> { j: jsonb { v: string? } }
+lateral_build_array.sql: many () -> { j: jsonb [string?] }
+lateral_count.sql: many () -> { j: jsonb { x: string? } }
 lateral_empty_set.sql: many () -> { j: jsonb }
-lateral_having.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
-lateral_inner_join_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
-lateral_json_object.sql: many () -> { j: json { x: text(¬NUL)? } }
-lateral_nested_object.sql: many () -> { j: jsonb { x: unknown?, n: unknown? } }
+lateral_having.sql: many () -> { j: jsonb { x: string? } }
+lateral_inner_join_on.sql: many () -> { j: jsonb { x: string? } }
+lateral_json_object.sql: many () -> { j: json { x: string? } }
+lateral_nested_object.sql: many () -> { j: jsonb { x: any, n: any } }
 lateral_rollup.sql: many () -> { j: jsonb }
 lateral_to_jsonb.sql: many () -> { j: jsonb? }
-outer_agg_of_lateral.sql: one () -> { js: jsonb ({ x: text(¬NUL)? })[]? }
-outer_then_agg.sql: many () -> { j: jsonb { x: text(¬NUL)?, xs: text(¬NUL)[]? } }
-scalar_count.sql: many () -> { j: jsonb { x: unknown?, n: unknown? } }
-top_count.sql: one () -> { j: jsonb { v: text(¬NUL)? }, c: int8 }
-top_empty_set.sql: many () -> { j: jsonb { v: text(¬NUL)? }? }
-top_having.sql: many () -> { j: jsonb { v: text(¬NUL)? } }
-top_inner_join_on.sql: one () -> { j: jsonb { v: text(¬NUL)? }, c: int8 }
-top_nested_count.sql: one () -> { j: jsonb { v: text(¬NUL)?, n: int8 } }
+outer_agg_of_lateral.sql: one () -> { js: jsonb ({ x: string? })[]? }
+outer_then_agg.sql: many () -> { j: jsonb { x: string?, xs: string[]? } }
+scalar_count.sql: many () -> { j: jsonb { x: any, n: any } }
+scalar_inner_join_on.sql: one () -> { j: jsonb { v: string? }, c: int8 }
+top_count.sql: one () -> { j: jsonb { v: string? }, c: int8 }
+top_empty_set.sql: many () -> { j: jsonb { v: string? }? }
+top_having.sql: many () -> { j: jsonb { v: string? } }
+top_inner_join_on.sql: one () -> { j: jsonb { v: string? }, c: int8 }
+top_nested_count.sql: one () -> { j: jsonb { v: string?, n: int64 } }

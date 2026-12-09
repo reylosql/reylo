@@ -9,5 +9,5 @@ grouped_empty_tail.sql: many () -> { a: text(¬NUL), c: int8 } key (a)
 grouped_fd_rollup.sql: many () -> { l: text(¬NUL), c: int8 }
 grouped_json_path.sql: many () -> { n: text(¬NUL), c: int8 }
 grouped_rollup_tail.sql: many () -> { a: text(¬NUL), c: int8 }
-json_agg_inner_join.sql: one () -> { j: jsonb ({ a: text(¬NUL) })[]?, c: int8 }
+json_agg_inner_join.sql: one () -> { j: jsonb ({ a: string })[]?, c: int8 }
 lateral_agg.sql: many () -> { xs: text(¬NUL)?[]? }

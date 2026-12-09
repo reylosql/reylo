@@ -35,7 +35,7 @@ json_agg_variants.sql: one () -> { j: json { a: string?[], b: string?[], o: { in
 lateral_carrier.sql: many () -> { id: int8, j: jsonb { a: int64[], m: int32 }? } key (id)
 lateral_grouped.sql: many () -> { j: jsonb { n: any, t: any, a: any[]? } }
 lateral_rollup_outer.sql: many () -> { j: jsonb { k: any, c: any }? }
-lateral_ungrouped_top_grouped.sql: many () -> { id: int8, j: jsonb { a: any[]?, c: any }? }
+lateral_ungrouped_top_grouped.sql: many () -> { id: int8, j: jsonb { a: int64[]?, c: int64 }? }
 left_join_group_nullable_key.sql: one () -> { j: jsonb { k: string?, kk: string?, a: int64[], n: int64 }? }
 left_join_outer.sql: many () -> { j: jsonb { k: any, t: any, c: any }? }
 left_join_sub.sql: one () -> { j: jsonb { n: int64, m: string?, a: string?[], aa: int32?[], s: int64?, ba: boolean?, sa: string? }? }
@@ -45,7 +45,7 @@ nested_agg_mid.sql: one () -> { j: jsonb { m: int64?, k: int32 }? }
 nested_inner_own.sql: one () -> { j: jsonb { t: string, c: int64, m: { x: int32, a: int64[] }? }? }
 nested_mid_level.sql: one () -> { j: jsonb { t: string, m: int64?, a: int64[]? }? }
 nested_outermost_agg.sql: many () -> { j: jsonb { t: string, m: int64? }? }
-no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: any, s: any, a: any[]? } } key (id)
+no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: int32?, s: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, a: int64[]? } } key (id)
 no_from_own.sql: many () -> { j: jsonb { m: int32?, c: int64, a: int32[]? } }
 null_funcs_grouped_sub.sql: one () -> { j: jsonb { ni: int32?, y: int32?, m: string?, c: int64, z: int32? }? }
 order_outer.sql: many () -> { j: jsonb { t: any, s: any }? }
