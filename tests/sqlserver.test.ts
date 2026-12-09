@@ -216,6 +216,27 @@ test("SQL Server: a batch is typed by its result statement, with its own variabl
   }
 });
 
+test("SQL Server: a parameter cast to nullable(…) and read into a variable takes null, which an optional filter reads as no filter", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_optional", "create table users (id int not null primary key, email nvarchar(255) null);\ninsert into users values (1, N'ada@example.com'), (2, N'grace@example.com'), (3, null);");
+  try {
+    const root = project(db.url);
+    const filter = "declare @e nvarchar(255) = @email::nullable(nvarchar(255));\nselect id from users where @e is null or email = @e order by id";
+    // A null test of the variable alone makes the parameter take no null, as on every database.
+    const bare = "declare @e nvarchar(255) = @email;\nselect id from users where @e is null or email = @e order by id";
+    const out = await declarations(root, { "filter.sql": filter, "bare.sql": bare });
+    assert.equal(types(out["filter.sql"]!).params, "{ email?: string | null }");
+    assert.equal(types(out["bare.sql"]!).params, "{ email: string }");
+    const q = await built(root, "filter", filter);
+    assert.deepEqual(plain(await q.run(db.pool, { email: "ada@example.com" })), [{ id: 1 }]);
+    assert.deepEqual(plain(await q.run(db.pool, { email: null })), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    assert.deepEqual(plain(await q.run(db.pool, {})), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    const b = await built(root, "bare", bare);
+    await assert.rejects(b.run(db.pool, { email: null }), /Parameter "email" is null/);
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a statement the server refuses is a diagnostic at its place, and .try() reads a failed run as a QueryError with its number and constraint", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_errors", SCHEMA, { decimalAsString: true });
   try {
