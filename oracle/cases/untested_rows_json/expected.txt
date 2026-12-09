@@ -1,0 +1,15 @@
+agg_elements.sql: one () -> { xs: jsonb text(¬NUL)[]? }
+cte_count.sql: one () -> { j: jsonb { v: text(¬NUL)? } }
+lateral_build_array.sql: many () -> { j: jsonb {"type":"array","prefixItems":[{"type":["string","null"]}],"items":false,"minItems":1} }
+lateral_count.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+lateral_empty_set.sql: many () -> { j: jsonb }
+lateral_having.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+lateral_json_object.sql: many () -> { j: json { x: text(¬NUL)? } }
+lateral_nested_object.sql: many () -> { j: jsonb { x: unknown?, n: unknown? } }
+lateral_rollup.sql: many () -> { j: jsonb }
+lateral_to_jsonb.sql: many () -> { j: jsonb? }
+scalar_count.sql: many () -> { j: jsonb { x: unknown?, n: unknown? } }
+top_count.sql: one () -> { j: jsonb { v: text(¬NUL)? }, c: int8 }
+top_empty_set.sql: many () -> { j: jsonb { v: text(¬NUL)? }? }
+top_having.sql: many () -> { j: jsonb { v: text(¬NUL)? } }
+top_nested_count.sql: one () -> { j: jsonb { v: text(¬NUL)?, n: int8 } }

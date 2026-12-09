@@ -321,6 +321,73 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// Whether a SELECT may return a row its WHERE never passed: one whose GROUP BY may expand to
+/// the empty grouping set, which returns that set's row whatever it reads, and one with no GROUP BY
+/// that aggregates, which returns its one row over no rows: it has a HAVING, or something that
+/// may be its own aggregate ([`may_aggregate`]) outside its FROM, WHERE and WITH (its select
+/// list, DISTINCT ON, ORDER BY, windows), or in a subquery there where the call may read this
+/// SELECT's FROM ([`Level::may_read`], all of it where `level` is unknown). Such a SELECT reads
+/// its FROM only inside its aggregates, so what it reads outside them is a constant or a column
+/// of a query around it, which its WHERE tested in no row it may return: the WHERE narrows
+/// nothing there.
+pub(crate) fn untested(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> bool {
+    // GROUP BY's items are crossed: the empty set is among the sets only where every item may
+    // expand to it (`a, rollup (b)` never does).
+    if !s.group_clause.is_empty() && s.group_clause.iter().all(may_be_empty_set) {
+        return true;
+    }
+    if !s.group_clause.is_empty() {
+        return false;
+    }
+    if s.having_clause.is_some() {
+        return true;
+    }
+    fn walk(v: &serde_json::Value, inside: bool, trust: &Trust, level: Option<&Level>) -> bool {
+        match v {
+            serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                "SubLink" => walk(child, true, trust, level),
+                "FuncCall" => {
+                    let windowed = child.get("over").is_some_and(|o| !o.is_null());
+                    (!windowed && may_aggregate(child, trust) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)
+                }
+                // SQL/JSON's aggregates are nodes of their own.
+                "JsonArrayAgg" | "JsonObjectAgg" => !inside || level.is_none_or(|l| l.may_read(child)) || walk(child, inside, trust, level),
+                _ => walk(child, inside, trust, level),
+            }),
+            serde_json::Value::Array(items) => items.iter().any(|i| walk(i, inside, trust, level)),
+            _ => false,
+        }
+    }
+    let Ok(serde_json::Value::Object(mut tree)) = serde_json::to_value(s) else { return true };
+    for clause in ["from_clause", "where_clause", "with_clause", "larg", "rarg"] {
+        tree.remove(clause);
+    }
+    walk(&serde_json::Value::Object(tree), false, trust, level)
+}
+
+/// Whether a call, as its JSON holds it, may be an aggregate: one its syntax says is (`*`,
+/// DISTINCT, ORDER BY, FILTER, WITHIN GROUP), a built-in aggregate, or a name a user may have
+/// made one: any but a built-in the rules read as a scalar function, unless the catalog says no
+/// overload of it is an aggregate.
+fn may_aggregate(f: &serde_json::Value, trust: &Trust) -> bool {
+    let set = |key: &str| f.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_array().is_some_and(|a| !a.is_empty()) || v.is_object());
+    if set("agg_star") || set("agg_distinct") || set("agg_order") || set("agg_filter") || set("agg_within_group") {
+        return true;
+    }
+    let names: Vec<&str> = f.get("funcname").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
+    let Some(name) = (match names.as_slice() {
+        [name] | ["pg_catalog", name] => Some(*name),
+        _ => None,
+    }) else { return true };
+    if AGGREGATE_NAMES.iter().any(|list| list.contains(&name)) {
+        return true;
+    }
+    if postgres_function_names().contains(&name) && trust.builtin(name) {
+        return false;
+    }
+    trust.immutable.as_ref().is_none_or(|i| !i.listed.contains(name) || i.some_aggregate.contains(name))
+}
+
 /// Every built-in aggregate a rule reads, by name.
 const AGGREGATE_NAMES: &[&[&str]] = &[FUNCTIONS, POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET];
 
@@ -4648,63 +4715,9 @@ impl Reader<'_> {
         out
     }
 
-    /// Whether a SELECT may return a row its WHERE never passed: one whose GROUP BY expands to the
-    /// empty grouping set, which returns that set's row whatever it reads, and one with no GROUP
-    /// BY that aggregates, which returns its one row over no rows: it has a HAVING, or a call that
-    /// may be its own aggregate ([`Reader::may_aggregate`]) in its select list, its ORDER BY or a
-    /// window there, or in a subquery of them where the call may read this SELECT's FROM
-    /// ([`Level::may_read`]). Such a SELECT reads its FROM only inside its aggregates, so what it
-    /// reads outside them is a constant or a column of a query around it, which its WHERE tested
-    /// in no row it may return: the WHERE narrows nothing there.
+    /// [`untested`] of a SELECT where the reader stands.
     fn untested(&self, s: &SelectStmt) -> bool {
-        if s.group_clause.iter().any(may_be_empty_set) {
-            return true;
-        }
-        if !s.group_clause.is_empty() {
-            return false;
-        }
-        if s.having_clause.is_some() {
-            return true;
-        }
-        let level = self.scope.as_ref().and_then(|scope| scope.last());
-        fn walk(v: &serde_json::Value, inside: bool, reader: &Reader, level: Option<&Level>) -> bool {
-            match v {
-                serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
-                    "SubLink" => walk(child, true, reader, level),
-                    "FuncCall" => {
-                        let windowed = child.get("over").is_some_and(|o| !o.is_null());
-                        (!windowed && reader.may_aggregate(child) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, reader, level)
-                    }
-                    _ => walk(child, inside, reader, level),
-                }),
-                serde_json::Value::Array(items) => items.iter().any(|i| walk(i, inside, reader, level)),
-                _ => false,
-            }
-        }
-        s.target_list.iter().chain(&s.sort_clause).chain(&s.window_clause).any(|n| serde_json::to_value(n).is_ok_and(|tree| walk(&tree, false, self, level)))
-    }
-
-    /// Whether a call, as its JSON holds it, may be an aggregate: one its syntax says is (`*`,
-    /// DISTINCT, ORDER BY, FILTER, WITHIN GROUP), a built-in aggregate, or a name a user may
-    /// have made one: any but a built-in the rules read as a scalar function, unless the catalog
-    /// says no overload of it is an aggregate.
-    fn may_aggregate(&self, f: &serde_json::Value) -> bool {
-        let set = |key: &str| f.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_array().is_some_and(|a| !a.is_empty()) || v.is_object());
-        if set("agg_star") || set("agg_distinct") || set("agg_order") || set("agg_filter") || set("agg_within_group") {
-            return true;
-        }
-        let names: Vec<&str> = f.get("funcname").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
-        let Some(name) = (match names.as_slice() {
-            [name] | ["pg_catalog", name] => Some(*name),
-            _ => None,
-        }) else { return true };
-        if AGGREGATE_NAMES.iter().any(|list| list.contains(&name)) {
-            return true;
-        }
-        if postgres_function_names().contains(&name) && self.trust.builtin(name) {
-            return false;
-        }
-        self.trust.immutable.as_ref().is_none_or(|i| !i.listed.contains(name) || i.some_aggregate.contains(name))
+        untested(s, self.trust, self.scope.as_ref().and_then(|scope| scope.last()))
     }
 
     /// Whether a call is an aggregate of the SELECT the reader stands in: its syntax or the

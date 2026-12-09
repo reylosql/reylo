@@ -1,0 +1,12 @@
+agg_having.sql: many () -> { xs: text(¬NUL)[]?, c: int8 }
+agg_inner_join.sql: one () -> { xs: text(¬NUL)[]? }
+agg_json_path.sql: one () -> { xs: text(¬NUL)?[]? }
+agg_json_path_on.sql: one () -> { xs: text(¬NUL)?[]? }
+agg_lower.sql: one () -> { xs: text(¬NUL)?[]? }
+agg_ordered.sql: one () -> { xs: text(¬NUL)[]? }
+agg_qualified.sql: one () -> { xs: text(¬NUL)[]? }
+grouped_empty_tail.sql: many () -> { a: text(¬NUL), c: int8 } key (a)
+grouped_fd_rollup.sql: many () -> { l: text(¬NUL), c: int8 }
+grouped_json_path.sql: many () -> { n: text(¬NUL), c: int8 }
+grouped_rollup_tail.sql: many () -> { a: text(¬NUL), c: int8 }
+lateral_agg.sql: many () -> { xs: text(¬NUL)?[]? }

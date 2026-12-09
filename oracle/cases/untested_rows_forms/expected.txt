@@ -1,0 +1,24 @@
+array_sublink_distinct_on.sql: many () -> { xs: text(¬NUL)?[] }
+array_sublink_having.sql: many () -> { xs: text(¬NUL)?[] }
+array_sublink_json_arrayagg.sql: many () -> { xs: text(¬NUL)?[] }
+case_wrapped_count.sql: many () -> { x: text(¬NUL)? }
+cte_const.sql: many () -> { v: text(¬NUL)? }
+distinct_on_const.sql: at_most_one () -> { v: text(¬NUL)? }
+distinct_on_lateral.sql: many () -> { x: text(¬NUL)? }
+empty_set_inner_join_on.sql: many () -> { x: text(¬NUL)? }
+insert_select_returning.sql: one () -> { a: text(¬NUL)? }
+json_arrayagg_const.sql: many () -> { v: text(¬NUL)?, c: json? }
+json_arrayagg_lateral.sql: many () -> { x: text(¬NUL)? }
+json_objectagg_lateral.sql: many () -> { x: text(¬NUL)? }
+lateral_array_ctor.sql: many () -> { xs: text(¬NUL)?[] }
+lateral_coalesce_count.sql: many () -> { x: text(¬NUL)? }
+lateral_filter_count.sql: many () -> { x: text(¬NUL)? }
+lateral_json_path.sql: many () -> { x: text(¬NUL)? }
+named_window_partition.sql: many () -> { x: text(¬NUL)? }
+nested_sublink_const.sql: many () -> { v: text(¬NUL)?, m: text(¬NUL)? }
+nested_sublink_lateral.sql: many () -> { x: text(¬NUL)? }
+order_by_json_arrayagg.sql: many () -> { x: text(¬NUL)? }
+qualified_count.sql: many () -> { x: text(¬NUL)? }
+scalar_having.sql: many () -> { x: text(¬NUL)? }
+scalar_json_arrayagg.sql: many () -> { x: text(¬NUL)? }
+user_aggregate_lateral.sql: many () -> { x: text(¬NUL)? }
