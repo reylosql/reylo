@@ -298,6 +298,55 @@ pub struct Analysis {
     pub places: Vec<Option<Place>>,
 }
 
+/// One round of the analysis of `sql`, as every host asks for it, the request protocol's [`call`]
+/// and the replay of a host that answers the engine itself ([`crate::replay`]): the file's text read
+/// as its database reads a statement, refused where it holds none, then the database's own round.
+pub(crate) fn analyze<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
+    let sql = unmarked(sql);
+    let sql = sql.as_ref();
+    if holds_no_statement(sql, D::DIALECT) {
+        let mut analysis = crate::analysis::bare_of(sql, D::DIALECT, vec![crate::analysis::diag(lex::no_statement(), 0, sql.trim_end().len(), 10)]);
+        finish(&mut analysis, sql, D::DIALECT);
+        return Response::Analysis { analysis };
+    }
+    match D::round(sql, answers) {
+        Response::Analysis { mut analysis } => {
+            finish(&mut analysis, sql, D::DIALECT);
+            Response::Analysis { analysis }
+        }
+        other => other,
+    }
+}
+
+/// The text of a `.sql` file saved as UTF-8 with a byte order mark, which opens it and is no part of
+/// the statement, with the mark read as blank space: three spaces in its three bytes, so that every
+/// offset into the text is still one into the file. An analysis and a lex read it so alike.
+fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
+    match sql.strip_prefix('\u{feff}') {
+        Some(rest) => format!("   {rest}").into(),
+        None => sql.into(),
+    }
+}
+
+/// Whether the text is only whitespace, comments and semicolons, read as the dialect reads them
+/// ([`crate::comment::leading`], to which MySQL's `/*!` and `/*+` are code): a file that holds no
+/// statement, which would otherwise be typed as a query of no columns.
+fn holds_no_statement(sql: &str, dialect: Dialect) -> bool {
+    // A text the lexer refuses, as one whose comment nothing closes, is told why by the lexer.
+    if lex::lex(sql, dialect).is_err() {
+        return false;
+    }
+    let rules = crate::lexical::Rules::of(dialect);
+    let mut i = 0;
+    loop {
+        i = rules.skip_spaces(sql.as_bytes(), i + crate::comment::leading(&sql[i..], dialect).end);
+        match sql.as_bytes().get(i) {
+            Some(b';') => i += 1,
+            next => return next.is_none(),
+        }
+    }
+}
+
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
 /// comment above the statement, and where the statement writes each column's name.
 pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
@@ -403,7 +452,7 @@ fn call_here<D: Database>(request: &str) -> String {
         }
         _ => match serde_json::from_str::<Request<D::Describe>>(request) {
             Ok(Request::Ping) => Response::Ok { version: env!("CARGO_PKG_VERSION").to_string(), fingerprint: D::FINGERPRINT.to_string(), database: Some(D::DIALECT) },
-            Ok(Request::Lex { sql, dialect }) => match lex::lex(&sql, dialect) {
+            Ok(Request::Lex { sql, dialect }) => match lex::lex(&unmarked(&sql), dialect) {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
             },
@@ -413,16 +462,46 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                match D::round(&sql, &answers) {
-                    Response::Analysis { mut analysis } => {
-                        finish(&mut analysis, &sql, D::DIALECT);
-                        Response::Analysis { analysis }
-                    }
-                    other => other,
-                }
+                analyze::<D>(&sql, &answers)
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },
     };
     serde_json::to_string(&response).expect("response serializes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_order_mark_is_blank_space_in_its_own_bytes() {
+        assert_eq!(unmarked("\u{feff}select 1"), "   select 1");
+        assert_eq!(unmarked("\u{feff}select 1").len(), "\u{feff}select 1".len());
+        // Only the mark that opens the file is the encoding's; one further in is the statement's.
+        assert_eq!(unmarked("select '\u{feff}'"), "select '\u{feff}'");
+    }
+
+    #[test]
+    fn a_text_of_whitespace_comments_and_semicolons_holds_no_statement() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Clickhouse, Dialect::Sqlserver] {
+            for none in ["", "  \n\t", "-- later\n", "/* later */", "; ;\n;", "-- a\n;\n/* b */ ;\n", "/* ; */ ; -- ;\n"] {
+                assert!(holds_no_statement(none, dialect), "{dialect:?} {none:?}");
+            }
+            for one in ["select 1", "-- every user\nselect 1;\n", "; select 1", "select ';'"] {
+                assert!(!holds_no_statement(one, dialect), "{dialect:?} {one:?}");
+            }
+        }
+        // Each dialect's own comments: MySQL's `#`, and its `--` only before a space.
+        assert!(holds_no_statement("# later\n", Dialect::Mysql));
+        assert!(!holds_no_statement("--later\n", Dialect::Mysql));
+        // MySQL runs the text of a `/*!` comment, which is a statement its analysis refuses by name.
+        assert!(!holds_no_statement("/*! select 1 */", Dialect::Mysql));
+        // Postgres ends a `--` comment at a carriage return, so what follows it is the statement.
+        assert!(!holds_no_statement("-- note\rselect 1", Dialect::Postgres));
+        // A comment nothing closes is the lexer's to refuse, where it refuses one: Postgres nests
+        // them, so `db/*` opens a second; SQLite reads one to the end of the text.
+        assert!(!holds_no_statement("/* every file under db/* */\nselect 1", Dialect::Postgres));
+        assert!(holds_no_statement("/* later", Dialect::Sqlite));
+    }
 }

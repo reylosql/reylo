@@ -8,8 +8,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
-import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
-import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
+import { leadingComment, statementAfter, docComment, withoutMark } from "./doc-comment.ts";
+import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, place, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
 import { cardinalityType, exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem } from "./project.ts";
@@ -207,10 +207,10 @@ async function queryOf(name: string, file: string, base: string, out: string, ur
     ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
   ].join("\n");
-  const leading = leadingComment(sql, input.dialect);
+  const leading = leadingComment(withoutMark(sql), input.dialect);
   const notes = input.analysis.notes?.join("\n\n");
   const text = [
-    `${docComment(leading.prose, statementAfter(sql, leading), notes)}export const ${name} = reylo.${DEFINE[input.dialect]}(${definition}) as ${queryType};`,
+    `${docComment(leading.prose, statementAfter(withoutMark(sql), leading), notes)}export const ${name} = reylo.${DEFINE[input.dialect]}(${definition}) as ${queryType};`,
     `export declare namespace ${name} {`,
     `  type Params = ${indent(types.params)};`,
     `  type Row = ${indent(types.row)};`,
@@ -564,12 +564,6 @@ function gitIgnored(dir: string, paths: string[], noIndex = false): Set<string> 
   // 0: some are ignored; 1: none is; anything else: what it wrote before it failed is no answer.
   // Git writes each path as it was given, but with `/` for `\` on Windows, which `resolve` turns back.
   return r.status === 0 ? new Set(r.stdout.split("\0").filter(Boolean).map((f) => resolve(dir, f))) : new Set();
-}
-
-/** The line and column, from 1, of a UTF-8 byte offset into `text`. */
-function place(text: string, bytes: number): string {
-  const before = Buffer.from(text, "utf8").subarray(0, bytes).toString("utf8");
-  return `${before.split("\n").length}:${before.length - before.lastIndexOf("\n")}`;
 }
 
 /** Writes `text` to `path`, which messages call `name`, unless it already reads so; refuses to write over a file the generator did not write. */

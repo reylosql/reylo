@@ -720,7 +720,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;
-        items.push((f.clone(), sql));
+        items.push((f.clone(), analyze::unmarked(sql)));
     }
     if items.is_empty() {
         println!("{RUN_USAGE}");
@@ -758,10 +758,32 @@ fn engine_command(args: &[String]) -> i32 {
     0
 }
 
+/// Has a write to standard output that finds its reader gone end the process with 0. A reader may
+/// stop early (`reylo analyze src | head`, a pager that quits), which closes the pipe, and `print!`
+/// panics on the next write, which aborts the process with a message about a broken pipe. Every
+/// command prints with `print!`, the migrations' included, so the panic is the one place to catch
+/// it; any other failed write still panics.
+fn exit_when_stdout_closes() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload_as_str().is_some_and(reader_gone) {
+            std::process::exit(0);
+        }
+        before(info);
+    }));
+}
+
+/// Whether a panic's message is `print!`'s own on a pipe whose reader closed: `EPIPE` on Unix, and
+/// on Windows `ERROR_BROKEN_PIPE` (109) or `ERROR_NO_DATA` (232), which Rust reads as the same kind.
+fn reader_gone(message: &str) -> bool {
+    message.strip_prefix("failed printing to stdout: ").is_some_and(|why| why.starts_with("Broken pipe") || why.contains("(os error 109)") || why.contains("(os error 232)"))
+}
+
 /// Runs the `reylo` command on the process's arguments, and exits with its status. In a Rust
 /// project whose `Cargo.lock` locks another version of the `reylo` crate, it runs that version's
 /// binary instead (`matched`).
 pub fn main() {
+    exit_when_stdout_closes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = matched::elsewhere(&args) {
         std::process::exit(code);

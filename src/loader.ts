@@ -396,8 +396,9 @@ function literal(value: unknown): string {
 }
 
 /** The line and column, from 1, of a UTF-8 byte offset into `text`. */
-function place(text: string, bytes: number): string {
-  const before = text.slice(0, utf16(text, bytes));
+export function place(text: string, bytes: number): string {
+  // A byte order mark that opens the file is the encoding's, and no column an editor shows.
+  const before = text.slice(0, utf16(text, bytes)).replace(/^\uFEFF/, "");
   return `${before.split("\n").length}:${before.length - before.lastIndexOf("\n")}`;
 }
 
