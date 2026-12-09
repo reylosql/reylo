@@ -357,10 +357,13 @@ fn on_its_database(command: &str, development: bool) -> String {
 /// The key of the lock a run of `reylo migrate` holds on a Postgres database ([`lock`]).
 const PG_RUN_LOCK: &str = "hashtextextended('reylo_migrate', 0)";
 
-/// Whether the `pg_locks` row `l` is the run's lock, granted: an advisory lock on a 64-bit key, which
-/// the row splits into its high half (`classid`) and its low half (`objid`).
+/// Whether the `pg_locks` row `l` is the run's lock on the connected database, granted: an advisory
+/// lock on a 64-bit key, which the row splits into its high half (`classid`) and its low half
+/// (`objid`), and which each database of a server holds apart.
 fn pg_run_lock(l: &str) -> String {
-    format!("({l}.locktype = 'advisory' and {l}.granted and {l}.objsubid = 1 and ({l}.classid::bigint << 32 | {l}.objid::bigint) = {PG_RUN_LOCK})")
+    format!(
+        "({l}.locktype = 'advisory' and {l}.granted and {l}.objsubid = 1 and ({l}.classid::bigint << 32 | {l}.objid::bigint) = {PG_RUN_LOCK} and {l}.database = (select oid from pg_database where datname = current_database()))"
+    )
 }
 
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
@@ -1237,8 +1240,9 @@ async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Err
 
 /// What a run holds while it lasts, from [`lock`] to [`release`].
 enum Held {
-    /// Nothing to release here: a session's lock, which its connection's close releases (a host's run
-    /// releases it with [`unlock`], since the host's connection outlives the run), or none at all.
+    /// A session's lock, which its connection's close releases (a host's run releases it with
+    /// [`unlock`], since the host's connection outlives the run), or none at all: on Postgres,
+    /// [`release`] releases it itself ([`release_session`]).
     Session,
     /// A file's lock, released as the file closes.
     #[cfg(not(target_family = "wasm"))]
@@ -1298,19 +1302,15 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
 /// whether this session still holds it. A transaction pooler gives each transaction whichever server
 /// session is free, so the lock stays on the session it was taken on, which the pooler keeps open past
 /// the run, and the next run waits for it: where the release finds the lock elsewhere, the run says
-/// so, naming that session. A release that fails leaves the lock to the connection's close.
+/// so, naming that session. The release and the search are one statement, which a pooler runs on one
+/// session. A release that fails leaves the lock to the connection's close.
 async fn release_session(db: &mut Db) -> Result<(), Error> {
-    let freed = match db.rows(&format!("select pg_advisory_unlock({PG_RUN_LOCK}) as ok")).await {
-        Ok(rows) => rows.first().is_some_and(|r| r.flag("ok")),
-        Err(_) => return Ok(()),
-    };
-    if freed {
-        return Ok(());
-    }
-    let holder = db.rows(&format!("select l.pid::text as pid from pg_locks l where l.pid <> pg_backend_pid() and {} limit 1", pg_run_lock("l"))).await.ok();
-    let Some(pid) = holder.as_ref().and_then(|rows| rows.first()).map(|r| r.text("pid").to_string()) else { return Ok(()) };
+    let read = format!("select pg_advisory_unlock({PG_RUN_LOCK}) as ok, (select l.pid::text from pg_locks l where l.pid <> pg_backend_pid() and {} limit 1) as pid", pg_run_lock("l"));
+    let Ok(rows) = db.rows(&read).await else { return Ok(()) };
+    let Some(row) = rows.first() else { return Ok(()) };
+    let Some(pid) = row.get("pid").filter(|_| !row.flag("ok")).map(str::to_string) else { return Ok(()) };
     Err(Error::new(format!(
-        "this run's lock stayed on another session of the server, {pid}, as a connection through a transaction pooler leaves it, and the next run will wait for it: connect without the pooler, and once nothing else is running end that session with select pg_terminate_backend({pid})"
+        "this run finished, but its lock stayed on another session of the server, {pid}, as a connection through a transaction pooler leaves it, and the next run will wait for it: connect without the pooler, and once nothing else is running end that session with select pg_terminate_backend({pid})"
     )))
 }
 
@@ -1499,7 +1499,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
             let started = crate::time::Instant::now();
             let mut pause = std::time::Duration::from_millis(50).min(longest);
             loop {
-                if db.rows("select pg_try_advisory_lock(hashtextextended('reylo_migrate', 0)) as ok").await?.first().is_some_and(|r| r.flag("ok")) {
+                if db.rows(&format!("select pg_try_advisory_lock({PG_RUN_LOCK}) as ok")).await?.first().is_some_and(|r| r.flag("ok")) {
                     return Ok(Ok(Held::Session));
                 }
                 let mut wait = pause;
@@ -4890,7 +4890,9 @@ fn sets_default_privileges(opts: &Options) -> bool {
 fn created_extensions(opts: &Options) -> Vec<String> {
     let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
-    texts.iter().flat_map(|t| extensions_in(t)).collect()
+    // A platform's own extension is never the project's, though a file written by an earlier `init`
+    // creates it: no reset drops it.
+    texts.iter().flat_map(|t| extensions_in(t)).filter(|e| !crate::catalog::PLATFORM_OWN_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e))).collect()
 }
 
 /// The schemas the project's own files create.
@@ -15296,6 +15298,8 @@ mod tests {
         let (mut run, mut pooled) = (Db::Postgres(open_postgres(&url).await.unwrap(), false), Db::Postgres(open_postgres(&url).await.unwrap(), false));
         run.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
         super::release_session(&mut run).await.unwrap();
+        // Another database's run lock is that database's, never named.
+        admin.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
         // The lock taken on the pooler's other session, which the run's release finds there.
         let rows = pooled.rows(&format!("select pg_backend_pid()::text as pid from (select pg_advisory_lock({})) l", super::PG_RUN_LOCK)).await.unwrap();
         let pid = rows.first().unwrap().text("pid").to_string();
@@ -15304,6 +15308,7 @@ mod tests {
         // A host's release leaves another session's lock alone.
         super::unlock(&mut run).await.unwrap();
         super::release_session(&mut pooled).await.unwrap();
+        super::release_session(&mut admin).await.unwrap();
         drop((run, pooled));
         admin.exec(&format!("drop database {name} with (force)")).await.unwrap();
     }
