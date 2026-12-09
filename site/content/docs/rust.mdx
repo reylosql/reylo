@@ -50,7 +50,11 @@ reylo = { version = "0.11", features = [
   "chrono",        # dates and times as chrono's types; or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
-  "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later
+  "ipnetwork",     # inet and cidr as ipnetwork::IpNetwork; or "ipnet"
+  "mac_address",   # macaddr as mac_address::MacAddress
+  "bit-vec",       # bit and varbit as bit_vec::BitVec
+  "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later,
+                   # and halfvec as its HalfVector, with that crate's "halfvec" feature
   "migrate",       # the default; reylo::migrate!(), which runs your migrations
 ] }
 ```
