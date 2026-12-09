@@ -292,7 +292,16 @@ fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<
 /// is said.
 async fn opened(target: &Target) -> Option<Sessions> {
     let mut sessions = Sessions::default();
-    for at in 0..target.databases.len() {
+    // Only the databases of the statements read now: a project whose last file was removed is no
+    // longer read, and its database, reachable or not, keeps no other project's statements from
+    // being checked.
+    let mut used: Vec<usize> = Vec::new();
+    for at in target.inputs.iter().map(|input| input.database) {
+        if !used.contains(&at) {
+            used.push(at);
+        }
+    }
+    for at in used {
         match tokio::time::timeout(PATIENCE, sessions.of(target, at)).await {
             Ok(Ok(_)) => {}
             Ok(Err(message)) => {
