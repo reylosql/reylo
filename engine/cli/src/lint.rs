@@ -199,9 +199,9 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
     // Why a project can't be read, kept until it reads again; and why a path can't, each.
     let mut unreadable: Option<String> = None;
     let mut unread: Vec<String> = Vec::new();
-    // Each project's file and env files, from the last projects that resolved, even where a
-    // database couldn't be read, so that writing the env file it names is seen.
-    let mut tracked = project_files(&target);
+    // Each project's file and env files, even where its database couldn't be read, so that writing
+    // the env file it names is seen.
+    let mut tracked = target.project_files.clone();
     let mut files = watched(paths, &cwd, &tracked);
     let (mut before, mut project) = (stamps(&files), stamps(&tracked));
     loop {
@@ -262,8 +262,12 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
         if fresh || target.databases.len() > known {
             sessions = None;
         }
-        // A project read for the first time has its files watched from now.
-        let now = project_files(&target);
+        // A project read for the first time has its files watched from now; one that can't be read
+        // leaves those of the projects read before it watched.
+        let mut now = target.project_files.clone();
+        if unreadable.is_some() {
+            now.extend(tracked.iter().filter(|f| !target.project_files.contains(f)).cloned());
+        }
         if now != tracked {
             tracked = now;
             files = watched(paths, &cwd, &tracked);
@@ -280,19 +284,6 @@ fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<
         if let Ok(found) = reylo_build::files::sql_files(path, cwd) {
             files.extend(found.files);
         }
-    }
-    files
-}
-
-/// Each project's file, or where one would be made, and the env files it reads.
-fn project_files(target: &Target) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for project in target.databases.iter().map(|d| &d.project) {
-        match &project.file {
-            Some(file) => files.push(file.clone()),
-            None => files.extend([project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")]),
-        }
-        files.extend(project.env_files().iter().cloned());
     }
     files
 }

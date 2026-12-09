@@ -756,7 +756,7 @@ mod tests {
         assert_eq!(find(&sub, &root, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(root.join("x.yaml")));
         // A directory's project is found from that directory, and its paths are said from the working one.
         let from_root = Project::resolve_from(&sub, &root, HashMap::new()).unwrap();
-        assert_eq!((from_root.root, from_root.shown_file()), (root.join("app"), "app/.reylo.yml".to_string()));
+        assert_eq!((from_root.root.clone(), from_root.shown_file()), (root.join("app"), "app/.reylo.yml".to_string()));
         // Both names beside one package.json are one too many.
         std::fs::write(root.join("app/.reylo.yaml"), "").unwrap();
         assert!(Project::resolve(&sub, HashMap::new()).err().unwrap().ends_with("are both project files; keep one."));
@@ -839,7 +839,7 @@ mod tests {
         std::fs::write(home.join("package.json"), "{}").unwrap();
         std::fs::write(home.join(".reylo.yaml"), "").unwrap();
         let env = HashMap::from([(if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_string(), home.display().to_string())]);
-        assert_eq!(find(&app, &env), None);
+        assert_eq!(find(&app, &app, &env), None);
         assert_eq!(Project::resolve(&app, env.clone()).unwrap().root, app);
         // A package below it is found from any depth, as without a home directory.
         std::fs::write(home.join("scratch/package.json"), "{}").unwrap();

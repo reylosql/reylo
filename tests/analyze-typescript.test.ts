@@ -29,16 +29,17 @@ function projects(): { plain: string; codecs: string } {
   const manifest = JSON.stringify({ devDependencies: { "@types/bun": "*" } });
   const plain = mkdtempSync(join(tmpdir(), "reylo-ts-plain-"));
   writeFileSync(join(plain, "package.json"), manifest);
+  writeFileSync(join(plain, ".reylo.yaml"), "");
   const codecs = mkdtempSync(join(tmpdir(), "reylo-ts-codecs-"));
   writeFileSync(join(codecs, "package.json"), manifest);
   writeFileSync(join(codecs, ".reylo.yaml"), `allow_nested_arrays: true\njs:\n  codecs:\n${Object.entries(CODECS).map(([k, v]) => `    ${k}: ${v}\n`).join("")}`);
   return { plain, codecs };
 }
 
-/** What `reylo analyze --format typescript` prints for each file, run in `cwd` on `url`, by the file's path. */
+/** What `reylo analyze --format typescript` prints for each file, run in `cwd` on `url` with the project there for every file, by the file's path. The files are the repository's, whose own project each would otherwise be read with. */
 function binary(cwd: string, url: string, files: string[]): Promise<Map<string, string>> {
   return new Promise((resolve, reject) => {
-    const child = spawn(nativeBinary(), ["analyze", "--format", "typescript", "--url", url, ...files], { cwd, env: { ...process.env, DATABASE_URL: "", REYLO_CONFIG: "" }, stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(nativeBinary(), ["analyze", "--format", "typescript", "--url", url, ...files], { cwd, env: { ...process.env, DATABASE_URL: "", REYLO_CONFIG: join(cwd, ".reylo.yaml") }, stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
     child.on("error", reject);

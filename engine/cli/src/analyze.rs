@@ -217,6 +217,9 @@ pub(crate) struct Target {
     pub(crate) inputs: Vec<Input>,
     /// Each directory a statement was read from, and its project's database.
     dirs: Vec<(PathBuf, usize)>,
+    /// Each project file read, or where one would be made, and the env files it reads, its
+    /// database's URL read or not: what a watch looks at to read the projects again.
+    pub(crate) project_files: Vec<PathBuf>,
     /// The database `--url` names in place of each project's.
     url: Option<String>,
     pub(crate) cwd: PathBuf,
@@ -257,7 +260,7 @@ impl Target {
 
     /// No statements yet, from the working directory `cwd`, with the database `url` names, else each project's.
     pub(crate) fn new(url: Option<String>, cwd: PathBuf) -> Target {
-        Target { databases: Vec::new(), inputs: Vec::new(), dirs: Vec::new(), url, cwd }
+        Target { databases: Vec::new(), inputs: Vec::new(), dirs: Vec::new(), project_files: Vec::new(), url, cwd }
     }
 
     /// Adds the statements `inputs`, each with its project's database: a project is read once for
@@ -269,6 +272,15 @@ impl Target {
                 Some(&(_, at)) => at,
                 None => {
                     let project = project_from(&dir, &self.cwd)?;
+                    let file = match &project.file {
+                        Some(file) => vec![file.clone()],
+                        None => vec![project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")],
+                    };
+                    for path in file.into_iter().chain(project.env_files().iter().cloned()) {
+                        if !self.project_files.contains(&path) {
+                            self.project_files.push(path);
+                        }
+                    }
                     let at = match self.databases.iter().position(|d| d.project.root == project.root && d.project.file == project.file) {
                         Some(at) => at,
                         None => {
