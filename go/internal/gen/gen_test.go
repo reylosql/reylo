@@ -98,3 +98,94 @@ func TestTargets(t *testing.T) {
 		}
 	}
 }
+
+// TestMethodNames refuses a parameter whose Go field would take the name of one of its Query's methods.
+func TestMethodNames(t *testing.T) {
+	text := &Type{Kind: "text"}
+	for _, c := range []struct {
+		target target
+		param  string
+		card   string
+		want   string
+	}{
+		{pgx, "run", "none", "method of RQuery"},
+		{pgx, "queue", "one", "method of RQuery"},
+		{sqlLib, "queue", "one", ""},
+		{sqlLib, "all", "many", "method of RQuery"},
+		{sqlLib, "all", "one", ""},
+	} {
+		dialect := map[target]string{pgx: "postgres", sqlLib: "sqlite"}[c.target]
+		d := Descriptor{Dialect: Dialect{Name: dialect}, SQL: "select 1", Params: []Slot{{Name: c.param, Type: text}}, Result: &Table{Cardinality: c.card}}
+		if c.card != "none" {
+			d.Result.Columns = []Slot{{Name: "x", Type: text}}
+		}
+		_, err := Generate(c.target, "db", []string{"r.sql"}, []Descriptor{d})
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s :%s on %s: got %v, want %q", c.target, c.param, c.card, err, c.want)
+		}
+	}
+}
+
+// TestPackageFiles writes a package whole: a .sql file stands for its directory, a file the
+// generator didn't write is never replaced, and what it wrote for a statement goes with it.
+func TestPackageFiles(t *testing.T) {
+	dir := t.TempDir()
+	put := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(names ...string) {
+		t.Helper()
+		var got []string
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if strings.Join(got, " ") != strings.Join(names, " ") {
+			t.Errorf("the directory holds %v, want %v", got, names)
+		}
+	}
+	src := func(s string) []byte { return []byte(header + " go-sql. DO NOT EDIT.\n\npackage db\n// " + s + "\n") }
+	put("a.sql", "select 1")
+	put("b.sql", "select 2")
+	put("db.go", "package db\n")
+
+	dirs, err := inputs([]string{filepath.Join(dir, "a.sql")})
+	if err != nil || len(dirs) != 1 || len(dirs[0].files) != 2 {
+		t.Fatalf("a .sql file's package: %+v %v", dirs, err)
+	}
+	outs := map[string][]byte{"a.sql.go": src("a"), "b.sql.go": src("b"), "reylo.go": src("shared")}
+	put("reylo.go", "package db\n")
+	if err := foreign(dir, outs); err == nil || !strings.Contains(err.Error(), "reylo.go is not a file reylo generate wrote") {
+		t.Fatalf("a reylo.go of the package's own: %v", err)
+	}
+	os.Remove(filepath.Join(dir, "reylo.go"))
+	if err := foreign(dir, outs); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := write(dir, outs); n != 3 || err != nil {
+		t.Fatalf("wrote %d %v", n, err)
+	}
+	if err := foreign(dir, outs); err != nil {
+		t.Fatalf("its own files: %v", err)
+	}
+
+	os.Remove(filepath.Join(dir, "a.sql"))
+	if n, err := write(dir, map[string][]byte{"b.sql.go": src("b"), "reylo.go": src("shared")}); n != 1 || err != nil {
+		t.Fatalf("removed %d %v", n, err)
+	}
+	has("b.sql", "b.sql.go", "db.go", "reylo.go")
+
+	os.Remove(filepath.Join(dir, "b.sql"))
+	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 1 || len(dirs[0].files) != 0 {
+		t.Fatalf("a package whose statements are gone: %+v %v", dirs, err)
+	}
+	if n, err := write(dir, map[string][]byte{}); n != 2 || err != nil {
+		t.Fatalf("removed %d %v", n, err)
+	}
+	has("db.go")
+	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 0 {
+		t.Fatalf("a directory with nothing of reylo's: %+v %v", dirs, err)
+	}
+}

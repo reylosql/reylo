@@ -26,9 +26,10 @@ const usage = `Usage: reylo generate <go-pgx | go-sql> [paths] [--url <url>]
 
 Writes a <name>.sql.go beside each .sql file, in the package of its directory, and a reylo.go
 with what the package's statements share: go-pgx for Postgres on pgx, go-sql for MySQL, SQLite
-and SQL Server on database/sql. A path is a .sql file, a directory (its .sql files), or a
-directory followed by /... (every directory under it that holds .sql files); with none, the
-current directory, as //go:generate runs it:
+and SQL Server on database/sql. A path is a directory (its .sql files), a directory followed by
+/... (every directory under it that holds .sql files), or a .sql file, which stands for its
+directory, since a package's files are written together; with none, the current directory, as
+//go:generate runs it:
 
 	//go:generate go tool reylo generate go-pgx
 
@@ -66,36 +67,45 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 	for _, d := range dirs {
 		files = append(files, d.files...)
 	}
-	out, code, err := engine.Analyze(files, *url, stderr)
-	if err != nil {
-		fmt.Fprintln(stderr, cmd+":", err)
-		return 2
-	}
-	if code == 2 {
-		return 2
-	}
-	descs, err := parse(out, files)
-	if err != nil {
-		fmt.Fprintln(stderr, cmd+":", err)
-		return 2
-	}
-	failed := false
-	for _, d := range descs {
-		if len(d.Diagnostics) > 0 {
-			failed = true // the engine printed each one, at its place
+	descs := map[string]Descriptor{}
+	if len(files) > 0 {
+		out, code, err := engine.Analyze(files, *url, stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, cmd+":", err)
+			return 2
 		}
-	}
-	if failed || code != 0 {
-		fmt.Fprintln(stderr, cmd+": wrote nothing, since a statement has an error")
-		return 1
+		if code == 2 {
+			return 2
+		}
+		if descs, err = parse(out, files); err != nil {
+			fmt.Fprintln(stderr, cmd+":", err)
+			return 2
+		}
+		failed := false
+		for _, d := range descs {
+			if len(d.Diagnostics) > 0 {
+				failed = true // the engine printed each one, at its place
+			}
+		}
+		if failed || code != 0 {
+			fmt.Fprintln(stderr, cmd+": wrote nothing, since a statement has an error")
+			return 1
+		}
 	}
 	written, failedDirs := 0, 0
 	for _, d := range dirs {
-		var ds []Descriptor
-		for _, f := range d.files {
-			ds = append(ds, descs[f])
+		// A directory whose .sql files are all gone keeps nothing this generator wrote for them.
+		outs := map[string][]byte{}
+		var err error
+		if len(d.files) > 0 {
+			var ds []Descriptor
+			for _, f := range d.files {
+				ds = append(ds, descs[f])
+			}
+			if outs, err = Generate(t, d.name, d.files, ds); err == nil {
+				err = foreign(d.path, outs)
+			}
 		}
-		outs, err := Generate(t, d.name, d.files, ds)
 		if err != nil {
 			for _, line := range strings.Split(err.Error(), "\n") {
 				fmt.Fprintln(stderr, cmd+":", line)
@@ -167,23 +177,33 @@ type dir struct {
 	files []string
 }
 
-// inputs expands the paths given into directories of .sql files, each one Go package.
+// inputs expands the paths given into directories of .sql files, each one Go package. A
+// directory that holds no .sql file but still holds the reylo.go this generator wrote is one too,
+// with no files, so that what was written for its statements goes with them.
 func inputs(args []string) ([]*dir, error) {
 	if len(args) == 0 {
 		args = []string{"."}
 	}
 	byPath := map[string]*dir{}
-	add := func(file string) {
-		d := filepath.Dir(file)
-		if byPath[d] == nil {
-			byPath[d] = &dir{path: d}
+	add := func(path string) error {
+		path = filepath.Clean(path)
+		if byPath[path] != nil {
+			return nil
 		}
-		for _, f := range byPath[d].files {
-			if f == file {
-				return
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		d := &dir{path: path}
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+				d.files = append(d.files, filepath.Join(path, e.Name()))
 			}
 		}
-		byPath[d].files = append(byPath[d].files, file)
+		if len(d.files) > 0 || generated(filepath.Join(path, "reylo.go")) {
+			byPath[path] = d
+		}
+		return nil
 	}
 	for _, a := range args {
 		recursive := false
@@ -199,27 +219,30 @@ func inputs(args []string) ([]*dir, error) {
 			return nil, err
 		}
 		if !info.IsDir() {
+			// A package's files are written together, so a statement's file stands for its directory.
 			if !strings.HasSuffix(a, ".sql") {
 				return nil, fmt.Errorf("%s is not a .sql file", a)
 			}
-			add(filepath.Clean(a))
+			if err := add(filepath.Dir(a)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !recursive {
+			if err := add(a); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		err = filepath.WalkDir(a, func(p string, e fs.DirEntry, err error) error {
-			if err != nil {
+			if err != nil || !e.IsDir() {
 				return err
 			}
-			if e.IsDir() {
-				base := e.Name()
-				if p != a && (!recursive || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules") {
-					return filepath.SkipDir
-				}
-				return nil
+			base := e.Name()
+			if p != a && (strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules") {
+				return filepath.SkipDir
 			}
-			if strings.HasSuffix(p, ".sql") {
-				add(filepath.Clean(p))
-			}
-			return nil
+			return add(p)
 		})
 		if err != nil {
 			return nil, err
@@ -227,7 +250,6 @@ func inputs(args []string) ([]*dir, error) {
 	}
 	var dirs []*dir
 	for _, d := range byPath {
-		sort.Strings(d.files)
 		name, err := packageOf(d.path)
 		if err != nil {
 			return nil, err
@@ -303,8 +325,23 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 	return descs, nil
 }
 
-// write writes a package's files where they changed, and removes the .sql.go files this generator
-// wrote for .sql files that are gone. It returns how many files changed.
+// foreign refuses to write over a file this generator did not write, such as a reylo.go of the
+// package's own.
+func foreign(path string, outs map[string][]byte) error {
+	var errs []error
+	for name := range outs {
+		p := filepath.Join(path, name)
+		if _, err := os.Lstat(p); err == nil && !generated(p) {
+			errs = append(errs, fmt.Errorf("%s is not a file reylo generate wrote, and it writes one of that name there: rename it", p))
+		}
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
+	return errors.Join(errs...)
+}
+
+// write writes a package's files where they changed, and removes the files this generator wrote
+// that the package no longer has: a .sql.go whose .sql file is gone, and reylo.go once every one
+// is. It returns how many files changed.
 func write(path string, outs map[string][]byte) (int, error) {
 	n := 0
 	for name, src := range outs {
@@ -323,7 +360,7 @@ func write(path string, outs map[string][]byte) (int, error) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasSuffix(name, ".sql.go") || outs[name] != nil {
+		if !strings.HasSuffix(name, ".sql.go") && name != "reylo.go" || outs[name] != nil {
 			continue
 		}
 		p := filepath.Join(path, name)

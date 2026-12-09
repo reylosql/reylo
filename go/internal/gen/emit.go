@@ -45,6 +45,15 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	queryName, rowName := q.name+"Query", q.name+"Row"
 	sqlConst := unexported(q.name) + "SQL"
 
+	card := "none"
+	var slots []Slot
+	if q.desc.Result != nil {
+		card = q.desc.Result.Cardinality
+		slots = q.desc.Result.Columns
+	}
+	// The Query's methods, whose names its fields can't take.
+	methods := map[string]bool{"Run": true, "All": card == "many", "Queue": p.target == pgx}
+
 	var params []string // "Field Type" lines
 	var args []string
 	seen := map[string]string{}
@@ -52,6 +61,9 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		field := exported(prm.Name)
 		if other, ok := seen[field]; ok {
 			return nil, fmt.Errorf("the parameters :%s and :%s are both the Go field %s: rename one", other, prm.Name, field)
+		}
+		if methods[field] {
+			return nil, fmt.Errorf("the parameter :%s is the Go field %s, which is a method of %s: rename it", prm.Name, field, queryName)
 		}
 		seen[field] = prm.Name
 		t, err := m.slotType(prm, place{name: prm.Name, where: fmt.Sprintf("parameter :%s", prm.Name), param: true})
@@ -73,12 +85,6 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		args = append(args, arg)
 	}
 
-	card := "none"
-	var slots []Slot
-	if q.desc.Result != nil {
-		card = q.desc.Result.Cardinality
-		slots = q.desc.Result.Columns
-	}
 	if card != "none" && len(slots) == 0 {
 		return nil, fmt.Errorf("the statement returns rows with no columns")
 	}
