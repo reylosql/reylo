@@ -368,7 +368,7 @@ function sameTypescript(root: string, name: string, content: string, module: str
 /**
  * TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for.
  *
- * The client watches the project's files, as an editor does: `initialize` declares that it registers file watchers, so the server starts no watcher of its own. The server's own watcher, which it starts on Windows and macOS for a client that cannot watch, can leave `shutdown` unanswered on Windows, its close stuck cancelling a directory read; on Linux the server has none, so every platform runs the same.
+ * `initialize` declares that the client registers file watchers, as an editor does, so the server registers its watchers with the client and starts none of its own. The client only records those registrations and sends no `workspace/didChangeWatchedFiles`, so a test that edits a file on disk tells the server itself. The server's own watcher, which it starts on Windows and macOS for a client that cannot watch, can leave `shutdown` unanswered on Windows, its close stuck cancelling a directory read; on Linux the server has none, so every platform runs the same.
  */
 export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });

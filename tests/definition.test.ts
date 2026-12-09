@@ -106,7 +106,7 @@ test("go-to-definition on a query and its Row opens the .sql file at its stateme
 });
 
 // The client watches the project's files, as an editor does, so the server starts no watcher of its own (tests/helpers.ts): it registers what it watches with the client, in the background once the project is open.
-test("the language server watches the project's files through the client, with no watcher of its own", async () => {
+test("the language server registers its file watchers with the client, and starts none of its own", async () => {
   const root = project();
   const lsp = languageServer(root);
   try {
