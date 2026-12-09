@@ -59,10 +59,10 @@ Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD
 direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
 ```
 
-A variable goes into the URL as written, so keep a value that holds `&`, `#` or `%` percent-encoded in a variable of its own:
+Variables are inserted into the URL as written. Percent-encode any password character outside ASCII letters, digits, and `-._~` in its own variable:
 
 ```yaml title=".reylo.yaml"
-# DB_PASSWORD holds p%26ss, for the password p&ss
+# DB_PASSWORD holds p%40ss%2Fw%3Frd, for the password p@ss/w?rd
 direct_url: postgres://app:${DB_PASSWORD}@db:5432/app
 ```
 
@@ -139,7 +139,7 @@ allow_untyped_params: true
 
 Whether Postgres arrays may nest, in a column or a parameter.
 
-Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column and an array parameter are each a `NestedArray<T>` of any depth, except an array of JSON, `json[]` or `jsonb[]`, which stays `Json[]`.
+Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column, an array parameter, and an array inside a JSON column are each a `NestedArray<T>` of any depth, except an array of JSON (`json[]` or `jsonb[]`), which stays `Json[]`.
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -382,8 +382,6 @@ migrate:
     # postgres names a trigger with its table
     triggers: [public.orders.audit_*]
 ```
-
-With a lockfile on Postgres, Reylo Migrate already leaves [other apps' schemas](/docs/migrate/usage#sharing-a-database) alone on deployed databases. Use `migrate.exclude` for another tool's objects inside your own schemas or in development.
 
 On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
 

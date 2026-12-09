@@ -185,6 +185,8 @@ test("the lock refuses what the command line refuses: a key it doesn't know, a k
 test("a lock a newer Reylo wrote is refused by its version, whatever the rest holds", () => {
   assert.deepEqual(readLock("version: 3\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), { newer: 3 });
   assert.deepEqual(readLock('version: "3" # upgraded\nmigrations:\n'), { newer: 3 });
+  // 0.11.0's version 2, whose schemas line is passed over.
+  assert.deepEqual(readLock("version: 2\nschemas: [app]\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n"), readLock("migrations:\n  - name: a.sql\n    checksum: c86e9de4\n"));
 });
 
 test("a lock the command line refuses gives migrate its error, and a quoted schema checksum is still held to schema.sql", async () => {

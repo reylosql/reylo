@@ -81,7 +81,7 @@ $ reylo migrate init
     reylo migrate new <name>
 ```
 
-It reads every schema. Pass `--schema` to read only the schemas you name and any they refer to. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
+It reads every schema. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
 
 It leaves out the history tables of other migration tools, as it leaves out its own:
 
@@ -247,7 +247,7 @@ On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration tha
 It needs no shadow database. It refuses to run:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
-- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index. On Postgres, only [the schemas your migrations own](/docs/migrate/usage#sharing-a-database) count.
+- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index.
 
 The refusal shows the change:
 
@@ -653,6 +653,7 @@ Where it can't check the schema, it prints the database's own dump instead, and 
 
 - Reylo's SQL can't make all of your schema
 - your role can't create a database, and `shadow_url` is unset
+- `--schema` names only some of your schemas
 
 On Postgres, the dump needs `pg_dump` of your server's version or newer. Where it checks the schema, a `shadow_url` whose server can't make a shadow database fails the run.
 
@@ -700,7 +701,7 @@ Most commands use shadow databases: throwaway databases where Reylo Migrate repl
 
 Each database makes them its own way:
 
-- **Postgres:** on your database's server, with `create database`, so your role needs `CREATEDB`. A local superuser has it, and so do Neon's and Supabase's roles. Reylo Migrate keeps up to 32 as a cache, so a run replays only new migrations. On Azure, list each extension your migrations create in the server's `azure.extensions` parameter. Timescale Cloud refuses `create database`, so point `shadow_url` at the `timescale/timescaledb-ha` image. On Supabase, each shadow gets Supabase's schemas too, so a migration can reference `auth.users`, and what every new Supabase database has, such as the `supabase_realtime` publication. To create pg_cron, a shadow takes the name `contrib_regression` for a moment, the one database pg_cron allows besides the one `cron.database_name` names. That needs a connection with no pooler, such as Supabase's direct connection.
+- **Postgres:** on your database's server, with `create database`, so your role needs `CREATEDB`. A local superuser has it, and so do Neon's and Supabase's roles. Reylo Migrate keeps up to 32 as a cache, so a run replays only new migrations. Each shadow is copied from `template0` with the target's encoding and locale. Reylo then adds the target's extensions and settings, plus its default privileges and grants on `public` and extension schemas. Objects added to `template1` by hand aren't copied into shadows. List them under [`migrate.exclude`](/docs/configuration#migrateexclude) if `reylo migrate dev` or `deploy --dry-run` reports them as changes outside the migrations. If a non-trusted extension requires a superuser, point `shadow_url` at a server where your role can create it. On Azure, list each extension your migrations create in the server's `azure.extensions` parameter. Timescale Cloud refuses `create database`, so point `shadow_url` at the `timescale/timescaledb-ha` image. On Supabase, each shadow gets Supabase's schemas too, so a migration can reference `auth.users`, and what every new Supabase database has, such as the `supabase_realtime` publication. To create pg_cron, a shadow takes the name `contrib_regression` for a moment, the one database pg_cron allows besides the one `cron.database_name` names. That needs a connection with no pooler, such as Supabase's direct connection.
 - **Aurora DSQL:** each a cluster of its own, made in your cluster's region and deleted when the command ends ([Aurora DSQL](/docs/aurora-dsql#shadow-clusters)).
 - **MySQL:** on your database's server, with `create database`, so your user needs the `CREATE` privilege on every database. PlanetScale refuses `create database`, so point `shadow_url` at a plain MySQL 8.4 server.
 - **SQLite:** in memory, with nothing to grant. [Turso Cloud](/docs/turso#migrations) and projects using libSQL-only SQL run shadows on libSQL's engine. Local files using Turso's own engine SQL (such as a `using fts` index) run shadows through the project's `@tursodatabase/database`.

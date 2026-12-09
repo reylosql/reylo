@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { docsRoutes, ogRoutes, route } from 'darjeeling/routes';
 import { darjeeling, frontmatterSchema } from 'darjeeling/vite';
 import { defineConfig } from 'vite';
@@ -17,9 +17,10 @@ import { builtPage } from './lib/rust-content.ts';
 // library of its own. Exported, so that `collections/server` and `collections/browser` are typed
 // from it. The Rust page is built too, unlisted while the docs leave Rust out (lib/rust-content.ts).
 const text = frontmatterSchema.shape.title;
+const flag = frontmatterSchema.shape.unpublished;
 export const collections = {
   sections: 'content/sections',
-  blog: { dir: 'content/blog', schema: frontmatterSchema.extend({ description: text, date: text.regex(/^\d{4}-\d{2}-\d{2}$/), release: text.optional() }) },
+  blog: { dir: 'content/blog', schema: frontmatterSchema.extend({ description: text, date: text.regex(/^\d{4}-\d{2}-\d{2}$/), release: text.optional(), draft: flag }) },
 };
 
 // The homepage at /, all docs pages under /docs (index.mdx at /docs, reylo-<name>.mdx at
@@ -44,11 +45,20 @@ const docPath = (name: string) =>
 const slugPages = names.filter((name) => name !== 'index' && !name.startsWith('reylo-') && !name.startsWith('migrate-')).map(docPath);
 // Each docs page's slug, '' for the intro, for the link previews Darjeeling draws (docs.config.ts).
 const slugs = names.map((name) => (name === 'index' ? '' : name));
-const blogPosts = readdirSync('content/blog')
-  .filter((name) => name.endsWith('.mdx'))
-  .map((name) => name.slice(0, -'.mdx'.length));
+const isDraftBlogFile = (name: string) => {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readFileSync(`content/blog/${name}`, 'utf8'));
+  return !!match && /^draft:\s*true(?:\s|$)/m.test(match[1]!);
+};
+const blogPostsFor = (command: 'build' | 'serve') => {
+  const includeDrafts = command === 'serve' || process.env.REYLO_SHOW_DRAFTS === '1';
+  return readdirSync('content/blog')
+    .filter((name) => name.endsWith('.mdx') && (includeDrafts || !isDraftBlogFile(name)))
+    .map((name) => name.slice(0, -'.mdx'.length));
+};
 
-const routes = (command: 'build' | 'serve') => [
+const routes = (command: 'build' | 'serve') => {
+  const blogPosts = blogPostsFor(command);
+  return [
   // Reylo's homepage (components/home-landing.tsx), and all docs pages under /docs.
   route('', 'routes/home.tsx'),
   route('docs', 'routes/page.tsx', { id: 'docs' }),
@@ -87,7 +97,8 @@ const routes = (command: 'build' | 'serve') => [
   // /og/<slug>.png, and each post's, at /og/blog/<name>.png; the intro keeps the homepage's card.
   ...ogRoutes({ pages: slugs }),
   ...blogPosts.map((name) => route(`og/blog/${name}.png`, 'routes/blog-og.ts', { id: `og/blog/${name}` })),
-];
+  ];
+};
 
 // Darjeeling's plugins (`darjeeling/vite`): the collections, Tailwind 4, the routes, and what keeps
 // `vite dev` cheap on a large page (one compile per edit, a small module, a section re-rendered
@@ -99,7 +110,7 @@ const routes = (command: 'build' | 'serve') => [
 // its Rust content left out while the docs leave Rust out and Reylo's version written in (lib/built-content.ts).
 export default defineConfig(({ command }) => ({
   plugins: [
-    builtContentPlugin(),
+    builtContentPlugin(command === 'serve' || process.env.REYLO_SHOW_DRAFTS === '1'),
     ...darjeeling({ mdx: async (environment) => (await import('./lib/mdx-options.ts')).mdxOptions(environment), collections, root: 'app/root.tsx', routes: routes(command) }),
     mapperDependents(),
     playground(),

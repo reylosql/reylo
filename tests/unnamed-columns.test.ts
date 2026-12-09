@@ -93,7 +93,7 @@ test("SQLite: every call gives the values, whatever name the driver reads", asyn
   assert.equal(count.runSync(db), 2);
   assert.deepEqual(await count.try(db), { value: 2 });
   assert.deepEqual(count.trySync(db), { value: 2 });
-  assert.equal(await count.with(db)(), 2);
+  assert.equal(await count.bindClient(db)(), 2);
 
   const names = await built(root, "names", "select lower(name) from users order by id");
   assert.deepEqual(await names.run(db), ["a", "b"]);

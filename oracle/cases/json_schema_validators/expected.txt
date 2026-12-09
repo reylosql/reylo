@@ -1,5 +1,5 @@
-adunstan.sql: many () -> { d: jsonb {"type":"array"}?, e: jsonb {"type":"object"}? }
-boon.sql: many () -> { a: jsonb {"type":"object","properties":{"k":{}},"required":["k"],"additionalProperties":true}?, b: jsonb {"type":"object","properties":{"k":{"enum":["x"]}},"required":["k"],"additionalProperties":true}?, c: jsonb {"type":"array","items":{"type":"integer"}}? }
-gavinwahl.sql: many () -> { d: jsonb {"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":true}? }
-is_jsonb_valid.sql: many () -> { d4: jsonb {"type":"string"}?, d7: jsonb {"enum":["a"]}? }
+adunstan.sql: many () -> { d: jsonb any[]?, e: jsonb object? }
+boon.sql: many () -> { a: jsonb { k: any, *: any }?, b: jsonb { k: 'x', *: any }?, c: jsonb integer[]? }
+gavinwahl.sql: many () -> { d: jsonb { n: integer, *: any }? }
+is_jsonb_valid.sql: many () -> { d4: jsonb string?, d7: jsonb 'a'? }
 no_extension.sql: many () -> { d: jsonb? }

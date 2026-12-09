@@ -228,8 +228,8 @@ entries.forEach((e, i) => {
     lines.push(`/*@${id}*/ { const k: "promise" = kind(${qFor[own]}.run(${v}, { id: 1 })); void k; }`);
     cases.push({ id, line: lines.length, entry: e, check: "run(...) is typed as a promise", expect: "accepted" });
     id = cases.length;
-    lines.push(`/*@${id}*/ { const k: "promise" = kind(${qFor[own]}.with(${v})({ id: 1 })); void k; }`);
-    cases.push({ id, line: lines.length, entry: e, check: "with(...)(...) is typed as a promise", expect: "accepted" });
+    lines.push(`/*@${id}*/ { const k: "promise" = kind(${qFor[own]}.bindClient(${v})({ id: 1 })); void k; }`);
+    cases.push({ id, line: lines.length, entry: e, check: "bindClient(...)(...) is typed as a promise", expect: "accepted" });
     id = cases.length;
     if (e.sync) {
       lines.push(`/*@${id}*/ { const k: "value" = kind(${qFor[own]}.runSync(${v}, { id: 1 })); void k; }`);

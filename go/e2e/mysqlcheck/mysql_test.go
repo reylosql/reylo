@@ -1,0 +1,127 @@
+package mysqlcheck
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+
+	"github.com/reylosql/reylo/go/e2e/dsn"
+	"github.com/reylosql/reylo/go/e2e/mysqldb"
+)
+
+func mysqlRun(t *testing.T, dsn string) {
+	ctx := context.Background()
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, s := range []string{"set foreign_key_checks=0", "truncate posts", "truncate users", "set foreign_key_checks=1"} {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bio := "hello"
+	n, err := mysqldb.InsertUserQuery{Email: "a@x", Name: "Ada", Bio: &bio, Role: mysqldb.InsertUserRoleAdmin, Balance: "12.50"}.Run(ctx, db)
+	if err != nil || n != 1 {
+		t.Fatalf("insert: %v %d", err, n)
+	}
+	if _, err := (mysqldb.InsertUserQuery{Email: "b@x", Name: "Bob", Role: mysqldb.InsertUserRoleMember, Balance: "-0.01"}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	// Edge values the statements read back.
+	if _, err := db.ExecContext(ctx, `update users set tags='a,c', score=1.5, ratio=0.25, avatar=x'00ff', born='0000-01-01', created_at='2026-12-09 06:05:12.123456', seen_at='2030-01-01 00:00:00.5', wake='-838:59:59.000000', prefs='{"k":[1,null]}', joined=2155, tiny=-128, small=65535, medium=-8388608, big_un=18446744073709551615 where email='a@x'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `update users set tags='' where email='b@x'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `insert into posts (user_id, title, body) select id, 'P1', 'b' from users where email='a@x'`); err != nil {
+		t.Fatal(err)
+	}
+	list, err := mysqldb.ListUsersQuery{}.Run(ctx, db)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list: %v %v", err, list)
+	}
+	a, err := mysqldb.GetUserQuery{ID: list[0].ID}.Run(ctx, db)
+	if err != nil || a == nil {
+		t.Fatalf("get a: %v", err)
+	}
+	if a.Bio == nil || *a.Bio != "hello" || a.Role != mysqldb.GetUserRoleAdmin || len(a.Tags) != 2 || a.Tags[1] != mysqldb.GetUserTagC || a.Balance != "12.50" || *a.Score != 1.5 || *a.Ratio != 0.25 || string(a.Avatar) != "\x00\xff" || a.Born.Year() != 0 || a.CreatedAt.Nanosecond() != 123456000 || a.SeenAt.Year() != 2030 || *a.Wake != -(838*time.Hour+59*time.Minute+59*time.Second) || string(a.Prefs) != `{"k": [1, null]}` || *a.Joined != 2155 || *a.Tiny != -128 || *a.Small != 65535 || *a.Medium != -8388608 || *a.BigUn != 18446744073709551615 {
+		b, _ := json.Marshal(a)
+		t.Fatalf("a read back as %s", b)
+	}
+	b, err := mysqldb.GetUserQuery{ID: list[1].ID}.Run(ctx, db)
+	if err != nil || b == nil || b.Bio != nil || b.Tags == nil || len(b.Tags) != 0 || b.Score != nil || b.Born != nil || b.SeenAt != nil || b.Wake != nil || b.Prefs != nil || b.BigUn != nil || b.Avatar != nil {
+		j, _ := json.Marshal(b)
+		t.Fatalf("b read back as %s (%v)", j, err)
+	}
+	none, err := mysqldb.GetUserQuery{ID: 999}.Run(ctx, db)
+	if err != nil || none != nil {
+		t.Fatalf("none: %v %v", none, err)
+	}
+	c, err := mysqldb.CountUsersQuery{}.Run(ctx, db)
+	if err != nil || c.N != 2 {
+		t.Fatalf("count: %v %v", c, err)
+	}
+	p, err := mysqldb.UserWithPostsQuery{ID: list[0].ID}.Run(ctx, db)
+	if err != nil || p.Profile.Name != "Ada" || len(p.Profile.Posts) != 1 || p.Profile.Posts[0].Title != "P1" {
+		j, _ := json.Marshal(p)
+		t.Fatalf("profile: %s %v", j, err)
+	}
+	p2, err := mysqldb.UserWithPostsQuery{ID: list[1].ID}.Run(ctx, db)
+	if err != nil || p2.Profile.Posts != nil {
+		j, _ := json.Marshal(p2)
+		t.Fatalf("profile b: %s %v", j, err)
+	}
+	// Inside a document, each value is the JSON MySQL writes there: a TIME's text there is MySQL's own,
+	// which keeps no more than a day of it (-838:59:59 is "-06:59:59.000000").
+	j, err := mysqldb.JSONValuesQuery{ID: list[0].ID}.Run(ctx, db)
+	if err != nil || j.Doc.Balance != "12.50" || *j.Doc.Tags != "a,c" || j.Doc.Avatar == nil || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || j.Doc.Created == "" {
+		b, _ := json.Marshal(j)
+		t.Fatalf("json values %s %v", b, err)
+	}
+	// A date given in a zone east of UTC is its own day, not UTC's.
+	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {
+		t.Fatal(err)
+	}
+	born, err := mysqldb.UsersBornQuery{Born: time.Date(1990, 5, 1, 0, 0, 0, 0, time.FixedZone("", 3600))}.Run(ctx, db)
+	if err != nil || len(born) != 1 || born[0].ID != list[1].ID {
+		t.Fatalf("born %v %v", born, err)
+	}
+	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
+	bulkBio := "bulk"
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+		t.Fatalf("insert rows: %d %v", n, err)
+	}
+	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
+		t.Fatalf("insert no rows: %d %v", n, err)
+	}
+	if _, err := db.ExecContext(ctx, "delete from users where email in ('c@x', 'd@x')"); err != nil {
+		t.Fatal(err)
+	}
+	var seen int
+	for r, err := range (mysqldb.UsersByRoleQuery{Role: mysqldb.UsersByRoleRoleAdmin, Since: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}).All(ctx, db) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen++
+		if len(r.Tags) != 2 {
+			t.Fatalf("tags %v", r.Tags)
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("by role: %d rows", seen)
+	}
+}
+
+// The driver gives a DATETIME as text unless the DSN sets parseTime: both work.
+func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
+func TestMySQLParseTime(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
+}

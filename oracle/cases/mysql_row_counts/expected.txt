@@ -13,7 +13,7 @@ aggregate_in_function.sql: one () -> { oldest: bigint }
 aggregate_in_order_by.sql: many () -> { name: varchar(≤20) }
 aggregate_in_subquery_only.sql: many () -> { n: bigint }
 aggregate_join.sql: one () -> { n: bigint }
-aggregate_json_arrayagg.sql: one () -> { ids: json int[]? }
+aggregate_json_arrayagg.sql: one () -> { ids: json int32[]? }
 aggregate_json_objectagg.sql: one () -> { names: json? }
 aggregate_statistics.sql: one () -> { a: double?, b: double?, c: double?, d: double?, e: double?, f: double?, g: double?, h: decimal?, i: int | bigint? }
 aggregate_union.sql: many () -> { n: bigint }

@@ -32,3 +32,6 @@ reading = ["dep:syntax"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+regex = "1"

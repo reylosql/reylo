@@ -1,5 +1,5 @@
-built_then_star.sql: many () -> { j: json { id: int }, id: int, name: varchar(≤20)?, doc: json? }
+built_then_star.sql: many () -> { j: json { id: int32 }, id: int, name: varchar(≤20)?, doc: json? }
 derived_grouped_duplicate.sql: many () -> { a: varchar(≤20)? }
 derived_renamed_duplicate.sql: many () -> { a: varchar(≤20)?, b: json? }
-star_then_built.sql: many () -> { id: int, name: varchar(≤20)?, doc: json?, j: json { id: int } }
+star_then_built.sql: many () -> { id: int, name: varchar(≤20)?, doc: json?, j: json { id: int32 } }
 with_renamed_duplicate.sql: many () -> { a: varchar(≤20)?, b: json? }

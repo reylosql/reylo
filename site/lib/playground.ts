@@ -149,7 +149,7 @@ async function typesOf(dialect: Dialect, schema: string, written: string): Promi
     const rendered = (q.type.kind === 'unknown' ? 'unknown' : (q.nullable ? orNull(renderParamType(q.type, dialect, false, q.members)) : renderParamType(q.type, dialect, false, q.members)));
     return `${ident(q.name)}: ${rendered}`;
   });
-  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, false, dialect)) : renderType(c.type, false, dialect)}`);
+  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, dialect)) : renderType(c.type, dialect)}`);
   return { params: params.length ? `{ ${params.join('; ')} }` : undefined, row: columns.length ? `{ ${columns.join('; ')} }` : 'never', cardinality: analysis.cardinality === 'at_most_one' ? 'maybeOne' : analysis.cardinality };
 }
 

@@ -97,12 +97,12 @@ test("a query defined by hand is taken as written: its statement in the database
 test("with binds a client; the parameters may be left out when the statement takes none", async () => {
   const { calls, client } = capture();
   const q = defineQuery<{ id: number }, {}, "one", "postgres">({ dialect: "postgres", ...handWritten("select :id::int", "postgres"), cardinality: "one" });
-  const get = q.with(client);
+  const get = q.bindClient(client);
   assert.equal(calls.length, 0);
   await get({ id: 1 });
   const none = defineQuery<Record<never, never>, {}, "one", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "one" });
   await none.run(client);
-  await none.with(client)();
+  await none.bindClient(client)();
   // @ts-expect-error a statement that takes parameters needs them
   await q.run(client).catch(() => {});
   assert.deepEqual(calls.slice(0, 3), [{ text: "select $1::int", values: [1] }, { text: "select 1", values: [] }, { text: "select 1", values: [] }]);

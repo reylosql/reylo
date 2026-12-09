@@ -1884,7 +1884,7 @@ impl ResolveCtx<'_> {
                 let schema = if *skips_nulls && items.iter().any(|(_, non_null)| !non_null) {
                     let mut members: Vec<Value> = Vec::new();
                     for (ty, _) in &items {
-                        let member = ty.json_schema(SchemaOptions::IN_JSON);
+                        let member = ty.json_schema(SchemaOptions::in_json(reylo_engine_core::dialect::Dialect::Postgres));
                         if !members.contains(&member) {
                             members.push(member);
                         }
@@ -1896,7 +1896,7 @@ impl ResolveCtx<'_> {
                     serde_json::json!({ "type": "array", "items": false })
                 } else {
                     let prefix: Vec<Value> = items.iter().map(|(ty, non_null)| {
-                        let schema = ty.json_schema(SchemaOptions::IN_JSON);
+                        let schema = ty.json_schema(SchemaOptions::in_json(reylo_engine_core::dialect::Dialect::Postgres));
                         if *non_null { schema } else { nullable(schema) }
                     }).collect();
                     serde_json::json!({ "type": "array", "prefixItems": prefix, "items": false, "minItems": items.len() })

@@ -67,6 +67,16 @@ export function BlogPostView({
                     <span className="bl-author-name">{author.name}</span>
                   </a>
                 ) : null}
+                {post.draft ? (
+                  <>
+                    {author ? (
+                      <span className="bl-byline-sep" aria-hidden="true">
+                        ·
+                      </span>
+                    ) : null}
+                    <span className="bl-post-draft">Draft</span>
+                  </>
+                ) : null}
                 {post.release ? (
                   <>
                     {author ? (
