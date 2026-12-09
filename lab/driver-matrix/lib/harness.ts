@@ -254,11 +254,11 @@ function isThenable(v: unknown): v is PromiseLike<unknown> {
   return v != null && (typeof v === "object" || typeof v === "function") && typeof (v as any).then === "function";
 }
 
-/** q.run(client, params), or q.with(client)(params) when via is "with". */
+/** q.run(client, params), or q.bindClient(client)(params) when via is "with". */
 export async function call(ctx: Ctx, q: any, client: Client, params?: Record<string, unknown>, via: "run" | "with" = "run"): Promise<any> {
   let r: unknown;
   try {
-    if (via === "with") r = params === undefined ? q.with(client)() : q.with(client)(params);
+    if (via === "with") r = params === undefined ? q.bindClient(client)() : q.bindClient(client)(params);
     else r = params === undefined ? q.run(client) : q.run(client, params);
   } catch (e) {
     throw new Violation(`run threw synchronously: ${describe(e)}`);

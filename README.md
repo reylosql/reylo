@@ -146,7 +146,7 @@ It resolves to the rows, shaped by how many the query can return:
 | An `insert`, `update` or `delete` without `returning` | `void` |
 | Anything else | `Row[]` |
 
-An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.with()`, `.sql`, `.raw` and `.source` ([Usage](https://reylo.dev/docs/typescript#usage)). Every query Reylo runs is published on Node's tracing channel `reylo:query`, for a tracer or a logger to subscribe to ([Observability](https://reylo.dev/docs/typescript#observability)).
+An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.bindClient()`, `.sql`, `.raw` and `.source` ([Usage](https://reylo.dev/docs/typescript#usage)). Every query Reylo runs is published on Node's tracing channel `reylo:query`, for a tracer or a logger to subscribe to ([Observability](https://reylo.dev/docs/typescript#observability)).
 
 ## What Reylo infers
 

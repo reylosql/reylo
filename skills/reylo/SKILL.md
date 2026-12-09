@@ -1,6 +1,6 @@
 ---
 name: reylo
-description: "Use in a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: writing or changing a .sql query, calling its .run(), .runSync(), .with(), or .bind(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma."
+description: "Use in a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: writing or changing a .sql query, calling its .run(), .runSync(), .bindClient(), or .bindParams(), passing it a database client, tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma."
 ---
 
 # Reylo
@@ -48,7 +48,7 @@ try {
 }
 ```
 
-On an error the database raised, `.run()` throws the driver's own error and `.try()` returns `{ error }`, where a query that succeeds gives `{ value }`. On Postgres an error aborts the transaction it is in, even one `.try()` returned. On postgres.js and Bun's `SQL`, a transaction is `db.begin(async (tx) => …)`, with `tx` passed to `.run()`. Pass `{ signal }` as the third argument to `.run()` or `.try()` (after `{}` or `undefined` for parameterless queries); `.with()`, `.runSync()` and `.trySync()` take no signal. A cancelled call rejects with `signal.reason` even on `.try()`, while any other database error still returns `{ error }` (`references/running.md` lists per-driver cancellation).
+On an error the database raised, `.run()` throws the driver's own error and `.try()` returns `{ error }`, where a query that succeeds gives `{ value }`. On Postgres an error aborts the transaction it is in, even one `.try()` returned. On postgres.js and Bun's `SQL`, a transaction is `db.begin(async (tx) => …)`, with `tx` passed to `.run()`. Pass `{ signal }` as the third argument to `.run()` or `.try()` (after `{}` or `undefined` for parameterless queries); `.bindClient()`, `.runSync()` and `.trySync()` take no signal. A cancelled call rejects with `signal.reason` even on `.try()`, while any other database error still returns `{ error }` (`references/running.md` lists per-driver cancellation).
 
 ## Before changing anything
 
@@ -92,7 +92,7 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 Open one when the task touches it:
 
 - The rarer forms of a query, in `references/writing.md`: slices, bulk inserts, constants, reusable SQL functions, JSON Schema checks, and the playground's API.
-- Running queries, in `references/running.md`: each driver's details (postgres.js and poolers, MySQL through Hyperdrive, SQLite's `.runSync()`, `STRICT` tables and quotes, ClickHouse's parameters, row counts and settings, SQL Server's batches, sign-in and `mssql` pool, and D1's `batch()`), every value type, arrays of more than one dimension, `.readOnly`, `.with()`, `.bind()`, tracing, row keys and decoders, the cache, and a schema that changes after the build.
+- Running queries, in `references/running.md`: each driver's details (postgres.js and poolers, MySQL through Hyperdrive, SQLite's `.runSync()`, `STRICT` tables and quotes, ClickHouse's parameters, row counts and settings, SQL Server's batches, sign-in and `mssql` pool, and D1's `batch()`), every value type, arrays of more than one dimension, `.readOnly`, `.bindClient()`, `.bindParams()`, tracing, row keys and decoders, the cache, and a schema that changes after the build.
 - Moving a project's Prisma Client calls from Prisma, in `references/prisma.md`.
 
 Migrations (`reylo migrate` and `reylo db`, the schema file, the lock and deploys) have a skill of their own, `reylo-migrate`: `npx skills add reylosql/reylo --skill reylo-migrate`.

@@ -18,7 +18,7 @@ export type QueryTrace = {
   readonly params: Readonly<Record<string, unknown>>;
   /**
    * True for `.runSync()` and `.trySync()`, whose calls end on `end`; false for `.run()`, `.try()`
-   * and the function `.with()` returns, whose promises settle on `asyncEnd`.
+   * and the function `.bindClient()` returns, whose promises settle on `asyncEnd`.
    */
   readonly sync: boolean;
   /** What the call returns, set before `end` when `sync`, and before `asyncEnd` otherwise. */
