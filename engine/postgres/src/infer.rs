@@ -481,6 +481,9 @@ pub enum Expr {
     /// elements are as these are ([`items_nullable`]), once `ARRAY[…]` has converted them to their
     /// common type where `converted` says how.
     Array { non_null: bool, items: Vec<Expr>, converted: Option<Box<Conversion>> },
+    /// An element `unnest` gives of the inner array: non-null where the array is a column's whose
+    /// elements the leaf probe says are never NULL, as a CHECK keeps them ([`column_items`]).
+    Unnested(Box<Expr>),
     /// The JSON a column holds read at literal keys (`doc -> 'a'`, `doc #>> '{a,b}'`): the column,
     /// the keys, whether the read gives text (`->>`, `#>>`) rather than JSON, and whether a key
     /// Postgres reads as an integer may index an array (`#>`, `#>>`). Typed and non-null as the JSON
@@ -1478,7 +1481,7 @@ fn unsure_elements(expr: Expr) -> Expr {
         Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(unsure_elements(*inner)), types),
         Expr::Every(operands, ty) => Expr::Every(each(operands), ty),
         Expr::Any(operands, ty) => Expr::Any(each(operands), ty),
-        Expr::Call(_) | Expr::Trusted(_) => Expr::Unknown,
+        Expr::Call(_) | Expr::Trusted(_) | Expr::Unnested(_) => Expr::Unknown,
         Expr::Converted(c) => {
             let Converted { values, conversion } = *c;
             Expr::Converted(Box::new(Converted { values: unsure_elements(values), conversion }))
@@ -1596,6 +1599,7 @@ fn resolve_may(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> (Fact, May) {
             (Fact { non_null: fact.non_null && fact.type_oid.is_some_and(|t| types.contains(&t)), ..fact }, may)
         }
         Expr::Array { non_null, .. } => (Fact { non_null: *non_null, type_oid: None }, May { jsonb: false, path: false }),
+        Expr::Unnested(inner) => (Fact { non_null: column_items(inner, leaves) == Some(false), type_oid: None }, May::ANYTHING),
         Expr::NotJsonb(inner) => {
             let (fact, may) = resolve_may(inner, leaves);
             (Fact { non_null: fact.non_null && !may.jsonb, ..fact }, may)
@@ -1965,9 +1969,9 @@ pub fn json_read(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<Json
 /// over a LEFT JOIN, a literal that spells NULL), `Some(false)` when every element is proven
 /// non-null. A column's array says what the leaf probe says of its elements, which a CHECK
 /// settles. A function's array, `ARRAY(SELECT …)`, an element that is itself an array
-/// (`array_agg(tags)` is two-dimensional, its elements the tags') and one that reads a column the
-/// leaf probe does not ([`Expr::Unread`]) say nothing: `None`. A `CASE`, a `coalesce` or an
-/// operator over arrays may return any operand's elements.
+/// (`array_agg(tags)` is two-dimensional, its elements the tags', which [`collected_items`] reads)
+/// and one that reads a column the leaf probe does not ([`Expr::Unread`]) say nothing: `None`. A
+/// `CASE`, a `coalesce` or an operator over arrays may return any operand's elements.
 pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> Option<bool> {
     match expr {
         Expr::Array { items, converted, .. } => match converted {
@@ -2004,7 +2008,7 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
         // A column's array holds what the leaf probe says of its elements, which a CHECK settles
         // (`array_position(tags, NULL) IS NULL`), so `coalesce(tags, '{}')` keeps it.
         Expr::Leaf(i) => leaves.and_then(|l| l.get(*i)).and_then(|c| c.nullable_items),
-        Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) | Expr::Row(..) | Expr::JsonPath { .. } => None,
+        Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) | Expr::Row(..) | Expr::JsonPath { .. } | Expr::Unnested(_) => None,
         // A user's overload may return any elements.
         Expr::Call(call) => match (call.fact(leaves), &call.claim) {
             (None, _) | (Some(_), Claim::NonNull(_) | Claim::Nullable(_)) => None,
@@ -2014,6 +2018,38 @@ pub fn items_nullable(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array:
             (Some(_), Claim::Removed(false)) => call.args.first().and_then(|a| items_nullable(a, leaves, is_array)),
         },
         Expr::Trusted(t) => items_nullable(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves, is_array),
+    }
+}
+
+/// What the leaf probe says of the elements of a column's array (`tags`, or `tags` in a `CASE` arm
+/// that runs only where it is not NULL): `None` for any other expression.
+fn column_items(expr: &Expr, leaves: Option<&[DescribedColumn]>) -> Option<bool> {
+    match expr {
+        Expr::Leaf(i) => leaves?.get(*i)?.nullable_items,
+        Expr::Narrowed(inner) => column_items(inner, leaves),
+        _ => None,
+    }
+}
+
+/// What an array of arrays the statement builds says of its innermost elements, where it collects
+/// arrays ([`Nesting::element`]): `array_agg(tags)`, `ARRAY[tags, tags]` and their nested rows hold
+/// the elements of every array they collect, so each says what [`items_nullable`] says of its own,
+/// and a NULL array adds none, since `ARRAY[…]` skips it and `array_agg` refuses it. Any other
+/// array says nothing: `None`.
+pub fn collected_items(expr: &Expr, leaves: Option<&[DescribedColumn]>, is_array: &dyn Fn(u32) -> bool) -> Option<bool> {
+    let each = |items: &[Expr]| join_items(items.iter().map(|item| match item {
+        Expr::Array { .. } => collected_items(item, leaves, is_array),
+        _ => items_nullable(item, leaves, is_array),
+    }));
+    match expr {
+        Expr::Array { items, converted: None, .. } => each(items),
+        Expr::Nullable(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) => collected_items(inner, leaves, is_array),
+        Expr::Call(call) => match (call.fact(leaves), &call.claim) {
+            (Some(_), Claim::Array(_)) => each(&call.args),
+            _ => None,
+        },
+        Expr::Trusted(t) => collected_items(if t.holds(leaves) { &t.then } else { &t.otherwise }, leaves, is_array),
+        _ => None,
     }
 }
 
@@ -2114,7 +2150,7 @@ fn array_items(items: &[Expr], leaves: Option<&[DescribedColumn]>, is_array: &dy
 fn reads_unread(expr: &Expr) -> bool {
     match expr {
         Expr::Unread(_) => true,
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_unread(inner),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) | Expr::Unnested(inner) => reads_unread(inner),
         Expr::JsonPath { base, .. } => reads_unread(base),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_unread),
         Expr::Array { items, .. } => items.iter().any(reads_unread),
@@ -2130,7 +2166,7 @@ fn reads_unread(expr: &Expr) -> bool {
 pub fn named_types(expr: &Expr, leaves: Option<&[DescribedColumn]>, out: &mut Vec<u32>) {
     out.extend(resolve(expr, leaves).type_oid);
     match expr {
-        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => named_types(inner, leaves, out),
+        Expr::Nullable(inner) | Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::TypedAs(inner, _) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) | Expr::Unnested(inner) => named_types(inner, leaves, out),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().for_each(|o| named_types(o, leaves, out)),
         Expr::Array { items, .. } => items.iter().for_each(|i| named_types(i, leaves, out)),
         Expr::Call(call) => call.args.iter().for_each(|a| named_types(a, leaves, out)),
@@ -2433,6 +2469,7 @@ fn elements_not_jsonb(expr: Expr) -> Expr {
         Expr::TypedAs(inner, at) => Expr::TypedAs(Box::new(elements_not_jsonb(*inner)), at),
         Expr::NotRow(inner, overloads) => Expr::NotRow(Box::new(elements_not_jsonb(*inner)), overloads),
         Expr::CastsToPath(inner, types) => Expr::CastsToPath(Box::new(elements_not_jsonb(*inner)), types),
+        unnested @ Expr::Unnested(_) => unnested,
         Expr::Call(mut call) => {
             call.args = match call.claim {
                 Claim::Array(_) => call.args.into_iter().map(|item| match item {
@@ -3189,12 +3226,12 @@ impl Reader<'_> {
             // array itself (`array[tags]`, `array['{NULL}'::int[]]`) makes the array one of more
             // dimensions, whose elements unnest gives, NULL ones among them; a string literal,
             // read as text, takes the type of the elements beside it, an array only where one of
-            // them is. Any other array may hold NULL elements whatever its column says.
+            // them is. A column's array gives the elements the column holds ([`Expr::Unnested`]).
             (Dialect::Postgres, "unnest", 1) if self.trust.builtin("unnest") => match array_elements(&f.args[0]) {
                 Some(elements) => Expr::Every(elements.into_iter().map(|e| Expr::Guarded(Box::new(self.read(e)), POSTGRES_SCALARS)).collect(), Ty::Unknown),
                 // An enum's labels, each a value.
                 None if self.enum_range(&f.args[0]) => Expr::NonNull(None),
-                None => Expr::Unknown,
+                None => Expr::Unnested(Box::new(self.read(&f.args[0]))),
             },
             (Dialect::Postgres, POSTGRES_ENUM_RANGE, 1 | 2) if self.trust.builtin(POSTGRES_ENUM_RANGE) => Expr::Array { non_null: true, items: Vec::new(), converted: None },
             // A range's constructor answers a range whatever its arguments; a multirange's, of
@@ -5864,7 +5901,7 @@ fn reads_leaf(expr: &Expr) -> bool {
         Expr::Leaf(_) | Expr::Row(..) | Expr::TypedAs(..) => true,
         Expr::Nullable(inner) => reads_leaf(inner),
         Expr::Every(operands, _) | Expr::Any(operands, _) => operands.iter().any(reads_leaf),
-        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) => reads_leaf(inner),
+        Expr::Guarded(inner, _) | Expr::NotJsonb(inner) | Expr::NotJsonbItems(inner) | Expr::Narrowed(inner) | Expr::NotRow(inner, _) | Expr::CastsToPath(inner, _) | Expr::Unnested(inner) => reads_leaf(inner),
         Expr::JsonPath { base, .. } => reads_leaf(base),
         Expr::Array { items, .. } => items.iter().any(reads_leaf),
         Expr::NonNull(_) | Expr::Unknown | Expr::Unread(_) => false,
