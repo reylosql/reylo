@@ -57,8 +57,9 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, or a built-in
-                           generator
+  generate [generator]     Run generators from .reylo.yaml, a command after --,
+                           or a built-in generator
+    -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
   migrate <command>        Write, check and run migrations
@@ -470,14 +471,15 @@ reylo db introspect --schema app
 
 ## `reylo generate`
 
-Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml` or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
+Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
 
-Run every configured generator, name one, or scope `queries` to matching paths:
+Run every configured generator, name one, scope `queries` to matching paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
 
 ```sh
 reylo generate
 reylo generate zod
 reylo generate zod 'src/queries/**/*.sql'
+reylo generate 'src/queries/**/*.sql' -- node scripts/gen-zod.ts
 reylo generate --url "$STAGING_DATABASE_URL"
 ```
 

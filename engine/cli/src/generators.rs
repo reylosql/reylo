@@ -1,15 +1,15 @@
-//! Third-party code generators configured under `generators:` in `.reylo.yaml`, run by
-//! `reylo generate` over one-shot NDJSON JSON-RPC 2.0 on stdio.
+//! Third-party code generators configured under `generators:` in `.reylo.yaml` or passed directly
+//! after `--` (`reylo generate [<paths>...] -- <command> [<args>...]`), run over one-shot NDJSON
+//! JSON-RPC 2.0 on stdio.
 //!
 //! Each generator receives the full `SchemaDescriptor` (with RTD `Type` on every column) and the
 //! analyzed `QueryEntry[]` (with RTD `StatementDescriptor` on every query), writes its own files
-//! directly relative to the project root, and replies with one JSON-RPC 2.0 response line.
+//! directly, and replies with one JSON-RPC 2.0 response line.
 
 use crate::analyze::{check, failed_at, reported, Session};
 use reylo_engine::project::{self, Project};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
-use reylo_engine_core::config::Generator;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
 use reylo_migrate::commands::paint;
@@ -69,12 +69,32 @@ fn is_path_like(arg: &str, cwd: &Path) -> bool {
         || cwd.join(arg).exists()
 }
 
-/// Runs either every configured generator or one named custom generator, optionally scoping
-/// `queries` to matching paths/globs.
+/// One generator invocation: either a named entry from `.reylo.yaml` (run from `project.root`) or
+/// an ad-hoc `-- <command> [<args>...]` invocation (run from the caller's `cwd`).
+struct Target<'a> {
+    name: Option<&'a str>,
+    command: &'a [String],
+    options: Option<&'a Map<String, Value>>,
+    work_dir: &'a Path,
+}
+
+/// Runs configured generators, one named generator, or an ad-hoc command passed after `--`,
+/// optionally scoping `queries` to matching paths/globs.
 pub fn run(args: &[String]) -> i32 {
+    let (before_dash, adhoc_cmd) = match args.iter().position(|a| a == "--") {
+        Some(pos) => (&args[..pos], Some(&args[pos + 1..])),
+        None => (args, None),
+    };
+    if let Some(cmd) = adhoc_cmd {
+        if cmd.is_empty() {
+            eprintln!("reylo generate: -- needs a command to run, as reylo generate -- node scripts/gen.ts");
+            return 2;
+        }
+    }
+
     let mut url: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut rest = args.iter();
+    let mut rest = before_dash.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--url" => match rest.next() {
@@ -106,16 +126,26 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("reylo generate: {notice}");
     }
 
-    // Resolve which configured generators to run and which positional args are query paths/globs.
-    let (selected, paths): (Vec<(&str, &Generator)>, &[String]) = if let Some((first, tail)) = positional.split_first() {
+    // Resolve which generators to run and which positional args are query paths/globs.
+    let (selected, paths): (Vec<Target<'_>>, &[String]) = if let Some(cmd) = adhoc_cmd {
+        (vec![Target { name: None, command: cmd, options: None, work_dir: &cwd }], &positional)
+    } else if let Some((first, tail)) = positional.split_first() {
         if let Some(gen) = project.config.generators.get(first.as_str()) {
-            (vec![(first.as_str(), gen)], tail)
+            (vec![Target { name: Some(first.as_str()), command: gen.command(), options: gen.options(), work_dir: &project.root }], tail)
         } else if matches!(first.as_str(), "typescript" | "rust-sqlx") {
             eprintln!("reylo generate: built-in generator `{first}` must be named first (`reylo generate {first} ... --out <file>`) and does not take --url");
             return 2;
         } else if !project.config.generators.is_empty() && is_path_like(first, &cwd) {
             // Positional arg is a path or glob: run every configured generator scoped to those paths.
-            (project.config.generators.iter().map(|(k, v)| (k.as_str(), v)).collect(), &positional)
+            (
+                project
+                    .config
+                    .generators
+                    .iter()
+                    .map(|(k, v)| Target { name: Some(k.as_str()), command: v.command(), options: v.options(), work_dir: &project.root })
+                    .collect(),
+                &positional,
+            )
         } else {
             let names = if project.config.generators.is_empty() {
                 "typescript or rust-sqlx".to_string()
@@ -131,7 +161,15 @@ pub fn run(args: &[String]) -> i32 {
         println!("{}", crate::GENERATE_USAGE);
         return 2;
     } else {
-        (project.config.generators.iter().map(|(k, v)| (k.as_str(), v)).collect(), &[])
+        (
+            project
+                .config
+                .generators
+                .iter()
+                .map(|(k, v)| Target { name: Some(k.as_str()), command: v.command(), options: v.options(), work_dir: &project.root })
+                .collect(),
+            &[],
+        )
     };
 
     // Resolve the database URL and dialect.
@@ -208,7 +246,7 @@ async fn run_all(
     base: &Path,
     sql_paths: &[PathBuf],
     scoped: bool,
-    selected: &[(&str, &Generator)],
+    selected: &[Target<'_>],
 ) -> i32 {
     let mut session = match open_session(project, dialect, url, given, base).await {
         Ok(session) => session,
@@ -269,7 +307,7 @@ async fn run_all(
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
     let mut failed = false;
-    for &(name, generator) in selected {
+    for target in selected {
         let params = GenerateParams {
             version: 1,
             reylo_version: env!("CARGO_PKG_VERSION"),
@@ -278,25 +316,42 @@ async fn run_all(
             scoped,
             schema: &schema,
             queries: &queries,
-            options: generator.options(),
+            options: target.options,
         };
-        match invoke_generator(name, generator.command(), &project.root, &child_env, &params) {
+        let label = target.name.unwrap_or_else(|| {
+            target
+                .command
+                .first()
+                .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+                .or_else(|| target.command.first().map(String::as_str))
+                .unwrap_or("generator")
+        });
+        match invoke_generator(label, target.command, target.work_dir, &project.root, &child_env, &params) {
             Ok(result) => {
                 for warning in &result.warnings {
-                    eprintln!("{} {name}: {warning}", paint("yellow", "!"));
+                    match target.name {
+                        Some(name) => eprintln!("{} {name}: {warning}", paint("yellow", "!")),
+                        None => eprintln!("{} {warning}", paint("yellow", "!")),
+                    }
                 }
                 if result.files.is_empty() {
-                    println!("{} {name}", paint("green", "✓"));
+                    println!("{} {label}", paint("green", "✓"));
                 } else {
                     for file in &result.files {
                         let p = Path::new(file);
-                        let display = if p.is_absolute() { shown(cwd, p) } else { shown(cwd, &project.root.join(p)) };
-                        println!("{} {name}: wrote {display}", paint("green", "✓"));
+                        let display = if p.is_absolute() { shown(cwd, p) } else { shown(cwd, &target.work_dir.join(p)) };
+                        match target.name {
+                            Some(name) => println!("{} {name}: wrote {display}", paint("green", "✓")),
+                            None => println!("{} wrote {display}", paint("green", "✓")),
+                        }
                     }
                 }
             }
             Err(message) => {
-                eprintln!("{} {name}: {message}", paint("bold red", "✗"));
+                match target.name {
+                    Some(name) => eprintln!("{} {name}: {message}", paint("bold red", "✗")),
+                    None => eprintln!("{} {message}", paint("bold red", "✗")),
+                }
                 failed = true;
             }
         }
@@ -335,24 +390,24 @@ fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<V
 /// Builds a `Command` for `(program, args)`. On Windows, resolves `.cmd`/`.bat` shims (such as
 /// `npx`, `pnpm`, `yarn`, or `node_modules/.bin/*`) via `PATH` + `PATHEXT` and runs them through
 /// `cmd.exe /d /c`.
-fn build_command(program: &str, args: &[String], root: &Path, env: &HashMap<String, String>) -> Command {
+fn build_command(program: &str, args: &[String], work_dir: &Path, project_root: &Path, env: &HashMap<String, String>) -> Command {
     #[cfg(windows)]
     {
-        if let Some(resolved) = resolve_windows_program(program, root, env) {
+        if let Some(resolved) = resolve_windows_program(program, work_dir, env) {
             let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
             if ext == "cmd" || ext == "bat" {
                 let mut cmd = Command::new("cmd.exe");
                 cmd.arg("/d").arg("/c").arg(&resolved).args(args);
-                cmd.current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+                cmd.current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
                 return cmd;
             }
             let mut cmd = Command::new(resolved);
-            cmd.args(args).current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+            cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
             return cmd;
         }
     }
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(root).envs(env).env("REYLO_PROJECT_ROOT", root);
+    cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
     cmd
 }
 
@@ -397,7 +452,8 @@ fn resolve_windows_program(program: &str, root: &Path, env: &HashMap<String, Str
 pub(crate) fn invoke_generator(
     name: &str,
     command: &[String],
-    root: &Path,
+    work_dir: &Path,
+    project_root: &Path,
     env: &HashMap<String, String>,
     params: &GenerateParams<'_>,
 ) -> Result<GenerateResult, String> {
@@ -411,7 +467,7 @@ pub(crate) fn invoke_generator(
     let mut payload = serde_json::to_string(&request).map_err(|e| format!("failed to serialize generate request: {e}"))?;
     payload.push('\n');
 
-    let mut child = build_command(program, args, root, env)
+    let mut child = build_command(program, args, work_dir, project_root, env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -557,7 +613,7 @@ mod tests {
                 "-c".to_string(),
                 r#"read -r line; printf '{"jsonrpc":"2.0","id":1,"result":{"files":["out.txt"],"warnings":["heads up"]}}\n'"#.to_string(),
             ];
-            let res = invoke_generator("demo", &cmd, &dir, &HashMap::new(), &params).unwrap();
+            let res = invoke_generator("demo", &cmd, &dir, &dir, &HashMap::new(), &params).unwrap();
             assert_eq!(res.files, vec!["out.txt"]);
             assert_eq!(res.warnings, vec!["heads up"]);
 
@@ -568,7 +624,7 @@ mod tests {
                 "-c".to_string(),
                 r#"cat >/dev/null; printf '{"jsonrpc":"2.0","id":1,"result":null}\n'"#.to_string(),
             ];
-            let res = invoke_generator("eof-null", &eof_null_cmd, &dir, &HashMap::new(), &params).unwrap();
+            let res = invoke_generator("eof-null", &eof_null_cmd, &dir, &dir, &HashMap::new(), &params).unwrap();
             assert!(res.files.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -596,11 +652,11 @@ mod tests {
                 "-c".to_string(),
                 r#"read -r line; printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}\n'"#.to_string(),
             ];
-            let err = invoke_generator("bad", &err_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            let err = invoke_generator("bad", &err_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("boom"), "{err}");
 
             let noisy_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; echo "hello from console.log""#.to_string()];
-            let err = invoke_generator("noisy", &noisy_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            let err = invoke_generator("noisy", &noisy_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("stderr"), "{err}");
 
             // A child that prints >128 KB of non-JSON to stdout must not deadlock on child.wait().
@@ -609,15 +665,15 @@ mod tests {
                 "-c".to_string(),
                 r#"read -r line; i=0; while [ $i -lt 2000 ]; do echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; i=$((i+1)); done"#.to_string(),
             ];
-            let err = invoke_generator("flood", &flood_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            let err = invoke_generator("flood", &flood_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("stderr"), "{err}");
 
             // Missing or non-string `jsonrpc` version must be rejected.
             let missing_ver_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; printf '{"id":1,"result":{}}\n'"#.to_string()];
-            let err = invoke_generator("missing-ver", &missing_ver_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            let err = invoke_generator("missing-ver", &missing_ver_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("jsonrpc"), "{err}");
             let bad_ver_cmd = vec!["sh".to_string(), "-c".to_string(), r#"read -r line; printf '{"jsonrpc":2,"id":1,"result":{}}\n'"#.to_string()];
-            let err = invoke_generator("bad-ver", &bad_ver_cmd, &dir, &HashMap::new(), &params).unwrap_err();
+            let err = invoke_generator("bad-ver", &bad_ver_cmd, &dir, &dir, &HashMap::new(), &params).unwrap_err();
             assert!(err.contains("jsonrpc"), "{err}");
         }
     }

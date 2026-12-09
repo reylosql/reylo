@@ -1773,6 +1773,15 @@ impl<'a> Engine<'a> {
                 self.prewarm(probe);
             }
         }
+        // The widths of the items a `*` shows several of ([`Engine::star_spans`]).
+        for read in infer::item_reads(sql).map(|(reads, _)| reads).unwrap_or_default() {
+            let infer::ItemRead::Star { items: Some(items) } = read else { continue };
+            if items.len() > 1 {
+                for probe in items.iter().filter_map(|(name, _)| jsonshape::item_star_probe(sql, name.as_deref()?)) {
+                    self.prewarm(&probe);
+                }
+            }
+        }
         if let (true, Some(trust), Some(columns)) = (self.pinned.get(), trust, columns) {
             self.prewarmed.borrow_mut().insert(sql.to_string());
             for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns).statements() {
@@ -1863,26 +1872,53 @@ impl<'a> Engine<'a> {
         if places.len() != reads.len() {
             return Some(none);
         }
+        let spans = self.star_spans(sql, &reads, &places, trust)?;
+        // Each column read straight from an item: by its name there, and whether `coalesce(…, '[]')` defaults it.
+        // Each column read straight from an item, by its name there, whether `coalesce(…, '[]')`
+        // defaults it, and for one a `*` shows, the name its item goes by.
+        let mut wanted: Vec<(usize, usize, &str, bool, Option<&str>)> = Vec::new();
+        for ((read, place), spans) in reads.iter().zip(&places).zip(&spans) {
+            match (read, place) {
+                (infer::ItemRead::Column { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), false, None)),
+                (infer::ItemRead::Defaulted { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), true, None)),
+                // A `*` reads each of an item's columns by the name the result gives it.
+                (infer::ItemRead::Star { items: Some(items) }, _) => {
+                    for ((name, _), (item, span)) in items.iter().zip(spans) {
+                        let infer::Item::Query(item) = item else { continue };
+                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false, name.as_deref())));
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut out = none;
         let mut pending = false;
-        for (read, place) in reads.iter().zip(places) {
-            for at in place.into_iter().flatten() {
-                let col = &described[at];
-                let (item, column, defaulted) = match read {
-                    infer::ItemRead::Column { item, column } if json(col) => (*item, column.as_str(), false),
-                    infer::ItemRead::Defaulted { item, column } if json(col) => (*item, column.as_str(), true),
-                    infer::ItemRead::Star { item: Some(item) } if json(col) => (*item, col.name.as_str(), false),
-                    _ => continue,
-                };
-                match self.item_built(&queries[item], column, self.row_or_rows(col.type_oid), trust, columns, params, depth) {
-                    Some(found) => {
-                        out[at] = found.and_then(|b| match defaulted {
-                            false => Some(b),
-                            true => jsonshape::is_list(&b.ty).then_some(jsonshape::Built { non_null: true, ..b }),
-                        })
+        for (at, item, column, defaulted, star) in wanted {
+            let col = &described[at];
+            if !json(col) {
+                continue;
+            }
+            match self.item_built(&queries[item], column, self.row_or_rows(col.type_oid), trust, columns, params, depth) {
+                // A LATERAL item's column a `*` shows is what `item.column` is over the statement's
+                // FROM and WHERE, which reads the item in its own context ([`jsonshape::plan`]).
+                Some(None) if queries[item].lateral && star.is_some() => {
+                    let Some(probe) = star.and_then(|name| jsonshape::column_probe(sql, name, column)) else { continue };
+                    match self.probe(&probe, trust) {
+                        Some(Some(found)) if found.columns.len() == 1 => match self.shaped_columns(&probe, &found.columns, trust, columns, params) {
+                            Some(mut shaped) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
+                            None => pending = true,
+                        },
+                        Some(_) => {}
+                        None => pending = true,
                     }
-                    None => pending = true,
                 }
+                Some(found) => {
+                    out[at] = found.and_then(|b| match defaulted {
+                        false => Some(b),
+                        true => jsonshape::is_list(&b.ty).then_some(jsonshape::Built { non_null: true, ..b }),
+                    })
+                }
+                None => pending = true,
             }
         }
         if pending {
@@ -1926,6 +1962,45 @@ impl<'a> Engine<'a> {
             }
         }
         Some(crate::analysis::places(&widths, count))
+    }
+
+    /// For each `*` among `reads` ([`infer::ItemRead::Star`]), the columns each of its items is,
+    /// among the `*`'s own (`places`): one item's are all of them; of several, each item is as wide
+    /// as the server describes `SELECT <item>.*` over the statement's FROM, and one of unknown width
+    /// takes what the others leave ([`crate::analysis::places`]), as a target among targets does.
+    /// Empty for every other read, and for a `*` whose items are not known.
+    #[allow(clippy::type_complexity)]
+    fn star_spans(&self, sql: &str, reads: &[infer::ItemRead], places: &[Option<std::ops::Range<usize>>], trust: &Trust) -> Lazy<Vec<Vec<(infer::Item, Option<std::ops::Range<usize>>)>>> {
+        let mut out = Vec::with_capacity(reads.len());
+        let mut pending = false;
+        for (read, place) in reads.iter().zip(places) {
+            let (infer::ItemRead::Star { items: Some(items) }, Some(place)) = (read, place) else {
+                out.push(Vec::new());
+                continue;
+            };
+            if let [(_, item)] = items.as_slice() {
+                out.push(vec![(*item, Some(place.clone()))]);
+                continue;
+            }
+            let mut widths = Vec::with_capacity(items.len());
+            // An item of no name has no `SELECT <item>.*` to describe: its width is what the others leave.
+            for (name, _) in items {
+                widths.push(match name.as_deref().and_then(|name| jsonshape::item_star_probe(sql, name)).map(|probe| self.probe(&probe, trust)) {
+                    Some(Some(described)) => described.map(|d| d.columns.len()),
+                    Some(None) => {
+                        pending = true;
+                        None
+                    }
+                    None => None,
+                });
+            }
+            let spans = crate::analysis::places(&widths, place.len()).into_iter().map(|span| span.map(|s| place.start + s.start..place.start + s.end));
+            out.push(items.iter().map(|(_, item)| *item).zip(spans).collect());
+        }
+        if pending {
+            return None;
+        }
+        Some(out)
     }
 
     /// Whether a type is a row, or an array of rows, as opposed to anything else a probe's column holds.
@@ -2849,6 +2924,7 @@ impl<'a> Engine<'a> {
         if places.len() != reads.len() {
             return Some(Vec::new());
         }
+        let spans = self.star_spans(sql, &reads, &places, trust)?;
         // The subqueries joined LEFT on `true` that return exactly one row, which the join never
         // pads with NULLs ([`infer::ItemQuery::paired`]).
         let mut exact: HashSet<usize> = HashSet::new();
@@ -2868,11 +2944,11 @@ impl<'a> Engine<'a> {
         // the table before it (`left join lateral (select o.customer …) x`).
         let unsettled = |item: usize, name: &str| nulled(item).then(|| (None, ItemColumn { name: name.to_string(), nullable: true, document: None, values: None }));
         let mut out = vec![None; count];
-        for (read, place) in reads.into_iter().zip(places) {
+        for ((read, place), spans) in reads.into_iter().zip(places).zip(spans) {
             let Some(place) = place else { continue };
             let at = place.start;
             match read {
-                ItemRead::Other | ItemRead::Table | ItemRead::Defaulted { .. } | ItemRead::TableStar => {}
+                ItemRead::Other | ItemRead::Table | ItemRead::Defaulted { .. } => {}
                 ItemRead::Column { item, column } => {
                     let mut named = settled.get(&item).into_iter().flatten().filter(|c| c.name == column);
                     out[at] = match (named.next(), named.next()) {
@@ -2893,62 +2969,53 @@ impl<'a> Engine<'a> {
                         _ => items.iter().find_map(|item| unsettled(*item, column.as_str())),
                     };
                 }
-                // Each item's columns in turn, where each was described whole and they fill the
-                // star's width; else what their provenance says.
-                ItemRead::Stars { items } => {
-                    let each: Option<Vec<(usize, &Vec<ItemColumn>)>> = items.iter().map(|item| Some((*item, settled.get(item).filter(|_| whole.contains(item))?))).collect();
-                    match each.filter(|each| each.iter().map(|(item, columns)| columns.len() + queries[*item].extra).sum::<usize>() == place.len()) {
-                        Some(each) => {
-                            let mut at = place.start;
-                            for (item, columns) in each {
-                                for c in columns {
-                                    out[at] = Some(answer(item, c));
-                                    at += 1;
+                // Each item's columns of a `*`, where it was described whole and fills its share: a
+                // WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
+                ItemRead::Star { .. } => {
+                    let star = place.clone();
+                    for (item, span) in spans {
+                        let infer::Item::Query(item) = item else { continue };
+                        let Some(place) = span else {
+                            // Where an outer join nulls an item whose columns the `*`'s are not told
+                            // apart from, any of them may be one of its, which provenance may trace to
+                            // a table the join does not null (a LATERAL item's column of the table
+                            // before it).
+                            if nulled(item) {
+                                for at in star.clone() {
+                                    out[at] = Some((None, ItemColumn { name: names[at].to_string(), nullable: true, document: None, values: None }));
                                 }
-                                at += queries[item].extra;
                             }
-                        }
-                        // Where an outer join nulls one of the items, any column may be one of its,
-                        // which provenance may trace to a table the join does not null (a LATERAL
-                        // item's column of the table before it).
-                        None if items.iter().any(|item| nulled(*item)) => {
-                            for at in place {
-                                out[at] = Some((None, ItemColumn { name: names[at].to_string(), nullable: true, document: None, values: None }));
+                            continue;
+                        };
+                        match settled.get(&item).filter(|columns| whole.contains(&item) && columns.len() + queries[item].extra == place.len()) {
+                            Some(columns) => {
+                                for (at, c) in place.zip(columns) {
+                                    out[at] = Some(answer(item, c));
+                                }
                             }
+                            // A subquery settled in part: each column by its name, the others left to their provenance.
+                            None => match settled.get(&item).filter(|_| partly.contains(&item)) {
+                                Some(columns) => {
+                                    let span = &names[place.clone()];
+                                    for (at, name) in place.zip(span) {
+                                        // A name two columns share says which of them it is no more than the settled columns do.
+                                        let shared = span.iter().filter(|n| *n == name).count() > 1;
+                                        let mut named = columns.iter().filter(|c| c.name == *name);
+                                        out[at] = match (shared, named.next(), named.next()) {
+                                            (false, Some(found), None) => Some(answer(item, found)),
+                                            _ => unsettled(item, name),
+                                        };
+                                    }
+                                }
+                                None => {
+                                    for at in place {
+                                        out[at] = unsettled(item, names[at]);
+                                    }
+                                }
+                            },
                         }
-                        None => {}
                     }
                 }
-                // A WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
-                ItemRead::Star { item } => match item.and_then(|item| Some((item, settled.get(&item).filter(|columns| whole.contains(&item) && columns.len() + queries[item].extra == place.len())?))) {
-                    Some((item, columns)) => {
-                        for (at, c) in place.zip(columns) {
-                            out[at] = Some(answer(item, c));
-                        }
-                    }
-                    // A subquery settled in part: each column by its name, the others left to their provenance.
-                    None => match item.filter(|item| partly.contains(item)).and_then(|item| Some((item, settled.get(&item)?))) {
-                        Some((item, columns)) => {
-                            let span = &names[place.clone()];
-                            for (at, name) in place.zip(span) {
-                                // A name two columns share says which of them it is no more than the settled columns do.
-                                let shared = span.iter().filter(|n| *n == name).count() > 1;
-                                let mut named = columns.iter().filter(|c| c.name == *name);
-                                out[at] = match (shared, named.next(), named.next()) {
-                                    (false, Some(found), None) => Some(answer(item, found)),
-                                    _ => unsettled(item, name),
-                                };
-                            }
-                        }
-                        None => {
-                            if let Some(item) = item {
-                                for at in place {
-                                    out[at] = unsettled(item, names[at]);
-                                }
-                            }
-                        }
-                    },
-                },
             }
         }
         Some(out)
@@ -2991,16 +3058,19 @@ impl<'a> Engine<'a> {
         if places.len() != reads.len() {
             return Some(none);
         }
-        // A `*` over such a query ends with the columns its clauses add.
+        let spans = self.star_spans(sql, &reads, &places, trust)?;
+        // A `*`'s columns of such a query end with the columns its clauses add.
         let mut at: Vec<Option<(usize, String)>> = vec![None; count];
-        for (read, place) in reads.iter().zip(places) {
-            let Some(place) = place else { continue };
-            match read {
-                ItemRead::Column { item, column } => at[place.start] = Some((*item, column.clone())),
-                ItemRead::Star { item: Some(item) } => {
-                    if let Some((_, names)) = added(*item).filter(|(_, names)| names.len() <= place.len()) {
-                        for (slot, name) in at[place.end - names.len()..place.end].iter_mut().zip(names) {
-                            *slot = Some((*item, name));
+        for ((read, place), spans) in reads.iter().zip(&places).zip(spans) {
+            match (read, place) {
+                (ItemRead::Column { item, column }, Some(place)) => at[place.start] = Some((*item, column.clone())),
+                (ItemRead::Star { .. }, _) => {
+                    for (item, place) in spans {
+                        let (infer::Item::Query(item), Some(place)) = (item, place) else { continue };
+                        if let Some((_, names)) = added(item).filter(|(_, names)| names.len() <= place.len()) {
+                            for (slot, name) in at[place.end - names.len()..place.end].iter_mut().zip(names) {
+                                *slot = Some((item, name));
+                            }
                         }
                     }
                 }
@@ -3638,11 +3708,13 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
     // Each target's columns by its place ([`crate::analysis::places`]): one `*` is what the others leave, and
     // a column of none, as between two of them, owns nothing.
     let star = |r: &infer::ItemRead| r.is_star();
+    // A `*` of tables alone is their columns, each its own as a bare reference to it is.
+    let tables = |r: &infer::ItemRead| matches!(r, infer::ItemRead::Star { items: Some(items) } if items.iter().all(|(_, item)| *item == infer::Item::Table));
     let Some(reads) = infer::target_reads(sql) else { return vec![false; count] };
     let widths: Vec<Option<usize>> = reads.iter().map(|r| (!star(r)).then_some(1)).collect();
     let mut out = vec![false; count];
     for (read, place) in reads.iter().zip(crate::analysis::places(&widths, count)) {
-        if let (Some(place), infer::ItemRead::TableStar | infer::ItemRead::Table) = (place, read) {
+        if let Some(place) = place.filter(|_| tables(read) || matches!(read, infer::ItemRead::Table)) {
             out[place].fill(true);
         }
     }

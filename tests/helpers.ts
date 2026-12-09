@@ -365,11 +365,26 @@ function sameTypescript(root: string, name: string, content: string, module: str
   if (run.stdout !== expected) throw new Error(`reylo analyze --format typescript prints ${name} otherwise than the content mapper declares it:\n--- content mapper\n${expected}--- reylo analyze\n${run.stdout}`);
 }
 
-/** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for. */
+/**
+ * TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for.
+ *
+ * `initialize` declares that the client registers file watchers, as an editor does, so the server registers its watchers with the client and starts none of its own. The client only records those registrations and sends no `workspace/didChangeWatchedFiles`, so a test that edits a file on disk tells the server itself. The server's own watcher, which it starts on Windows and macOS for a client that cannot watch, can leave `shutdown` unanswered on Windows, its close stuck cancelling a directory read; on Linux the server has none, so every platform runs the same.
+ */
 export function languageServer(root: string, settings: object | null = null) {
   const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  // The methods the server has registered with the client: `workspace/didChangeWatchedFiles` for the files it watches.
+  const registered = new Set<string>();
   // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
-  const server = rpc("the language server", child, { answer: (method, params: any) => (method === "workspace/configuration" ? params.items.map(() => settings) : null), errors: "result" });
+  const answer = (method: string, params: any) => {
+    if (method === "client/registerCapability") for (const registration of params.registrations) registered.add(registration.method);
+    return method === "workspace/configuration" ? params.items.map(() => settings) : null;
+  };
+  const server = rpc("the language server", child, { answer, errors: "result" });
+  const request = (method: string, params: any) => {
+    if (method !== "initialize") return server.request(method, params);
+    const capabilities = params.capabilities ?? {};
+    return server.request(method, { ...params, capabilities: { ...capabilities, workspace: { ...capabilities.workspace, didChangeWatchedFiles: { dynamicRegistration: true } } } });
+  };
   // The child ends whatever shutdown does, and one that has already failed a request is ended without
   // a shutdown that would only fail too, in place of the failure that says why.
   const close = async () => {
@@ -382,7 +397,7 @@ export function languageServer(root: string, settings: object | null = null) {
       await server.end();
     }
   };
-  return { request: server.request, notify: server.notify, close };
+  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles") };
 }
 
 /**

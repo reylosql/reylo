@@ -7,3 +7,4 @@ create table docs (payload jsonb not null, note text);
 create table nothing ();
 create type empty as ();
 create type pair as (x text, y text);
+create function dag_docs() returns setof docs language sql as $$ select * from docs $$;

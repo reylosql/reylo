@@ -466,7 +466,7 @@ Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrel
 
 **Through a `with` query or a subquery**
 
-JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, a bare `*` over several FROM items, or a statement that selects a `(row).*`, it becomes `Json`.
+JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, or a `*` over a join that merges columns with `using`, it becomes `Json`.
 
 <InferenceCard>
 

@@ -17,7 +17,7 @@ const args = process.argv.slice(2);
 if (args[0] === "play") {
   const { play } = await import("./play.ts");
   process.exitCode = await play(args.slice(1));
-} else if (args[0] === "generate" && args[1] === "typescript") {
+} else if (args[0] === "generate" && args[1] === "typescript" && !args.includes("--")) {
   const { generateTypescript } = await import("./generate.ts");
   process.exitCode = await generateTypescript(args.slice(2));
 } else {
