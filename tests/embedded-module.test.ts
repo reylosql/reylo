@@ -303,3 +303,21 @@ test("a schema migrate.schema declares runs none of its commands in a bundle, an
   assert.equal((await projectMigrations(root)).error, error);
   assert.match((await embeddedModule(root)).code, new RegExp(`export const files = \\{"error":${JSON.stringify(error).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\}`));
 });
+
+test("no module reads reylo's placeholder with `in`, on which webpack and Rspack fail a production build", () => {
+  // Both inline an export whose value is `undefined`, as the placeholder's are in a project with no
+  // migrations, and then fail the build on `in` over it ("inlined export name"): a value is read
+  // off a property instead (src/migrate.ts).
+  const src = new URL("../src/", import.meta.url);
+  let readers = 0;
+  for (const file of readdirSync(src).filter((f) => f.endsWith(".ts"))) {
+    const text = readFileSync(new URL(file, src), "utf8");
+    const imported = /import\s*\{([^}]*)\}\s*from\s*"\.\/embedded-migrations\.ts"/.exec(text);
+    if (!imported) continue;
+    readers++;
+    for (const name of imported[1]!.split(",").map((s) => s.trim().split(/\s+as\s+/).pop()!).filter(Boolean)) {
+      assert.doesNotMatch(text, new RegExp(`\\bin\\s+${name}\\b`), `${file} reads ${name} with \`in\``);
+    }
+  }
+  assert.ok(readers > 0);
+});

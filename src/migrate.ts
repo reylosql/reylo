@@ -237,7 +237,8 @@ export function migrate(options?: MigrateOptions): Promise<string[]>;
 export function migrate(arg?: MigrationStorage | MigrationConnection | ServerClient | MigrateOptions): string[] | Promise<string[]> {
   if (isStorage(arg)) {
     if (embedded === undefined) throw new Error("reylo: this bundle holds no migrations for migrate: build it with Reylo's bundler plugin (reylo/vite, reylo/esbuild, or rule() from reylo/webpack), in a project whose migrations are in reylo/migrations");
-    if ("error" in embedded) throw new Error(`reylo: ${embedded.error}`);
+    const error = unread(embedded);
+    if (error !== undefined) throw new Error(`reylo: ${error}`);
     return runMigrations(arg, embedded as readonly Migration[]);
   }
   // A promise that rejects, never a throw, where the build-time half can't be loaded.
@@ -253,10 +254,18 @@ export type ServerClient =
   | { unsafe(...args: any[]): unknown; reserve(...args: any[]): unknown }
   | { query(...args: any[]): unknown; execute(...args: any[]): unknown };
 
+/**
+ * Why the bundle's migrations couldn't be read, where that is what the placeholder holds. Read as a
+ * property, never with `in` on the import: webpack and Rspack inline an export whose value is
+ * `undefined`, as a project with no migrations gets, and a production build fails on `in` over one.
+ */
+const unread = (held: object): string | undefined => (held as { readonly error?: string }).error;
+
 /** The project's files a deploy reads: those Reylo's bundler plugin put in the bundle, else those in the project's directory. */
 async function deployFiles(): Promise<DeployFiles> {
   if (embeddedFiles !== undefined) {
-    if ("error" in embeddedFiles) throw new Error(`reylo: ${embeddedFiles.error}`);
+    const error = unread(embeddedFiles);
+    if (error !== undefined) throw new Error(`reylo: ${error}`);
     return embeddedFiles as DeployFiles;
   }
   const { files, error } = await buildTime().migrationFiles();
