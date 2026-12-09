@@ -2550,7 +2550,7 @@ impl Server {
                     }
                     _ => return Err(Error::new("a SQLite shadow that is not in this process".into())),
                 }
-                Ok(format!("sqlite:{}", file.display()))
+                Ok(reylo_engine_core::url::sqlite_url(&file.to_string_lossy(), ""))
             }
         }
     }

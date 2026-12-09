@@ -432,7 +432,7 @@ test("SQLite: a query that takes no parameters takes them left out, {} or undefi
     `await listUsers.try(db);`,
     `listUsers.trySync(db, undefined);`,
     `await listUsers.bindClient(db)();`,
-    `listUsers.bind({});`,
+    `listUsers.bindParams({});`,
     `await getUser.run(db, { id: 1 });`,
     `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => q.run(db, p);`,
     `await exec(listUsers, {});`,
@@ -444,7 +444,7 @@ test("SQLite: a query that takes no parameters takes them left out, {} or undefi
     `await listUsers.try(db, { id: 1 }, {});`,
     `listUsers.trySync(db, { id: 1 });`,
     `await listUsers.bindClient(db)({ id: 1 });`,
-    `listUsers.bind({ id: 1 });`,
+    `listUsers.bindParams({ id: 1 });`,
     `await exec(listUsers, { id: 1 });`,
   ];
   const files = {

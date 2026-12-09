@@ -69,6 +69,15 @@ test("a migration that ends in a comment runs, and one of only comments runs not
   assert.deepEqual(runMigrations(s, [users, notes]), []);
 });
 
+test("a migration saved with a byte-order mark runs as its SQL, and is recorded as written", () => {
+  const s = storage();
+  const users = { name: USERS.name, sql: `\uFEFF${USERS.sql}` };
+  const notes = { name: "20261106120000_notes.sql", sql: "\uFEFF-- nothing yet\n" };
+  assert.deepEqual(runMigrations(s, [users, notes]), [users.name, notes.name]);
+  assert.deepEqual(columns(s), ["id", "name"]);
+  assert.deepEqual((s.db.prepare("select sql from __reylo_migrations order by rowid").all() as { sql: string }[]).map((r) => r.sql), [users.sql, notes.sql]);
+});
+
 test("a migration that fails rolls back with its row, names itself, and leaves the ones before it run", () => {
   const s = storage();
   const broken = { name: "20261107120000_broken.sql", sql: "alter table users add column age int; alter table nowhere add column x int;" };

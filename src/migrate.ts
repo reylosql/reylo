@@ -103,7 +103,9 @@ function* steps(list: readonly Migration[], words: Words): Generator<Step, strin
     try {
       // Without the empty statements the object's storage refuses, as a comment after the last
       // statement: SQLite runs nothing for one. A migration of only comments runs nothing, and its row is kept.
-      const text = withoutEmptyStatements(m.sql);
+      // A leading byte-order mark is the file's encoding, no part of its SQL (`unmarked` in
+      // engine/migrate/src/db.rs), and SQLite would read it as a name; the history row keeps `m.sql`.
+      const text = withoutEmptyStatements(m.sql.replace(/^\uFEFF/, ""));
       if (text !== "") yield { exec: text };
       // As reylo migrate checks a SQLite migration's foreign keys before it commits (`run` in
       // engine/migrate/src/commands.rs): a deferred one it broke fails here, rolling back the

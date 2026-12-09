@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget } from "../src/project.ts";
+import { dialectOf, findProjectFile, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -49,6 +49,15 @@ test("a SQLite URL names its file as the binary reads it", { skip: process.platf
     const target = sqliteTarget(c.url, "/app");
     assert.equal(target, c.target ?? c.path, c.url);
     if (c.target) assert.equal(sqlitePath(target, "/elsewhere"), c.path, c.url);
+  }
+});
+
+test("a SQLite file written back as a URL reads as itself, its options kept", () => {
+  for (const path of ["/tmp/C#/app/dev.db", "/cwd/a?b.db", "/x%20y/dev.db", "/plain/dev.db"]) {
+    assert.equal(sqlitePath(sqliteUrl(path, ""), "/"), path);
+    const url = sqliteUrl(path, "immutable=1");
+    assert.equal(sqlitePath(url, "/"), path);
+    assert.equal(urlQuery(url), "immutable=1");
   }
 });
 

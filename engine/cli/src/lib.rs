@@ -700,7 +700,7 @@ fn named_url(url: &str) -> Result<String, String> {
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     let path = project::sqlite_path(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
-    Ok(if path == ":memory:" { url.to_string() } else { format!("file:{path}") })
+    Ok(if path == ":memory:" { url.to_string() } else { reylo_engine_core::url::sqlite_url(&path, reylo_engine_core::url::query(url)) })
 }
 
 fn run_command(args: &[String]) -> Result<i32, String> {

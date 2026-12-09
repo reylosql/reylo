@@ -12,7 +12,7 @@ import { leadingComment, statementAfter, docComment, withoutMark } from "./doc-c
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, place, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
 import { cardinalityType, exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
-import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem } from "./project.ts";
+import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrl, sqliteUrlProblem, urlQuery } from "./project.ts";
 import { anyEngine, MissingEngine, type Engine, type Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
@@ -94,7 +94,7 @@ function namedUrl(url: string, cwd: string): string | { problem: string } {
   const unusable = sqliteUrlProblem(url);
   if (unusable) return { problem: `--url ${url} is no SQLite file Reylo reads: ${unusable}` };
   const path = sqlitePath(url, cwd);
-  return path === ":memory:" ? url : `file:${path}`;
+  return path === ":memory:" ? url : sqliteUrl(path, urlQuery(url));
 }
 
 function usage(message: string): number {

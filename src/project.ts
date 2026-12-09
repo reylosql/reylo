@@ -619,6 +619,21 @@ export function sqliteTarget(url: string, baseDir: string): string {
   return `file://${slashed.startsWith("/") ? "" : "/"}${encoded}?${options.join("&")}`;
 }
 
+/**
+ * The `file:` URL that names the file `path`, with `query` as its options where it has any: the
+ * inverse of `sqlitePath`, so the `%`, `?` and `#` that reading would take for an escape, the query
+ * and the fragment are escaped (`sqlite_url` in engine/core/src/url.rs).
+ */
+export function sqliteUrl(path: string, query: string): string {
+  const escaped = path.replaceAll("%", "%25").replaceAll("?", "%3F").replaceAll("#", "%23");
+  return query ? `file:${escaped}?${query}` : `file:${escaped}`;
+}
+
+/** The options a URL carries after its `?`, without its fragment: what `sqliteUrl` takes again. */
+export function urlQuery(url: string): string {
+  return queryOf(url)[1];
+}
+
 /** A URL without its fragment, split at its query: what comes before the `?`, and what after it. */
 function queryOf(url: string): [string, string] {
   const bare = url.split("#")[0]!;
