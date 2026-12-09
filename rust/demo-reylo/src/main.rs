@@ -203,6 +203,8 @@ async fn main() -> Result<(), sqlx::Error> {
     let none = halfvecs_text::Query { near: None }.run(&pool).await?.shown;
     let some = halfvecs_text::Query { near: Some(vec![near]) }.run(&pool).await?.shown;
     assert!(none.is_none() && format!("{some:?}").contains("[1,2,-3]"), "{none:?} {some:?}");
+    let shown = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&pool).await?.shown;
+    assert!(format!("{shown:?}").contains("[1,2]"), "{shown:?}");
     println!("29. halfvec     {:?}", half.to_vec());
     Ok(())
 }

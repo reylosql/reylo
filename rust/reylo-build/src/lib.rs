@@ -479,8 +479,9 @@ impl Conversions {
 /// `(&&__ReyloBind::<K, _>(v, PhantomData)).reylo_bind()` takes the codec's method where `v` is, for
 /// a vector parameter (`K` `__ReyloVectorKind`), the crate's own `pgvector::Vector` or a `Vec<f32>`,
 /// and for a halfvec one (`__ReyloHalfVectorKind`) its `pgvector::HalfVector`, in any `Option`s and
-/// `Vec`s, and binds any other value as it is, one dereference further on. Each kind takes only its
-/// own type, since pgvector casts a vector into a halfvec implicitly, rounding each value. They are
+/// `Vec`s, and binds any other value as it is, one dereference further on: for a halfvec, only text
+/// the statement casts, since pgvector casts a vector or a `real[]` into a halfvec, rounding each
+/// value. Each kind takes only its own type through the codec for the same reason. They are
 /// written in the module, against the crate's own `pgvector`, since reylo depends on no version of
 /// it; `HalfVector` only where a statement binds one, since the pgvector crate has it only with its
 /// halfvec feature.
@@ -491,6 +492,18 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
                 type Bound = ::reylo::__private::PgHalfVector;
                 fn bound(&self) -> Self::Bound {
                     ::reylo::__private::PgHalfVector(self.to_vec())
+                }
+            }
+            #[doc(hidden)]
+            #[diagnostic::on_unimplemented(message = "a halfvec parameter takes a `pgvector::HalfVector`, or text the statement casts, not `{Self}`")]
+            trait __ReyloHalfVectorText {}
+            impl __ReyloHalfVectorText for ::std::string::String {}
+            impl __ReyloHalfVectorText for &str {}
+            impl<T: __ReyloHalfVectorText> __ReyloHalfVectorText for ::core::option::Option<T> {}
+            impl<T: __ReyloHalfVectorText> __ReyloHalfVectorText for ::std::vec::Vec<T> {}
+            impl<T: ::core::clone::Clone + __ReyloHalfVectorText> __ReyloBindAsIs<T> for &__ReyloBind<__ReyloHalfVectorKind, T> {
+                fn reylo_bind(self) -> T {
+                    ::core::clone::Clone::clone(&self.0)
                 }
             }
         }
@@ -550,7 +563,7 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
         trait __ReyloBindAsIs<T> {
             fn reylo_bind(self) -> T;
         }
-        impl<K, T: ::core::clone::Clone> __ReyloBindAsIs<T> for &__ReyloBind<K, T> {
+        impl<T: ::core::clone::Clone> __ReyloBindAsIs<T> for &__ReyloBind<__ReyloVectorKind, T> {
             fn reylo_bind(self) -> T {
                 ::core::clone::Clone::clone(&self.0)
             }

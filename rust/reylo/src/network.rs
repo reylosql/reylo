@@ -38,6 +38,13 @@ impl Network for crate::sqlx::types::ipnetwork::IpNetwork {}
 #[cfg(feature = "ipnet")]
 impl Network for crate::sqlx::types::ipnet::IpNet {}
 
+// An address alone, which sqlx writes with its full prefix, always a cidr.
+impl Network for std::net::IpAddr {}
+
+impl<T: Network + ?Sized> Network for &T {}
+
+impl<T: Network> Network for Option<T> {}
+
 impl<'q, T: Encode<'q, Postgres> + Network> Encode<'q, Postgres> for PgCidr<T> {
     fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
         self.0.encode_by_ref(buf)

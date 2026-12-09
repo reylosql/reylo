@@ -272,3 +272,11 @@ pub mod halfvec_text {
 /// A nullable array of halfvecs, each bound through the codec.
 #[reylo::query("select :near::nullable(halfvec[])::text as shown")]
 pub mod halfvecs_text {}
+
+/// A halfvec parameter declared as text, bound as it is.
+#[reylo::query("select :v::halfvec::text as shown")]
+pub mod halfvec_from_text {
+    pub struct Params {
+        pub v: String,
+    }
+}

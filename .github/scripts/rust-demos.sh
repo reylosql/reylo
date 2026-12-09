@@ -112,15 +112,20 @@ grep -qE 'error\[E0271\]: type mismatch resolving `<[^`]*Mood as [^`]*Enum>::Id 
 echo '::endgroup::'
 
 echo '::group::a parameter the crate declares in a type its kind does not take fails to compile'
-# A cidr declared as text, which would reach the server as bytes it can't read, and a vector declared
-# as a halfvec, which the vector codec would never round into: each a type error.
-cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
-printf '\n#[reylo::query("select :net::cidr::text as shown")]\npub mod cidr_as_text {\n    pub struct Params {\n        pub net: String,\n    }\n}\n\n#[reylo::query("select id from items order by embedding <-> :near limit 1")]\npub mod vector_as_halfvec {\n    pub struct Params {\n        pub near: pgvector::HalfVector,\n    }\n}\n' >> "$queries"
-refused=0
-DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/kinds.log" || refused=$?
-mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
-cat "${RUNNER_TEMP:-/tmp}/kinds.log"
-[ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with a cidr declared as text and a vector declared as a halfvec'; exit 1; }
-grep -qE 'a cidr parameter takes an `ipnetwork::IpNetwork` or an `ipnet::IpNet`, not `(std::string::)?String`' "${RUNNER_TEMP:-/tmp}/kinds.log" || { echo '::error::a cidr declared as text does not say which types it takes'; exit 1; }
-grep -qE 'HalfVector.*(Encode|Type)|(Encode|Type).*HalfVector' "${RUNNER_TEMP:-/tmp}/kinds.log" || { echo '::error::a vector declared as a halfvec did not fail on its type'; exit 1; }
+# A cidr declared as text, which would reach the server as bytes it can't read, and a halfvec declared
+# as a real[] or a vector, which pgvector's casts would round into a halfvec: each a type error, with
+# pgvector's own sqlx support on. Each is checked alone, for its own error.
+refuses() {
+  local name=$1 query=$2 field=$3 expected=$4 refused=0
+  cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
+  printf '\n#[reylo::query("%s")]\npub mod %s {\n    pub struct Params {\n        pub %s,\n    }\n}\n' "$query" "$name" "$field" >> "$queries"
+  DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/$name.log" || refused=$?
+  mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+  cat "${RUNNER_TEMP:-/tmp}/$name.log"
+  [ "$refused" -ne 0 ] || { echo "::error::demo-reylo compiled with $name"; exit 1; }
+  grep -qE "$expected" "${RUNNER_TEMP:-/tmp}/$name.log" || { echo "::error::$name failed to compile for another reason"; exit 1; }
+}
+refuses cidr_as_text 'select :net::cidr::text as shown' 'net: String' 'a cidr parameter takes an `ipnetwork::IpNetwork` or an `ipnet::IpNet`'
+refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' '__ReyloHalfVectorText|a halfvec parameter takes'
+refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' '__ReyloHalfVectorText|a halfvec parameter takes'
 echo '::endgroup::'
