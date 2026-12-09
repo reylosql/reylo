@@ -27,7 +27,7 @@
 //   it, which the pool proves once by reading a decimal back as its text;
 // - a `datetimeoffset` is a Date of its instant whose `offsetMinutes`, and `getTimezoneOffset()`
 //   for a tedious from before it reads that, give the offset it was written with.
-import { DecodeError, describe, type Columns, type Kind } from "./values.ts";
+import { DecodeError, describe, ParameterError, type Columns, type Kind } from "./values.ts";
 import { bareName, type EngineType } from "./engine-type.ts";
 import { readSqlserverError } from "./query-error.ts";
 import type { AnyClient as Client, Bound, QueryModule, Runtime } from "./execute.ts";
@@ -170,6 +170,9 @@ function utcDate(year: number, month: number, day: number, h: number, m: number,
   Object.defineProperty(d, "nanosecondDelta", { value: Number(digits.slice(3)) / 1e7, enumerable: false });
   return d;
 }
+
+/** The integer types tedious binds as `Number(value) | 0`, which truncates a fraction and reads `""` as 0 and `true` as 1. */
+const TRUNCATED = new Set(["tinyint", "smallint", "int"]);
 
 /** A parameter's value as tedious binds its type: a date or a time as a Date of its fields, read in UTC as the pool reads them. */
 function bindValue(t: EngineType, v: unknown, name: string): unknown {
@@ -386,7 +389,14 @@ export const sqlserver: Runtime<"sqlserver"> = {
   run: runSqlserver,
   readError: readSqlserverError,
   decoder: sqlserverDecoder,
-  // Each value is bound as the analysis typed it where the statement runs (`runSqlserver`).
-  encode: (_type, _kind, v) => v,
+  // Each value is bound as the analysis typed it where the statement runs (`runSqlserver`). An
+  // integer that tedious would truncate is refused first, so `where id = :id` with 3.5 can't match
+  // the row with id 3.
+  encode: (type, _kind, v, name) => {
+    if (TRUNCATED.has(bareName(type)) && !Number.isInteger(v) && typeof v !== "bigint") {
+      throw new ParameterError(`Parameter "${name}" is a SQL Server ${bareName(type)}, which takes a whole number; got ${describe(v)}.`);
+    }
+    return v;
+  },
   clients: "an mssql ConnectionPool or Transaction, whose request() runs the statement, or an mssql Request",
 };
