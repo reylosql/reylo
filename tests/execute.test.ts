@@ -2489,7 +2489,7 @@ test("an array of parameters is refused before anything runs, with a TypeError t
   // @ts-expect-error the parameters are an object, never an array
   await assert.rejects(() => q.run(db, [1, "ada"]), refused(named));
   // @ts-expect-error the parameters are an object, never an array
-  await assert.rejects(() => q.with(db)([1, "ada"]), refused(named));
+  await assert.rejects(() => q.bindClient(db)([1, "ada"]), refused(named));
   // @ts-expect-error the parameters are an object, never an array
   assert.throws(() => q.runSync(db, [1, "ada"]), refused(named));
   assert.deepEqual({ ...(q.runSync(db, { id: 1, name: "ada" }) as object) }, row);
@@ -2555,7 +2555,7 @@ test("run: on an asynchronous client every failure is a rejection, never a throw
   assert.doesNotThrow(() => void (returned = q.run(two, { id: 1 })));
   await assert.rejects(returned as Promise<unknown>, /Expected at most one row, got 2/);
   await assert.rejects(q.run({} as never, { id: 1 }), TypeError);
-  assert.deepEqual(await q.with(pgPool(async () => ({ rows: [] })))({ id: 1 }), null);
+  assert.deepEqual(await q.bindClient(pgPool(async () => ({ rows: [] })))({ id: 1 }), null);
 });
 
 test("a query's source names its file, and Reylo's own errors about the query start with it", async () => {
@@ -2571,7 +2571,7 @@ test("a query's source names its file, and Reylo's own errors about the query st
   assert.ok(rejected instanceof TypeError);
   assert.match(rejected.message, /^at\.sql: Parameter "at" is a timestamptz/);
   assert.match(rejected.stack!, /^TypeError: at\.sql: Parameter "at"/);
-  const viaWith = await at.with(pgPool(async () => ({ rows: [] })))({ at: new Date() as never }).then(() => undefined, (e: Error) => e);
+  const viaWith = await at.bindClient(pgPool(async () => ({ rows: [] })))({ at: new Date() as never }).then(() => undefined, (e: Error) => e);
   assert.match(viaWith!.stack!, /^TypeError: at\.sql: Parameter "at" is a timestamptz, which takes the instant as a string/);
   // A column's value Reylo cannot give its kind.
   const truth = defineQuery<{}, unknown, "many", "sqlite">({ dialect: "sqlite", sql: "select 2 as b", params: [], columns: [["b", "bool"]], source: "truth.sql" });

@@ -147,13 +147,13 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
   try(client: ClientFor<D>, ...args: RunArgs<Params>): Promise<TryResult<Materialize<Row, C>, E>>;
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
-  /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
-  with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
-  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bind({ id: 1 }), …])`. */
-  bind(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
+  /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. */
+  bindClient(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
+  /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bindParams({ id: 1 }), …])`. */
+  bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
 }
 
-/** A query with its parameters bound (`.bind()`), which `batch()` runs. */
+/** A query with its parameters bound (`.bindParams()`), which `batch()` runs. */
 export interface BoundQuery<Params, Row, C extends Cardinality, D extends Dialect> {
   readonly query: Query<Params, Row, C, D>;
   readonly params: Params;
@@ -177,7 +177,7 @@ export function batch<const T extends readonly BoundQuery<any, any, Cardinality,
   try {
     const each = queries.map((bound) => {
       const b = batched.get(bound?.query);
-      if (b === undefined) throw new TypeError("batch() takes queries with their parameters bound, as query.bind(params) returns them.");
+      if (b === undefined) throw new TypeError("batch() takes queries with their parameters bound, as query.bindParams(params) returns them.");
       return { b, params: bound.params as Record<string, unknown> };
     });
     // The batch is sent when the first query's result is read, inside its trace, as `.run()` sends its
@@ -218,7 +218,7 @@ export type QueryDefinition = {
   inputs?: Inputs;
   /** Each output column's name and kind (src/values.ts), in order: every build step puts them in the module, and the run time gives each value its kind by them. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer or, on Postgres, a float or a decimal that may be NaN or an infinity, which Postgres writes there as text, `null` for one that holds none: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and gives each such float or decimal as the number it is. */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer or, on Postgres, an array written from a Postgres array, `null` for one that holds neither: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type (src/values.ts, `JsonNumbers`). */
   nonFinite?: readonly (JsonNumbers | null)[];
   /** Each row as an object of the columns' names, one shape for every row (src/row.ts): every build step writes it beside `columns`; a query defined by hand without it builds the same object in a loop. */
   row?: RowBuilder;
@@ -421,16 +421,16 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    with: ((client: ClientFor<D>) =>
+    bindClient: ((client: ClientFor<D>) =>
       (params?: Params, ...rest: unknown[]) => {
         try {
-          argumentsOf("the function .with() returns", params, rest, false, true);
+          argumentsOf("the function .bindClient() returns", params, rest, false, true);
         } catch (error) {
           return Promise.reject(error);
         }
         return run(client, params ?? ({} as Params), undefined);
-      }) as Query<Params, Row, C, D>["with"],
-    bind: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bind"],
+      }) as Query<Params, Row, C, D>["bindClient"],
+    bindParams: ((params?: Params) => ({ query, params: params ?? ({} as Params) })) as Query<Params, Row, C, D>["bindParams"],
   };
   batched.set(query, {
     module,
@@ -450,7 +450,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
       return tracing.tracePromise(() => read(context), context);
     },
   });
-  // `.run()`, `.try()` and the function `.with()` returns, `.run()` and `.try()` with the options after the parameters.
+  // `.run()`, `.try()` and the function `.bindClient()` returns, `.run()` and `.try()` with the options after the parameters.
   function call(client: ClientFor<D>, params: Params | undefined, options: RunOptions | undefined): Promise<Materialize<Row, C>> {
     let signal: AbortSignal | undefined;
     try {
@@ -463,7 +463,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   // What follows the client in every way to run the statement: the parameters, then the options,
   // which `.run()` and `.try()` alone take. The others refuse them, and a signal among the
   // parameters, rather than run a statement nothing can cancel as though it could be. The function
-  // `.with()` returns is also a callback (`inputs.map(q.with(db))`), so it refuses only an argument
+  // `.bindClient()` returns is also a callback (`inputs.map(q.bindClient(db))`), so it refuses only an argument
   // that carries a signal, and lets a caller's index and array through.
   function argumentsOf(method: string, params: Params | undefined, rest: readonly unknown[], takesOptions: boolean, callback = false): AbortSignal | undefined {
     const options = rest[0];
@@ -484,7 +484,7 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
   function carriesSignal(a: unknown): boolean {
     return isSignal(a) || (a !== null && typeof a === "object" && Object.hasOwn(a, "signal"));
   }
-  // `.run()`, `.try()` and the function `.with()` returns, published on the tracing channel as one
+  // `.run()`, `.try()` and the function `.bindClient()` returns, published on the tracing channel as one
   // call each (src/trace.ts).
   function run(client: ClientFor<D>, params: Params, signal: AbortSignal | undefined): Promise<Materialize<Row, C>> {
     const tracing = listening();

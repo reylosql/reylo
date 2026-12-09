@@ -154,7 +154,9 @@ enum Round {
     Needs(Vec<Need>),
 }
 
-/// One round over the answers so far, on the engine's stack.
+/// One round over the answers so far, on the engine's stack, its analysis finished there too:
+/// finishing reads the statement again, as deep as it nests, which the host's own thread (a
+/// Windows main thread's 1 MB) may not hold.
 fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
     Db::unbundle(answers);
     let answers: &Answers<Db::Describe> = answers;

@@ -287,8 +287,12 @@ function cardSchema(card: MdNode, dialect: Dialect): string | undefined {
   return (schemas.find((c) => dialectOf(of(c)) === dialect) ?? schemas.find((c) => of(c) === 'all'))?.value;
 }
 
-/** A `.sql` block that a page analyzes: every SQL block named `*.sql` but the schema and the error examples (a TypeScript tab named Bun.sql is not one). */
-export const isStatement = (block: Block) => (block.node.lang ?? 'sql') === 'sql' && !!block.name?.endsWith('.sql') && !isSchemaFile(block.name) && !MIGRATION_FILE.test(block.name) && !isErrorExample(block.node);
+/** A `.sql` block that a page analyzes: every SQL block named `*.sql` but schemas, migrations, and error examples (a TypeScript tab named Bun.sql is not one). */
+export const isStatement = (block: Block) => {
+  if ((block.node.lang ?? 'sql') !== 'sql' || !block.name?.endsWith('.sql') || isErrorExample(block.node)) return false;
+  const base = path.posix.basename(block.name);
+  return base !== SCHEMA_FILE && !MIGRATION_FILE.test(base);
+};
 
 /** `import getUser from "./get_user.sql"`. */
 const IMPORT = /\b(?:from|import)\s+["']\.\/([^"']+\.sql)["']/g;

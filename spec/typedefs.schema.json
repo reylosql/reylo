@@ -848,7 +848,6 @@
           "const": "map"
         },
         "key": {
-          "description": "Inside JSON content, a key is text and never null.",
           "$ref": "#/$defs/Slot",
           "type": "object",
           "unevaluatedProperties": false
@@ -947,7 +946,7 @@
       "additionalProperties": false
     },
     "JsonType": {
-      "description": "A JSON value.\n  - `content`: what a statement built, described with the same types, each leaf typed by the value it was written from, so a 64-bit integer may pass 2^53.\n  - `schema`: a JSON Schema every value satisfies, whose `$schema` names the draft it is read by.\n  - Neither: any JSON, whose numbers may have any length.",
+      "description": "A JSON value: the JSON itself, which a reader parses as it is. `schema` is a JSON Schema every value satisfies, whose `$schema` names the draft it is read by: of a document a statement builds, the JSON its database writes there; of a column a CHECK holds to a schema, that schema. With no `schema`, any JSON, whose numbers may have any length.",
       "type": "object",
       "allOf": [
         {
@@ -957,12 +956,6 @@
       "properties": {
         "kind": {
           "const": "json"
-        },
-        "content": {
-          "description": "Where it may be null, the document may be JSON null.",
-          "$ref": "#/$defs/Slot",
-          "type": "object",
-          "unevaluatedProperties": false
         },
         "schema": {
           "type": "object",
@@ -1361,14 +1354,14 @@
       "additionalProperties": false
     },
     "Slot": {
-      "description": "Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative, JSON content. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them.",
+      "description": "Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them.",
       "type": "object",
       "properties": {
         "type": {
           "$ref": "#/$defs/Type"
         },
         "nullable": {
-          "description": "The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null; inside JSON content, the value may be JSON null.",
+          "description": "The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null.",
           "const": true
         }
       },

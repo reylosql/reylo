@@ -33,7 +33,7 @@ export const reylo: Tool = {
         const a = analysisWithBases(outcome.analysis);
         if (a.diagnostics.length) { answers[s.key] = failed(`s${i}.sql: ${a.diagnostics.map((d) => d.message).join("; ")}`); continue; }
         // Each type as the mapper writes it, and its null as the column's or the parameter's.
-        const column = (c: (typeof a.columns)[number]) => (c.nullable ? orNull(renderType(c.type, false, db)) : renderType(c.type, false, db));
+        const column = (c: (typeof a.columns)[number]) => (c.nullable ? orNull(renderType(c.type, db)) : renderType(c.type, db));
         const param = (q: (typeof a.params)[number]) => (q.nullable ? orNull(renderParamType(q.type, db, false, q.members)) : renderParamType(q.type, db, false, q.members));
         const params = a.params.map((q) => ({ ...readTsType(param(q)), nullable: !!q.nullable }));
         const columns = a.columns.map((c) => ({ name: c.name, ...readTsType(column(c)), nullable: !!c.nullable }));

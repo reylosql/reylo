@@ -431,7 +431,7 @@ test("SQLite: a query that takes no parameters takes them left out, {} or undefi
     `listUsers.runSync(db, {});`,
     `await listUsers.try(db);`,
     `listUsers.trySync(db, undefined);`,
-    `await listUsers.with(db)();`,
+    `await listUsers.bindClient(db)();`,
     `listUsers.bind({});`,
     `await getUser.run(db, { id: 1 });`,
     `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => q.run(db, p);`,
@@ -443,7 +443,7 @@ test("SQLite: a query that takes no parameters takes them left out, {} or undefi
     `listUsers.runSync(db, "x");`,
     `await listUsers.try(db, { id: 1 }, {});`,
     `listUsers.trySync(db, { id: 1 });`,
-    `await listUsers.with(db)({ id: 1 });`,
+    `await listUsers.bindClient(db)({ id: 1 });`,
     `listUsers.bind({ id: 1 });`,
     `await exec(listUsers, { id: 1 });`,
   ];

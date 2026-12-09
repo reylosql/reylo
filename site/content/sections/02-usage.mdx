@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .with(), .bind()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
 
 ## Usage
 
@@ -1004,7 +1004,7 @@ How cancellation behaves:
 - If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
 - Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](/docs/postgres#drivers), [MySQL](/docs/mysql#drivers), [SQLite](/docs/sqlite#drivers), [ClickHouse](/docs/clickhouse#client) and [SQL Server](/docs/sqlserver#driver).
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
-- You can't pass a signal to `.runSync()`, `.trySync()` or `.with()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
+- You can't pass a signal to `.runSync()`, `.trySync()` or `.bindClient()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
 
 ### `.runSync()`
 
@@ -1166,25 +1166,25 @@ getUser.readOnly;
 
 A write is `false`. So is a query that locks rows or calls a volatile function, including through a view or policy. A function of your own counts by the volatility it declares.
 
-### `.with()`
+### `.bindClient()`
 
-To bind the query to a client, call `.with()`:
+To bind the query to a client, call `.bindClient()`:
 
 ```ts twoslash
 import getUser from "./get_user.sql";
 
-const get = getUser.with(db);
+const get = getUser.bindClient(db);
 const user = await get({ id: 1 });
 ```
 
-### `.bind()`
+### `.bindParams()`
 
-To bind parameters without running the query, call `.bind()`:
+To bind parameters without running the query, call `.bindParams()`:
 
 ```ts twoslash
 import getUser from "./get_user.sql";
 
-const bound = getUser.bind({ id: 1 });
+const bound = getUser.bindParams({ id: 1 });
 ```
 
-Parameters are type-checked in `.bind()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.
+Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.

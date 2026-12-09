@@ -1621,11 +1621,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select tg.oid, format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and tg.tgparentid = 0 and ({ns} or {platform_tg}) and {} and {} and {trigger_function} and {kept_rel} and not {}",
+            where not tg.tgisinternal and tg.tgparentid = 0 and {ns} and {} and {} and {trigger_function} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
             not_platform("f.proowner"),
-            crate::catalog::pg_tool_trigger("tg"),
-            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
+            crate::catalog::pg_tool_trigger("tg")
         ))
         .await?
     {
@@ -1658,10 +1657,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select format('%I', tg.tgname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, tg.tgenabled as enabled, tg.tgparentid as parent,
               (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) as parent_enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace
-            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and ({ns} or {platform_tg}) and {} and {kept_rel} and not {}",
+            where tg.tgparentid <> 0 and tg.tgenabled <> (select p.tgenabled from pg_trigger p where p.oid = tg.tgparentid) and {ns} and {} and {kept_rel} and not {}",
             not_extension("pg_class", "c"),
-            crate::catalog::pg_tool_trigger("tg"),
-            platform_tg = crate::exclude::pg_platform_trigger("tg", "n")
+            crate::catalog::pg_tool_trigger("tg")
         ))
         .await?
     {
@@ -1693,8 +1691,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where ({ns} or {platform_po}) and {kept_rel}",
-            platform_po = crate::exclude::pg_platform_policy("p", "n")
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
         ))
         .await?
     {
@@ -1962,12 +1959,11 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select w.oid, format('%I', w.fdwname) as name, case when w.fdwhandler <> 0 then format('%s', w.fdwhandler::regproc) end as handler,
               case when w.fdwvalidator <> 0 then format('%s', w.fdwvalidator::regproc) end as validator, {} as options, {} as acl
-            from pg_foreign_data_wrapper w where {} and {} and {}",
+            from pg_foreign_data_wrapper w where {} and {}",
             option_pairs("w.fdwoptions"),
             acl("w.fdwacl", 'F', "w.fdwowner"),
             crate::catalog::not_extension("pg_foreign_data_wrapper", "w"),
-            database_wide("w.fdwowner"),
-            crate::exclude::pg_whole_database()
+            database_wide("w.fdwowner")
         ))
         .await?
     {
@@ -1999,10 +1995,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select s.oid, format('%I', s.srvname) as name, format('%I', w.fdwname) as fdw, s.srvtype as type, s.srvversion as version,
               (select string_agg(format('%I %L', split_part(o, '=', 1), substr(o, strpos(o, '=') + 1)), ', ') from unnest(s.srvoptions) o) as options, {} as acl
-            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {} and {}",
+            from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
             acl("s.srvacl", 'S', "s.srvowner"),
-            database_wide("s.srvowner"),
-            crate::exclude::pg_whole_database()
+            database_wide("s.srvowner")
         ))
         .await?
     {

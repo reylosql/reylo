@@ -1,0 +1,108 @@
+package pgcheck
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/reylosql/reylo/go/e2e/pgdb"
+)
+
+func TestPgx(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, os.Getenv("PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, "truncate posts, users restart identity"); err != nil {
+		t.Fatal(err)
+	}
+	bio := "hi"
+	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
+	admin := pgdb.UserRoleAdmin
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("insert %v %v", ids, err)
+	}
+	// A ? member left out takes its column's default, and an empty array is an empty array.
+	for i, want := range []string{"{}", "{new}"} {
+		var tags string
+		if err := pool.QueryRow(ctx, "select tags::text from users where id = $1", ids[i].ID).Scan(&tags); err != nil || tags != want {
+			t.Fatalf("user %d's tags %q %v, want %q", i, tags, err, want)
+		}
+	}
+	// A rows parameter's bytea travels as the text Postgres reads, and a nil one inserts nothing.
+	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff\\0" {
+		t.Fatalf("avatar %v %v", a, err)
+	}
+	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
+		t.Fatalf("insert none %v %v", none, err)
+	}
+	// Inside a document, each value is the JSON Postgres writes there.
+	j, err := pgdb.JSONValuesQuery{Label: json.RawMessage(`"{\"admin\":true}"`), ID: ids[0].ID}.Run(ctx, pool)
+	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
+		t.Fatalf("json values %+v %v", j, err)
+	}
+	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {
+		t.Fatalf("amount %v %v", v, err)
+	}
+	if _, err := pool.Exec(ctx, `insert into posts (user_id, title, status, published_at) values ($1, 'P1', 'published', now())`, ids[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	// A `?` member a row leaves out takes its column's default.
+	if b, err := (pgdb.GetUserQuery{ID: ids[1].ID}).Run(ctx, pool); err != nil || b.Role != pgdb.UserRoleMember {
+		t.Fatalf("default role %v %v", b, err)
+	}
+	u, err := pgdb.GetUserQuery{ID: ids[0].ID}.Run(ctx, pool)
+	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin {
+		t.Fatalf("get %v %v", u, err)
+	}
+	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {
+		t.Fatalf("set role %d %v", n, err)
+	}
+	w, err := pgdb.UserWithPostsQuery{Email: "a@x"}.Run(ctx, pool)
+	// An enum inside a document is typed by its values, which its JSON Schema lists, named by its place.
+	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
+		t.Fatalf("with posts %+v %v", w, err)
+	}
+	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)
+	// A timestamptz inside a document is its text in the session's time zone.
+	tz, _ := time.Parse(time.RFC3339Nano, d.Doc.Tz)
+	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
+		t.Fatalf("dates %+v %v", d, err)
+	}
+	// One batch: a write, a read and a count, each typed.
+	var b pgx.Batch
+	set := pgdb.SetRoleQuery{Role: pgdb.UserRoleMember, ID: ids[1].ID}.Queue(&b)
+	get := pgdb.GetUserQuery{ID: ids[1].ID}.Queue(&b)
+	count := pgdb.CountUsersQuery{}.Queue(&b)
+	if err := pool.SendBatch(ctx, &b).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := set.Result(); err != nil || n != 1 {
+		t.Fatalf("batch set %d %v", n, err)
+	}
+	if g, err := get.Result(); err != nil || g.Name != "Bob" || g.Bio != nil {
+		t.Fatalf("batch get %v %v", g, err)
+	}
+	if c, err := count.Result(); err != nil || c.Total != 2 {
+		t.Fatalf("batch count %v %v", c, err)
+	}
+	var names []string
+	for r, err := range (pgdb.UsersByIDsQuery{IDs: []int64{ids[0].ID, ids[1].ID}}).All(ctx, pool) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, r.Name)
+	}
+	if len(names) != 2 {
+		t.Fatalf("by ids %v", names)
+	}
+}

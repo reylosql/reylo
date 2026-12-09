@@ -1,1 +1,1 @@
-merged.sql: many () -> { o: json { v: smallint? } }
+merged.sql: many () -> { o: json { v: int16? } }

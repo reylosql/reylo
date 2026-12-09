@@ -6,6 +6,6 @@ j05_row_cast_sanity.sql: one () -> { arr: (public.addr{ street: text(¬NUL)?, zi
 j06_alone_in_derived.sql: many () -> { arr: (record{ arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? })[] }
 j07_alone_in_lateral.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
 j08_alone_same_type_array.sql: many () -> { arr: (public.replies{ id: int8?, comment_id: int8?, body: text(¬NUL)? }?)[]? }
-j09_alone_sanity_jsonb.sql: many () -> { j: jsonb { id: int8, comment_id: int8, body: text(¬NUL) } }
+j09_alone_sanity_jsonb.sql: many () -> { j: jsonb { id: int64, comment_id: int64, body: string } }
 j10_alone_cte_body.sql: one () -> { arr: (public.replies{ id: int8, comment_id: int8, body: text(¬NUL) })[] }
 j11_row_cast_lateral.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[] }

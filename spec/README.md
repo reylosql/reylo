@@ -30,6 +30,10 @@ Text with no `encoding` is any valid Unicode text. An `encoding` is one of a clo
 
 Where vendors' tables for a name differ, it stands for the widest of them, so a value any of them writes is one of its characters. `code_points` narrows the characters further, by Unicode code point, whatever the encoding: Postgres's text holds every character but NUL, `[[1, 1114111]]`, and MySQL's `utf8mb3` only the Basic Multilingual Plane. A pattern is an I-Regexp (RFC 9485), matched against the whole value. A `format` names what the text is meant to be, by JSON Schema's format names (`email`, `uri`, `hostname`) or a source's own. It is a name alone, which says nothing of the values, so a rule every value keeps is written as a `pattern`, and a consumer that does not know a format ignores it.
 
+## JSON
+
+A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is `\x` hex on Postgres and `base64:type15:…` on MySQL ([Facts about each database](#facts-about-each-database)). For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits. Serializing a value of any other kind as JSON uses a value's JSON (rule 9), which requires the value's type to decode.
+
 ## Rules
 
 1. **A consumer reads `kind`, the fields its kind requires (an integer's `bits`, a float's widths, a time's `tick`, a duration's `max`, an enum's `type` and `values`, a table's `cardinality` and `columns`) and the widening fields, and may ignore the rest.** That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it, leaving which values it holds as they are, as a `title`, a `comment` and a text's `format` do. Each does so on its own, so any combination is valid, and a text's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
@@ -47,13 +51,13 @@ Where vendors' tables for a name differ, it stands for the widest of them, so a 
 
 2. **A type is what the database guarantees**, never only what was declared: a SQLite column that is not STRICT is the union of what its affinity stores. A bound or a list of values appears only when it is true of every finite value, the `infinity` and `nan` flags speaking for the rest: from a type modifier, a validated CHECK on a column read straight from its table, a domain's check, or a constant the statement writes, which makes the column an `enum` of the constants it holds. A constraint that is not validated is not reported, and neither is a domain's NOT NULL, which an outer join defeats. A value a database stores only under a lax setting its default refuses is not typed, and a client that meets one refuses it: MySQL's zero and partial dates (`0000-00-00`, `2026-00-15`) and the empty error value of its enums. So is a Postgres array deeper than the one dimension its type is written with: Postgres keeps any number of dimensions in an array column, and the format writes the array flat, as almost every column holds it.
 
-3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a driver or protocol encodes a value: decoding is the driver's.
+3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a driver or wire protocol encodes a value, leaving decoding to the driver; rule 9 defines the format's own JSON encoding for a value.
 
 4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, nullability on the slot. Defaults are omitted, and so is a bound other fields imply. A fixed list of values is one `enum` over its type, never a union of enums, and a value that is always null is the `null` kind in a nullable slot. Unions and intersections are flat, of two members or more, none of them `null`; an intersection one struct can write is written as that struct. A union lists its members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
 
 5. **Values inside the format are strings** in the kind's canonical text, so a 64-bit bound or a date survives any serialization; counts (`bits`, a size, a precision or scale), versions and code points are integers. A boolean's text is `true` or `false`, a number's is decimal with no exponent and no zero it needs not (`1.5`, `-0.25`), and bytes' is base64 (RFC 4648, padded). Dates and times are ISO 8601, with a sign and more than four digits where a year needs them (`-4713-11-24`, `+5874897-12-31`), which RFC 3339 cannot write. Durations are ISO 8601 durations, with a sign on each part where the parts' signs differ, as Postgres writes them (`P1M-1D`).
 
-6. **A consumer that meets an unknown kind** reads it as `opaque` at a SQL slot and as any JSON inside JSON content, and reads an unknown value of a known field the same way, unless the field takes any name, as `label`, `media_type` and `format` do: there it ignores a name it does not know. It ignores a field it does not know, which narrows the type or describes it and never widens it, since a widening field comes with a new major version.
+6. **A consumer that meets an unknown kind** reads it as `opaque`, and reads an unknown value of a known field the same way, unless the field takes any name, as `label`, `media_type` and `format` do: there it ignores a name it does not know. It ignores a field it does not know, which narrows the type or describes it and never widens it, since a widening field comes with a new major version.
 
 7. **Validity rules**, for what no shape can rule out, each a check a validator runs:
      - a side of a range takes one of `min` and `exclusive_min` (or `max` and `exclusive_max`), and a minimum is at most its maximum (bounds, sizes, scales);
@@ -71,6 +75,19 @@ Where vendors' tables for a name differ, it stands for the widest of them, so a 
      - a duration's `max` writes each part above zero, with no leading zero, and its minutes and seconds below 60, and the duration has a `tick` exactly when that `max` has a time part.
 
 8. **Versions are semantic, from 1.0.0.** Until then the format is a preview with no version number: it changes in place, and a descriptor names it in `$schema` as `https://reylo.dev/typedefs/preview.json`. From 1.0.0 a descriptor names its version there: a patch version changes no descriptor; a minor version may add a kind, or a field that narrows or describes, which a consumer of the version before stays sound ignoring (rules 1 and 6); a major version may change anything.
+
+9. **A value's JSON** encodes any value outside the `json` kind, to be decoded alongside the value's type:
+     - a finite `integer`, `decimal`, or `float`: a JSON number, at any length;
+     - a `boolean`: `true` or `false`;
+     - an `array`, `tuple`, or `table`'s rows: a JSON array of each part's JSON;
+     - a `struct`, or a `map` whose keys are text: a JSON object of each field's or entry's JSON (any other `map` is an array of `[key, value]` pairs);
+     - `null`: `null`;
+     - a `union`: the chosen member's JSON;
+     - a `tagged_union`: an object with `tag` and `value` fields carrying the tag and the value's JSON;
+     - a `geometry`: GeoJSON;
+     - every other value (including `NaN` and the infinities): a string of its canonical text (rule 5) where it has one, or otherwise the database's text for it (such as `"[1,5)"` for a range).
+
+   A reader interprets this JSON using the value's type and accepts any valid spelling of the same value (an instant at any offset, or a number with an exponent). A `json` value is never decoded through this rule, since it is already JSON.
 
 ## Facts about each database
 
@@ -97,7 +114,7 @@ What a database writes inside its own JSON:
       - a binary value, a `BIT` among them, is `"base64:type15:…"`, the number its protocol type;
       - a spatial value is GeoJSON;
       - the last duplicate key wins.
-  - SQLite: ±Infinity is the number `9e999`, and a blob is never a JSON value.
+  - SQLite: ±Infinity is the number `9e999`, and from 3.45 a blob is read as JSONB (`x'01'` is `true`) or refused if not valid JSONB.
 
 Bounds no field states:
   - offsets: Postgres's run to ±15:59:59, SQL Server's to ±14:00;

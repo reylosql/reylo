@@ -1415,13 +1415,29 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
             }
         }
         Kind::Array(a) => comments(&a.element.ty, &at("[]"), out),
-        Kind::Json(j) => {
-            if let Some(content) = &j.content {
-                comments(&content.ty, path, out);
-            }
-        }
+        // A document's keys carry their columns' comments as their schemas' descriptions.
+        Kind::Json(_) => schema_comments(&ty.schema().unwrap_or(Value::Bool(true)), path, out),
         Kind::Union(u) => u.members.iter().for_each(|m| comments(m, path, out)),
         _ => {}
+    }
+}
+
+/// The comments a document's schema carries on its keys, each its `description`, at the key's place.
+fn schema_comments(schema: &Value, path: &str, out: &mut Vec<String>) {
+    let at = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+    for (name, s) in schema["properties"].as_object().into_iter().flatten() {
+        if let Some(comment) = s["description"].as_str() {
+            out.push(format!("{}: '{}'", at(name), comment.replace('\'', "''").replace('\n', "\\n")));
+        }
+        schema_comments(s, &at(name), out);
+    }
+    for key in ["items", "additionalProperties"] {
+        if schema[key].is_object() {
+            schema_comments(&schema[key], &at("[]"), out);
+        }
+    }
+    for s in schema["anyOf"].as_array().into_iter().flatten() {
+        schema_comments(s, path, out);
     }
 }
 

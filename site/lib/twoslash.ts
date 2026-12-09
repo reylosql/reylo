@@ -32,6 +32,6 @@ export function reyloTwoslash(): DocsTwoslashOptions {
     },
     // `Query<…the whole query type…>.run(…)` reads as `run(…)`: the query's own hover shows the
     // type, and repeating it made the popup of every call scroll.
-    processHoverInfo: (info) => info.replace(/^Query<[\s\S]*?>\.(?=(?:run|runSync|with)\b)/, ''),
+    processHoverInfo: (info) => info.replace(/^Query<[\s\S]*?>\.(?=(?:run|runSync|bindClient)\b)/, ''),
   };
 }

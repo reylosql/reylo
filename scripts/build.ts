@@ -55,6 +55,9 @@ const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 // The binary prints and answers with the Cargo workspace's version, which is reylo's: the two move together.
 const cargoVersion = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^\[workspace\.package\]\s*\nversion = "([^"]+)"/m)?.[1];
 if (cargoVersion !== pkg.version) throw new Error(`Cargo.toml: the workspace's version is ${cargoVersion}, and reylo is ${pkg.version}; they move together`);
+// The Go module runs the engine of its own version, which is reylo's.
+const goVersion = readFileSync(join(root, "go/internal/engine/engine.go"), "utf8").match(/^const Version = "([^"]+)"/m)?.[1];
+if (goVersion !== pkg.version) throw new Error(`go/internal/engine/engine.go: the Go module's Version is ${goVersion}, and reylo is ${pkg.version}; they move together`);
 // A Cargo.toml in the docs asks for the crates at this release's minor version: Cargo reads "0.8" as
 // 0.8.x, so a page left at an older one installs that release's crates, and the binary they pin.
 {

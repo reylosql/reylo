@@ -206,7 +206,7 @@ const MOVED: Record<string, string> = {
   "what-run-resolves-to": "/docs/typescript#run",
   "when-the-schema-changes": "/docs/typescript",
   "window-functions": "/docs/inference#window-functions",
-  "with": "/docs/typescript#with",
+  "with": "/docs/typescript#bindclient",
   "write-queries": "/docs/typescript#usage",
 };
 
