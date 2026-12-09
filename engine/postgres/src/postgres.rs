@@ -1874,16 +1874,18 @@ impl<'a> Engine<'a> {
         }
         let spans = self.star_spans(sql, &reads, &places, trust)?;
         // Each column read straight from an item: by its name there, and whether `coalesce(…, '[]')` defaults it.
-        let mut wanted: Vec<(usize, usize, &str, bool)> = Vec::new();
+        // Each column read straight from an item, by its name there, whether `coalesce(…, '[]')`
+        // defaults it, and for one a `*` shows, the name its item goes by.
+        let mut wanted: Vec<(usize, usize, &str, bool, Option<&str>)> = Vec::new();
         for ((read, place), spans) in reads.iter().zip(&places).zip(&spans) {
             match (read, place) {
-                (infer::ItemRead::Column { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), false)),
-                (infer::ItemRead::Defaulted { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), true)),
+                (infer::ItemRead::Column { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), false, None)),
+                (infer::ItemRead::Defaulted { item, column }, Some(place)) => wanted.push((place.start, *item, column.as_str(), true, None)),
                 // A `*` reads each of an item's columns by the name the result gives it.
-                (infer::ItemRead::Star { .. }, _) => {
-                    for (item, span) in spans {
+                (infer::ItemRead::Star { items: Some(items) }, _) => {
+                    for ((name, _), (item, span)) in items.iter().zip(spans) {
                         let infer::Item::Query(item) = item else { continue };
-                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false)));
+                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false, Some(name.as_str()))));
                     }
                 }
                 _ => {}
@@ -1891,12 +1893,25 @@ impl<'a> Engine<'a> {
         }
         let mut out = none;
         let mut pending = false;
-        for (at, item, column, defaulted) in wanted {
+        for (at, item, column, defaulted, star) in wanted {
             let col = &described[at];
             if !json(col) {
                 continue;
             }
             match self.item_built(&queries[item], column, self.row_or_rows(col.type_oid), trust, columns, params, depth) {
+                // A LATERAL item's column a `*` shows is what `item.column` is over the statement's
+                // FROM and WHERE, which reads the item in its own context ([`jsonshape::plan`]).
+                Some(None) if queries[item].lateral && star.is_some() => {
+                    let Some(probe) = star.and_then(|name| jsonshape::column_probe(sql, name, column)) else { continue };
+                    match self.probe(&probe, trust) {
+                        Some(Some(found)) if found.columns.len() == 1 => match self.shaped_columns(&probe, &found.columns, trust, columns, params) {
+                            Some(mut shaped) => out[at] = shaped.swap_remove(0).map(|s| jsonshape::Built { ty: s.ty, non_null: !s.nullable, unresolved: s.unresolved }),
+                            None => pending = true,
+                        },
+                        Some(_) => {}
+                        None => pending = true,
+                    }
+                }
                 Some(found) => {
                     out[at] = found.and_then(|b| match defaulted {
                         false => Some(b),

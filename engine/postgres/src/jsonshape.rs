@@ -1578,6 +1578,19 @@ pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
     })
 }
 
+/// `SELECT <name>.<column> FROM <the statement's FROM> WHERE <its WHERE>`: the statement's one
+/// column of the FROM item that goes by `name`, read as the statement reads it.
+pub(crate) fn column_probe(sql: &str, name: &str, column: &str) -> Option<String> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
+        let NodeEnum::SelectStmt(select) = top else { return None };
+        let (_, from, with) = top_context(top)?;
+        let reference = Node { node: Some(NodeEnum::ColumnRef(ColumnRef { fields: vec![string_node(name), string_node(column)], location: -1 })) };
+        select_text(parsed.protobuf.version, &[reference], &from, select.where_clause.as_deref(), with.as_ref())
+    })
+}
+
 /// The alias of the subquery [`wrapped_text`] reads its columns from.
 const WRAPPED: &str = "reylo_probe";
 
