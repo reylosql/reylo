@@ -4,7 +4,7 @@ title: "Dynamic queries"
 
 ## Dynamic queries
 
-Filter and sort a list query dynamically with `.with()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
+Filter and sort a list query dynamically with `.extend()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 // @hover: page $title
@@ -16,11 +16,11 @@ import userPosts from "./user_posts.sql";
 
 let posts = userPosts;
 if (search !== undefined) {
-  posts = posts.with(where`${userPosts.$title} ilike ${`%${search}%`}`);
+  posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
 }
 
 const page = await posts
-  .with(orderBy`${userPosts.$published_at} desc nulls last`, limit(20))
+  .extend(orderBy`${userPosts.$published_at} desc nulls last`, limit(20))
   .run(db, { user_id: 3 });
 ```
 
@@ -30,7 +30,7 @@ from posts
 where user_id = :user_id
 ```
 
-Calling `.with()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too. These helpers are in preview and may change in a future release.
+Calling `.extend()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too. These helpers are in preview and may change in a future release.
 
 <Accordions>
 <Accordion title="Generated SQL" id="dynamic-queries-sql">
@@ -63,9 +63,9 @@ declare const since: string | undefined;
 import { where } from "reylo";
 import userPosts from "./user_posts.sql";
 
-let posts = userPosts.with(where`${userPosts.$title} ilike ${"Release%"}`);
+let posts = userPosts.extend(where`${userPosts.$title} ilike ${"Release%"}`);
 if (since !== undefined) {
-  posts = posts.with(where`${userPosts.$published_at} >= ${since}`);
+  posts = posts.extend(where`${userPosts.$published_at} >= ${since}`);
 }
 
 const rows = await posts.run(db, { user_id: 3 });
@@ -85,7 +85,7 @@ import userPosts from "./user_posts.sql";
 const published = sql`${userPosts.$published_at} is not null`;
 
 const rows = await userPosts
-  .with(where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`)
+  .extend(where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`)
   .run(db, { user_id: 3 });
 ```
 
@@ -101,7 +101,7 @@ import { orderBy } from "reylo";
 import userPosts from "./user_posts.sql";
 
 const rows = await userPosts
-  .with(
+  .extend(
     orderBy`${userPosts.$published_at} desc nulls last`,
     orderBy`${userPosts.$id} asc`,
   )
@@ -124,7 +124,7 @@ const sorts = {
 };
 
 const rows = await userPosts
-  .with(orderBy`${sorts[input.sort ?? "newest"]}`)
+  .extend(orderBy`${sorts[input.sort ?? "newest"]}`)
   .run(db, { user_id: 3 });
 ```
 
@@ -141,7 +141,7 @@ import { limit, offset, orderBy } from "reylo";
 import userPosts from "./user_posts.sql";
 
 const rows = await userPosts
-  .with(
+  .extend(
     orderBy`${userPosts.$id} desc`,
     limit(20),
     offset(((input.page ?? 1) - 1) * 20),
@@ -162,7 +162,7 @@ import { limit, orderBy, where } from "reylo";
 import userPosts from "./user_posts.sql";
 
 const next = await userPosts
-  .with(where`${userPosts.$id} < ${lastId}`, orderBy`${userPosts.$id} desc`, limit(20))
+  .extend(where`${userPosts.$id} < ${lastId}`, orderBy`${userPosts.$id} desc`, limit(20))
   .run(db, { user_id: 3 });
 ```
 
@@ -180,10 +180,10 @@ import userPosts from "./user_posts.sql";
 
 let posts = userPosts;
 if (search !== undefined) {
-  posts = posts.with(where`${userPosts.$title} ilike ${`%${search}%`}`);
+  posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
 }
 
-const total = await posts.with(count()).run(db, { user_id: 3 });
+const total = await posts.extend(count()).run(db, { user_id: 3 });
 //    ^?
 ```
 
@@ -192,7 +192,7 @@ Any `orderBy` sort is dropped when counting, since order never changes a count. 
 <Accordions>
 <Accordion title="Query rules" id="dynamic-queries-rules">
 
-A query using `.with()` clauses must follow these rules:
+A query using `.extend()` clauses must follow these rules:
 
 - **List queries only.** The statement must return a list of rows (`many`). Single-row queries, write statements, and row-locking clauses like `for update` are refused.
 - **No outer `order by` or `limit`.** Leave sorting and pagination out of the `.sql` file. Inner `order by` or `limit` clauses inside a CTE are allowed.

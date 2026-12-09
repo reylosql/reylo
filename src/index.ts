@@ -154,7 +154,7 @@ interface QueryBase<Params, Row, C extends Cardinality, D extends Dialect, E>
   /** `try` on a synchronous SQLite client, as `runSync`: it returns the result itself. */
   trySync(client: SyncClientFor<D>, ...params: ParamsArg<Params>): TryResult<Materialize<Row, C>, E>;
   /**
-   * The query with clauses, a new query that leaves this one as it is: `posts = posts.with(where\`${posts.$points} > ${7}\`)`.
+   * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
    * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
    * takes a query that returns any number of rows, and refuses one that sorts, pages or locks its
@@ -162,7 +162,7 @@ interface QueryBase<Params, Row, C extends Cardinality, D extends Dialect, E>
    *
    * @preview A new release may change it.
    */
-  with<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
+  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
   /** The statement bound to a client, such as a transaction: `const get = q.with(tx); await get({ id: 1 })`. */
   with(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
 }
@@ -406,9 +406,12 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
         throw error;
       }
     }) as Query<Params, Row, C, D>["trySync"],
-    // A clause is a query with it; any other argument is a client to run on. The clauses assemble the
-    // query themselves (src/clauses.ts), so a query holds nothing of them.
-    with: ((first: unknown, ...rest: Clause[]) => (isClause(first) ? queryOf(first[CLAUSE].assemble(module, [first, ...rest]), readOnly) : (params?: Params) => run(first as ClientFor<D>, params ?? ({} as Params)))) as unknown as Query<Params, Row, C, D>["with"],
+    // The clauses assemble the query themselves (src/clauses.ts), so a query holds nothing of them.
+    extend: ((...clauses: unknown[]) => {
+      if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${where}.extend() takes clauses: where, orderBy, limit, offset and count from "reylo".`);
+      return queryOf(clauses[0]![CLAUSE].assemble(module, clauses), readOnly);
+    }) as unknown as Query<Params, Row, C, D>["extend"],
+    with: ((client: ClientFor<D>) => (params?: Params) => run(client, params ?? ({} as Params))) as Query<Params, Row, C, D>["with"],
   };
   // Each column, as `$` and its name, which no property of the query's own can be.
   Object.assign(query, columnsOf(module));

@@ -1,4 +1,4 @@
-// Clauses a query takes with `.with(...)`: the file's statement as written, inside a query of
+// Clauses a query takes with `.extend(...)`: the file's statement as written, inside a query of
 // Reylo's that filters, sorts, pages or counts the rows it returns. The statement itself is never
 // rewritten. A filter or a sort is a fragment of the app's own SQL, in the database's own dialect,
 // written with the `where` or `orderBy` tag: a column taken from a query (`posts.$title`) is written
@@ -6,7 +6,7 @@
 // no value is ever written into the text. A filter only removes rows, so the file's types hold for every row the
 // query around it returns.
 //
-// A query's `.with` knows nothing of any clause: it hands the clauses to the `assemble` each one
+// A query's `.extend` knows nothing of any clause: it hands the clauses to the `assemble` each one
 // carries, so an app that imports no clause bundles none of this.
 import { compile, type Dialect, type Inputs, type QueryModule } from "./execute.ts";
 import { ParameterError, type Kind } from "./values.ts";
@@ -40,14 +40,14 @@ export interface Fragment<Need = unknown> {
 /** Where a clause goes in the query around the statement. */
 export type Stage = "where" | "order" | "limit" | "offset" | "count";
 
-/** What `.with` hands a clause's `assemble`: each clause of the query, in the order they were given. */
+/** What `.extend` hands a clause's `assemble`: each clause of the query, in the order they were given. */
 export type ClauseBody = { readonly stage: Stage; readonly fragment?: Fragment; readonly n?: number; readonly assemble: Assemble };
 
 /** The query module of `module` with `clauses`: the one function every clause carries. */
 export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: readonly Clause[]) => QueryModule<D>;
 
 /**
- * A clause a query takes with `.with(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
+ * A clause a query takes with `.extend(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
  * the columns it names, which the query's rows must hold; `Out` is `count` for a clause whose query
  * returns one number.
  */
@@ -78,7 +78,7 @@ export function sql<const Vs extends readonly unknown[]>(strings: TemplateString
 }
 
 /**
- * Keeps the rows the filter holds true for: `.with(where\`${posts.$points} > ${7}\`)`, written as
+ * Keeps the rows the filter holds true for: `.extend(where\`${posts.$points} > ${7}\`)`, written as
  * `sql` writes a fragment. Several are joined with `and`.
  *
  * @preview A new release may change it.
@@ -88,7 +88,7 @@ export function where<const Vs extends readonly unknown[]>(strings: TemplateStri
 }
 
 /**
- * Sorts the rows: `.with(orderBy\`${posts.$published_at} desc nulls last\`)`, written as `sql`
+ * Sorts the rows: `.extend(orderBy\`${posts.$published_at} desc nulls last\`)`, written as `sql`
  * writes a fragment. Several sort in the order they are given.
  *
  * @preview A new release may change it.
@@ -116,7 +116,7 @@ export function offset(n: number): Clause {
 }
 
 /**
- * Counts the rows, after the query's filters: `.with(where(…), count())` returns one number.
+ * Counts the rows, after the query's filters: `.extend(where`…`, count())` returns one number.
  *
  * @preview A new release may change it.
  */
@@ -124,7 +124,7 @@ export function count(): Clause<unknown, "count"> {
   return { [CLAUSE]: { stage: "count", assemble } };
 }
 
-/** Whether a value is a clause: what `.with` tells a clause from a client by. */
+/** Whether a value is a clause: what `.extend` takes. */
 export const isClause = (v: unknown): v is Clause => v !== null && typeof v === "object" && CLAUSE in v;
 
 const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && COLUMN in v;
@@ -143,7 +143,7 @@ const RANK: Record<Stage, number> = { where: 0, order: 0, limit: 1, offset: 1, c
 const NAME: Record<Stage, string> = { where: "A filter", order: "A sort", limit: "limit()", offset: "offset()", count: "count()" };
 
 // The query module of `module` with `clauses`: the clauses `module` already holds, from an earlier
-// `.with`, and these after them, all in one query around the statement of the module they were
+// `.extend`, and these after them, all in one query around the statement of the module they were
 // first given to.
 function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Clause[]): QueryModule<D> {
   const query = (module.composed?.base ?? module) as QueryModule<D>;
