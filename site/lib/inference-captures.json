@@ -2717,11 +2717,11 @@
       }
     },
     "rename_post.sql": {
-      "ef2d400d4bbb3cff": {
+      "8522cfbc1227a94a": {
         "descriptor": {
           "params": [
             {
-              "name": "id",
+              "name": "title",
               "type": {
                 "kind": "text",
                 "code_points": [
@@ -2734,7 +2734,7 @@
               }
             },
             {
-              "name": "title",
+              "name": "id",
               "type": {
                 "kind": "text",
                 "code_points": [
@@ -2768,7 +2768,7 @@
           }
         },
         "rust": {
-          "params": "Query { id: &'a str, title: &'a str }",
+          "params": "Query { title: &'a str, id: &'a str }",
           "returns": "Option<{ id: String }>"
         }
       }
@@ -2950,7 +2950,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -4964,7 +4964,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -4991,7 +4991,9 @@
                 "name": "name",
                 "type": {
                   "kind": "text",
+                  "encoding": "UTF-8",
                   "size": {
+                    "unit": "byte",
                     "max": 65535
                   },
                   "label": "text"
@@ -6577,7 +6579,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -8101,7 +8103,7 @@
       }
     },
     "sort_users.sql": {
-      "4fd373f305f651cb": {
+      "bbabcef2c064f5ca": {
         "descriptor": {
           "params": [
             {

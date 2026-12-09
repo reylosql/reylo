@@ -505,6 +505,7 @@ pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVer
                 schema: reylo_engine_core::types::SCHEMA.to_string(),
                 dialect: version.clone(),
                 sql: sql.to_string(),
+                binds: None,
                 kind: None,
                 comment: None,
                 params: Vec::new(),

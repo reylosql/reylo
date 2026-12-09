@@ -837,6 +837,13 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
   const fixed = query.fixed;
   const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => (fixed !== undefined && Object.hasOwn(fixed, name) ? fixed[name] : value(params, name))), names: compiled.order, marks: compiled.marks };
   bound.names.forEach((name, i) => {
+    // A parameter written twice (a `?` at each use, on MySQL and SQLite) binds at each the value
+    // its first place took, checked and written once.
+    const first = bound.names.indexOf(name);
+    if (first < i) {
+      bound.values[i] = bound.values[first];
+      return;
+    }
     const input = query.inputs?.[name];
     const type = input?.type;
     // A typed JSON parameter (`:p::jsonb('…')`): a value left out takes the schema's default, a

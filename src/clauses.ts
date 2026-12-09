@@ -23,14 +23,22 @@ export const FRAGMENT: unique symbol = Symbol.for("reylo.fragment");
 /** The key of a clause's body. */
 export const CLAUSE: unique symbol = Symbol.for("reylo.clause");
 
-/** A column of a query's rows, the query's `$` and the column's name, which a fragment writes as the column's name. */
+/**
+ * A column of a query's rows, the query's `$` and the column's name, which a fragment writes as the column's name.
+ *
+ * @preview A new release may change it.
+ */
 export interface Column<K extends string = string, V = unknown> {
   readonly [COLUMN]: K;
   /** The column's type, for the type check alone. */
   readonly "~value"?: V;
 }
 
-/** A fragment of SQL from the `sql` tag: its text, and between each piece a column, a value it binds, or another fragment. */
+/**
+ * A fragment of SQL from the `sql` tag: its text, and between each piece a column, a value it binds, or another fragment.
+ *
+ * @preview A new release may change it.
+ */
 export interface Fragment<Need = any> {
   readonly [FRAGMENT]: { readonly strings: readonly string[]; readonly values: readonly unknown[] };
   /** The columns the fragment names, for the type check alone: a query whose rows lack one takes no clause of it. */
@@ -50,6 +58,8 @@ export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: read
  * A clause a query takes with `.extend(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
  * the columns it names, which the query's rows must hold (any, for an annotation that takes every
  * clause); `Out` is `count` for a clause whose query returns one number.
+ *
+ * @preview A new release may change it.
  */
 export interface Clause<Need = any, Out extends "rows" | "count" = "rows"> {
   readonly [CLAUSE]: ClauseBody;

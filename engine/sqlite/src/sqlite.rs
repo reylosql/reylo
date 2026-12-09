@@ -618,7 +618,7 @@ fn constant_keys(sql: &str, lexed: &Lexed, t: &Tree) -> Vec<crate::api::Diagnost
         /// A select's own ORDER BY and GROUP BY. SQLite resolves a key that is a position or a
         /// result column's alias (`order by 2`, `group by tag`) to a copy of that column's
         /// expression, so a key that is a parameter the select list reads is such a copy: the
-        /// author writes each parameter once.
+        /// diagnostics are the statement's with each use a parameter of its own ([`crate::uses`]).
         fn select_keys(&mut self, s: &Sel) {
             let mut listed = HashSet::new();
             s.columns.iter().for_each(|c| reads(&c.expr, &mut listed));
@@ -676,7 +676,8 @@ fn constant_keys(sql: &str, lexed: &Lexed, t: &Tree) -> Vec<crate::api::Diagnost
             walk.node(n);
         }
     }
-    // SQLite prepared the `?n` rewrite, whose n is the lexer's n-th parameter, which appears once.
+    // SQLite prepared the `?n` rewrite, whose n is the lexer's n-th parameter; the diagnostics are
+    // the statement's with each use a parameter of its own ([`crate::uses`]), so it names one use.
     let mut out: Vec<_> = walk
         .found
         .into_iter()
@@ -5064,9 +5065,6 @@ mod tests {
         assert!(!nullable_param("select id from users where :p is not email", "p"));
         assert!(!nullable_param("select id from users where :p isnull", "p"));
         assert!(!nullable_param("select id from users where score = coalesce(score, :p)", "p"));
-        let sql = "select id from users where (:p is null or score > :p)";
-        let repeated = analysis(sql);
-        assert_eq!(repeated.diagnostics.iter().map(|d| (d.code, d.start, d.length)).collect::<Vec<_>>(), [(3, sql.rfind(":p").unwrap(), 2)]);
         assert!(!nullable_param("select coalesce(:s, 0) as x", "s"));
         assert!(!nullable_param("select id from users where score > :p", "p"));
         assert_eq!(col(&analysis("select upper(:s) as u"), "u"), ("text".into(), false));
@@ -5908,13 +5906,11 @@ mod tests {
         let want = [("a", "integer", false), ("b", "text", false), ("e", "text", true), ("c", "integer", false), ("d", "text", false), ("e2", "text", true), ("f", "integer", false), ("g", "text", false)];
         assert_eq!(got, want.map(|(n, t, null)| (n.to_string(), t.to_string(), null)));
         assert_eq!((a.cardinality.as_str(), a.cardinality_reason.as_deref()), ("many", Some("a VALUES list of 3 rows returns 3 rows")));
-        // A parameter a row does not write whole cannot be null. Each parameter appears once, so
-        // one cannot be written to a nullable column in one row and a NOT NULL one in another.
+        // A parameter a row does not write whole cannot be null; one written to a nullable column in
+        // one row and a NOT NULL one in another is two uses that differ ([`crate::uses`]).
         let a = analysis("insert into users (name, email) values ('a', :x), (:w, 'b'), ('c', lower(:y))");
         assert_eq!(a.params.iter().map(|p| p.nullable).collect::<Vec<_>>(), [true, false, false]);
         assert_eq!(a.cardinality, "none");
-        let a = analysis("insert into users (name, email) values ('a', :x), (:x, 'b')");
-        assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [3]);
         // Without a column list the rows fill the columns in order; under a WITH too.
         let a = analysis("with w as (select 1) insert into posts values (:id, :u, :t, :b), (:id2, :u2, :t2, :b2)");
         assert_eq!(a.params.iter().map(|p| (affinity_of(&p.ty).unwrap_or("unknown"), p.nullable)).collect::<Vec<_>>(), [("integer", false), ("integer", false), ("text", false), ("text", true)].repeat(2));

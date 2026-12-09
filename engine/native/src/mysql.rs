@@ -137,8 +137,10 @@ impl Connection {
 /// the plan's own is the host's.
 async fn plan(conn: &mut Conn, analysis: &Analysis) -> Result<crate::scans::Planned, crate::HostError> {
     // MySQL resolves a key lookup with its value while it plans, so each parameter takes a value
-    // of its own: two bound to one value would make a range empty and end the plan there.
-    let values: Vec<mysql_async::Value> = analysis.rewritten.order.iter().enumerate().map(|(i, name)| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), i)).collect();
+    // of its own: two bound to one value would make a range empty and end the plan there. A
+    // parameter written twice is one value, a `?` at each use.
+    let order = &analysis.rewritten.order;
+    let values: Vec<mysql_async::Value> = order.iter().map(|name| example(analysis.params.iter().find(|p| p.name == *name).map(|p| &p.ty.kind), order.iter().position(|n| n == name).unwrap_or(0))).collect();
     let explained: Result<Option<String>, mysql_async::Error> = conn.exec_first(format!("explain format=json {}", analysis.rewritten.sql), values).await;
     let plan = match explained {
         Ok(Some(text)) => text,

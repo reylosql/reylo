@@ -71,6 +71,8 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
+    /// Where each parameter of `filled` and `selected` stands, as the byte offset of its `$n`.
+    pub written_at: Vec<usize>,
     /// The entries of `filled` that an UPDATE not written `ONLY` writes, wherever it stands, a
     /// data-modifying WITH included: it reaches the rows of the relation's children of plain
     /// inheritance too. An INSERT, its ON CONFLICT's SET included, puts its rows in the relation
@@ -198,6 +200,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
     let mut bare: Vec<(i32, String, Filled)> = Vec::new();
     let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
+    let mut written_at: Vec<usize> = Vec::new();
 
     let outer_joins = [
         protobuf::JoinType::JoinLeft as i32,
@@ -286,6 +289,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                     };
                     if let (Some(name), Some(n)) = (rt.get("name").and_then(|n| n.as_str()), val.and_then(direct_param_number)) {
                         filled.push((n, relation.to_string(), Filled::Name(name.to_string())));
+                        written_at.extend(val.and_then(param_location));
                         if reaching {
                             inherited_fills.push((n, relation.to_string(), Filled::Name(name.to_string())));
                         }
@@ -316,6 +320,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                             let Some(n) = direct_param_number(item) else { continue };
                             if let Some(column) = column_at(i) {
                                 filled.push((n, relation.to_string(), column.clone()));
+                                written_at.extend(param_location(item));
                                 if bare_param_number(item).is_some() {
                                     bare.push((n, relation.to_string(), column));
                                 }
@@ -330,6 +335,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
                         let val = target.get("node").and_then(|n| n.get("ResTarget")).and_then(|rt| rt.get("val"));
                         let (Some(n), Some(column)) = (val.and_then(direct_param_number), column_at(i)) else { continue };
                         selected.push((n, relation.to_string(), column.clone()));
+                        written_at.extend(val.and_then(param_location));
                         if val.and_then(bare_param_number).is_some() {
                             bare.push((n, relation.to_string(), column));
                         }
@@ -500,6 +506,7 @@ fn analyze_here(sql: &str) -> Result<Analysis, AnalyzeError> {
         filled,
         bare,
         selected,
+        written_at,
         inherited_fills,
         has_returning,
         has_outer_join,
@@ -578,6 +585,29 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
         }
     });
     out
+}
+
+/// Where each parameter stands whose place converts its value to a type of its own, as the byte
+/// offset of its `$n`: one directly under a cast (`$1::int`, `cast($1 as int)`), and one written
+/// whole to a column, which takes the column's type, as a MERGE action's SET and VALUES do too.
+/// Each is the type the server gives a parameter used there alone. `None` where the statement
+/// does not parse.
+pub fn converted_at(sql: &str) -> Option<Vec<usize>> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+        let mut out: Vec<usize> = analyze(sql).map(|a| a.written_at).unwrap_or_default();
+        visit(&tree, &mut |key, node| match key {
+            "TypeCast" => out.extend(node.get("arg").filter(|a| bare_param_number(a).is_some()).and_then(param_location)),
+            "MergeWhenClause" => {
+                let set = node.get("target_list").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.get("node")?.get("ResTarget")?.get("val"));
+                let values = node.get("values").and_then(Value::as_array).into_iter().flatten();
+                out.extend(set.chain(values).filter_map(param_location));
+            }
+            _ => {}
+        });
+        Some(out)
+    })
 }
 
 /// Every table name referenced below a node.
@@ -813,6 +843,15 @@ fn visit(v: &Value, f: &mut dyn FnMut(&str, &Value)) {
 /// The parameter a node is, bare: no cast around it.
 fn bare_param_number(wrapper: &Value) -> Option<i32> {
     wrapper.get("node")?.get("ParamRef")?.get("number").and_then(|n| n.as_i64()).map(|n| n as i32)
+}
+
+/// Where the parameter a node is, possibly through casts, stands: the byte offset of its `$n`.
+fn param_location(wrapper: &Value) -> Option<usize> {
+    let inner = wrapper.get("node")?;
+    if let Some(p) = inner.get("ParamRef") {
+        return p.get("location").and_then(Value::as_u64).map(|l| l as usize);
+    }
+    inner.get("TypeCast")?.get("arg").and_then(param_location)
 }
 
 fn direct_param_number(wrapper: &Value) -> Option<i32> {

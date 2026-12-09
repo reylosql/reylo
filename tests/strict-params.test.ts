@@ -64,10 +64,9 @@ test("SQLite: a parameter nothing types is an error by default, and allow_untype
   const loose = await transform(project(url, "allow_untyped_params: true\n"), sql);
   assert.deepEqual(loose["bare.sql"]!.diagnostics, []);
   assert.match(loose["bare.sql"]!.text, /export type Params = \{ x: unknown; y: unknown \}/);
-  // A statement the engine refused keeps its own error alone: a parameter written twice is untyped
-  // because the analysis stopped there.
+  // A parameter written twice that nothing types is one parameter, and one error.
   const repeated = await transform(project(url, undefined), { "repeated.sql": "select :q as a, :q as b\n" });
-  assert.deepEqual(repeated["repeated.sql"]!.diagnostics.map((d) => d.code), [3]);
+  assert.deepEqual(repeated["repeated.sql"]!.diagnostics.map((d) => d.code), [12]);
   // The cast the message suggests types it.
   assert.deepEqual((await transform(project(url, undefined), { "cast.sql": "select :x::text as x\n" }))["cast.sql"]!.diagnostics, []);
   await jsonCast(url, "select json_extract(:doc::json, '$.a') as a\n");

@@ -874,26 +874,40 @@ test("Postgres: a build fails on COPY ... TO STDOUT, which a typed file cannot h
   }
 });
 
-test("a parameter written twice is an error at each later use, which the type check places and a build fails on; a with reads the value twice", async () => {
+test("a parameter written more than once is one parameter, bound at each use; a use that differs from its first is an error at its place, which a build fails on", async () => {
   const { root, env } = project();
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
-  const twice = "select id, name from users\nwhere name like :q or name = :q or id = :q";
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("insert into users (id, name) values (1, 'ada'), (2, 'bob')");
+  const twice = "select id, name from users\nwhere name like :q or name = :q";
   try {
     const session = await Session.for(root);
     const outcome = await session.analyze(twice);
     assert.ok(outcome.ok);
-    // Byte offsets, as the content mapper hands them to the type check: the second and third :q.
-    const second = twice.indexOf(":q or id");
-    assert.deepEqual(outcome.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, second, 2], [3, twice.lastIndexOf(":q"), 2]]);
-    assert.equal(outcome.analysis.diagnostics[0]!.message, "The parameter :q appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :q::<type> as q) select … from input");
+    assert.deepEqual(outcome.analysis.diagnostics, []);
+    assert.deepEqual(outcome.analysis.params.map((p) => p.name), ["q"]);
+    // SQLite's `?` at each use, each bound with the value.
+    const { rewritten } = outcome.analysis;
+    assert.deepEqual(rewritten.order, ["q", "q"]);
+    const query = defineQuery({ dialect: "sqlite", sql: twice, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
+    assert.deepEqual((await query.run(db, { q: "bob" })).map((r) => (r as { id: number }).id), [2]);
     const file = join(root, "search.sql");
     writeFileSync(file, twice);
-    await assert.rejects(sqlModule(file, twice), /search\.sql:2:30: The parameter :q appears more than once/);
+    assert.match((await sqlModule(file, twice)).code, /order: \["q","q"\]/);
+    // Byte offsets, as the content mapper hands them to the type check: the use that differs.
+    const differs = "select id, name from users\nwhere id = :q or name = :q";
+    const refused = await session.analyze(differs);
+    assert.ok(refused.ok);
+    assert.deepEqual(refused.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, differs.lastIndexOf(":q"), 2]]);
+    assert.match(refused.analysis.diagnostics[0]!.message, /^The parameter :q is .+ here and .+ at its first use: cast each use to one type/);
+    writeFileSync(file, differs);
+    await assert.rejects(sqlModule(file, differs), /search\.sql:2:\d+: The parameter :q is /);
     // SQLite's own forms and its numbered placeholder are names too; a bare ? never repeats.
     for (const sql of ["select id from users where name = @q or name = @q", "select id from users where id = ?1 or id = ?1", "select id from users where id = ? or id = ?1"]) {
-      const refused = await session.analyze(sql);
-      assert.ok(refused.ok);
-      assert.deepEqual(refused.analysis.diagnostics.map((d) => d.code), [3], sql);
+      const repeated = await session.analyze(sql);
+      assert.ok(repeated.ok);
+      assert.deepEqual(repeated.analysis.diagnostics, [], sql);
+      assert.equal(repeated.analysis.params.length, 1, sql);
     }
     const bare = await session.analyze("select id from users where id = ? or id = ?");
     assert.ok(bare.ok);
@@ -909,7 +923,30 @@ test("a parameter written twice is an error at each later use, which the type ch
     const { code } = await sqlModule(file, once);
     assert.match(code, /export const params = \["q"\];/);
   } finally {
+    db.close();
     for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("on MySQL, a parameter written more than once is a ? at each use, each bound with its value, and its uses must agree", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_repeated", "create table users (id int primary key, name varchar(20) not null, nick varchar(20)); insert into users values (1, 'ada', 'countess'), (2, 'bob', null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-repeated-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const env = { DATABASE_URL: own.url };
+  const sql = "select id from users where name = :q or nick = :q";
+  try {
+    const outcome = await analyze(root, env, sql);
+    assert.ok(outcome.ok);
+    assert.deepEqual(outcome.analysis.diagnostics, []);
+    const { params, rewritten } = outcome.analysis;
+    assert.deepEqual([params.map((p) => p.name), rewritten.order], [["q"], ["q", "q"]]);
+    const query = defineQuery({ dialect: "mysql", sql, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
+    assert.deepEqual((await query.run(own.db, { q: "countess" })).map((r) => (r as { id: number }).id), [1]);
+    const differs = await analyze(root, env, "select id from users where id = :q or name = :q");
+    assert.ok(differs.ok);
+    assert.deepEqual(differs.analysis.diagnostics.map((d) => d.code), [3]);
+  } finally {
+    await own.drop();
   }
 });
 

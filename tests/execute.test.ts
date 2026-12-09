@@ -2222,7 +2222,7 @@ test("postgres: Slonik, through a tag from its own createSqlTag that passes ever
   // A query defined by hand, with no kinds: each column by its type's oid.
   assert.deepEqual(await execute(client([{ at: "2026-10-23 05:34:56.123456-07" }], [{ name: "at", dataTypeId: 1184 }]), { dialect: "postgres", sql: "select at from t", params: [] }), [{ at: "2026-10-23T12:34:56.123456Z" }]);
   // A parameter used twice would be two parameters to Slonik's tag.
-  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag binds each use on its own/);
+  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag assigns each value its own \$n placeholder/);
   // A value the driver converted anyway (a custom driverFactory ignores the query's parsers).
   await assert.rejects(() => execute(client([{ ...row, n: 12345678901234567000 }], fields), q, { id: 1, raw: Uint8Array.of(1) }) as Promise<unknown>, /Column "n" reached Reylo already converted by Slonik's driver \(number\)/);
   // An interceptor that rewrites rows, on a pool or a transaction, is refused before anything runs.

@@ -1145,8 +1145,9 @@ function byType(v: unknown, name: string): unknown {
 // milliseconds and an interval into seconds. A tag made by the app's own `createSqlTag` with
 // `typeParsers` (Slonik 49.12.0 and later) overrides them for its queries alone, so Reylo's passes
 // every type that pg or Slonik converts through as the server's text, and decodes the rows itself.
-// Each parameter appears once in a statement (engine/core/src/lex.rs), so the statement is the
-// tag's template as it stands: its text between the placeholders, and the values in their order.
+// The statement is the tag's template as it stands: its text between the placeholders, and the
+// values in their order. The tag binds each value on its own, so a statement that uses a parameter
+// twice is refused (`slonikTemplate`).
 
 type SlonikTypeParser = { name: string; parse(value: string): unknown };
 type SlonikTag = { unsafe(strings: TemplateStringsArray, ...values: unknown[]): { typeParsers?: unknown } };
@@ -1217,10 +1218,10 @@ function slonikTemplate(text: string, marks: Marks | undefined, values: readonly
     if (!/^\$[0-9]+$/.test(written)) throw new TypeError(`Reylo cannot run this statement on Slonik: its mark at ${start} covers ${JSON.stringify(written)}, not a placeholder such as $1.`);
     return Number(written.slice(1));
   });
-  // A query defined by hand may use a parameter twice, which the type check refuses: Slonik's tag
-  // binds every value on its own, so the second use would be a parameter of its own type.
+  // Slonik's tag binds every value on its own, so a parameter used twice would be two parameters,
+  // each of its own type, where the analysis typed one.
   if (new Set(numbers).size < numbers.length) {
-    throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag binds each use on its own, so the server would type each one separately. Use each parameter once, and select it in a with to read it twice.`);
+    throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag assigns each value its own $n placeholder. Select the parameter once in a WITH clause to run it on Slonik, or use another Postgres driver.`);
   }
   const strings: string[] = [];
   let last = 0;

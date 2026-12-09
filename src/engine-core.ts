@@ -22,7 +22,7 @@ export const DIAGNOSTIC = {
   unreadPlaceholders: 1,
   /** Named and positional placeholders mixed in one statement (engine/core/src/analysis.rs, `lexed`). */
   mixedPlaceholders: 2,
-  /** A parameter written more than once, at each later use (engine/core/src/analysis.rs, `repeated`). */
+  /** A use of a parameter written more than once that differs from its first in type or in taking null, at that use (engine/core/src/uses.rs). */
   repeatedParameter: 3,
   /** No database is named, and `reylo/.cache/` holds no analysis of the statement (src/analyze.ts). */
   noDatabase: 4,
