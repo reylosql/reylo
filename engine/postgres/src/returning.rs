@@ -87,17 +87,18 @@ impl Rows {
 
     /// The target relation and what the statement joined in, as the FROM a probe of the RETURNING
     /// list selects over. A source that a returned row may lack sits on the nullable side of an
-    /// outer join, where every rule already reads its columns as nullable.
+    /// outer join that matches nothing, where every rule already reads its columns as nullable (one
+    /// on `true` of a source of exactly one row would never null-extend it).
     pub fn from(&self, relation: &protobuf::RangeVar, joined: &[Node]) -> Vec<Node> {
         let target = Node { node: Some(NodeEnum::RangeVar(relation.clone())) };
         match joined {
             [source] if self.source_missing => {
-                let yes = protobuf::AConst { isnull: false, location: -1, val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean { boolval: true })) };
+                let no = protobuf::AConst { isnull: false, location: -1, val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean { boolval: false })) };
                 let join = protobuf::JoinExpr {
                     jointype: protobuf::JoinType::JoinLeft as i32,
                     larg: Some(Box::new(target)),
                     rarg: Some(Box::new(source.clone())),
-                    quals: Some(Box::new(Node { node: Some(NodeEnum::AConst(yes)) })),
+                    quals: Some(Box::new(Node { node: Some(NodeEnum::AConst(no)) })),
                     ..Default::default()
                 };
                 vec![Node { node: Some(NodeEnum::JoinExpr(Box::new(join))) }]
@@ -398,7 +399,7 @@ mod tests {
             let star = Node { node: Some(NodeEnum::ColumnRef(ColumnRef { fields: vec![Node { node: Some(NodeEnum::AStar(protobuf::AStar {})) }], location: -1 })) };
             crate::jsonshape::select_text(180000, &[star], &from, None, None).unwrap()
         };
-        assert_eq!(from(sql), "SELECT * FROM users u LEFT JOIN src s ON true");
+        assert_eq!(from(sql), "SELECT * FROM users u LEFT JOIN src s ON false");
         assert_eq!(from(nothing), "SELECT * FROM users u, src s");
     }
 }
