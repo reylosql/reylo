@@ -47,7 +47,7 @@ function remarkFrontmatterExport() {
  * `jsx` and `jsxDEV` run the same checks in its development build), and they made the dev server's
  * copy of a page 3.6 times the build's: 98.7 MB of code for Reylo's pages against 27.4 MB, held in
  * three or four copies, a dev server 1.7 GB where the same pages now take 0.9 GB (2026-12-09). A
- * missing component's error loses only its line and column.
+ * missing component's error loses only where in the file it was used.
  */
 export function createCompiler({ root }) {
     const processors = new Map();

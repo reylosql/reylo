@@ -24,7 +24,7 @@ const ignoreClass = 'nd-copy-ignore';
  * go 10 seconds after the last block it checked. It holds a program for each set of compiler options
  * the blocks use, about 460 MB on Reylo's pages, which a dev server kept for as long as it ran once
  * it had checked one block its cache on disk had not got: in a new checkout, every block of every
- * page (2026-12-09). A later block that the cache has not got makes it again.
+ * page (2026-12-09). A later block that the cache has not got makes it again, about 0.75 s on Reylo's site.
  */
 let instance;
 let release;
