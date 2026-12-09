@@ -240,7 +240,7 @@ impl Cache {
         h.part(state.as_bytes());
         let target = match d {
             Dialect::Sqlite if crate::libsql::is_url(url) => crate::libsql::identity(url),
-            Dialect::Sqlite => crate::db::sqlite_path(url, root),
+            Dialect::Sqlite => crate::db::sqlite_path(url, root).ok()?,
             Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => crate::redact(url),
         };
         // MySQL has no copy of a database to start from.

@@ -570,7 +570,7 @@ function driversProblem(drivers: readonly string[], dialect: Dialect, at: (name?
  * engine/native/src/project.rs), or undefined where it names one or is no `file://` URL.
  */
 export function sqliteUrlProblem(url: string): string | undefined {
-  if (!url.startsWith("file://")) return undefined;
+  if (!/^file:\/\//i.test(url)) return undefined;
   try {
     fileURLToPath(url);
     return undefined;
@@ -582,13 +582,48 @@ export function sqliteUrlProblem(url: string): string | undefined {
   }
 }
 
-/** `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, relative ones resolved against baseDir. */
+/**
+ * The file a SQLite URL names, a relative one resolved against baseDir, or `:memory:` for the
+ * in-memory database (`sqlite_path` in engine/core/src/url.rs; both are held to
+ * sqlite-url-cases.json): the query and the fragment are no part of the path, which is
+ * percent-decoded, and `:memory:` under any scheme, or a `mode=memory` option, is the in-memory database.
+ */
 export function sqlitePath(url: string, baseDir: string): string {
-  if (url === ":memory:" || url === "file::memory:") return ":memory:";
+  const [written, query] = queryOf(url);
+  if (query.split("&").includes("mode=memory")) return ":memory:";
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
-  const raw = url.startsWith("file://") ? fileURLToPath(url) : url.replace(/^(file|sqlite):(\/\/)?/, "");
+  const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  if (raw === ":memory:") return raw;
   return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+}
+
+/**
+ * What an analysis opens for a SQLite URL (`sqlite_target` in engine/core/src/url.rs): the file
+ * `sqlitePath` names, as a SQLite URI that carries the URL's query, which SQLite reads as its own
+ * options (`immutable=1`, `vfs=…`, `cache=…`), where it has one; the path alone otherwise. A `mode`
+ * is `ro` whatever it asks, since an analysis only reads.
+ */
+export function sqliteTarget(url: string, baseDir: string): string {
+  const path = sqlitePath(url, baseDir);
+  const query = queryOf(url)[1];
+  if (!query || path === ":memory:") return path;
+  const options = query.split("&").filter(Boolean).map((o) => (o.startsWith("mode=") ? "mode=ro" : o));
+  const slashed = path.replaceAll("\\", "/");
+  const encoded = Array.from(new TextEncoder().encode(slashed), (b) => (/[A-Za-z0-9\-._~/:]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, "0")}`)).join("");
+  return `file://${slashed.startsWith("/") ? "" : "/"}${encoded}?${options.join("&")}`;
+}
+
+/** A URL without its fragment, split at its query: what comes before the `?`, and what after it. */
+function queryOf(url: string): [string, string] {
+  const bare = url.split("#")[0]!;
+  const at = bare.indexOf("?");
+  return at < 0 ? [bare, ""] : [bare.slice(0, at), bare.slice(at + 1)];
+}
+
+/** `%XX` escapes decoded, as in a URL's path; a `%` not before two hexadecimal digits is kept, and bytes that are not UTF-8 read as U+FFFD (`percent_decode` in engine/core/src/url.rs). */
+function percentDecode(text: string): string {
+  return text.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => new TextDecoder().decode(Uint8Array.from(run.slice(1).split("%"), (h) => parseInt(h, 16))));
 }
 
 /**
