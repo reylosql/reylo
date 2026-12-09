@@ -15,19 +15,19 @@ type helper struct {
 
 // helpers are reylo.go's readers of a driver's values and writers of a parameter's, for both targets.
 var helpers = map[string]helper{
-	"scanFunc": {src: `// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
-type scanFunc func(src any) error
+	"reyloScanFunc": {src: `// reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
+type reyloScanFunc func(src any) error
 
-func (f scanFunc) Scan(src any) error { return f(src) }
+func (f reyloScanFunc) Scan(src any) error { return f(src) }
 `},
-	"discard": {src: `// discard is the destination of a column with nothing to read.
-type discard struct{}
+	"reyloDiscard": {src: `// reyloDiscard is the destination of a column with nothing to read.
+type reyloDiscard struct{}
 
-func (discard) Scan(any) error { return nil }
+func (reyloDiscard) Scan(any) error { return nil }
 `},
-	"scanInto": {imports: []string{"database/sql", "fmt"}, needs: []string{"scanFunc"}, src: `// scanInto fills a field that holds no null through a reader of the driver's value.
-func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+	"reyloScanInto": {imports: []string{"database/sql", "fmt"}, needs: []string{"reyloScanFunc"}, src: `// reyloScanInto fills a field that holds no null through a reader of the driver's value.
+func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
 		}
@@ -40,9 +40,9 @@ func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 `},
-	"scanIntoNull": {imports: []string{"database/sql"}, needs: []string{"scanFunc"}, src: `// scanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
-func scanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+	"reyloScanIntoNull": {imports: []string{"database/sql"}, needs: []string{"reyloScanFunc"}, src: `// reyloScanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
+func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			*dst = nil
 			return nil
@@ -56,10 +56,10 @@ func scanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 `},
-	"scanOrNil": {imports: []string{"database/sql"}, needs: []string{"scanFunc"}, src: `// scanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+	"reyloScanOrNil": {imports: []string{"database/sql"}, needs: []string{"reyloScanFunc"}, src: `// reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
 // driver's value.
-func scanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			var zero T
 			*dst = zero
@@ -74,8 +74,8 @@ func scanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 `},
-	"text": {imports: []string{"fmt"}, src: `// text is the text a driver gives a value as.
-func text(src any) (string, error) {
+	"reyloText": {imports: []string{"fmt"}, src: `// reyloText is the text a driver gives a value as.
+func reyloText(src any) (string, error) {
 	switch v := src.(type) {
 	case []byte:
 		return string(v), nil
@@ -85,13 +85,13 @@ func text(src any) (string, error) {
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
 `},
-	"parseTime": {imports: []string{"fmt", "time"}, needs: []string{"text"}, src: `// parseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
-// its DSN sets parseTime. Text with no offset is read as UTC.
-func parseTime(src any) (time.Time, error) {
+	"reyloParseTime": {imports: []string{"fmt", "time"}, needs: []string{"reyloText"}, src: `// reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
+// its DSN sets reyloParseTime. Text with no offset is read as UTC.
+func reyloParseTime(src any) (time.Time, error) {
 	if t, ok := src.(time.Time); ok {
 		return t, nil
 	}
-	s, err := text(src)
+	s, err := reyloText(src)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -103,19 +103,19 @@ func parseTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
 }
 `},
-	"parseWallClock": {imports: []string{"time"}, needs: []string{"parseTime"}, src: `// parseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
+	"reyloParseWallClock": {imports: []string{"time"}, needs: []string{"reyloParseTime"}, src: `// reyloParseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
 // driver gives it in.
-func parseWallClock(src any) (time.Time, error) {
-	t, err := parseTime(src)
+func reyloParseWallClock(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
 	if err != nil {
 		return t, err
 	}
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC), nil
 }
 `},
-	"wallClockArg": {imports: []string{"time"}, src: `// wallClockArg binds a date or a time with no zone as the value's own wall clock, written as UTC so
+	"reyloWallClockArg": {imports: []string{"time"}, src: `// reyloWallClockArg binds a date or a time with no zone as the value's own wall clock, written as UTC so
 // that no driver moves it to another zone first, or nil for a nil pointer.
-func wallClockArg[T time.Time | *time.Time](v T) any {
+func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 	var t time.Time
 	switch v := any(v).(type) {
 	case time.Time:
@@ -129,9 +129,9 @@ func wallClockArg[T time.Time | *time.Time](v T) any {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }
 `},
-	"parseDuration": {imports: []string{"fmt", "strconv", "strings", "time"}, needs: []string{"text"}, src: `// parseDuration reads MySQL's TIME, [-]H:MM:SS[.ffffff], which may pass 24 hours or be negative.
-func parseDuration(src any) (time.Duration, error) {
-	s, err := text(src)
+	"reyloParseMySQLTime": {imports: []string{"fmt", "strconv", "strings", "time"}, needs: []string{"reyloText"}, src: `// reyloParseMySQLTime reads MySQL's TIME, [-]H:MM:SS[.ffffff], which may pass 24 hours or be negative.
+func reyloParseMySQLTime(src any) (time.Duration, error) {
+	s, err := reyloText(src)
 	if err != nil {
 		return 0, err
 	}
@@ -161,9 +161,9 @@ func parseDuration(src any) (time.Duration, error) {
 	return d, nil
 }
 `},
-	"durationArg": {imports: []string{"fmt", "time"}, src: `// durationArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
+	"reyloMySQLTimeArg": {imports: []string{"fmt", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
 // MySQL rounds, or nil for a nil pointer.
-func durationArg[T time.Duration | *time.Duration](v T) any {
+func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	var d time.Duration
 	switch v := any(v).(type) {
 	case time.Duration:
@@ -182,32 +182,32 @@ func durationArg[T time.Duration | *time.Duration](v T) any {
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 `},
-	"parseRaw": {imports: []string{"encoding/json"}, needs: []string{"text"}, src: `// parseRaw reads a JSON document as it is, in a copy of the driver's bytes.
-func parseRaw(src any) (json.RawMessage, error) {
-	s, err := text(src)
+	"reyloParseRaw": {imports: []string{"encoding/json"}, needs: []string{"reyloText"}, src: `// reyloParseRaw reads a JSON document as it is, in a copy of the driver's bytes.
+func reyloParseRaw(src any) (json.RawMessage, error) {
+	s, err := reyloText(src)
 	return json.RawMessage(s), err
 }
 `},
-	"rawArg": {imports: []string{"encoding/json"}, src: `// rawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
-func rawArg(v json.RawMessage) any {
+	"reyloRawArg": {imports: []string{"encoding/json"}, src: `// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+func reyloRawArg(v json.RawMessage) any {
 	if v == nil {
 		return "null"
 	}
 	return string(v)
 }
 `},
-	"rawOrNull": {imports: []string{"encoding/json"}, src: `// rawOrNull binds a JSON document as its text, or SQL NULL for nil.
-func rawOrNull(v json.RawMessage) any {
+	"reyloRawOrNull": {imports: []string{"encoding/json"}, src: `// reyloRawOrNull binds a JSON document as its text, or SQL NULL for nil.
+func reyloRawOrNull(v json.RawMessage) any {
 	if v == nil {
 		return nil
 	}
 	return string(v)
 }
 `},
-	"parseJSON": {imports: []string{"encoding/json"}, needs: []string{"text"}, src: `// parseJSON reads a JSON document into the type the statement's analysis gave it.
-func parseJSON[T any](src any) (T, error) {
+	"reyloParseJSON": {imports: []string{"encoding/json"}, needs: []string{"reyloText"}, src: `// reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
+func reyloParseJSON[T any](src any) (T, error) {
 	var v T
-	s, err := text(src)
+	s, err := reyloText(src)
 	if err != nil {
 		return v, err
 	}
@@ -215,28 +215,28 @@ func parseJSON[T any](src any) (T, error) {
 	return v, err
 }
 `},
-	"jsonArg": {imports: []string{"database/sql/driver", "encoding/json"}, src: `// jsonArg binds a value as its JSON text, nil as JSON's null.
-func jsonArg(v any) driver.Valuer { return jsonValue{v} }
+	"reyloJSONArg": {imports: []string{"database/sql/driver", "encoding/json"}, src: `// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
+func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
 
-type jsonValue struct{ v any }
+type reyloJSONValue struct{ v any }
 
-func (j jsonValue) Value() (driver.Value, error) {
+func (j reyloJSONValue) Value() (driver.Value, error) {
 	b, err := json.Marshal(j.v)
 	return string(b), err
 }
 `},
-	"jsonOrNull": {imports: []string{"reflect"}, needs: []string{"jsonArg"}, src: `// jsonOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
+	"reyloJSONOrNull": {imports: []string{"reflect"}, needs: []string{"reyloJSONArg"}, src: `// reyloJSONOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
 // untyped nil, which every driver binds as NULL.
-func jsonOrNull(v any) any {
+func reyloJSONOrNull(v any) any {
 	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
 		return nil
 	}
-	return jsonValue{v}
+	return reyloJSONValue{v}
 }
 `},
-	"wallClockText": {imports: []string{"time"}, src: `// wallClockText binds a date or a time with no zone as the text of the value's own wall clock, in
+	"reyloWallClockText": {imports: []string{"time"}, src: `// reyloWallClockText binds a date or a time with no zone as the text of the value's own wall clock, in
 // layout, which MySQL's driver writes as it is, whatever zone its DSN names, or nil for a nil pointer.
-func wallClockText[T time.Time | *time.Time](v T, layout string) any {
+func reyloWallClockText[T time.Time | *time.Time](v T, layout string) any {
 	switch v := any(v).(type) {
 	case time.Time:
 		return v.Format(layout)
@@ -269,17 +269,17 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 `},
-	"orEmpty": {src: `// orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
-func orEmpty[S ~[]E, E any](s S) S {
+	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
+func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
 		return S{}
 	}
 	return s
 }
 `},
-	"parseSet": {imports: []string{"strings"}, needs: []string{"text"}, src: `// parseSet reads MySQL's SET, its members joined by commas.
-func parseSet[S ~[]E, E ~string](src any) (S, error) {
-	s, err := text(src)
+	"reyloParseSet": {imports: []string{"strings"}, needs: []string{"reyloText"}, src: `// reyloParseSet reads MySQL's SET, its members joined by commas.
+func reyloParseSet[S ~[]E, E ~string](src any) (S, error) {
+	s, err := reyloText(src)
 	if err != nil || s == "" {
 		return S{}, err
 	}
@@ -290,8 +290,8 @@ func parseSet[S ~[]E, E ~string](src any) (S, error) {
 	return out, nil
 }
 `},
-	"setArg": {imports: []string{"strings"}, src: `// setArg binds MySQL's SET as its members joined by commas, or NULL for nil.
-func setArg[S ~[]E, E ~string](v S) any {
+	"reyloSetArg": {imports: []string{"strings"}, src: `// reyloSetArg binds MySQL's SET as its members joined by commas, or NULL for nil.
+func reyloSetArg[S ~[]E, E ~string](v S) any {
 	if v == nil {
 		return nil
 	}
@@ -302,9 +302,9 @@ func setArg[S ~[]E, E ~string](v S) any {
 	return strings.Join(parts, ",")
 }
 `},
-	"parseUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// parseUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
+	"reyloParseSQLServerUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
 // order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
-func parseUUID(src any) (uuid.UUID, error) {
+func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
 	switch v := src.(type) {
 	case []byte:
 		if len(v) == 16 {
@@ -322,9 +322,9 @@ func parseUUID(src any) (uuid.UUID, error) {
 	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
 }
 `},
-	"uuidArg": {imports: []string{"github.com/google/uuid"}, src: `// uuidArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
+	"reyloUUIDArg": {imports: []string{"github.com/google/uuid"}, src: `// reyloUUIDArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
 // pointer, which go-mssqldb binds as no type at all.
-func uuidArg[T uuid.UUID | *uuid.UUID](v T) any {
+func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	switch v := any(v).(type) {
 	case uuid.UUID:
 		return v.String()

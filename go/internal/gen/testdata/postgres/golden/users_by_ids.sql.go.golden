@@ -24,7 +24,7 @@ type UsersByIDsRow struct {
 
 // Run runs the statement and returns every row.
 func (q UsersByIDsQuery) Run(ctx context.Context, db DBTX) ([]UsersByIDsRow, error) {
-	rows, err := db.Query(ctx, usersByIDsSQL, orEmpty(q.IDs))
+	rows, err := db.Query(ctx, usersByIDsSQL, reyloOrEmpty(q.IDs))
 	if err != nil {
 		return nil, err
 	}
@@ -33,13 +33,13 @@ func (q UsersByIDsQuery) Run(ctx context.Context, db DBTX) ([]UsersByIDsRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByIDsQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByIDsRow, error] {
-	return each(ctx, db, usersByIDsSQL, []any{orEmpty(q.IDs)}, scanUsersByIDsRow)
+	return reyloEach(ctx, db, usersByIDsSQL, []any{reyloOrEmpty(q.IDs)}, scanUsersByIDsRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q UsersByIDsQuery) Queue(b *pgx.Batch) *Queued[[]UsersByIDsRow] {
 	r := new(Queued[[]UsersByIDsRow])
-	b.Queue(usersByIDsSQL, orEmpty(q.IDs)).Query(func(rows pgx.Rows) error {
+	b.Queue(usersByIDsSQL, reyloOrEmpty(q.IDs)).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanUsersByIDsRow)
 		r.done = true
 		return r.err

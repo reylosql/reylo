@@ -29,7 +29,7 @@ func (q InsertUserQuery) Run(ctx context.Context, db DBTX) (InsertUserRow, error
 	if err != nil {
 		return InsertUserRow{}, err
 	}
-	return exactlyOne(rows, scanInsertUserRow)
+	return reyloExactlyOne(rows, scanInsertUserRow)
 }
 
 func scanInsertUserRow(rows *sql.Rows) (r InsertUserRow, err error) {

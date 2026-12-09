@@ -36,14 +36,14 @@ func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanGetUserRow)
+	return reyloAtMostOne(rows, scanGetUserRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q GetUserQuery) Queue(b *pgx.Batch) *Queued[*GetUserRow] {
 	r := new(Queued[*GetUserRow])
 	b.Queue(getUserSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = atMostOne(rows, scanGetUserRow)
+		r.value, r.err = reyloAtMostOne(rows, scanGetUserRow)
 		r.done = true
 		return r.err
 	})

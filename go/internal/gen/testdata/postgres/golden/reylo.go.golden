@@ -46,8 +46,8 @@ func (q *Queued[T]) Result() (T, error) {
 	return q.value, q.err
 }
 
-// atMostOne reads the row of a statement that returns at most one: nil when there is none.
-func atMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
+// reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
+func reyloAtMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 	defer rows.Close()
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -62,8 +62,8 @@ func atMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 	return &r, rows.Err()
 }
 
-// each runs a statement and yields its rows as they arrive, then its error, if any.
-func each[T any](ctx context.Context, db DBTX, sql string, args []any, scan pgx.RowToFunc[T]) iter.Seq2[T, error] {
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
+func reyloEach[T any](ctx context.Context, db DBTX, sql string, args []any, scan pgx.RowToFunc[T]) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
 		rows, err := db.Query(ctx, sql, args...)
@@ -160,28 +160,28 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 	return json.Marshal(float64(f))
 }
 
-// jsonArg binds a value as its JSON text, nil as JSON's null.
-func jsonArg(v any) driver.Valuer { return jsonValue{v} }
+// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
+func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
 
-type jsonValue struct{ v any }
+type reyloJSONValue struct{ v any }
 
-func (j jsonValue) Value() (driver.Value, error) {
+func (j reyloJSONValue) Value() (driver.Value, error) {
 	b, err := json.Marshal(j.v)
 	return string(b), err
 }
 
-// orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
-func orEmpty[S ~[]E, E any](s S) S {
+// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
+func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
 		return S{}
 	}
 	return s
 }
 
-// parseJSON reads a JSON document into the type the statement's analysis gave it.
-func parseJSON[T any](src any) (T, error) {
+// reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
+func reyloParseJSON[T any](src any) (T, error) {
 	var v T
-	s, err := text(src)
+	s, err := reyloText(src)
 	if err != nil {
 		return v, err
 	}
@@ -189,22 +189,22 @@ func parseJSON[T any](src any) (T, error) {
 	return v, err
 }
 
-// rawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
-func rawArg(v json.RawMessage) any {
+// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+func reyloRawArg(v json.RawMessage) any {
 	if v == nil {
 		return "null"
 	}
 	return string(v)
 }
 
-// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
-type scanFunc func(src any) error
+// reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
+type reyloScanFunc func(src any) error
 
-func (f scanFunc) Scan(src any) error { return f(src) }
+func (f reyloScanFunc) Scan(src any) error { return f(src) }
 
-// scanInto fills a field that holds no null through a reader of the driver's value.
-func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+// reyloScanInto fills a field that holds no null through a reader of the driver's value.
+func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
 		}
@@ -217,8 +217,8 @@ func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// text is the text a driver gives a value as.
-func text(src any) (string, error) {
+// reyloText is the text a driver gives a value as.
+func reyloText(src any) (string, error) {
 	switch v := src.(type) {
 	case []byte:
 		return string(v), nil

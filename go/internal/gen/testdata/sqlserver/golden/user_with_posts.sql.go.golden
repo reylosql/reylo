@@ -34,10 +34,10 @@ func (q UserWithPostsQuery) Run(ctx context.Context, db DBTX) (*UserWithPostsRow
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanUserWithPostsRow)
+	return reyloAtMostOne(rows, scanUserWithPostsRow)
 }
 
 func scanUserWithPostsRow(rows *sql.Rows) (r UserWithPostsRow, err error) {
-	err = rows.Scan(&r.ID, scanOrNil(&r.Posts, parseJSON[[]UserWithPostsPost]))
+	err = rows.Scan(&r.ID, reyloScanOrNil(&r.Posts, reyloParseJSON[[]UserWithPostsPost]))
 	return
 }

@@ -23,7 +23,7 @@ func (q CountUsersQuery) Run(ctx context.Context, db DBTX) (CountUsersRow, error
 	if err != nil {
 		return CountUsersRow{}, err
 	}
-	return exactlyOne(rows, scanCountUsersRow)
+	return reyloExactlyOne(rows, scanCountUsersRow)
 }
 
 func scanCountUsersRow(rows *sql.Rows) (r CountUsersRow, err error) {

@@ -29,13 +29,13 @@ type pkg struct {
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
 	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, names: map[string]string{}}
-	shared := []string{"DBTX", "atMostOne", "each"}
+	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
-		shared = append(shared, "ErrTooManyRows", "exactlyOne", "collect", "closeRows")
+		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "jsonValue")
+	shared = append(shared, "reyloJSONValue")
 	for h := range helpers {
 		shared = append(shared, h)
 	}

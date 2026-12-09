@@ -41,7 +41,7 @@ func (q ListPostsQuery) Run(ctx context.Context, db DBTX) ([]ListPostsRow, error
 
 // All runs the statement and yields its rows as they arrive.
 func (q ListPostsQuery) All(ctx context.Context, db DBTX) iter.Seq2[ListPostsRow, error] {
-	return each(ctx, db, listPostsSQL, []any{q.UserID}, scanListPostsRow)
+	return reyloEach(ctx, db, listPostsSQL, []any{q.UserID}, scanListPostsRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.

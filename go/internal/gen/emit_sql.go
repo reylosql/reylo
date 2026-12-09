@@ -16,9 +16,9 @@ type DBTX interface {
 // ErrTooManyRows is the error of a statement that returns one row, or none, and found more.
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
-// exactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func exactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := atMostOne(rows, scan)
+// reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
+func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
@@ -29,9 +29,9 @@ func exactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, erro
 	return *r, nil
 }
 
-// atMostOne reads the row of a statement that returns at most one: nil when there is none.
-func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
-	defer closeRows(rows, &err)
+// reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
+func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
@@ -45,9 +45,9 @@ func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, er
 	return &r, rows.Err()
 }
 
-// collect reads every row of a statement.
-func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err error) {
-	defer closeRows(rows, &err)
+// reyloCollect reads every row of a statement.
+func reyloCollect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err error) {
+	defer reyloCloseRows(rows, &err)
 	out := []T{}
 	for rows.Next() {
 		r, err := scan(rows)
@@ -59,16 +59,16 @@ func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err
 	return out, rows.Err()
 }
 
-// closeRows closes rows, keeping the error a driver reports there, as an error the server sends
+// reyloCloseRows closes rows, keeping the error a driver reports there, as an error the server sends
 // after the rows, where no earlier one was returned.
-func closeRows(rows *sql.Rows, err *error) {
+func reyloCloseRows(rows *sql.Rows, err *error) {
 	if cerr := rows.Close(); *err == nil {
 		*err = cerr
 	}
 }
 
-// each runs a statement and yields its rows as they arrive, then its error, if any.
-func each[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
+func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
 		rows, err := db.QueryContext(ctx, query, args...)

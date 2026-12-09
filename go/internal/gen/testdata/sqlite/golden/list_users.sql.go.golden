@@ -26,12 +26,12 @@ func (q ListUsersQuery) Run(ctx context.Context, db DBTX) ([]ListUsersRow, error
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, scanListUsersRow)
+	return reyloCollect(rows, scanListUsersRow)
 }
 
 // All runs the statement and yields its rows as they arrive.
 func (q ListUsersQuery) All(ctx context.Context, db DBTX) iter.Seq2[ListUsersRow, error] {
-	return each(ctx, db, listUsersSQL, []any{}, scanListUsersRow)
+	return reyloEach(ctx, db, listUsersSQL, []any{}, scanListUsersRow)
 }
 
 func scanListUsersRow(rows *sql.Rows) (r ListUsersRow, err error) {

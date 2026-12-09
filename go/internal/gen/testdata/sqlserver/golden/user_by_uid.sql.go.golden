@@ -25,16 +25,16 @@ type UserByUIDRow struct {
 
 // Run runs the statement and returns every row.
 func (q UserByUIDQuery) Run(ctx context.Context, db DBTX) ([]UserByUIDRow, error) {
-	rows, err := db.QueryContext(ctx, userByUIDSQL, sql.Named("p_1", uuidArg(q.UID)))
+	rows, err := db.QueryContext(ctx, userByUIDSQL, sql.Named("p_1", reyloUUIDArg(q.UID)))
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, scanUserByUIDRow)
+	return reyloCollect(rows, scanUserByUIDRow)
 }
 
 // All runs the statement and yields its rows as they arrive.
 func (q UserByUIDQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserByUIDRow, error] {
-	return each(ctx, db, userByUIDSQL, []any{sql.Named("p_1", uuidArg(q.UID))}, scanUserByUIDRow)
+	return reyloEach(ctx, db, userByUIDSQL, []any{sql.Named("p_1", reyloUUIDArg(q.UID))}, scanUserByUIDRow)
 }
 
 func scanUserByUIDRow(rows *sql.Rows) (r UserByUIDRow, err error) {

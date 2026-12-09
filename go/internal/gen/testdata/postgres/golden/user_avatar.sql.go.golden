@@ -26,14 +26,14 @@ func (q UserAvatarQuery) Run(ctx context.Context, db DBTX) (*UserAvatarRow, erro
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanUserAvatarRow)
+	return reyloAtMostOne(rows, scanUserAvatarRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q UserAvatarQuery) Queue(b *pgx.Batch) *Queued[*UserAvatarRow] {
 	r := new(Queued[*UserAvatarRow])
 	b.Queue(userAvatarSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = atMostOne(rows, scanUserAvatarRow)
+		r.value, r.err = reyloAtMostOne(rows, scanUserAvatarRow)
 		r.done = true
 		return r.err
 	})

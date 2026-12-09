@@ -62,19 +62,19 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
 | a timestamp with a zone | `time.Time`; Postgres's `infinity` is an error when the row is read |
 | a date, a timestamp with no zone | `time.Time`, its wall clock in UTC, read and bound as such whatever zone a driver uses |
-| `numeric`, `decimal`, `money` | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
+| `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
-| an enum, a `CHECK` that lists values | a `string` type with a constant per value |
+| an enum, a `CHECK` that lists values | a `string` type with a constant per value, declared once per package: named after a Postgres enum type, else after its column |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice; a column's elements are pointers where they may be null |
 | JSON the statement builds | a struct per object, read with `encoding/json` |
 | other JSON, and JSON a parameter's schema types | `json.RawMessage` |
 
-Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval, bytes or a network address as a `string`, a decimal as a `json.Number` on `database/sql`, and a float that may be NaN or infinite as `JSONFloat`, which reads Postgres's `"NaN"` and `"Infinity"`.
+Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval or a network address as a `string`, a decimal as a `json.Number` on `database/sql`, a float that may be NaN or infinite as `JSONFloat`, which reads Postgres's `"NaN"` and `"Infinity"`, and Postgres's bytea as `JSONBytes`, its `\x` and hex. A `::row(…)` or `::rows(…)` parameter's fields are typed the same way, since it is bound as JSON.
 
-pgx reads an array of an enum, a composite type, a bit string and a geometric type only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
+pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 
 ## Drivers
 

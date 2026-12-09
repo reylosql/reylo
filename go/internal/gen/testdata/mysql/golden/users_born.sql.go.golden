@@ -23,16 +23,16 @@ type UsersBornRow struct {
 
 // Run runs the statement and returns every row.
 func (q UsersBornQuery) Run(ctx context.Context, db DBTX) ([]UsersBornRow, error) {
-	rows, err := db.QueryContext(ctx, usersBornSQL, wallClockText(q.Born, "2006-01-02"))
+	rows, err := db.QueryContext(ctx, usersBornSQL, reyloWallClockText(q.Born, "2006-01-02"))
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, scanUsersBornRow)
+	return reyloCollect(rows, scanUsersBornRow)
 }
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersBornQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersBornRow, error] {
-	return each(ctx, db, usersBornSQL, []any{wallClockText(q.Born, "2006-01-02")}, scanUsersBornRow)
+	return reyloEach(ctx, db, usersBornSQL, []any{reyloWallClockText(q.Born, "2006-01-02")}, scanUsersBornRow)
 }
 
 func scanUsersBornRow(rows *sql.Rows) (r UsersBornRow, err error) {

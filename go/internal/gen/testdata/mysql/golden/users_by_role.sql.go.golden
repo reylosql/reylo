@@ -25,19 +25,19 @@ type UsersByRoleRow struct {
 
 // Run runs the statement and returns every row.
 func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, error) {
-	rows, err := db.QueryContext(ctx, usersByRoleSQL, q.Role, wallClockText(q.Since, "2006-01-02 15:04:05.999999"))
+	rows, err := db.QueryContext(ctx, usersByRoleSQL, q.Role, reyloWallClockText(q.Since, "2006-01-02 15:04:05.999999"))
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, scanUsersByRoleRow)
+	return reyloCollect(rows, scanUsersByRoleRow)
 }
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRoleRow, error] {
-	return each(ctx, db, usersByRoleSQL, []any{q.Role, wallClockText(q.Since, "2006-01-02 15:04:05.999999")}, scanUsersByRoleRow)
+	return reyloEach(ctx, db, usersByRoleSQL, []any{q.Role, reyloWallClockText(q.Since, "2006-01-02 15:04:05.999999")}, scanUsersByRoleRow)
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {
-	err = rows.Scan(&r.ID, scanOrNil(&r.Tags, parseSet[[]Tag]))
+	err = rows.Scan(&r.ID, reyloScanOrNil(&r.Tags, reyloParseSet[[]Tag]))
 	return
 }

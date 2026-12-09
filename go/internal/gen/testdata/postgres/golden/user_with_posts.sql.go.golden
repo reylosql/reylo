@@ -46,14 +46,14 @@ func (q UserWithPostsQuery) Run(ctx context.Context, db DBTX) (*UserWithPostsRow
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanUserWithPostsRow)
+	return reyloAtMostOne(rows, scanUserWithPostsRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 	r := new(Queued[*UserWithPostsRow])
 	b.Queue(userWithPostsSQL, q.Email).Query(func(rows pgx.Rows) error {
-		r.value, r.err = atMostOne(rows, scanUserWithPostsRow)
+		r.value, r.err = reyloAtMostOne(rows, scanUserWithPostsRow)
 		r.done = true
 		return r.err
 	})
@@ -61,6 +61,6 @@ func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 }
 
 func scanUserWithPostsRow(row pgx.CollectableRow) (r UserWithPostsRow, err error) {
-	err = row.Scan(&r.ID, scanInto(&r.Profile, parseJSON[UserWithPostsProfile]), scanInto(&r.Posts, parseJSON[[]UserWithPostsPost]))
+	err = row.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile]), reyloScanInto(&r.Posts, reyloParseJSON[[]UserWithPostsPost]))
 	return
 }

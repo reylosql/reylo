@@ -24,9 +24,9 @@ type DBTX interface {
 // ErrTooManyRows is the error of a statement that returns one row, or none, and found more.
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
-// exactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func exactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := atMostOne(rows, scan)
+// reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
+func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
@@ -37,9 +37,9 @@ func exactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, erro
 	return *r, nil
 }
 
-// atMostOne reads the row of a statement that returns at most one: nil when there is none.
-func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
-	defer closeRows(rows, &err)
+// reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
+func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
@@ -53,9 +53,9 @@ func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, er
 	return &r, rows.Err()
 }
 
-// collect reads every row of a statement.
-func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err error) {
-	defer closeRows(rows, &err)
+// reyloCollect reads every row of a statement.
+func reyloCollect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err error) {
+	defer reyloCloseRows(rows, &err)
 	out := []T{}
 	for rows.Next() {
 		r, err := scan(rows)
@@ -67,16 +67,16 @@ func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err
 	return out, rows.Err()
 }
 
-// closeRows closes rows, keeping the error a driver reports there, as an error the server sends
+// reyloCloseRows closes rows, keeping the error a driver reports there, as an error the server sends
 // after the rows, where no earlier one was returned.
-func closeRows(rows *sql.Rows, err *error) {
+func reyloCloseRows(rows *sql.Rows, err *error) {
 	if cerr := rows.Close(); *err == nil {
 		*err = cerr
 	}
 }
 
-// each runs a statement and yields its rows as they arrive, then its error, if any.
-func each[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
+func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
 		rows, err := db.QueryContext(ctx, query, args...)
@@ -99,10 +99,10 @@ func each[T any](ctx context.Context, db DBTX, query string, args []any, scan fu
 	}
 }
 
-// parseJSON reads a JSON document into the type the statement's analysis gave it.
-func parseJSON[T any](src any) (T, error) {
+// reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
+func reyloParseJSON[T any](src any) (T, error) {
 	var v T
-	s, err := text(src)
+	s, err := reyloText(src)
 	if err != nil {
 		return v, err
 	}
@@ -110,27 +110,9 @@ func parseJSON[T any](src any) (T, error) {
 	return v, err
 }
 
-// parseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
-// its DSN sets parseTime. Text with no offset is read as UTC.
-func parseTime(src any) (time.Time, error) {
-	if t, ok := src.(time.Time); ok {
-		return t, nil
-	}
-	s, err := text(src)
-	if err != nil {
-		return time.Time{}, err
-	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05.999999999", "2006-01-02"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
-}
-
-// parseUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
+// reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
 // order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
-func parseUUID(src any) (uuid.UUID, error) {
+func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
 	switch v := src.(type) {
 	case []byte:
 		if len(v) == 16 {
@@ -148,24 +130,42 @@ func parseUUID(src any) (uuid.UUID, error) {
 	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
 }
 
-// parseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
+// reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
+// its DSN sets reyloParseTime. Text with no offset is read as UTC.
+func reyloParseTime(src any) (time.Time, error) {
+	if t, ok := src.(time.Time); ok {
+		return t, nil
+	}
+	s, err := reyloText(src)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05.999999999", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
+}
+
+// reyloParseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
 // driver gives it in.
-func parseWallClock(src any) (time.Time, error) {
-	t, err := parseTime(src)
+func reyloParseWallClock(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
 	if err != nil {
 		return t, err
 	}
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC), nil
 }
 
-// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
-type scanFunc func(src any) error
+// reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
+type reyloScanFunc func(src any) error
 
-func (f scanFunc) Scan(src any) error { return f(src) }
+func (f reyloScanFunc) Scan(src any) error { return f(src) }
 
-// scanInto fills a field that holds no null through a reader of the driver's value.
-func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+// reyloScanInto fills a field that holds no null through a reader of the driver's value.
+func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
 		}
@@ -178,9 +178,9 @@ func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// scanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
-func scanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+// reyloScanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
+func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			*dst = nil
 			return nil
@@ -194,10 +194,10 @@ func scanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// scanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+// reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
 // driver's value.
-func scanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
-	return scanFunc(func(src any) error {
+func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			var zero T
 			*dst = zero
@@ -212,8 +212,8 @@ func scanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// text is the text a driver gives a value as.
-func text(src any) (string, error) {
+// reyloText is the text a driver gives a value as.
+func reyloText(src any) (string, error) {
 	switch v := src.(type) {
 	case []byte:
 		return string(v), nil
@@ -223,9 +223,9 @@ func text(src any) (string, error) {
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
 
-// uuidArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
+// reyloUUIDArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
 // pointer, which go-mssqldb binds as no type at all.
-func uuidArg[T uuid.UUID | *uuid.UUID](v T) any {
+func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	switch v := any(v).(type) {
 	case uuid.UUID:
 		return v.String()

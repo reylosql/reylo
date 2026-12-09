@@ -32,7 +32,7 @@ type InsertUsersUser struct {
 
 // Run runs the statement and returns every row.
 func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, error) {
-	rows, err := db.Query(ctx, insertUsersSQL, jsonArg(orEmpty(q.Users)))
+	rows, err := db.Query(ctx, insertUsersSQL, reyloJSONArg(reyloOrEmpty(q.Users)))
 	if err != nil {
 		return nil, err
 	}
@@ -41,13 +41,13 @@ func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRow, error] {
-	return each(ctx, db, insertUsersSQL, []any{jsonArg(orEmpty(q.Users))}, scanInsertUsersRow)
+	return reyloEach(ctx, db, insertUsersSQL, []any{reyloJSONArg(reyloOrEmpty(q.Users))}, scanInsertUsersRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q InsertUsersQuery) Queue(b *pgx.Batch) *Queued[[]InsertUsersRow] {
 	r := new(Queued[[]InsertUsersRow])
-	b.Queue(insertUsersSQL, jsonArg(orEmpty(q.Users))).Query(func(rows pgx.Rows) error {
+	b.Queue(insertUsersSQL, reyloJSONArg(reyloOrEmpty(q.Users))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanInsertUsersRow)
 		r.done = true
 		return r.err

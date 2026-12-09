@@ -43,18 +43,18 @@ type JSONValuesDoc struct {
 
 // Run runs the statement and returns its row, or nil when it finds none.
 func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (*JSONValuesRow, error) {
-	rows, err := db.Query(ctx, jsonValuesSQL, rawArg(q.Label), q.ID)
+	rows, err := db.Query(ctx, jsonValuesSQL, reyloRawArg(q.Label), q.ID)
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanJSONValuesRow)
+	return reyloAtMostOne(rows, scanJSONValuesRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q JSONValuesQuery) Queue(b *pgx.Batch) *Queued[*JSONValuesRow] {
 	r := new(Queued[*JSONValuesRow])
-	b.Queue(jsonValuesSQL, rawArg(q.Label), q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = atMostOne(rows, scanJSONValuesRow)
+	b.Queue(jsonValuesSQL, reyloRawArg(q.Label), q.ID).Query(func(rows pgx.Rows) error {
+		r.value, r.err = reyloAtMostOne(rows, scanJSONValuesRow)
 		r.done = true
 		return r.err
 	})
@@ -62,6 +62,6 @@ func (q JSONValuesQuery) Queue(b *pgx.Batch) *Queued[*JSONValuesRow] {
 }
 
 func scanJSONValuesRow(row pgx.CollectableRow) (r JSONValuesRow, err error) {
-	err = row.Scan(scanInto(&r.Doc, parseJSON[JSONValuesDoc]), &r.Name, &r.Label)
+	err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[JSONValuesDoc]), &r.Name, &r.Label)
 	return
 }

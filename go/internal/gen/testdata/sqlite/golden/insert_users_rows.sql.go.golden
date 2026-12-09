@@ -29,16 +29,16 @@ type InsertUsersRowsUser struct {
 
 // Run runs the statement and returns every row.
 func (q InsertUsersRowsQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRowsRow, error) {
-	rows, err := db.QueryContext(ctx, insertUsersRowsSQL, jsonArg(orEmpty(q.Users)))
+	rows, err := db.QueryContext(ctx, insertUsersRowsSQL, reyloJSONArg(reyloOrEmpty(q.Users)))
 	if err != nil {
 		return nil, err
 	}
-	return collect(rows, scanInsertUsersRowsRow)
+	return reyloCollect(rows, scanInsertUsersRowsRow)
 }
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersRowsQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRowsRow, error] {
-	return each(ctx, db, insertUsersRowsSQL, []any{jsonArg(orEmpty(q.Users))}, scanInsertUsersRowsRow)
+	return reyloEach(ctx, db, insertUsersRowsSQL, []any{reyloJSONArg(reyloOrEmpty(q.Users))}, scanInsertUsersRowsRow)
 }
 
 func scanInsertUsersRowsRow(rows *sql.Rows) (r InsertUsersRowsRow, err error) {

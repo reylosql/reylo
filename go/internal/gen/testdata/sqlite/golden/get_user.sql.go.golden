@@ -37,7 +37,7 @@ func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return atMostOne(rows, scanGetUserRow)
+	return reyloAtMostOne(rows, scanGetUserRow)
 }
 
 func scanGetUserRow(rows *sql.Rows) (r GetUserRow, err error) {
