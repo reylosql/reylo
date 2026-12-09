@@ -58,6 +58,14 @@ export function reyloImport(...types: string[]): string {
 }
 
 /**
+ * The parameters of a statement that takes none: an object with no keys. `{}`, which TypeScript
+ * reads as any value but null and undefined, would take a key meant for a parameter, which the
+ * statement runs without, and a number, which `.run()` refuses. The `reylo` command's TypeScript
+ * writes the same (engine/cli/src/typescript.rs, `NO_PARAMS`).
+ */
+export const NO_PARAMS = "Record<string, never>";
+
+/**
  * The types of a statement nothing typed: one the database or the engine refused, or one no
  * analysis reached. Each is `any`, as TypeScript types an import it cannot resolve, so the file's
  * own error is the one the type check reports, and no read of the query's result is an error of

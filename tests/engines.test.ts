@@ -7,6 +7,7 @@ import { anyEngine, DIAGNOSTIC, engine, MissingEngine, Unreachable } from "../sr
 import { nativeBinary, PLATFORM_PACKAGES, platformPackage } from "../src/native.ts";
 import { resolveProject } from "../src/project.ts";
 import { UNTYPED_CODES } from "../src/engine-core.ts";
+import { NO_PARAMS } from "../src/query-module.ts";
 import { pgLive, postgresDatabase } from "./helpers.ts";
 
 // The engine is one executable for every database, `reylo engine <database>` (src/native.ts),
@@ -108,6 +109,8 @@ test("the reylo command's TypeScript leaves a statement untyped by the same diag
   const list = /const UNTYPED: \[u64; \d+\] = \[([\d, ]*)\];/.exec(rust)?.[1];
   assert.ok(list !== undefined, "engine/cli/src/typescript.rs declares no UNTYPED list");
   assert.deepEqual(list.split(",").map(Number), [...UNTYPED_CODES]);
+  // And writes the parameters of a statement that takes none as the type check declares them.
+  assert.equal(/const NO_PARAMS: &str = "([^"]*)";/.exec(rust)?.[1], NO_PARAMS);
 });
 
 test("each database's engine names its database, and refuses another database's statement by name", async () => {

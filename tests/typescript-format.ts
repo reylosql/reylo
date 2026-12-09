@@ -4,6 +4,7 @@
 import type { Codecs } from "../src/codecs.ts";
 import type { Analysis, Dialect } from "../src/engine-core.ts";
 import { moduleTypes } from "../src/module-types.ts";
+import { NO_PARAMS } from "../src/query-module.ts";
 import { formatType, resultType } from "../src/type-format.ts";
 
 const WIDTH = 80;
@@ -24,7 +25,7 @@ function laidOut(type: string): string {
  */
 export function typescriptText(params: string, row: string, cardinality: string): string {
   const returns = laidOut(params === "unknown" ? "unknown" : resultType(row, cardinality));
-  return `${params === "Record<never, never>" ? "" : `type Params = ${laidOut(params)};\n`}type Returns = ${returns};\n`;
+  return `${params === NO_PARAMS ? "" : `type Params = ${laidOut(params)};\n`}type Returns = ${returns};\n`;
 }
 
 /** The text for a statement's analysis, or for one the engine could not analyze. */

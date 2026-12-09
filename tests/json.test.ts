@@ -58,8 +58,8 @@ test("SQLite: a value nothing types inside JSON the statement builds is Json, wh
   };
   for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
   const declared = await declarations(root, files);
-  assert.deepEqual(declared["built.sql"]!.split("\n").slice(0, 3), [WITH_JSON, "export type Params = Record<never, never>;", "export type Row = { f: { k: Json; n: number } };"]);
-  assert.deepEqual(declared["plain.sql"]!.split("\n").slice(0, 3), [QUERY_ONLY, "export type Params = Record<never, never>;", "export type Row = { Json: { Json: number } };"]);
+  assert.deepEqual(declared["built.sql"]!.split("\n").slice(0, 3), [WITH_JSON, "export type Params = Record<string, never>;", "export type Row = { f: { k: Json; n: number } };"]);
+  assert.deepEqual(declared["plain.sql"]!.split("\n").slice(0, 3), [QUERY_ONLY, "export type Params = Record<string, never>;", "export type Row = { Json: { Json: number } };"]);
   writeFileSync(
     join(root, "main.ts"),
     [
@@ -377,7 +377,7 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
   try {
     const declared = await declarations(root, { "insert.sql": insert, "read.sql": read, "keep.sql": keep });
     assert.deepEqual(types(declared["insert.sql"]!), [WITH_INPUT, "export type Params = { payload: JsonInput; meta?: JsonInput };", "export type Row = never;"]);
-    assert.deepEqual(types(declared["read.sql"]!), [WITH_JSON, "export type Params = Record<never, never>;", "export type Row = { payload: Json; meta: Json; a: Json };"]);
+    assert.deepEqual(types(declared["read.sql"]!), [WITH_JSON, "export type Params = Record<string, never>;", "export type Row = { payload: Json; meta: Json; a: Json };"]);
     assert.deepEqual(types(declared["keep.sql"]!), [WITH_BOTH, "export type Params = { doc: JsonInput; keep?: JsonInput };", "export type Row = { doc: Json; keep: Json };"]);
     await closeSessions();
     const write = await built(root, "insert", insert);

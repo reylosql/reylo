@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Session } from "../../../src/analyze.ts";
 import { analysisWithBases } from "../../../src/engine-type.ts";
+import { NO_PARAMS } from "../../../src/query-module.ts";
 import { ident, orNull, renderParamType, renderType } from "../../../src/render.ts";
 import type { Card } from "../probes.ts";
 import { failed, gitDelta, gitInit, readTsType, rewrite, workdir, type Answer, type Tool } from "./lib.ts";
@@ -37,7 +38,7 @@ export const reylo: Tool = {
         const params = a.params.map((q) => ({ ...readTsType(param(q)), nullable: !!q.nullable }));
         const columns = a.columns.map((c) => ({ name: c.name, ...readTsType(column(c)), nullable: !!c.nullable }));
         const shown = {
-          params: a.params.length ? `{ ${a.params.map((q) => `${ident(q.name)}${q.nullable || q.optional ? "?" : ""}: ${param(q)}`).join("; ")} }` : "Record<never, never>",
+          params: a.params.length ? `{ ${a.params.map((q) => `${ident(q.name)}${q.nullable || q.optional ? "?" : ""}: ${param(q)}`).join("; ")} }` : NO_PARAMS,
           row: a.columns.length ? `{ ${a.columns.map((c) => `${ident(c.name)}: ${column(c)}`).join("; ")} }` : "never",
         };
         answers[s.key] = { ok: true, params, columns, cardinality: CARD[a.cardinality] ?? null, shown };

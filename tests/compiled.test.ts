@@ -423,6 +423,40 @@ test("SQLite: a query nothing typed reports its own error alone, not one at each
   ]);
 });
 
+test("SQLite: a query that takes no parameters takes them left out, {} or undefined, and refuses a key or a value that is no object", () => {
+  const taken = [
+    `await listUsers.run(db);`,
+    `await listUsers.run(db, {});`,
+    `await listUsers.run(db, undefined, {});`,
+    `listUsers.runSync(db, {});`,
+    `await listUsers.try(db);`,
+    `listUsers.trySync(db, undefined);`,
+    `await listUsers.with(db)();`,
+    `listUsers.bind({});`,
+    `await getUser.run(db, { id: 1 });`,
+    `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => q.run(db, p);`,
+    `await exec(listUsers, {});`,
+  ];
+  const refused = [
+    `await listUsers.run(db, { id: 1 });`,
+    `await listUsers.run(db, 1);`,
+    `listUsers.runSync(db, "x");`,
+    `await listUsers.try(db, { id: 1 }, {});`,
+    `listUsers.trySync(db, { id: 1 });`,
+    `await listUsers.with(db)({ id: 1 });`,
+    `listUsers.bind({ id: 1 });`,
+    `await exec(listUsers, { id: 1 });`,
+  ];
+  const files = {
+    "list_users.sql": "select id, name from users order by id\n",
+    "get_user.sql": "select id, name from users where id = :id\n",
+    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: never;`, ...taken, ...refused, ``].join("\n"),
+  };
+  const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
+  const lines = tsc().map((line) => Number(/^main\.ts\((\d+),/.exec(line)?.[1]));
+  assert.deepEqual(lines.sort((a, b) => a - b), refused.map((_, i) => 4 + taken.length + i));
+});
+
 test("SQLite: an incremental tsc checks a query and the files that import it again once the schema changes", () => {
   const files = {
     "get_user.sql": "select id, name from users where id = :id\n",

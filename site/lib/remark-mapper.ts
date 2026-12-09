@@ -10,6 +10,7 @@ import { pageFiles } from './page-files.ts';
 import { isErrorExample, renderErrors } from './sql-errors.ts';
 import { declarations, tablesMeta } from './table-hovers.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
+import { NO_PARAMS } from '../../src/query-module.ts';
 
 export { pageFiles };
 
@@ -559,7 +560,7 @@ export function moduleTypes(module: string): { params: string | undefined; row: 
   const row = /^export type Row = (.*);$/m.exec(module)?.[1];
   const cardinality = /declare const [\w$]+: Query<[\s\S]*, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", QueryError> & \{/.exec(module)?.[1];
   if (params === undefined || row === undefined || cardinality === undefined) throw new Error(`a module lib/remark-mapper.ts cannot read:\n${module}`);
-  return { params: params === 'Record<never, never>' ? undefined : params, row, cardinality };
+  return { params: params === NO_PARAMS ? undefined : params, row, cardinality };
 }
 
 const codeNode = (lang: string, value: string): MdNode => ({ type: 'code', lang, meta: null, value });
