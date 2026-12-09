@@ -1,0 +1,7 @@
+array_bare_col.sql: many () -> { x: text(¬NUL)?[] }
+array_sub.sql: many () -> { x: text(¬NUL)?[] }
+const_expr.sql: one () -> { v: text(¬NUL)?, c: int8 }
+lateral_bare_col.sql: many () -> { x: text(¬NUL)?, c: int8 }
+lateral_cross.sql: many () -> { x: text(¬NUL)?, c: int8 }
+lateral_having.sql: many () -> { x: text(¬NUL)? }
+scalar_concat.sql: many () -> { x: text(¬NUL)? }

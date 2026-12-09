@@ -868,10 +868,39 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 }
 
 /// The operators some set-returning function implements, and the set-returning functions one argument can call.
-fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String>)> {
+fn set_returning_operators(host: &Host) -> Lazy<(HashSet<String>, HashSet<String>, HashSet<String>)> {
     let names = |sql| host.query(sql, vec![], Scope::Session).map(|rows| rows.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect::<HashSet<String>>());
     let (operators, attributes) = (names(cardinality::SET_RETURNING_OPERATORS_QUERY), names(cardinality::SET_RETURNING_ATTRIBUTES_QUERY));
-    Some((operators?, attributes?))
+    // A server that refuses the question leaves every operator mutable.
+    let mutable = host.query(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
+        Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
+        Err(_) => infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(),
+    });
+    Some((operators?, attributes?, mutable?))
+}
+
+/// What the catalog says of the functions `functions` names and of every operator, for the
+/// narrowing of expressions ([`infer::Immutable`]): the functions whose every overload is
+/// immutable, a user's or an extension's `language sql` one left out, since its body may belie
+/// its label; those whose every overload is an aggregate; the operators a function that is not
+/// immutable implements. A question in the same round as the row-count proof's, with the same
+/// answers.
+fn immutable(host: &Host, functions: &[String]) -> Lazy<infer::Immutable> {
+    let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
+    let operators = set_returning_operators(host);
+    let (rows, (_, _, mutable_operators)) = (rows?, operators?);
+    let mut immutable = infer::Immutable { mutable_operators, ..Default::default() };
+    for row in rows.unwrap_or_default() {
+        let Some(name) = row.first().and_then(as_str) else { continue };
+        let flag = |at: usize| row.get(at).and_then(as_bool);
+        if flag(2) == Some(false) && flag(3) == Some(false) && flag(5) == Some(false) {
+            immutable.functions.insert(name.to_string());
+        }
+        if flag(6) == Some(true) {
+            immutable.aggregates.insert(name.to_string());
+        }
+    }
+    Some(immutable)
 }
 
 /// Each call of one of `names` the statement makes, as the parse tree holds it: named with no
@@ -1107,10 +1136,12 @@ impl<'a> Engine<'a> {
             diagnostics.push(diag(format!("The parameter {written} is cast to nullable(…), but it is written to {relation}.{column}, which refuses null: cast it to its type alone."), at.start, at.end - at.start, crate::structured::CODE));
         }
         let nullable = nullable.map(|n| n.params);
-        let trust = trust(self.host).zip(nullable.clone()).map(|(mut trust, nullable)| {
+        let immutable = immutable(self.host, parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]));
+        let trust = trust(self.host).zip(nullable.clone()).zip(immutable).map(|((mut trust, nullable), immutable)| {
             trust.non_null_params = true;
             trust.nullable_params = nullable;
             trust.null_equals = infer::compares_with_null(&rewritten.sql);
+            trust.immutable = Some(std::sync::Arc::new(immutable));
             trust
         });
         let operators = set_returning_operators(self.host);
@@ -2315,7 +2346,7 @@ impl<'a> Engine<'a> {
         // An expression of the list reads a column written a value as that value: its leaf is
         // non-null, and the expression is read again over the leaves.
         let Some(probe) = found.plan.leaves.as_ref().filter(|_| found.plan.reads_leaves() && written.contains(&true)) else { return Some(()) };
-        let Some(mut leaves) = self.probe(probe, trust)?.map(|d| d.columns) else { return Some(()) };
+        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, trust)? else { return Some(()) };
         if leaves.len() != written.len() {
             return Some(());
         }
@@ -3145,8 +3176,9 @@ impl<'a> Engine<'a> {
         let columns = level_columns(&query.sql, self.host)?;
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
-        let Some(described) = self.probe(&around.with(leaves), trust)? else { return Some(Vec::new()) };
-        Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described.columns)).non_null)).collect())
+        let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
+        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, trust)? else { return Some(Vec::new()) };
+        Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described)).non_null)).collect())
     }
 
     fn lateral_arms(&self, query: &infer::ItemQuery, trust: &Trust) -> Lazy<Option<Vec<ItemColumn>>> {
@@ -3216,10 +3248,7 @@ impl<'a> Engine<'a> {
                     return Some(());
                 }
                 let leaves = match &plan.leaves {
-                    Some(probe) if plan.reads_leaves() => match self.probe(probe, trust) {
-                        Some(outcome) => outcome.map(|d| d.columns),
-                        None => return None,
-                    },
+                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, trust)?,
                     _ => None,
                 };
                 // The types the rules name are read before they are asked which are arrays: one
@@ -3338,6 +3367,25 @@ impl<'a> Engine<'a> {
 
     /// Describe a synthesized statement the way the main one is described, refinement included.
     /// `Some(None)` is a probe the database refused, which proves nothing.
+    /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
+    /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
+    /// those operands then of no type.
+    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
+        match (self.probe(probe, trust)?, plain) {
+            (Some(described), _) => Some(Some(described.columns)),
+            (None, Some(plain)) => Some(self.probe(plain, trust)?.map(|d| {
+                let mut columns = d.columns;
+                for at in operands {
+                    if let Some(column) = columns.get_mut(*at) {
+                        column.type_oid = crate::pgtypes::oid::UNKNOWN;
+                    }
+                }
+                columns
+            })),
+            (None, None) => Some(None),
+        }
+    }
+
     fn probe(&self, sql: &str, trust: &Trust) -> Lazy<Option<DescribedStatement>> {
         if self.probing.borrow().iter().any(|p| p == sql) {
             self.assumptions.set(self.assumptions.get() + 1);
@@ -4930,8 +4978,8 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
     into.labelled.extend(from.labelled);
 }
 
-fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: CatalogRows) -> Catalog {
-    let mut catalog = Catalog { set_returning_operators: set_returning.0.clone(), set_returning_attributes: set_returning.1.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
+fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>, HashSet<String>), rows: CatalogRows) -> Catalog {
+    let mut catalog = Catalog { set_returning_operators: set_returning.0.clone(), set_returning_attributes: set_returning.1.clone(), mutable_operators: set_returning.2.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
     for row in rows.columns {
         if let (Some(rel), Some(cols)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();
@@ -5064,6 +5112,10 @@ fn build_catalog(set_returning: &(HashSet<String>, HashSet<String>), rows: Catal
             // function is then taken as a user's, whose value may turn on its rows' order.
             if row.get(4).and_then(as_bool).unwrap_or(true) {
                 catalog.user_functions.insert(name.to_string());
+            }
+            // Without the sixth column, every function is taken as not immutable.
+            if row.get(5).and_then(as_bool).unwrap_or(true) || catalog.volatile.contains(name) {
+                catalog.mutable.insert(name.to_string());
             }
             catalog.functions.insert(name.to_string());
         }

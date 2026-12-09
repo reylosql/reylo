@@ -1,0 +1,18 @@
+case_expr.sql: many () -> { x: varchar }
+constants_only.sql: one () -> { v: double?, c: bigint }
+count_subquery_beside.sql: many () -> { n: int, c: bigint }
+either_arm.sql: many () -> { n: text }
+empty_group.sql: one () -> { s: bigint?, c: bigint }
+empty_group_column.sql: one () -> { n: int?, c: bigint }
+function_call.sql: many () -> { x: varchar? }
+grouped.sql: many () -> { n: text, c: bigint }
+having_without_aggregate.sql: many () -> { n: int }
+is_null.sql: many () -> { s: bigint? }
+json_path.sql: many () -> { n: text }
+named_window_aggregate.sql: many () -> { s: bigint?, r: bigint }
+one_arm.sql: many () -> { n: text? }
+other_path.sql: many () -> { n: text? }
+rollup.sql: many () -> { n: text?, c: bigint }
+sum.sql: many () -> { s: bigint }
+window_key_aggregate.sql: many () -> { s: bigint?, r: bigint }
+window_key_flag.sql: many () -> { z: boolean, r: bigint }

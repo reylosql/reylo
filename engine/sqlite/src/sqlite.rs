@@ -1302,6 +1302,10 @@ struct Level {
     /// so such a call is an arm's around this one (`(select json_group_array(name) from posts)`
     /// over `users` aggregates the users), and reads that arm's rows, each one there.
     foreign: u32,
+    /// Expressions other than columns, as written ([`written`]), that a strict WHERE test of the arm
+    /// is strict in and that are one value wherever the row computes them ([`Analyzer::tested`]):
+    /// not NULL in a returned row.
+    tested: HashSet<String>,
     /// The arm has a window call. SQLite then computes the arm's aggregates in a subquery and
     /// reads each back as that subquery's column, which drops the JSON subtype:
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
@@ -1334,7 +1338,7 @@ fn level_of(sel: &Sel, extras: &Extras) -> Level {
     }
     let reduced = narrowed.iter().map(|(cursor, _)| *cursor).filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && sel.group_by.is_empty() { own.clone() } else { HashSet::new() };
-    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, windowed: sel.window }
+    Level { narrowed, reduced, grouped: !sel.group_by.is_empty(), lone, aggregating: 0, own, around: HashSet::new(), foreign: 0, tested: HashSet::new(), windowed: sel.window }
 }
 
 /// Whether an expression reads a column of one of `cursors`, or may: a subquery in it may read
@@ -1429,16 +1433,22 @@ fn strict_positions(name: &str, count: usize, second: Option<&str>) -> Vec<usize
 /// The columns a WHERE test at the top level rejects NULL in: under AND the ones any arm does, and
 /// under OR the ones every arm does; `IS NOT NULL` and `IN`, the columns the tested value answers
 /// NULL for; `BETWEEN`, the ones the value or a bound does; any other test, a comparison, a `LIKE`
-/// or a bare value, the columns it answers NULL for ([`nulls_with`]). `IS` and `IS NOT` compare
+/// or a bare value, the columns it answers NULL for ([`answering`]). `IS` and `IS NOT` compare
 /// NULL like a value, and reject nothing.
 fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
-    let nulls = |x: &Node| nulls_with(x, extras);
+    columns(strict_all(n, extras))
+}
+
+/// What a test is strict in, as [`strict_in`] reads it: its columns, and the expressions on the
+/// way to them ([`answering`]), each of which is NULL where the test rejects the row.
+fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let nulls = |x: &'n Node| answering(x, extras);
     match n.op.as_str() {
-        "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_in(x, extras)).collect(),
+        "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_all(x, extras)).collect(),
         "or" => {
-            let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return HashSet::new() };
-            let right = strict_in(r, extras);
-            strict_in(l, extras).into_iter().filter(|c| right.contains(c)).collect()
+            let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return Vec::new() };
+            let right = strict_all(r, extras);
+            strict_all(l, extras).into_iter().filter(|c| right.iter().any(|x| same(x, c))).collect()
         }
         // `x IN (SELECT …)` is NULL or false for a NULL `x`.
         "notnull" | "in" => n.left.as_deref().map(nulls).unwrap_or_default(),
@@ -1450,22 +1460,61 @@ fn strict_in(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
     }
 }
 
-/// The columns an expression answers NULL for: the column itself; through arithmetic,
-/// concatenation, a bitwise operator, a comparison, NOT, a cast or a COLLATE, every column an
-/// operand answers NULL for; through `IN` and `BETWEEN`, every column the tested value does (a
-/// bound or a list member that is NULL leaves the answer false where another settles it); and
-/// through a built-in, every column the arguments [`strict_args`] names answer NULL for; through a
-/// CASE, every column each result it can give answers NULL for, a NULL answering NULL for every
-/// one and a CASE with no ELSE giving NULL where no WHEN holds. A row value is NULL in none of its
-/// fields: `(NULL, 1) = (1, 2)` is false.
-fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
+/// The columns among expressions.
+fn columns(nodes: Vec<&Node>) -> HashSet<(i64, String)> {
+    nodes.into_iter().filter(|x| x.op == "column").filter_map(|x| Some((x.cursor, x.column.clone()?))).collect()
+}
+
+/// Whether two expressions are one column, or one expression as written ([`written`]).
+fn same(a: &Node, b: &Node) -> bool {
+    match (a.op.as_str(), b.op.as_str()) {
+        ("column", "column") => a.cursor == b.cursor && a.column.is_some() && a.column == b.column,
+        ("column", _) | (_, "column") => false,
+        _ => written(a).is_some_and(|w| written(b) == Some(w)),
+    }
+}
+
+/// An expression as written, as SQLite resolved it, without where it is written: two writings of
+/// it give the same text. `None` for one that holds a subquery, which may read another row each
+/// time it runs, or a COLLATE, whose collation the tree does not name.
+fn written(n: &Node) -> Option<String> {
+    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
+        return None;
+    }
+    let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
+    let one = |node: &Option<Box<Node>>| match node {
+        Some(x) => written(x),
+        None => Some(String::new()),
+    };
+    Some(format!(
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
+        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct, n.over,
+        all(&n.args)?, all(&n.list)?, one(&n.left)?, one(&n.right)?, all(&n.order_by)?,
+    ))
+}
+
+/// The expressions an expression answers NULL for, itself among them, each NULL wherever it is:
+/// a column it reads; through arithmetic, concatenation, a bitwise operator, a comparison, NOT, a
+/// cast or a COLLATE, whatever an operand answers NULL for; through `IN` and `BETWEEN`, whatever
+/// the tested value does (a bound or a list member that is NULL leaves the answer false where
+/// another settles it); through a built-in, whatever the arguments [`strict_args`] names answer
+/// NULL for; through a CASE, whatever each result it can give answers NULL for, a NULL answering
+/// NULL for every one and a CASE with no ELSE giving NULL where no WHEN holds. A row value is NULL
+/// in none of its fields: `(NULL, 1) = (1, 2)` is false.
+fn answering<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let mut out = vec![n];
+    out.extend(reaching(n, extras));
+    out
+}
+
+/// What [`answering`] reads beneath an expression.
+fn reaching<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     match n.op.as_str() {
-        "column" => n.column.clone().map(|c| HashSet::from([(n.cursor, c)])).unwrap_or_default(),
-        "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" | "=" | "!=" | "<" | "<=" | ">" | ">=" => n.left.iter().chain(n.right.iter()).flat_map(|x| nulls_with(x, extras)).collect(),
-        "neg" | "pos" | "~" | "not" | "cast" | "collate" | "between" => n.left.as_deref().map(|x| nulls_with(x, extras)).unwrap_or_default(),
+        "+" | "-" | "*" | "/" | "%" | "||" | "&" | "|" | "<<" | ">>" | "=" | "!=" | "<" | "<=" | ">" | ">=" => n.left.iter().chain(n.right.iter()).flat_map(|x| answering(x, extras)).collect(),
+        "neg" | "pos" | "~" | "not" | "cast" | "collate" | "between" => n.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
         // `x IN (SELECT …)` is false where the subquery returns no row; a list is never empty.
-        "in" if n.select.is_none() => n.left.as_deref().map(|x| nulls_with(x, extras)).unwrap_or_default(),
-        "function" => strict_args(n, extras).into_iter().filter_map(|i| n.args.get(i)).flat_map(|x| nulls_with(x, extras)).collect(),
+        "in" if n.select.is_none() => n.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
+        "function" => strict_args(n, extras).into_iter().filter_map(|i| n.args.get(i)).flat_map(|x| answering(x, extras)).collect(),
         // `list` alternates WHEN and THEN; an odd tail is the ELSE.
         "case" => {
             fn null(x: &Node) -> bool {
@@ -1477,13 +1526,13 @@ fn nulls_with(n: &Node, extras: &Extras) -> HashSet<(i64, String)> {
             }
             let results = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some(&pair[1]) } else { None });
             let otherwise = if n.list.len() % 2 == 1 { n.list.last() } else { None };
-            let each: Vec<HashSet<(i64, String)>> = results.chain(otherwise).filter(|x| !null(x)).map(|x| nulls_with(x, extras)).collect();
+            let each: Vec<Vec<&Node>> = results.chain(otherwise).filter(|x| !null(x)).map(|x| answering(x, extras)).collect();
             match each.split_first() {
-                Some((first, rest)) => first.iter().filter(|c| rest.iter().all(|r| r.contains(c))).cloned().collect(),
-                None => HashSet::new(),
+                Some((first, rest)) => first.iter().copied().filter(|c| rest.iter().all(|r| r.iter().any(|x| same(x, c)))).collect(),
+                None => Vec::new(),
             }
         }
-        _ => HashSet::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -1976,6 +2025,26 @@ impl Analyzer<'_> {
     }
 
     fn type_of(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        let fact = self.type_here(n, scope);
+        if fact.non_null || n.op == "column" || !self.tested_here(n) {
+            return fact;
+        }
+        Fact { non_null: true, ..fact }
+    }
+
+    /// Whether the arm's WHERE tested `n` as written ([`Level::tested`]), where the row it reads is
+    /// a row the WHERE passed: not over no rows, as an aggregate with no GROUP BY reads its arm's
+    /// columns, nor an arm's around this one there.
+    fn tested_here(&self, n: &Node) -> bool {
+        let level = self.level.borrow();
+        if level.tested.is_empty() {
+            return false;
+        }
+        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
+        !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
+    }
+
+    fn type_here(&self, n: &Node, scope: &ScopeStack) -> Fact {
         let arg = |x: &Option<Box<Node>>| x.as_deref().map(|x| self.type_of(x, scope)).unwrap_or_else(Fact::unknown);
         match n.op.as_str() {
             "column" => self.column_ref(n, scope),
@@ -2649,6 +2718,7 @@ impl Analyzer<'_> {
     /// FROM items, and the cursors of the arms around it that are NULL where it reads them.
     fn level_within(&self, sel: &Sel) -> Level {
         let mut level = level_of(sel, self.extras);
+        level.tested = self.tested(sel);
         level.reduced.extend(self.paired(sel));
         let outer = self.level.borrow();
         level.around = outer.around.clone();
@@ -2656,6 +2726,25 @@ impl Analyzer<'_> {
             level.around.extend(outer.lone.iter().copied());
         }
         level
+    }
+
+    /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
+    /// ([`written`]), that read the arm's own FROM items, and nothing else, as [`level_of`] narrows
+    /// columns: one that reads only constants is no value of a row the WHERE passed,
+    /// and call nothing that may give one row two values ([`Self::calls_volatile`]). An arm around
+    /// this one reads the expression in rows the WHERE never tested, as an aggregate's one row
+    /// over none. An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after
+    /// it.
+    fn tested(&self, sel: &Sel) -> HashSet<String> {
+        let extended = sel.from.iter().any(|f| f.left_of_right);
+        let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
+        conjuncts(sel.where_.as_ref())
+            .into_iter()
+            .filter(|t| !t.outer_on && !(t.inner_on && extended))
+            .flat_map(|t| strict_all(t, self.extras))
+            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| !read.is_empty() && read.iter().all(|c| own.contains(c))))
+            .filter_map(written)
+            .collect()
     }
 
     /// `f` over a select arm's own scope and level, as [`Analyzer::select_column`] reads its columns.

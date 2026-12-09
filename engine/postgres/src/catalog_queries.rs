@@ -30,6 +30,7 @@ fn queries() -> Vec<(&'static str, String)> {
         ("FUNCTIONS_QUERY", cardinality::FUNCTIONS_QUERY.into()),
         ("SET_RETURNING_OPERATORS_QUERY", cardinality::SET_RETURNING_OPERATORS_QUERY.into()),
         ("SET_RETURNING_ATTRIBUTES_QUERY", cardinality::SET_RETURNING_ATTRIBUTES_QUERY.into()),
+        ("MUTABLE_OPERATORS_QUERY", cardinality::MUTABLE_OPERATORS_QUERY.into()),
         ("BODIES_QUERY", bodies::BODIES_QUERY.into()),
         ("OPERATOR_FUNCTIONS_QUERY", bodies::OPERATOR_FUNCTIONS_QUERY.into()),
         ("TYPE_QUERY", pgtypes::TYPE_QUERY.into()),
