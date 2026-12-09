@@ -233,6 +233,43 @@ select @n::int + 1 as next, cast(@label as nvarchar(40)) as label
 
 Reylo writes `::int` as `cast(… as int)`. A `::text` cast maps to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`.
 
+### Parameters that may be null
+
+A parameter accepts `null` in two places. Such a parameter is optional in `.run()`, and leaving it out passes `null`.
+
+<Rules>
+
+**Cast to `nullable(…)`**
+
+A cast to `nullable(type)` makes the parameter that type or `null`. Read it into a variable to filter only when a value is given:
+
+<InferenceCard>
+
+```sql file="ss_param_nullable.sql" dialect="sqlserver"
+declare @e nvarchar(255) = @email::nullable(nvarchar(255));
+
+select id, name from users where @e is null or email = @e
+```
+
+</InferenceCard>
+
+**Written to a nullable column**
+
+A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+
+<InferenceCard>
+
+```sql file="ss_param_insert.sql" dialect="sqlserver"
+insert into orders (user_id, total, ships_on)
+values (@user_id, @total, @ships_on)
+```
+
+</InferenceCard>
+
+</Rules>
+
+Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
+
 ## Batches
 
 A file can hold a whole T-SQL batch:
@@ -372,7 +409,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |
-| A parameter used twice, as in `@name is null or name = @name`, which SQL Server can't describe | Read it once into a variable: `declare @n nvarchar(100) = @name; select … from users where @n is null or name = @n` |
+| A parameter used twice, as in `@name is null or name = @name`, which SQL Server can't describe | Read it once into a variable, cast to [`nullable(…)`](#parameters-that-may-be-null) to accept `null`: `declare @n nvarchar(100) = @name::nullable(nvarchar(100)); select … from users where @n is null or name = @n` |
 | `rows(…)` and `row(…)` parameters | A parameter per value |
 | An interactive, device-code, or password sign-in with Microsoft Entra ID | `az login`, then `authentication=ActiveDirectoryAzureCli` |
 | A statement that ends in `for json`, which SQL Server sends as text split over several rows | Select it as a subquery: `select (select … for json path) as rows` |
