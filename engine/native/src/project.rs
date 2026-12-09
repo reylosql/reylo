@@ -115,74 +115,8 @@ pub fn dialect_of(url: &str) -> Option<Dialect> {
     Dialect::of_scheme(scheme)
 }
 
-/// `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, a relative one
-/// resolved against `root` (`sqlitePath` in src/project.ts). A `file://` URL is read as Node's
-/// `fileURLToPath` reads it, or refused where it refuses it, with why (`sqliteUrlProblem`).
-pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
-    if url == ":memory:" || url == "file::memory:" {
-        return Ok(":memory:".into());
-    }
-    let raw = match url.strip_prefix("file://") {
-        Some(rest) => file_url_path(rest, cfg!(windows))?,
-        None => {
-            let rest = url.strip_prefix("file:").or_else(|| url.strip_prefix("sqlite:")).unwrap_or(url);
-            rest.strip_prefix("//").unwrap_or(rest).to_string()
-        }
-    };
-    let path = Path::new(&raw);
-    Ok(if path.is_absolute() { raw } else { root.join(path).to_string_lossy().into_owned() })
-}
-
-/// The path of a `file://` URL, `rest` being what follows `file://`: its host empty or
-/// `localhost`, else on Windows a share (`\\host\path`); on Windows `/C:/x` is `C:\x`. Its
-/// query and fragment are no part of the path.
-fn file_url_path(rest: &str, windows: bool) -> Result<String, String> {
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (host, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let host = if host.eq_ignore_ascii_case("localhost") { "" } else { host };
-    if path.to_ascii_lowercase().contains("%2f") || (windows && path.to_ascii_lowercase().contains("%5c")) {
-        return Err("its path encodes a separator".into());
-    }
-    let path = percent_decode(path);
-    if !windows {
-        if !host.is_empty() {
-            return Err(format!("its host must be localhost or empty, not {host}"));
-        }
-        return Ok(path);
-    }
-    let path = path.replace('/', "\\");
-    if !host.is_empty() {
-        return Ok(format!("\\\\{host}{path}"));
-    }
-    let b = path.as_bytes();
-    if b.len() >= 3 && b[0] == b'\\' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        Ok(path[1..].to_string())
-    } else {
-        Err("its path must be absolute, with a drive letter".into())
-    }
-}
-
-fn percent_decode(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+/// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
+pub use reylo_engine_core::url::{sqlite_path, sqlite_target};
 
 /// The variables an env file sets, none when it is missing or cannot be read: [`parse_env`]. A byte
 /// that is not UTF-8 reads as U+FFFD, as Node reads it.
@@ -855,27 +789,6 @@ mod tests {
             let url = case["url"].as_str().unwrap();
             assert_eq!(dialect_of(url).map(Dialect::name), case["dialect"].as_str(), "{url}");
         }
-        assert_eq!(sqlite_path(":memory:", Path::new("/app")).unwrap(), ":memory:");
-        if cfg!(unix) {
-            let root = Path::new("/app");
-            assert_eq!(sqlite_path("file:./dev.db", root).unwrap(), "/app/./dev.db");
-            assert_eq!(sqlite_path("sqlite:dev.db", root).unwrap(), "/app/dev.db");
-            assert_eq!(sqlite_path("file:///var/my%20db.db", root).unwrap(), "/var/my db.db");
-            assert_eq!(sqlite_path("file://localhost/var/app.db", root).unwrap(), "/var/app.db");
-            assert!(sqlite_path("file://db.example/var/app.db", root).is_err());
-        }
-    }
-
-    #[test]
-    fn a_file_url_is_read_as_node_reads_it_on_each_platform() {
-        assert_eq!(file_url_path("/var/app.db", false).unwrap(), "/var/app.db");
-        assert_eq!(file_url_path("localhost/var/app.db?mode=ro", false).unwrap(), "/var/app.db");
-        assert!(file_url_path("host/var/app.db", false).is_err());
-        assert!(file_url_path("/var/a%2Fb.db", false).is_err());
-        assert_eq!(file_url_path("/C:/app/my%20app.db", true).unwrap(), "C:\\app\\my app.db");
-        assert_eq!(file_url_path("localhost/C:/app.db", true).unwrap(), "C:\\app.db");
-        assert_eq!(file_url_path("server/share/app.db", true).unwrap(), "\\\\server\\share\\app.db");
-        assert!(file_url_path("/app.db", true).is_err());
     }
 
     #[cfg(unix)]

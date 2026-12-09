@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type Engine, type Lexed, type Schema } from "./engine.ts";
-import { packageDir, resolveProject, sqlitePath, type Dialect, type ResolvedProject } from "./project.ts";
+import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
 import { NotPrepared, openProjectDrivers, placeRefusal, projectDriverVersions, type SqliteDriver } from "./sqlite-drivers.ts";
@@ -641,7 +641,9 @@ export class Session {
     if (this.#engine instanceof MissingEngine) throw this.#engine;
     // The engine opens the database itself: on SQLite the file the project names, and the statement
     // is prepared on the app's own SQLite drivers too, which are the app's, not the engine's.
-    const target = dialect === "sqlite" ? sqlitePath(url, root) : url;
+    const target = dialect === "sqlite" ? sqliteTarget(url, root) : url;
+    // The app's drivers open the file by its path, the options the engine's URI carries being SQLite's.
+    const file = dialect === "sqlite" ? sqlitePath(url, root) : url;
     // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
     const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
     let drivers: SqliteDriver[] | undefined;
@@ -649,7 +651,7 @@ export class Session {
     // session that outlives an edit of it asks the drivers the app has now.
     let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root, this.project.drivers)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(root, target, this.project.drivers) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(root, file, this.project.drivers) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -662,7 +664,7 @@ export class Session {
         const now = JSON.stringify(projectDriverVersions(root, this.project.drivers));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(root, target, this.project.drivers);
+        drivers = await openProjectDrivers(root, file, this.project.drivers);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });
