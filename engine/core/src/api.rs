@@ -313,10 +313,25 @@ impl Analysis {
     }
 }
 
+/// One round of `D`'s analysis of `sql` over `answers`, and the analysis finished ([`finish`]), on
+/// the engine's stack: every walk of an analysis, the writing of the documents it builds as much
+/// as the passes over the statement's tree, is as deep as the statement nests, so none may run on
+/// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
+/// takes a round through here: [`call`]'s requests and [`crate::replay`]'s.
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
+    crate::stack::run(|| match D::round(sql, answers) {
+        Response::Analysis { mut analysis } => {
+            finish(&mut analysis, sql, D::DIALECT);
+            Response::Analysis { analysis }
+        }
+        other => other,
+    })
+}
+
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
 /// comment above the statement, where the statement writes each column's name, and each JSON
 /// document the statement builds as the JSON Schema of what the database writes there.
-pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
+fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
     analysis.write_documents(dialect);
     #[cfg(feature = "reading")]
@@ -430,13 +445,7 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                match D::round(&sql, &answers) {
-                    Response::Analysis { mut analysis } => {
-                        finish(&mut analysis, &sql, D::DIALECT);
-                        Response::Analysis { analysis }
-                    }
-                    other => other,
-                }
+                round::<D>(&sql, &answers)
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },

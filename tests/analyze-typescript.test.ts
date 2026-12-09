@@ -35,16 +35,21 @@ function projects(): { plain: string; codecs: string } {
   return { plain, codecs };
 }
 
+/** The binary and its arguments, run with the 1 MiB of stack a Windows main thread has on every platform (Linux and macOS give 8), so that a walk only Windows' stack can't hold fails everywhere. */
+function smallStack(args: string[]): [string, string[]] {
+  return process.platform === "win32" ? [nativeBinary(), args] : ["/bin/sh", ["-c", 'ulimit -s 1024 && exec "$0" "$@"', nativeBinary(), ...args]];
+}
+
 /** What `reylo analyze --format typescript` prints for each file, run in `cwd` on `url`, by the file's path. */
 function binary(cwd: string, url: string, files: string[]): Promise<Map<string, string>> {
   return new Promise((resolve, reject) => {
-    const child = spawn(nativeBinary(), ["analyze", "--format", "typescript", "--url", url, ...files], { cwd, env: { ...process.env, DATABASE_URL: "", REYLO_CONFIG: "" }, stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(...smallStack(["analyze", "--format", "typescript", "--url", url, ...files]), { cwd, env: { ...process.env, DATABASE_URL: "", REYLO_CONFIG: "" }, stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
     child.on("error", reject);
     // `close`, not `exit`: the output is whole only once the pipe has drained.
-    child.on("close", (status) => {
-      if (status !== 0 && status !== 1) return reject(new Error(`reylo analyze exited with ${status} on ${files[0]}`));
+    child.on("close", (status, signal) => {
+      if (status !== 0 && status !== 1) return reject(new Error(`reylo analyze exited with ${signal ?? status} on ${files.length === 1 ? files[0] : `${files.join(", ")}, analyzed together`}`));
       const printed = new Map<string, string>();
       // One file prints its types alone.
       if (files.length === 1) return resolve(printed.set(files[0]!, out));

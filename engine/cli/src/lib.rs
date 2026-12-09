@@ -739,7 +739,17 @@ pub fn main() {
     // A spinner repaints its line on stderr, so it needs a terminal there that can, and none at all
     // where stdout goes elsewhere: a redirect or a pipe takes the output alone, as it always was.
     reylo_migrate::terminal::set_spinner(std::io::stdout().is_terminal() && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"));
-    let code = match args.first().map(String::as_str) {
+    // Every command runs on the engine's stack: what a command does with an analysis (its
+    // descriptor, the JSON, the TypeScript and Rust it prints, the drop of it) walks the types as
+    // deep as the statement nests, as the engine's own passes do, and the main thread has 1 MiB of
+    // stack on Windows.
+    let code = reylo_engine_core::stack::host(|| command(&args));
+    std::process::exit(code);
+}
+
+/// The command `args` names, run, and its exit status.
+fn command(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             println!("{}", painted_usage("reylo"));
             0
@@ -773,8 +783,7 @@ pub fn main() {
             eprintln!("reylo: unknown command {other}\n\n{USAGE}");
             2
         }
-    };
-    std::process::exit(code);
+    }
 }
 
 #[cfg(test)]

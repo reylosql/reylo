@@ -158,11 +158,8 @@ enum Round {
 fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
     Db::unbundle(answers);
     let answers: &Answers<Db::Describe> = answers;
-    match crate::stack::run(move || Db::round(sql, answers)) {
-        Response::Analysis { mut analysis } => {
-            crate::api::finish(&mut analysis, sql, Db::DIALECT);
-            Ok(Round::Done(Box::new(analysis)))
-        }
+    match crate::api::round::<Db>(sql, answers) {
+        Response::Analysis { analysis } => Ok(Round::Done(Box::new(analysis))),
         Response::Need { needs } => Ok(Round::Needs(needs)),
         Response::Error { message } => Err(message),
         other => Err(format!("the engine answered a request for an analysis with {other:?}")),
@@ -321,6 +318,7 @@ mod tests {
     use crate::api::Diagnostic;
     use crate::dialect::Dialect;
     use crate::host::{Host, Lazy};
+    use crate::types::{Slot, Type};
     use serde_json::json;
 
     /// A database that asks, in one round, for the statement's describe and the server's version,
@@ -401,6 +399,43 @@ mod tests {
             std::task::Poll::Ready(value) => value,
             std::task::Poll::Pending => panic!("an answer was not ready"),
         }
+    }
+
+    /// How deeply [`Deep`]'s document nests: as deep as `json_build_object` nests at the depth bound.
+    const DOCUMENT_DEPTH: usize = 495;
+
+    /// A database whose one column is a JSON document nested [`DOCUMENT_DEPTH`] objects deep.
+    struct Deep;
+
+    impl Database for Deep {
+        const DIALECT: Dialect = Dialect::Postgres;
+        const FINGERPRINT: &'static str = "deep";
+        type Describe = String;
+
+        fn analyze(sql: &str, _host: &Host<'_, String>) -> Lazy<Analysis> {
+            let object = (0..DOCUMENT_DEPTH).fold(Type::integer(32), |inner, _| Type::structure(vec![crate::types::Field::new("a", inner, false)]));
+            Some(Analysis { columns: vec![crate::api::Column::new("j", Type::json_of(Slot::non_null(object)), false)], ..crate::analysis::bare_of(sql, Dialect::Postgres, Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn the_whole_analysis_runs_on_the_engine_s_stack_whatever_thread_replays_it() {
+        // A Windows main thread's stack: a host may replay from one. Writing the document as JSON
+        // Schema walks it as deep as it nests, as the engine's passes over the statement do.
+        let analysis = std::thread::scope(|s| {
+            let small = std::thread::Builder::new().stack_size(1 << 20);
+            small.spawn_scoped(s, || run::<Deep, _>("select j from deep", &mut Counting::default(), &mut AnswerCache::default()).unwrap()).unwrap().join().unwrap()
+        });
+        // The host's own walks over it are the host's to give room, as `reylo` does for every command.
+        let depth = crate::stack::host(move || {
+            let mut at = analysis.columns[0].ty.schema().expect("the document is written as JSON Schema");
+            let mut depth = 0;
+            while let Some(inner) = at.get_mut("properties").and_then(|p| p.get_mut("a")).map(Value::take) {
+                (at, depth) = (inner, depth + 1);
+            }
+            depth
+        });
+        assert_eq!(depth, DOCUMENT_DEPTH);
     }
 
     #[test]

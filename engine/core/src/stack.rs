@@ -66,6 +66,19 @@ pub fn host<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     on_stack(false, f)
 }
 
+/// Start a thread of a host's own on a stack of [`STACK_BYTES`], which counts as the engine's as
+/// [`host`]'s does: for a host's long-lived worker (a language server's analyzer), whose walks over
+/// what the engine returns need the room as much as the engine's own. A thread started otherwise
+/// has 2 MiB, and a Windows main thread 1 MiB.
+#[cfg(not(target_family = "wasm"))]
+pub fn spawn<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    let started = std::thread::Builder::new().name(name.into()).stack_size(STACK_BYTES).spawn(move || {
+        ON_ENGINE_STACK.with(|on| on.set(true));
+        f()
+    });
+    started.expect("a thread for the host's work")
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn on_stack<T: Send>(block_signals: bool, f: impl FnOnce() -> T + Send) -> T {
     if ON_ENGINE_STACK.with(Cell::get) {
@@ -178,6 +191,14 @@ mod tests {
         // A call from the engine's own thread stays on it.
         assert_eq!(outer.0, outer.2);
         assert_ne!(outer.0, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_host_thread_is_the_engine_s_stack_and_the_engine_runs_on_it() {
+        let (outer, inner) = spawn("reylo-host", || (std::thread::current().id(), run(|| std::thread::current().id()))).join().unwrap();
+        assert_eq!(outer, inner);
+        let hosted = host(|| (std::thread::current().id(), run(|| std::thread::current().id())));
+        assert_eq!(hosted.0, hosted.1);
     }
 
     #[cfg(unix)]

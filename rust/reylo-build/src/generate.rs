@@ -86,8 +86,15 @@ impl Generator {
     }
 
     /// Reads every input, analyzes each statement and writes the modules: every file, or none
-    /// where any statement fails, with every failure in the error.
+    /// where any statement fails, with every failure in the error. It runs on the engine's stack
+    /// ([`reylo_engine_core::stack::host`]): a module is written from an analysis whose types are
+    /// as deep as the statement nests, and a build script's main thread has 1 MiB of stack on
+    /// Windows.
     pub fn run(self) -> Result<Vec<Written>, Error> {
+        reylo_engine_core::stack::host(|| self.run_here())
+    }
+
+    fn run_here(self) -> Result<Vec<Written>, Error> {
         let base = if self.build_script {
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
         } else {

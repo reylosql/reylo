@@ -103,7 +103,9 @@ pub fn run(args: &[String]) -> i32 {
     let locator = Locator { events: events.clone(), forced, allow_commands, analyze: analyze.clone(), read: read.clone(), places: HashMap::new() };
     std::thread::spawn(move || locator.run(locate_jobs));
     let analyzer = Analyzer { events: events.clone(), places: HashMap::new() };
-    std::thread::spawn(move || analyzer.run(analyze_jobs));
+    // The analyzer walks each analysis it gets back, as deep as the statement nests, so it runs on
+    // a stack of the engine's size, as the command itself does.
+    reylo_engine_core::stack::spawn("reylo-lsp-analyzer", move || analyzer.run(analyze_jobs));
     let reader = Reader { events, places: HashMap::new() };
     std::thread::spawn(move || reader.run(read_jobs));
     Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }.serve(inbox)
