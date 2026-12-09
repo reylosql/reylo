@@ -2717,11 +2717,11 @@
       }
     },
     "rename_post.sql": {
-      "ef2d400d4bbb3cff": {
+      "8522cfbc1227a94a": {
         "descriptor": {
           "params": [
             {
-              "name": "id",
+              "name": "title",
               "type": {
                 "kind": "text",
                 "code_points": [
@@ -2734,7 +2734,7 @@
               }
             },
             {
-              "name": "title",
+              "name": "id",
               "type": {
                 "kind": "text",
                 "code_points": [
@@ -2768,7 +2768,7 @@
           }
         },
         "rust": {
-          "params": "Query { id: &'a str, title: &'a str }",
+          "params": "Query { title: &'a str, id: &'a str }",
           "returns": "Option<{ id: String }>"
         }
       }

@@ -1,4 +1,4 @@
 type_differs.sql: the engine refused it: reylo3: The parameter :q is varchar here and int32 at its first use: cast each use to one type, as in :q::varchar.
-written_and_cast_both.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
-written_and_cast_nullable.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
-written_and_compared.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
+written_and_cast_both.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: select it once in a with and read it from there.
+written_and_cast_nullable.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: select it once in a with and read it from there.
+written_and_compared.sql: the engine refused it: reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: select it once in a with and read it from there.
