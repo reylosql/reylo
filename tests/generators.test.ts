@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -484,4 +484,169 @@ test("SQL Server: reylo generate marks identity and rowversion columns as defaul
   } finally {
     await drop();
   }
+});
+
+test("reylo generate -- <command> runs an ad-hoc generator without .reylo.yaml", () => {
+  // No .reylo.yaml and no package.json: DATABASE_URL or --url names the database.
+  const root = mkdtempSync(join(tmpdir(), "reylo-gen-adhoc-"));
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec(`
+    create table accounts (
+      id integer primary key autoincrement,
+      email text not null unique
+    ) strict;
+  `);
+  db.close();
+
+  mkdirSync(join(root, "queries", "accounts"), { recursive: true });
+  mkdirSync(join(root, "queries", "other"), { recursive: true });
+  writeFileSync(join(root, "queries", "accounts", "get_account.sql"), "select id, email from accounts where id = :id\n");
+  writeFileSync(join(root, "queries", "other", "count.sql"), "select count(*) as n from accounts\n");
+
+  // Script records both the JSON-RPC params and any CLI args passed after `--`.
+  const scriptPath = join(root, "gen.ts");
+  writeFileSync(
+    scriptPath,
+    `import { writeFileSync } from "node:fs";
+import { defineGenerator } from ${JSON.stringify(GENERATOR_MOD)};
+
+defineGenerator((params) => {
+  const outIdx = process.argv.indexOf("--out");
+  const out = outIdx >= 0 ? process.argv[outIdx + 1]! : "adhoc-out.json";
+  writeFileSync(out, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), params }, null, 2));
+  return { files: [out], warnings: ["ad-hoc check"] };
+});
+`,
+  );
+
+  // 1. Unscoped run with DATABASE_URL and no .reylo.yaml.
+  const unscoped = reylo(root, ["generate", "--", process.execPath, "gen.ts"], { DATABASE_URL: "file:./app.db" });
+  assert.equal(unscoped.status, 0, unscoped.err + unscoped.out);
+  assert.match(unscoped.out, /wrote adhoc-out\.json/);
+  assert.match(unscoped.err, /! ad-hoc check/);
+  const unscopedData = JSON.parse(readFileSync(join(root, "adhoc-out.json"), "utf8")) as {
+    argv: string[];
+    cwd: string;
+    params: GenerateParams;
+  };
+  assert.deepEqual(unscopedData.argv, []);
+  assert.equal(realpathSync(unscopedData.cwd), realpathSync(root));
+  assert.equal(unscopedData.params.version, 1);
+  assert.equal(unscopedData.params.scoped, undefined);
+  assert.equal(unscopedData.params.options, undefined);
+  assert.equal(unscopedData.params.schema.tables.map((t) => t.name).join(","), "accounts");
+  assert.deepEqual(
+    unscopedData.params.queries.map((q) => q.file),
+    ["queries/accounts/get_account.sql", "queries/other/count.sql"],
+  );
+
+  // 2. Scoped run with --url, glob before `--`, and child flags (including `--help`) after `--`.
+  const scoped = reylo(root, [
+    "generate",
+    "queries/accounts/*.sql",
+    "--url",
+    "file:./app.db",
+    "--",
+    process.execPath,
+    "gen.ts",
+    "--out",
+    "scoped.json",
+    "--help",
+  ]);
+  assert.equal(scoped.status, 0, scoped.err + scoped.out);
+  assert.match(scoped.out, /wrote scoped\.json/);
+  const scopedData = JSON.parse(readFileSync(join(root, "scoped.json"), "utf8")) as {
+    argv: string[];
+    params: GenerateParams;
+  };
+  assert.equal(scopedData.params.scoped, true);
+  assert.equal(scopedData.params.options, undefined);
+  assert.deepEqual(scopedData.argv, ["--out", "scoped.json", "--help"]);
+  assert.deepEqual(
+    scopedData.params.queries.map((q) => q.file),
+    ["queries/accounts/get_account.sql"],
+  );
+  assert.equal(scopedData.params.schema.tables.length, 1);
+
+  // 3. Running from a subdirectory executes the ad-hoc command in the caller's cwd, while
+  //    params.root, REYLO_PROJECT_ROOT, and query paths stay anchored to the project root.
+  writeFileSync(join(root, "package.json"), "{}");
+  const sub = join(root, "sub");
+  mkdirSync(sub);
+  writeFileSync(
+    join(sub, "local-gen.ts"),
+    `import { writeFileSync } from "node:fs";
+import { defineGenerator } from ${JSON.stringify(GENERATOR_MOD)};
+
+defineGenerator((params) => {
+  writeFileSync("sub-out.json", JSON.stringify({ cwd: process.cwd(), envRoot: process.env.REYLO_PROJECT_ROOT, params }));
+  return { files: ["sub-out.json"] };
+});
+`,
+  );
+  const fromSub = reylo(sub, ["generate", "../queries/accounts/get_account.sql", "--url", "file:../app.db", "--", process.execPath, "./local-gen.ts"]);
+  assert.equal(fromSub.status, 0, fromSub.err + fromSub.out);
+  assert.match(fromSub.out, /wrote sub-out\.json/);
+  const subData = JSON.parse(readFileSync(join(sub, "sub-out.json"), "utf8")) as {
+    cwd: string;
+    envRoot: string;
+    params: GenerateParams;
+  };
+  assert.equal(realpathSync(subData.cwd), realpathSync(sub));
+  assert.equal(realpathSync(subData.envRoot), realpathSync(root));
+  assert.equal(realpathSync(subData.params.root), realpathSync(root));
+  assert.deepEqual(
+    subData.params.queries.map((q) => q.file),
+    ["queries/accounts/get_account.sql"],
+  );
+
+  // 4. Empty command after `--` or missing `--url` value before `--` exits 2.
+  const emptyCmd = reylo(root, ["generate", "--"], { DATABASE_URL: "file:./app.db" });
+  assert.equal(emptyCmd.status, 2);
+  assert.match(emptyCmd.err, /-- needs a command to run/);
+  const missingUrlVal = reylo(root, ["generate", "--url", "--", process.execPath, "gen.ts"]);
+  assert.equal(missingUrlVal.status, 2);
+  assert.match(missingUrlVal.err, /--url takes a value/);
+
+  // 5. Ad-hoc generator returning no files prints ✓ <program>, and a failing one exits 1.
+  writeFileSync(
+    join(root, "noop.ts"),
+    `import { defineGenerator } from ${JSON.stringify(GENERATOR_MOD)};
+defineGenerator(() => ({}));
+`,
+  );
+  const noop = reylo(root, ["generate", "--", process.execPath, "noop.ts"], { DATABASE_URL: "file:./app.db" });
+  assert.equal(noop.status, 0, noop.err + noop.out);
+  assert.match(noop.out, /✓ \S+/);
+
+  writeFileSync(
+    join(root, "fail.ts"),
+    `import { defineGenerator } from ${JSON.stringify(GENERATOR_MOD)};
+defineGenerator(() => { throw new Error("adhoc boom"); });
+`,
+  );
+  const failed = reylo(root, ["generate", "--", process.execPath, "fail.ts"], { DATABASE_URL: "file:./app.db" });
+  assert.equal(failed.status, 1);
+  assert.match(failed.err, /adhoc boom/);
+
+  // 6. Broken query before `--` aborts before running the ad-hoc command.
+  writeFileSync(join(root, "queries", "other", "broken.sql"), "select missing_col from accounts\n");
+  const broken = reylo(root, ["generate", "queries/other/broken.sql", "--", process.execPath, "gen.ts", "--out", "never.json"], {
+    DATABASE_URL: "file:./app.db",
+  });
+  assert.equal(broken.status, 1);
+  assert.match(broken.err, /no such column: missing_col/);
+  assert.equal(existsSync(join(root, "never.json")), false);
+  unlinkSync(join(root, "queries", "other", "broken.sql"));
+
+  // 7. With `.reylo.yaml` present, `-- <command>` runs only that command and skips configured generators.
+  writeDumpGenerator(root, "configured.ts", "configured-out.json");
+  writeFileSync(
+    join(root, ".reylo.yaml"),
+    `direct_url: file:./app.db\ngenerators:\n  configured: [${JSON.stringify(process.execPath)}, "configured.ts"]\n`,
+  );
+  const onlyAdhoc = reylo(root, ["generate", "queries/accounts/*.sql", "--", process.execPath, "gen.ts", "--out", "only-adhoc.json"]);
+  assert.equal(onlyAdhoc.status, 0, onlyAdhoc.err + onlyAdhoc.out);
+  assert.equal(existsSync(join(root, "only-adhoc.json")), true);
+  assert.equal(existsSync(join(root, "configured-out.json")), false);
 });

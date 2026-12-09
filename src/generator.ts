@@ -1,6 +1,7 @@
 // Helper and TypeScript types for third-party Reylo code generators (`reylo/generator`).
 //
-// A generator configured under `generators:` in `.reylo.yaml` is spawned by `reylo generate` and
+// A generator configured under `generators:` in `.reylo.yaml` or passed after `--`
+// (`reylo generate [<paths>...] -- <command> [<args>...]`) is spawned by `reylo generate` and
 // speaks one-shot NDJSON JSON-RPC 2.0 over stdio:
 //
 //   import { writeFileSync } from "node:fs";
@@ -52,7 +53,7 @@ export interface QueryEntry {
 
 /** The optional `result` returned from a generator handler. */
 export interface GenerateResult {
-  /** Paths written (relative to `root` or absolute), printed by `reylo generate`. */
+  /** Paths written (relative to the generator's working directory, or absolute), printed by `reylo generate`. */
   files?: string[];
   /** Non-fatal warnings printed by `reylo generate`. */
   warnings?: string[];
