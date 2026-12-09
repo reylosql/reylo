@@ -2315,7 +2315,7 @@ impl<'a> Engine<'a> {
         // An expression of the list reads a column written a value as that value: its leaf is
         // non-null, and the expression is read again over the leaves.
         let Some(probe) = found.plan.leaves.as_ref().filter(|_| found.plan.reads_leaves() && written.contains(&true)) else { return Some(()) };
-        let Some(mut leaves) = self.probe(probe, trust)?.map(|d| d.columns) else { return Some(()) };
+        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, trust)? else { return Some(()) };
         if leaves.len() != written.len() {
             return Some(());
         }
@@ -3136,8 +3136,9 @@ impl<'a> Engine<'a> {
         let columns = level_columns(&query.sql, self.host)?;
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
-        let Some(described) = self.probe(&around.with(leaves), trust)? else { return Some(Vec::new()) };
-        Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described.columns)).non_null)).collect())
+        let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
+        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, trust)? else { return Some(Vec::new()) };
+        Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described)).non_null)).collect())
     }
 
     fn lateral_arms(&self, query: &infer::ItemQuery, trust: &Trust) -> Lazy<Option<Vec<ItemColumn>>> {
@@ -3207,10 +3208,7 @@ impl<'a> Engine<'a> {
                     return Some(());
                 }
                 let leaves = match &plan.leaves {
-                    Some(probe) if plan.reads_leaves() => match self.probe(probe, trust) {
-                        Some(outcome) => outcome.map(|d| d.columns),
-                        None => return None,
-                    },
+                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, trust)?,
                     _ => None,
                 };
                 // The types the rules name are read before they are asked which are arrays: one
@@ -3292,6 +3290,25 @@ impl<'a> Engine<'a> {
 
     /// Describe a synthesized statement the way the main one is described, refinement included.
     /// `Some(None)` is a probe the database refused, which proves nothing.
+    /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
+    /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
+    /// those operands then of no type.
+    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
+        match (self.probe(probe, trust)?, plain) {
+            (Some(described), _) => Some(Some(described.columns)),
+            (None, Some(plain)) => Some(self.probe(plain, trust)?.map(|d| {
+                let mut columns = d.columns;
+                for at in operands {
+                    if let Some(column) = columns.get_mut(*at) {
+                        column.type_oid = crate::pgtypes::oid::UNKNOWN;
+                    }
+                }
+                columns
+            })),
+            (None, None) => Some(None),
+        }
+    }
+
     fn probe(&self, sql: &str, trust: &Trust) -> Lazy<Option<DescribedStatement>> {
         if self.probing.borrow().iter().any(|p| p == sql) {
             self.assumptions.set(self.assumptions.get() + 1);
