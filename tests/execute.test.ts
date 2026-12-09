@@ -2590,10 +2590,13 @@ test("a query's source names its file, and Reylo's own errors about the query st
 
 // A SQLite-backed Durable Object's ctx.storage.sql, as workerd's answers
 // (lab/driver-matrix/probes/durable-object.mjs): exec() runs at once and returns a cursor; a BigInt
-// binding throws; an INTEGER comes back as a number, rounded past 2^53; a BLOB as an ArrayBuffer.
+// binding throws; an INTEGER comes back as a number, rounded past 2^53; a BLOB as an ArrayBuffer;
+// a statement with only comments after its `;` is refused as an empty one.
 function durableObjectSql(db: DatabaseSync) {
   return {
     exec(sql: string, ...bindings: unknown[]) {
+      const tail = sql.slice(sql.lastIndexOf(";") + 1);
+      if (tail.trim() !== "" && tail.replace(/--[^\n]*|\/\*[\s\S]*?(\*\/|$)/g, "").trim() === "") throw new Error("SQL code did not contain a statement.");
       if (bindings.some((b) => typeof b === "bigint")) throw new TypeError("Cannot convert a BigInt value to a number");
       const st = db.prepare(sql);
       st.setReadBigInts(true);
@@ -2636,6 +2639,14 @@ test("a Durable Object's ctx.storage.sql: runSync and run take it, its values gi
   assert.deepEqual(select.runSync(sql, second), { n: 6, big: 7n, data: new Uint8Array([3]), flag: false, doc: [] });
   // A BigInt past 2^53 anywhere else is refused before it reaches exec().
   assert.throws(() => insert.runSync(sql, { n: 2n ** 53n, big: 1n, data: new Uint8Array(), flag: true, doc: "1" }), /^TypeError: A Durable Object's SQL storage binds no BigInt, and 9007199254740992 is past 2\^53 - 1/);
+  // A comment after the statement's `;`, which the storage refuses as an empty statement, is left out.
+  const noted = defineQuery<{ id: number }, unknown, "one", "sqlite">({
+    dialect: "sqlite",
+    ...handWritten("select n from items where id = :id; -- the first", "sqlite"),
+    cardinality: "one",
+    columns: [["n", "int"]],
+  });
+  assert.deepEqual(noted.runSync(sql, second), { n: 6 });
   // A write without returning gives no rows.
   const touch = defineQuery<{}, unknown, "none", "sqlite">({ dialect: "sqlite", sql: "update items set n = n + 1", params: [], cardinality: "none" });
   assert.equal(touch.runSync(sql), undefined);
