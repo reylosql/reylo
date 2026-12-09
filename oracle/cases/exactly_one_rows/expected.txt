@@ -1,0 +1,19 @@
+aggregate_scalar.sql: one () -> { n: int8, m: text(¬NUL)? }
+correlated_aggregate_scalar.sql: many () -> { id: int4, n: int8 } key (id)
+derived_literal.sql: many () -> { n: int4 }
+insert_cte_scalar.sql: one () -> { r: text(¬NUL) }
+lateral_count.sql: many () -> { n: int8 }
+lateral_grouped.sql: many () -> { n: int8? }
+lateral_having.sql: many () -> { n: int8? }
+lateral_limit.sql: many () -> { n: int4? }
+lateral_on_condition.sql: many () -> { n: int8? }
+lateral_set_returning.sql: many () -> { n: int8? }
+limit_cte_scalar.sql: one () -> { r: text(¬NUL)? }
+literal_cte_scalar.sql: one () -> { r: text(¬NUL) }
+nested_outer_join.sql: many () -> { n: int8? }
+null_value_scalar.sql: one () -> { r: text(¬NUL)? }
+on_conflict_cte_scalar.sql: one () -> { r: text(¬NUL)? }
+trigger_cte_scalar.sql: one () -> { r: text(¬NUL)? }
+values_limit_zero_scalar.sql: one () -> { r: text(¬NUL)? }
+values_scalar.sql: one () -> { r: text(¬NUL) }
+where_false_scalar.sql: one () -> { r: text(¬NUL)? }

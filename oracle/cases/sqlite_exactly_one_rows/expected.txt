@@ -1,0 +1,12 @@
+aggregate_scalar.sql: one () -> { n: int64 }
+correlated_aggregate_scalar.sql: many () -> { id: INTEGER, n: int64 }
+cte_count.sql: many () -> { n: int64 }
+derived_before_right.sql: many () -> { n: int64? }
+derived_count.sql: many () -> { n: int64? }
+derived_grouped.sql: many () -> { n: int64? }
+derived_limit_zero.sql: many () -> { n: int64? }
+derived_literal.sql: many () -> { n: int64? }
+derived_on_condition.sql: many () -> { n: int64? }
+derived_on_left_test.sql: many () -> { n: int64? }
+literal_cte_scalar.sql: one () -> { r: text(UTF-8, ill-formed) }
+where_false_scalar.sql: one () -> { r: text(UTF-8, ill-formed)? }

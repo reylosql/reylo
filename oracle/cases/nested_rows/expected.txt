@@ -23,7 +23,7 @@ d_nested_table.sql: many () -> { id: int8, comments: (record{ id: int8, replies:
 e_array_agg.sql: many () -> { id: int8, comments: (record{ id: int8, big: int8 })[]? } key (id)
 e_array_agg_coalesce.sql: many () -> { id: int8, comments: (record{ id: int8, big: int8 })[] } key (id)
 e_array_agg_group.sql: many () -> { post_id: int8, comments: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, amount: numeric, at: timestamptz, d: date?, raw: bytea?, m: public.mood('ok' | 'sad, "very"')?, p: public.pos(1..)?, j: jsonb?, tags: text(¬NUL)?[]?, a: public.addr{ street: text(¬NUL)?, zip: int4? }?, f: float8?, iv: interval?, ok: bool? })[] } key (post_id)
-e_lateral.sql: many () -> { id: int8, comments: record?[]? } key (id)
+e_lateral.sql: many () -> { id: int8, comments: record?[] } key (id)
 f_one.sql: many () -> { id: int8, author: record{ id: int8, name: text(¬NUL) }? } key (id)
 f_one_lateral.sql: many () -> { id: int8, u: record{ id: int8, name: text(¬NUL) }? }
 f_one_table.sql: many () -> { id: int8, author: public.users{ id: int8, name: text(¬NUL) }? } key (id)
