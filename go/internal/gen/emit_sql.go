@@ -108,6 +108,9 @@ func emitSQLPackage(p *pkg) ([]byte, error) {
 		fmt.Fprintf(&b, "\t%q\n", imp)
 	}
 	b.WriteString(")\n\n" + sqlBase)
+	for _, e := range sortedEnums(p) {
+		b.WriteString("\n" + enumDecl(e))
+	}
 	for _, name := range names {
 		b.WriteString("\n" + helpers[name].src)
 	}

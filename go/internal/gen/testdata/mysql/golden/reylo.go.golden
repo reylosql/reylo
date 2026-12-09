@@ -100,6 +100,23 @@ func each[T any](ctx context.Context, db DBTX, query string, args []any, scan fu
 	}
 }
 
+// Role is one of the values its column allows.
+type Role string
+
+const (
+	RoleAdmin  Role = "admin"
+	RoleMember Role = "member"
+)
+
+// Tag is one of the values its column allows.
+type Tag string
+
+const (
+	TagA Tag = "a"
+	TagB Tag = "b"
+	TagC Tag = "c"
+)
+
 // jsonArg binds a value as its JSON text, nil as JSON's null.
 func jsonArg(v any) driver.Valuer { return jsonValue{v} }
 

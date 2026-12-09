@@ -84,6 +84,14 @@ func each[T any](ctx context.Context, db DBTX, sql string, args []any, scan pgx.
 	}
 }
 
+// Status is one of the values its column allows.
+type Status string
+
+const (
+	StatusDraft     Status = "draft"
+	StatusPublished Status = "published"
+)
+
 // UserRole is the database enum public.user_role.
 type UserRole string
 

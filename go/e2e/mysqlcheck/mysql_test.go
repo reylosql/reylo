@@ -27,11 +27,11 @@ func mysqlRun(t *testing.T, dsn string) {
 		}
 	}
 	bio := "hello"
-	n, err := mysqldb.InsertUserQuery{Email: "a@x", Name: "Ada", Bio: &bio, Role: mysqldb.InsertUserRoleAdmin, Balance: "12.50"}.Run(ctx, db)
+	n, err := mysqldb.InsertUserQuery{Email: "a@x", Name: "Ada", Bio: &bio, Role: mysqldb.RoleAdmin, Balance: "12.50"}.Run(ctx, db)
 	if err != nil || n != 1 {
 		t.Fatalf("insert: %v %d", err, n)
 	}
-	if _, err := (mysqldb.InsertUserQuery{Email: "b@x", Name: "Bob", Role: mysqldb.InsertUserRoleMember, Balance: "-0.01"}).Run(ctx, db); err != nil {
+	if _, err := (mysqldb.InsertUserQuery{Email: "b@x", Name: "Bob", Role: mysqldb.RoleMember, Balance: "-0.01"}).Run(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	// Edge values the statements read back.
@@ -52,7 +52,7 @@ func mysqlRun(t *testing.T, dsn string) {
 	if err != nil || a == nil {
 		t.Fatalf("get a: %v", err)
 	}
-	if a.Bio == nil || *a.Bio != "hello" || a.Role != mysqldb.GetUserRoleAdmin || len(a.Tags) != 2 || a.Tags[1] != mysqldb.GetUserTagC || a.Balance != "12.50" || *a.Score != 1.5 || *a.Ratio != 0.25 || string(a.Avatar) != "\x00\xff" || a.Born.Year() != 0 || a.CreatedAt.Nanosecond() != 123456000 || a.SeenAt.Year() != 2030 || *a.Wake != -(838*time.Hour+59*time.Minute+59*time.Second) || string(a.Prefs) != `{"k": [1, null]}` || *a.Joined != 2155 || *a.Tiny != -128 || *a.Small != 65535 || *a.Medium != -8388608 || *a.BigUn != 18446744073709551615 {
+	if a.Bio == nil || *a.Bio != "hello" || a.Role != mysqldb.RoleAdmin || len(a.Tags) != 2 || a.Tags[1] != mysqldb.TagC || a.Balance != "12.50" || *a.Score != 1.5 || *a.Ratio != 0.25 || string(a.Avatar) != "\x00\xff" || a.Born.Year() != 0 || a.CreatedAt.Nanosecond() != 123456000 || a.SeenAt.Year() != 2030 || *a.Wake != -(838*time.Hour+59*time.Minute+59*time.Second) || string(a.Prefs) != `{"k": [1, null]}` || *a.Joined != 2155 || *a.Tiny != -128 || *a.Small != 65535 || *a.Medium != -8388608 || *a.BigUn != 18446744073709551615 {
 		b, _ := json.Marshal(a)
 		t.Fatalf("a read back as %s", b)
 	}
@@ -106,7 +106,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	var seen int
-	for r, err := range (mysqldb.UsersByRoleQuery{Role: mysqldb.UsersByRoleRoleAdmin, Since: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}).All(ctx, db) {
+	for r, err := range (mysqldb.UsersByRoleQuery{Role: mysqldb.RoleAdmin, Since: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}).All(ctx, db) {
 		if err != nil {
 			t.Fatal(err)
 		}

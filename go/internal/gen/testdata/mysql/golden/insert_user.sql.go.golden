@@ -14,17 +14,9 @@ type InsertUserQuery struct {
 	Name  string
 	// Shown on the profile page
 	Bio     *string
-	Role    InsertUserRole
+	Role    Role
 	Balance string
 }
-
-// InsertUserRole is one of the values its column allows.
-type InsertUserRole string
-
-const (
-	InsertUserRoleAdmin  InsertUserRole = "admin"
-	InsertUserRoleMember InsertUserRole = "member"
-)
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertUserQuery) Run(ctx context.Context, db DBTX) (int64, error) {

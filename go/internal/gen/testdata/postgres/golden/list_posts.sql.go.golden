@@ -22,21 +22,13 @@ type ListPostsQuery struct {
 
 // ListPostsRow is one row of ListPostsQuery.
 type ListPostsRow struct {
-	ID     int64           `json:"id"`
-	Title  string          `json:"title"`
-	Status ListPostsStatus `json:"status"`
-	Tags   []*string       `json:"tags"`
-	Score  *float32        `json:"score"`
-	Author *string         `json:"author"`
+	ID     int64     `json:"id"`
+	Title  string    `json:"title"`
+	Status Status    `json:"status"`
+	Tags   []*string `json:"tags"`
+	Score  *float32  `json:"score"`
+	Author *string   `json:"author"`
 }
-
-// ListPostsStatus is one of the values its column allows.
-type ListPostsStatus string
-
-const (
-	ListPostsStatusDraft     ListPostsStatus = "draft"
-	ListPostsStatusPublished ListPostsStatus = "published"
-)
 
 // Run runs the statement and returns every row.
 func (q ListPostsQuery) Run(ctx context.Context, db DBTX) ([]ListPostsRow, error) {

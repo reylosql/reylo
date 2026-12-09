@@ -477,8 +477,9 @@ func (m *mapper) fresh(name string) string {
 	return name
 }
 
-// enumType is a Postgres enum type, declared once per package and named after it, or the values of
-// one column (a MySQL ENUM, a CHECK's list), declared beside the statement and named after it.
+// enumType is the Go type of an enum, declared once per package in reylo.go: a Postgres enum type
+// named after it, else the values a column allows (a MySQL ENUM, a CHECK's list, a constant) named
+// after the column, and shared by every statement whose column of that name allows the same values.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
 		label := strings.TrimPrefix(t.Label, "public.")
@@ -495,9 +496,37 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	goName := m.fresh(m.query + exported(name))
-	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
-	return goName, nil
+	base := exported(name)
+	for i := 1; ; i++ {
+		goName := base
+		if i > 1 {
+			goName = fmt.Sprintf("%s%d", base, i)
+		}
+		if e, ok := m.pkg.enums[goName]; ok {
+			if e.label == "" && sameValues(e.values, t.Values) {
+				return goName, nil
+			}
+			continue
+		}
+		if _, taken := m.pkg.names[goName]; taken {
+			continue
+		}
+		m.pkg.names[goName] = "an enum"
+		m.pkg.enums[goName] = &enum{name: goName, values: t.Values}
+		return goName, nil
+	}
+}
+
+func sameValues(a, b []EnumValue) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Value != b[i].Value {
+			return false
+		}
+	}
+	return true
 }
 
 func enumDecl(e *enum) string {

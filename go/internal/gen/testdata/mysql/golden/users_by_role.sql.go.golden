@@ -13,32 +13,15 @@ const usersByRoleSQL = `select id, tags from users where role = ? and created_at
 
 // UsersByRoleQuery is the statement in users_by_role.sql, with its parameters.
 type UsersByRoleQuery struct {
-	Role  UsersByRoleRole
+	Role  Role
 	Since time.Time
 }
 
 // UsersByRoleRow is one row of UsersByRoleQuery.
 type UsersByRoleRow struct {
-	ID   uint64           `json:"id"`
-	Tags []UsersByRoleTag `json:"tags"`
+	ID   uint64 `json:"id"`
+	Tags []Tag  `json:"tags"`
 }
-
-// UsersByRoleRole is one of the values its column allows.
-type UsersByRoleRole string
-
-const (
-	UsersByRoleRoleAdmin  UsersByRoleRole = "admin"
-	UsersByRoleRoleMember UsersByRoleRole = "member"
-)
-
-// UsersByRoleTag is one of the values its column allows.
-type UsersByRoleTag string
-
-const (
-	UsersByRoleTagA UsersByRoleTag = "a"
-	UsersByRoleTagB UsersByRoleTag = "b"
-	UsersByRoleTagC UsersByRoleTag = "c"
-)
 
 // Run runs the statement and returns every row.
 func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, error) {
@@ -55,6 +38,6 @@ func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRol
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {
-	err = rows.Scan(&r.ID, scanOrNil(&r.Tags, parseSet[[]UsersByRoleTag]))
+	err = rows.Scan(&r.ID, scanOrNil(&r.Tags, parseSet[[]Tag]))
 	return
 }
