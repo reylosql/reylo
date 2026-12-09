@@ -40,7 +40,8 @@ if [ ! -f "$SQLITE/sqlite-amalgamation-3530400/sqlite3.c" ]; then
     echo "$SQLITE_ZIP: the archive's SHA-256 is $(sha256 "$SQLITE/$SQLITE_ZIP"), expected $SQLITE_SHA256" >&2
     exit 1
   fi
-  (cd "$SQLITE" && unzip -q -o "$SQLITE_ZIP")
+  # Python's zipfile, which this step needs anyway, rather than unzip, which some runners lack.
+  (cd "$SQLITE" && python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall()' "$SQLITE_ZIP")
 fi
 if [ ! -f "$SQLITE/sqlite3-patched.c" ] || [ sqlite/csrc/patch-sqlite.py -nt "$SQLITE/sqlite3-patched.c" ]; then
   python3 sqlite/csrc/patch-sqlite.py "$SQLITE/sqlite-amalgamation-3530400/sqlite3.c" "$SQLITE/sqlite3-patched.c"

@@ -52,9 +52,9 @@ is_open.sql: many () -> { id: int8, open: bool } key (id)
 is_open_left_join.sql: many () -> { open: bool? }
 is_open_numbered.sql: many () -> { id: int8, open: bool } key (id)
 is_open_where.sql: many (a: int8) -> { id: int8 } key (id)
-json_array.sql: many () -> { id: int8, comments: jsonb ({ id: int8, body: text(¬NUL) })[] } key (id)
-json_in_a_table.sql: many (p: int8) -> { id: int8, doc: jsonb { body: text(¬NUL) } } key (id)
-json_object.sql: one (x: int8) -> { comment: jsonb { id: int8, body: text(¬NUL) }? }
+json_array.sql: many () -> { id: int8, comments: jsonb ({ id: int64, body: string })[] } key (id)
+json_in_a_table.sql: many (p: int8) -> { id: int8, doc: jsonb { body: string } } key (id)
+json_object.sql: one (x: int8) -> { comment: jsonb { id: int64, body: string }? }
 key_inside.sql: at_most_one (x: int8) -> { id: int8, body: text(¬NUL) }
 key_inside_join.sql: at_most_one (x: int8, id: int8) -> { title: text(¬NUL), body: text(¬NUL) }
 key_or_null.sql: many (x: int8?) -> { id: int8 } key (id)
@@ -146,7 +146,7 @@ sublink_lateral_distinct.sql: many () -> { v: int8? } key (v)
 sublink_pin.sql: many () -> { id: int8 } key (id)
 through_strict.sql: many () -> { v: text(¬NUL)? }
 through_strict_set.sql: at_most_one () -> { v: text(¬NUL)? }
-to_jsonb_alias.sql: many (p: int8) -> { doc: jsonb { id: int8, body: text(¬NUL) } }
+to_jsonb_alias.sql: many (p: int8) -> { doc: jsonb { id: int64, body: string } }
 top_comment.sql: at_most_one (p: int8) -> { id: int8, body: text(¬NUL) }
 two_statements.sql: many (p: int8) -> { x: int8? }
 union_body.sql: many (p: int8) -> { id: int8 }

@@ -129,10 +129,10 @@ async function render(session: Session, source: string, written: string, sql: st
   const inferred = analysis.cardinality === 'at_most_one' ? 'maybeOne' : analysis.cardinality;
   const order = names;
   if (dialect === 'postgres' && analysis.kind === undefined) return { error: 'the statement is empty' };
-  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, false, dialect)) : renderType(c.type, false, dialect)}`);
+  const columns = analysis.columns.map((c) => `${ident(c.name)}: ${c.nullable ? orNull(renderType(c.type, dialect)) : renderType(c.type, dialect)}`);
   // A statement whose one column has no name gives that column's values.
   const [only] = analysis.columns;
-  const rowType = analysis.value && only ? (only.nullable ? orNull(renderType(only.type, false, dialect)) : renderType(only.type, false, dialect)) : columns.length ? `{ ${columns.join('; ')} }` : 'never';
+  const rowType = analysis.value && only ? (only.nullable ? orNull(renderType(only.type, dialect)) : renderType(only.type, dialect)) : columns.length ? `{ ${columns.join('; ')} }` : 'never';
   const typed = analysis.params.map((q) => [q.name, paramType(q, renderParamType(q.type, dialect, false, q.members))] as const);
   // A parameter that takes null may be left out, and so may a typed JSON one whose schema has a `default`.
   const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));

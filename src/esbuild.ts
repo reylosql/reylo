@@ -10,7 +10,7 @@ import { releaseConnections, tooling } from "./tooling-loader.ts";
 type Build = {
   /** esbuild's; the project whose migrations the bundle carries is its working directory. */
   initialOptions?: { absWorkingDir?: string };
-  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader: "js"; watchFiles?: string[]; warnings?: { text: string }[] } | undefined>): void;
+  onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader: "js"; watchFiles?: string[]; watchDirs?: string[]; warnings?: { text: string }[] } | undefined>): void;
   /** esbuild's and Bun.build's; Bun's runtime plugin has none. */
   onEnd?(callback: () => Promise<void>): void;
 };
@@ -29,8 +29,9 @@ export default function reylo() {
       build.onLoad({ filter: /embedded-migrations\.[jt]s$/ }, async (args) => {
         if (!isPlaceholder(args.path)) return undefined;
         const root = build.initialOptions?.absWorkingDir ?? process.cwd();
-        const { code, watched, warning } = await (await tooling(root)).embeddedModule(root);
-        return { contents: code, loader: "js", watchFiles: watched, ...(warning && { warnings: [{ text: warning }] }) };
+        const { code, watched, dirs, warning } = await (await tooling(root)).embeddedModule(root);
+        // In watch mode a migration added or removed rebuilds it, as an edit to one does.
+        return { contents: code, loader: "js", watchFiles: watched, watchDirs: dirs, ...(warning && { warnings: [{ text: warning }] }) };
       });
       build.onEnd?.(releaseConnections);
     },

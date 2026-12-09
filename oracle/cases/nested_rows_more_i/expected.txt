@@ -8,8 +8,8 @@ i07_derived_inside_jsonb.sql: many () -> { j: jsonb? }
 i08_derived_inside_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
 i09_union_jsonb.sql: many () -> { j: jsonb? }
 i10_union_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
-i11_join_alias.sql: many () -> { j: jsonb { id: int8, comment_id: int8, body: text(¬NUL), k: int4? } }
-i13_alias_equals_table.sql: many () -> { j: jsonb { id: int4 } }
+i11_join_alias.sql: many () -> { j: jsonb { id: int64, comment_id: int64, body: string, k: int32? } }
+i13_alias_equals_table.sql: many () -> { j: jsonb { id: int32 } }
 i14_with_inside.sql: many () -> { j: jsonb? }
 i15_with_named_c.sql: many () -> { j: jsonb? }
 i16_correlated_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[] }
@@ -19,4 +19,4 @@ i19_correlated_nested.sql: one () -> { arr: (record{ id: int4, arr: (public.addr
 i20_function_alias_outer_col.sql: many () -> { j: jsonb? }
 i21_values_item.sql: many () -> { j: jsonb? }
 i22_left_join_inside.sql: many () -> { j: jsonb? }
-i24_json_build_nested.sql: many () -> { j: json { r: public.addr{ street: text(¬NUL)?, zip: int4? }? } }
+i24_json_build_nested.sql: many () -> { j: json { r: { street: string?, zip: int32? }? } }

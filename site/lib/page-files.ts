@@ -13,9 +13,11 @@ export function pageFiles(site = process.cwd()): string[] {
   return [path.join(site, 'content', 'docs', 'index.mdx'), ...names.map((name) => path.join(sections, name))];
 }
 
-/** Every page of the site as its files: the main page's (`pageFiles`), then each other file of content/docs, a page by itself, by name. */
+/** Every page of the site as its files: the main page's (`pageFiles`), then each other file of content/docs, and each post of content/blog, by name. */
 export function sitePages(site = process.cwd()): string[][] {
   const docs = path.join(site, 'content', 'docs');
   const others = readdirSync(docs).filter((name) => name.endsWith('.mdx') && name !== 'index.mdx').sort();
-  return [pageFiles(site), ...others.map((name) => [path.join(docs, name)])];
+  const blog = path.join(site, 'content', 'blog');
+  const posts = existsSync(blog) ? readdirSync(blog).filter((name) => name.endsWith('.mdx')).sort() : [];
+  return [pageFiles(site), ...others.map((name) => [path.join(docs, name)]), ...posts.map((name) => [path.join(blog, name)])];
 }

@@ -72,7 +72,8 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("activity %v %v", rows, err)
 	}
 	w, err := pgdb.UserWithPostsQuery{Email: "a@x"}.Run(ctx, pool)
-	if err != nil || w.Profile.Role != pgdb.UserRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
+	// An enum inside a document is typed by its values, which its JSON Schema lists, named by its place.
+	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
 	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)

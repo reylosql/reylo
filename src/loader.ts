@@ -166,7 +166,7 @@ export function moduleLibraries(m: ModuleInput): Set<Library> {
 
 /** Where each column's JSON holds what the run time reads inside its document (src/render.ts, `jsonNumbers`), by position beside its columns; `null` for a column that holds none. */
 function moduleNonFinite({ analysis, dialect, allowNestedArrays }: ModuleInput): (ReturnType<typeof jsonNumbers> | null)[] {
-  return dialect === "clickhouse" ? [] : (dialect === "postgres" && allowNestedArrays ? analysisWithNestedArrays(analysis) : analysis).columns.map((c) => jsonNumbers(c.type, false, dialect) ?? null);
+  return dialect === "clickhouse" ? [] : (dialect === "postgres" && allowNestedArrays ? analysisWithNestedArrays(analysis) : analysis).columns.map((c) => jsonNumbers(c.type, dialect) ?? null);
 }
 
 /** Whether a parameter is JSON, a JSON array's elements or a structured parameter's, whose text the run time writes (src/values.ts, `writeJson`). */
@@ -291,9 +291,8 @@ export function moduleDefinition(m: ModuleInput, names: { raw: string; sql: stri
     return beside === undefined ? [c.name, kind] : [c.name, kind, beside];
   });
   // Where each JSON column holds a 64-bit integer, whose number past 2^53 - 1 the run time
-  // refuses, and on Postgres a float or a decimal that may be NaN or an infinity, which the run time
-  // gives as that number, or a Postgres array it holds to one level (src/render.ts, `jsonNumbers`),
-  // by position beside `columns`: two columns may share a name, each with its own type. Under
+  // refuses, or a Postgres array it holds to one level (src/render.ts, `jsonNumbers`), by position
+  // beside `columns`: two columns may share a name, each with its own type. Under
   // `allow_nested_arrays: true` a Postgres array nests there too, held to no depth.
   const nonFinite = moduleNonFinite(m);
   const codecs = moduleCodecs(m);

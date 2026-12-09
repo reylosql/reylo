@@ -342,11 +342,14 @@ pub struct TableType {
     pub order: Vec<SortKey>,
 }
 
-/// A JSON value: what the statement built (`content`), a JSON Schema every value satisfies
-/// (`schema`), or neither, any JSON.
+/// A JSON value: the JSON itself, which a JSON Schema every value satisfies describes (`schema`),
+/// or any JSON.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JsonType {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What a statement built, as the engine reads it while it analyzes: each part typed by the
+    /// value it was written from. No part of the format: an analysis carries it as the JSON Schema
+    /// of what its database writes there ([`Type::with_documents_written`]).
+    #[serde(skip)]
     pub content: Option<Box<Slot>>,
     /// A JSON Schema every value satisfies, whose `$schema` names the draft it is read by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1051,34 @@ impl Type {
         Kind::Json(JsonType { content: Some(Box::new(content)), schema: None }).into()
     }
 
+    /// The type with each JSON document a statement built described as the JSON `dialect` writes
+    /// there: its `schema` the JSON Schema of that JSON ([`crate::schema::written`]), which the
+    /// format carries, beside the engine's own reading of it, which the format does not. `bases`
+    /// names the base type of each domain, which a database writes inside a document as its base.
+    pub fn with_documents_written(mut self, dialect: crate::dialect::Dialect, bases: &impl Fn(&str) -> Option<String>) -> Type {
+        let slot = |s: Slot| Slot { ty: s.ty.with_documents_written(dialect, bases), ..s };
+        let field = |f: Field| Field { ty: f.ty.with_documents_written(dialect, bases), ..f };
+        self.kind = match self.kind {
+            Kind::Json(JsonType { content: Some(content), .. }) => {
+                let based = Slot { ty: content.ty.clone().renamed(bases), ..(*content).clone() };
+                let schema = crate::schema::written(&based, dialect);
+                let Kind::Json(JsonType { schema, .. }) = Type::json_schema_of(schema).kind else { unreachable!() };
+                Kind::Json(JsonType { content: Some(content), schema })
+            }
+            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
+            Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
+            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
+            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+            Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
+            Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
+            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
+            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
+            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: a.ty.with_documents_written(dialect, bases), ..a }).collect() }),
+            other => other,
+        };
+        self
+    }
+
     /// JSON every value of which the engine's canonical JSON Schema `source` admits, carrying
     /// `$schema`, the draft the canonical form is read by ([`CANONICAL_SCHEMA`]). `true` and
     /// `false`, which have no keyword to carry it, are written as the objects that mean the same,
@@ -1312,9 +1343,11 @@ impl Type {
                 format!("{}{{ {} }}", self.label.clone().unwrap_or_default(), fields.join(", "))
             }
             Kind::Table(t) => format!("{}{{ {} }}", t.cardinality.as_str(), t.columns.iter().map(field_short).collect::<Vec<_>>().join(", ")),
-            Kind::Json(j) => match (&j.content, self.schema()) {
-                (Some(content), _) => format!("{} {}", label(), slot_short(content)),
-                (None, Some(schema)) => format!("{} {}", label(), schema),
+            // A JSON value as its schema describes it, which an analysis writes; else, while the engine
+            // analyzes, its own reading of what a statement built.
+            Kind::Json(j) => match (self.schema(), &j.content) {
+                (Some(schema), _) => format!("{} {}", label(), crate::schema::short(&schema)),
+                (None, Some(content)) => format!("{} {}", label(), slot_short(content)),
                 (None, None) => label(),
             },
             Kind::Union(u) | Kind::Intersection(u) => {
@@ -2456,8 +2489,9 @@ mod tests {
         assert_eq!(round_trip(json!({"kind": "time", "tick": "1/1000000", "offset": true, "label": "timetz"})).short(), "timetz(offset)");
         round_trip(json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
         round_trip(json!({"kind": "multirange", "subtype": {"kind": "integer", "bits": 32, "label": "int4"}, "label": "int4multirange"}));
+        // A document a statement built is the JSON Schema of what its database writes there.
         let nothing = Slot::nullable(Type::null());
-        assert_eq!(serde_json::to_value(Type::json_of(nothing)).unwrap(), json!({"kind": "json", "content": {"type": {"kind": "null"}, "nullable": true}}));
+        assert_eq!(serde_json::to_value(Type::json_of(nothing).with_documents_written(crate::dialect::Dialect::Postgres, &|_| None)).unwrap(), json!({"kind": "json", "schema": {"$schema": CANONICAL_SCHEMA, "type": "null"}}));
     }
 
     #[test]

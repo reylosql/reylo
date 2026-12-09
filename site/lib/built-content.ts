@@ -15,18 +15,31 @@ const reyloVersion = (): string => (version ??= (JSON.parse(readFileSync(path.re
  */
 export const builtContent = (source: string): string => rustContent(source).replaceAll('{{version}}', reyloVersion);
 
+const DRAFT_STUB = '---\ntitle: ""\ndescription: ""\ndate: "1970-01-01"\ndraft: true\n---\n';
+
+const isDraftBlogSource = (id: string, source: string): boolean => {
+  if (!/\/content\/blog\/[^/]+\.mdx(\?|$)/.test(id)) return false;
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source);
+  return !!match && /^draft:\s*true(?:\s|$)/m.test(match[1]!);
+};
+
 /**
  * Every file of content/ through builtContent before Darjeeling compiles it, which reads the code
  * Vite hands it: its own transform is ordered `pre` too, so this plugin goes first in the list.
+ * Draft blog posts (`draft: true`) are replaced with an empty stub in production builds unless
+ * `REYLO_SHOW_DRAFTS=1` is set, so zero draft prose or uncaptured SQL enters the production bundle.
  */
-export function builtContentPlugin(): Plugin {
+export function builtContentPlugin(includeDrafts = false): Plugin {
   return {
     name: 'reylo:built-content',
     enforce: 'pre',
     transform: {
       order: 'pre',
       filter: { id: /\/content\/.*\.mdx(\?|$)/ },
-      handler(code) {
+      handler(code, id) {
+        if (!includeDrafts && isDraftBlogSource(id, code)) {
+          return { code: DRAFT_STUB, map: null };
+        }
         const out = builtContent(code);
         return out === code ? null : { code: out, map: null };
       },

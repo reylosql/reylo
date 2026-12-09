@@ -298,10 +298,27 @@ pub struct Analysis {
     pub places: Vec<Option<Place>>,
 }
 
+impl Analysis {
+    /// Each document the statement builds, in its columns and parameters, as JSON Schema of what
+    /// `dialect`'s database writes there ([`Type::with_documents_written`]): what the format
+    /// carries, where the engine's own reading of it is not. An analysis that leaves this engine
+    /// to be read by another, as Postgres's extension sends its own, is written first.
+    pub fn write_documents(&mut self, dialect: Dialect) {
+        // A domain inside a document is written as its base type, whose name the writers' rules key on.
+        let domains = &self.domains;
+        let bases = |name: &str| domains.get(name).cloned();
+        let written = |ty: &mut Type| *ty = std::mem::replace(ty, Type::unknown()).with_documents_written(dialect, &bases);
+        self.columns.iter_mut().for_each(|c| written(&mut c.ty));
+        self.params.iter_mut().for_each(|p| written(&mut p.ty));
+    }
+}
+
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
-/// comment above the statement, and where the statement writes each column's name.
+/// comment above the statement, where the statement writes each column's name, and each JSON
+/// document the statement builds as the JSON Schema of what the database writes there.
 pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
+    analysis.write_documents(dialect);
     #[cfg(feature = "reading")]
     {
         let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();

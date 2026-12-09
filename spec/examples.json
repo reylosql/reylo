@@ -159,21 +159,11 @@
             "type": {
               "kind": "json",
               "label": "json",
-              "content": {
-                "type": {
-                  "kind": "array",
-                  "element": {
-                    "type": {
-                      "kind": "text",
-                      "code_points": [
-                        [
-                          1,
-                          1114111
-                        ]
-                      ],
-                      "label": "text"
-                    }
-                  }
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "array",
+                "items": {
+                  "type": "string"
                 }
               }
             }

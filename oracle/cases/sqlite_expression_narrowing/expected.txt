@@ -12,5 +12,5 @@ one_arm.sql: many () -> { n: unknown? }
 other_collation.sql: many () -> { v: text(UTF-8, ill-formed)? }
 other_path.sql: many () -> { n: unknown? }
 outer_in_aggregate.sql: many () -> { x: text(UTF-8, ill-formed)? }
-outer_in_aggregate_json.sql: many () -> { o: json { x: text(UTF-8, ill-formed)?, c: int64 } }
+outer_in_aggregate_json.sql: many () -> { o: json { x: string?, c: int64 } }
 random_call.sql: many () -> { r: int64? }

@@ -1,116 +1,116 @@
-a_nested_rowless_grouped_inner.sql: one () -> { o: json { n: bigint, s: { k: varchar, c: bigint }? } }
-a_nested_rowless_sub.sql: one () -> { o: json { n: bigint, s: { k: varchar }? } }
+a_nested_rowless_grouped_inner.sql: one () -> { o: json { n: int64, s: { k: string, c: int64 }? } }
+a_nested_rowless_sub.sql: one () -> { o: json { n: int64, s: { k: string }? } }
 a_nested_rowless_top.sql: one () -> { o: json? }
 a_nested_rowless_two.sql: one () -> { o: json? }
 agg_outer_row_anyvalue.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_anyvalue_ungrouped.sql: one () -> { n: bigint, o: json? }
-any_value_arrayagg_sub.sql: one () -> { o: json { k: varchar?, a: int[]? } }
-any_value_arrayagg_sub_corr.sql: many () -> { id: int, o: json { k: varchar?, x: varchar?, a: int[]? } }
-any_value_arrayagg_top.sql: one () -> { o: json { k: varchar?, a: int[]? } }
+any_value_arrayagg_sub.sql: one () -> { o: json { k: string?, a: int32[]? } }
+any_value_arrayagg_sub_corr.sql: many () -> { id: int, o: json { k: string?, x: string?, a: int32[]? } }
+any_value_arrayagg_top.sql: one () -> { o: json { k: string?, a: int32[]? } }
 any_value_beside_other_item_top.sql: one () -> { o: json?, n: bigint }
-any_value_coalesce_arrayagg_sub.sql: one () -> { o: json { k: varchar?, a: int[] } }
-any_value_having_sub.sql: many () -> { id: int, o: json { k: varchar? }? }
-any_value_nested_agg_sub.sql: one () -> { o: json { m: unknown?, t: varchar? }? }
-any_value_nested_arrayagg_sub.sql: one () -> { o: json { k: varchar?, o: { a: int[]? } } }
-arrayagg_sub.sql: one () -> { o: json { a: varchar(≤20)?[], n: bigint, m: int? }? }
-arrayagg_sub_correlated.sql: many () -> { id: int, o: json { a: int?[], c: unknown?, m: unknown? }? }
-arrayagg_sub_empty.sql: one () -> { o: json { a: int[], m: int? }? }
-arrayagg_sub_group_outer.sql: many () -> { id: int, o: json { a: int?[], m: int? }? }
-arrayagg_sub_left.sql: one () -> { o: json { a: varchar(≤20)?[], m: varchar?, s: decimal?, g: text? }? }
-arrayagg_sub_where_false.sql: one () -> { o: json { a: int?[], c: bigint }? }
-arrayagg_ungrouped_sub.sql: one () -> { o: json { a: int?[]?, m: int?, c: bigint } }
-case_coalesce.sql: one () -> { o: json { k: unknown?, c: unknown?, a: unknown?[], z: unknown? }? }
-correlated_on_sub.sql: many () -> { o: json { m: int?, c: bigint, x: varchar? }? }
-correlated_on_ungrouped.sql: many () -> { o: json { m: int?, c: bigint, a: int[]? } }
+any_value_coalesce_arrayagg_sub.sql: one () -> { o: json { k: string?, a: int32[] } }
+any_value_having_sub.sql: many () -> { id: int, o: json { k: string? }? }
+any_value_nested_agg_sub.sql: one () -> { o: json { m: any, t: string? }? }
+any_value_nested_arrayagg_sub.sql: one () -> { o: json { k: string?, o: { a: int32[]? } } }
+arrayagg_sub.sql: one () -> { o: json { a: string?[], n: int64, m: int32? }? }
+arrayagg_sub_correlated.sql: many () -> { id: int, o: json { a: int32?[], c: any, m: any }? }
+arrayagg_sub_empty.sql: one () -> { o: json { a: int32[], m: int32? }? }
+arrayagg_sub_group_outer.sql: many () -> { id: int, o: json { a: int32?[], m: int32? }? }
+arrayagg_sub_left.sql: one () -> { o: json { a: string?[], m: string?, s: number(decimal)?, g: string? }? }
+arrayagg_sub_where_false.sql: one () -> { o: json { a: int32?[], c: int64 }? }
+arrayagg_ungrouped_sub.sql: one () -> { o: json { a: int32?[]?, m: int32?, c: int64 } }
+case_coalesce.sql: one () -> { o: json { k: any, c: any, a: any[], z: any }? }
+correlated_on_sub.sql: many () -> { o: json { m: int32?, c: int64, x: string? }? }
+correlated_on_ungrouped.sql: many () -> { o: json { m: int32?, c: int64, a: int32[]? } }
 cte_grouped.sql: many () -> { id: int, o: json? }
 derived_carrier.sql: at_most_one () -> { o: json? }
 derived_grouped_left.sql: many () -> { id: int, o: json? }
-derived_sub.sql: one () -> { o: json { m: int?, a: int?[], k: varchar? }? }
-distinct_sub.sql: one () -> { o: json { c: bigint, g: text?, m: int? }? }
+derived_sub.sql: one () -> { o: json { m: int32?, a: int32?[], k: string? }? }
+distinct_sub.sql: one () -> { o: json { c: int64, g: string?, m: int32? }? }
 e_having_outer_agg.sql: many () -> { o: json? }
 e_where_outer_agg.sql: many () -> { o: json? }
 gc_order_corr_top.sql: one () -> { o: json? }
-group_by_null.sql: one () -> { o: json { c: unknown?, a: unknown?[]? }? }
-group_by_subquery_key.sql: one () -> { o: json { c: bigint, a: int[] }? }
-group_concat_sub.sql: one () -> { o: json { g: text?, m: varchar?, gt: text?, n: bigint }? }
-having_sub.sql: one () -> { o: json { t: varchar(≤20), c: bigint, a: int[] }? }
-in_top_arrayagg.sql: many () -> { id: int, o: json ({ c: bigint, m: int?, a: varchar(≤20)[] }?)[] }
-multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: varchar(≤20)?, k: int?, a: ({ p: int?, u: int? }?)[]? }? }
-nested_inner_own.sql: one () -> { o: json { t: varchar(≤20), c: bigint, o: { x: int?, a: int[] }? }? }
-nested_mid_level.sql: one () -> { o: json { t: varchar(≤20), m: unknown?, a: int[]? }? }
-null_funcs_grouped_sub.sql: one () -> { o: json { d: decimal?, dv: decimal?, md: bigint?, ni: int?, cd: date?, sd: date?, ia: bigint?, x: decimal?, y: int?, c: bigint }? }
-null_funcs_grouped_top.sql: many () -> { o: json { d: decimal?, dv: decimal?, md: bigint?, ni: int?, cd: date?, sd: date?, je: json?, ia: bigint?, x: decimal?, y: int?, k: int } }
-objectagg_sub.sql: one () -> { o: json { o: json?, n: bigint }? }
+group_by_null.sql: one () -> { o: json { c: any, a: any[]? }? }
+group_by_subquery_key.sql: one () -> { o: json { c: int64, a: int32[] }? }
+group_concat_sub.sql: one () -> { o: json { g: string?, m: string?, gt: string?, n: int64 }? }
+having_sub.sql: one () -> { o: json { t: string, c: int64, a: int32[] }? }
+in_top_arrayagg.sql: many () -> { id: int, o: json ({ c: int64, m: int32?, a: string[] }?)[] }
+multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: string?, k: int32?, a: ({ p: int32?, u: int32? }?)[]? }? }
+nested_inner_own.sql: one () -> { o: json { t: string, c: int64, o: { x: int32?, a: int32[] }? }? }
+nested_mid_level.sql: one () -> { o: json { t: string, m: any, a: int32[]? }? }
+null_funcs_grouped_sub.sql: one () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, ia: uint64?, x: number(decimal)?, y: int32?, c: int64 }? }
+null_funcs_grouped_top.sql: many () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, je: any, ia: uint64?, x: number(decimal)?, y: int32?, k: int32 } }
+objectagg_sub.sql: one () -> { o: json { o: any, n: int64 }? }
 outer_agg_in_sub.sql: many () -> { o: json? }
 outer_agg_qualified_table.sql: many () -> { o: json? }
 outer_agg_shared_name.sql: many () -> { o: json? }
-over_corr_mid.sql: one () -> { o: json { n: bigint, s: { c: bigint, w: bigint }? } }
+over_corr_mid.sql: one () -> { o: json { n: int64, s: { c: int64, w: uint64 }? } }
 over_corr_top.sql: one () -> { o: json? }
-own_with_grouped_sub.sql: many () -> { id: int, o: json { m: int?, a: int[], c: bigint, k: varchar? }? }
-own_with_grouped_sub_on.sql: many () -> { id: int, o: json { m: bigint?, a: int[], c: bigint }? }
-r_arrayagg_outer_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int?, p: int? }?)[] }? }
-r_arrayagg_outer_col_expr.sql: many () -> { id: int | bigint?, o: json { a: bigint?[] }? }
-r_arrayagg_outer_col_ungrouped.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int?, p: int? }?)[]? }? }
-r_arrayagg_rowless_outer_col.sql: one () -> { o: json { n: bigint, a: ({ k: varchar, p: int })[]? } }
-r_arrayagg_sub_in_arg.sql: many () -> { id: int | bigint?, o: json ({ k: int? }?)[]? }
+own_with_grouped_sub.sql: many () -> { id: int, o: json { m: int32?, a: int32[], c: int64, k: string? }? }
+own_with_grouped_sub_on.sql: many () -> { id: int, o: json { m: int64?, a: int32[], c: int64 }? }
+r_arrayagg_outer_col.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int32?, p: int32? }?)[] }? }
+r_arrayagg_outer_col_expr.sql: many () -> { id: int | bigint?, o: json { a: int64?[] }? }
+r_arrayagg_outer_col_ungrouped.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int32?, p: int32? }?)[]? }? }
+r_arrayagg_rowless_outer_col.sql: one () -> { o: json { n: int64, a: ({ k: string, p: int32 })[]? } }
+r_arrayagg_sub_in_arg.sql: many () -> { id: int | bigint?, o: json ({ k: int32? }?)[]? }
 r_cte_rollup_json.sql: many () -> { o: json? }
 r_derived_rollup_json.sql: many () -> { o: json? }
-r_derived_rollup_read_by_sub.sql: many () -> { o: json { k: varchar?, c: bigint }? }
-r_truth_rollup.sql: many () -> { o: json { t: unknown?, b: unknown?, c: unknown?, l: unknown? } }
-r_two_levels.sql: many () -> { id: int | bigint?, o: json { o: { k: int?, t: boolean? }? }? }
-rollup_arrayagg_grouped_anyvalue.sql: many () -> { id: int | bigint?, o: json { k: varchar?, c: bigint? }? }
-rollup_arrayagg_items.sql: many () -> { id: int | bigint?, o: json { a: unknown?[]?, c: unknown? }? }
-rollup_arrayagg_only.sql: many () -> { id: int | bigint?, o: json { k: int?, a: int?[] }? }
-rollup_arrayagg_outer_mid.sql: one () -> { o: json { a: ({ k: int?, p: int? }?)[] }? }
-rollup_arrayagg_outer_nested_sub.sql: many () -> { id: int | bigint?, o: json { a: ({ k: unknown? }?)[]? }? }
-rollup_arrayagg_outer_truth.sql: many () -> { id: int | bigint?, o: json { a: (boolean | bigint?)[] }? }
-rollup_arrayagg_own_col.sql: one () -> { o: json { a: ({ t: varchar(≤20), u: int })[]? }? }
-rollup_bare_sub_no_agg.sql: many () -> { id: int | bigint?, o: json { k: int? }? }
-rollup_correlated.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint? }? }
-rollup_count.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint? }? }
-rollup_cte_outer.sql: many () -> { o: json { k: bigint?, c: bigint }? }
-rollup_derived_outer.sql: many () -> { o: json { k: bigint?, c: bigint }? }
-rollup_key_subquery.sql: many () -> { o: json int?[]?, n: bigint }
-rollup_max_outer.sql: many () -> { id: int | bigint?, o: json { m: bigint?, c: bigint? }? }
-rollup_mid_level.sql: one () -> { o: json { k: int?, c: bigint? }? }
-rollup_nested_object.sql: many () -> { id: int | bigint?, o: json { o: { k: int? }?, c: bigint? }? }
-rollup_no_agg_top.sql: many () -> { o: json { t: varchar(≤20)?, u: varchar? }? }
-rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: json? }? }
-rollup_outer_row.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint?, a: int?[] }? }
-rollup_outer_row_expr.sql: many () -> { id: int | bigint?, o: json { k: unknown?, c: unknown? }? }
-rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: unknown?, c: unknown? }? }
-rollup_sub.sql: one () -> { o: json { t: unknown?, c: unknown?, a: unknown?[]? }? }
-rollup_sub_no_agg.sql: one () -> { o: json { t: varchar(≤20)? }? }
-rollup_three_levels.sql: many () -> { id: int | bigint?, o: json { k: int?, x: int?, c: bigint?, a: int?[] }? }
-rollup_top.sql: many () -> { o: json { t: unknown?, c: unknown?, a: unknown?[]?, m: unknown? } }
-rollup_top_arrayagg.sql: many () -> { o: json { t: varchar(≤20)?, a: int[]? } }
-rollup_ungrouped_arrayagg.sql: many () -> { id: int | bigint?, o: json { k: int?, a: int?[]? }? }
-rollup_window_in_object.sql: many () -> { user_id: int | bigint?, o: json { w: int?[] } }
-rollup_window_items.sql: many () -> { user_id: int | bigint?, w: json int?[] }
-rollup_window_object.sql: many () -> { user_id: int | bigint?, w: json ({ u: int? }?)[] }
+r_derived_rollup_read_by_sub.sql: many () -> { o: json { k: string?, c: int64 }? }
+r_truth_rollup.sql: many () -> { o: json { t: any, b: any, c: any, l: any } }
+r_two_levels.sql: many () -> { id: int | bigint?, o: json { o: { k: int32?, t: boolean? }? }? }
+rollup_arrayagg_grouped_anyvalue.sql: many () -> { id: int | bigint?, o: json { k: string?, c: int64? }? }
+rollup_arrayagg_items.sql: many () -> { id: int | bigint?, o: json { a: any[]?, c: any }? }
+rollup_arrayagg_only.sql: many () -> { id: int | bigint?, o: json { k: int32?, a: int32?[] }? }
+rollup_arrayagg_outer_mid.sql: one () -> { o: json { a: ({ k: int32?, p: int32? }?)[] }? }
+rollup_arrayagg_outer_nested_sub.sql: many () -> { id: int | bigint?, o: json { a: ({ k: any }?)[]? }? }
+rollup_arrayagg_outer_truth.sql: many () -> { id: int | bigint?, o: json { a: ((boolean | int64)?)[] }? }
+rollup_arrayagg_own_col.sql: one () -> { o: json { a: ({ t: string, u: int32 })[]? }? }
+rollup_bare_sub_no_agg.sql: many () -> { id: int | bigint?, o: json { k: int32? }? }
+rollup_correlated.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64? }? }
+rollup_count.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64? }? }
+rollup_cte_outer.sql: many () -> { o: json { k: int64?, c: int64 }? }
+rollup_derived_outer.sql: many () -> { o: json { k: int64?, c: int64 }? }
+rollup_key_subquery.sql: many () -> { o: json int32?[]?, n: bigint }
+rollup_max_outer.sql: many () -> { id: int | bigint?, o: json { m: int64?, c: int64? }? }
+rollup_mid_level.sql: one () -> { o: json { k: int32?, c: int64? }? }
+rollup_nested_object.sql: many () -> { id: int | bigint?, o: json { o: { k: int32? }?, c: int64? }? }
+rollup_no_agg_top.sql: many () -> { o: json { t: string?, u: string? }? }
+rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: any }? }
+rollup_outer_row.sql: many () -> { id: int | bigint?, o: json { k: int32?, c: int64?, a: int32?[] }? }
+rollup_outer_row_expr.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }
+rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: any, c: any }? }
+rollup_sub.sql: one () -> { o: json { t: any, c: any, a: any[]? }? }
+rollup_sub_no_agg.sql: one () -> { o: json { t: string? }? }
+rollup_three_levels.sql: many () -> { id: int | bigint?, o: json { k: int32?, x: int32?, c: int64?, a: int32?[] }? }
+rollup_top.sql: many () -> { o: json { t: any, c: any, a: any[]?, m: any } }
+rollup_top_arrayagg.sql: many () -> { o: json { t: string?, a: int32[]? } }
+rollup_ungrouped_arrayagg.sql: many () -> { id: int | bigint?, o: json { k: int32?, a: int32?[]? }? }
+rollup_window_in_object.sql: many () -> { user_id: int | bigint?, o: json { w: int32?[] } }
+rollup_window_items.sql: many () -> { user_id: int | bigint?, w: json int32?[] }
+rollup_window_object.sql: many () -> { user_id: int | bigint?, w: json ({ u: int32? }?)[] }
 rowless_arrayagg_outer_item.sql: one () -> { n: bigint, o: json? }
 rowless_arrayagg_outer_top.sql: one () -> { o: json? }
-rowless_mid_one_row_sub.sql: one () -> { o: json { n: bigint, s: { c: bigint, k: varchar? }? } }
-rowless_strings.sql: one () -> { o: json { k: varchar?, c: varchar, a: int[]? } }
+rowless_mid_one_row_sub.sql: one () -> { o: json { n: int64, s: { c: int64, k: string? }? } }
+rowless_strings.sql: one () -> { o: json { k: string?, c: string, a: int32[]? } }
 rowless_uncorrelated_sub.sql: one () -> { o: json? }
-rowless_window.sql: one () -> { o: json { r: bigint, l: boolean | bigint?, n: bigint, f: varchar? } }
-sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: unknown?, c: unknown? }?, b: json { t: varchar(≤20), a: int[] }? }
-single_row_stats.sql: one () -> { o: json { vs: double?, ss: double?, sd: double?, v: double?, ba: bigint }? }
-single_row_stats_top.sql: many () -> { o: json { vs: double?, ss: double?, sd: double? } }
-st_collect_sub.sql: one () -> { o: json { k: varchar?, g: geometry? }? }
-st_collect_top.sql: many () -> { o: json { k: varchar?, x: varchar?, g: geometry? } }
-sub_every_type_grouped.sql: one () -> { o: json { id: int, f: tinyint(1), s: decimal(10,2)?, r: double?, b: date?, se: datetime?, at: time?, d: json?, raw: varbinary(≤8)?, k: enum?, bits: bit(boolean[8])?, y: year(0..2155)?, big: bigint?, tags: set{text}?, e: varchar(≤40)?, n: bigint }? }
-top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean | bigint, s: decimal?, r: double?, b: date?, at: time?, d: json?, k: varchar?, bits: boolean | bigint?, y: bigint?, tags: varchar?, n: bigint } }
-top_every_type_grouped.sql: many () -> { o: json { id: int, f: tinyint(1), s: decimal(10,2)?, r: double?, b: date?, se: datetime?, at: time?, d: json?, raw: varbinary(≤8)?, k: enum?, bits: bit(boolean[8])?, y: year(0..2155)?, big: bigint?, tags: set{text}?, e: varchar(≤40)?, n: bigint } }
-top_group_anyvalue.sql: many () -> { o: json { x: varchar, n: bigint } }
-top_no_group_anyvalue.sql: one () -> { o: json { x: varchar?, n: bigint } }
-truth_agg_split_sub.sql: one () -> { o: json { a: unknown?, b: unknown?, c: unknown?, d: unknown?, e: unknown?, f: unknown?, g: unknown?, n: unknown? }? }
-truth_beside_arrayagg_sub.sql: one () -> { o: json { t: boolean | bigint, a: (boolean | bigint)[] }? }
-truth_grouped_no_agg_sub.sql: one () -> { o: json { t: boolean, f: tinyint(1) }? }
-truth_grouped_sub.sql: one () -> { o: json { t: boolean | bigint, i: boolean | bigint, nt: boolean | bigint, lk: boolean | bigint, isn: boolean | bigint, c: boolean, n: bigint }? }
-truth_grouped_top.sql: many () -> { o: json { t: boolean | bigint, i: boolean | bigint, nt: boolean | bigint, bt: boolean | bigint, lk: boolean | bigint, isn: boolean | bigint, c: boolean, mx: boolean?, n: bigint } }
-truth_split_sub.sql: one () -> { o: json { rl: boolean | bigint, isn: boolean | bigint, rx: boolean | bigint, ns: boolean | bigint, it: boolean | bigint, ex: boolean | bigint, ins: boolean | bigint?, co: bigint, if: bigint, cs: bigint, an: boolean | bigint, xo: boolean | bigint, nt: boolean | bigint, c: bigint }? }
-truth_split_top.sql: many () -> { o: json { rl: boolean | bigint, isn: boolean | bigint, rx: boolean | bigint, ns: boolean | bigint, it: boolean | bigint, ex: boolean | bigint, ins: boolean | bigint?, co: bigint, if: bigint, cs: bigint, an: boolean | bigint, xo: boolean | bigint, nt: boolean | bigint, jc: boolean | bigint?, c: bigint } }
-truth_unsplit_grouped_sub.sql: one () -> { o: json { rl: boolean | bigint, isn: boolean | bigint, it: boolean | bigint, co: bigint, if: bigint, a: (boolean | bigint)[] }? }
-window_in_grouped_sub.sql: one () -> { o: json { r: unknown?, s: unknown?, l: unknown?, c: unknown? }? }
-with_sub.sql: one () -> { o: json { m: int?, a: int?[], k: varchar? }? }
+rowless_window.sql: one () -> { o: json { r: uint64, l: (boolean | int64)?, n: int64, f: string? } }
+sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: any, c: any }?, b: json { t: string, a: int32[] }? }
+single_row_stats.sql: one () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)?, v: number(double)?, ba: uint64 }? }
+single_row_stats_top.sql: many () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)? } }
+st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? }? }
+st_collect_top.sql: many () -> { o: json { k: string?, x: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
+sub_every_type_grouped.sql: one () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 }? }
+top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean | int64, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, k: string?, bits: (boolean | uint64)?, y: uint64?, tags: string?, n: int64 } }
+top_every_type_grouped.sql: many () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 } }
+top_group_anyvalue.sql: many () -> { o: json { x: string, n: int64 } }
+top_no_group_anyvalue.sql: one () -> { o: json { x: string?, n: int64 } }
+truth_agg_split_sub.sql: one () -> { o: json { a: any, b: any, c: any, d: any, e: any, f: any, g: any, n: any }? }
+truth_beside_arrayagg_sub.sql: one () -> { o: json { t: boolean | int64, a: (boolean | int64)[] }? }
+truth_grouped_no_agg_sub.sql: one () -> { o: json { t: boolean, f: int8 }? }
+truth_grouped_sub.sql: one () -> { o: json { t: boolean | int64, i: boolean | int64, nt: boolean | int64, lk: boolean | int64, isn: boolean | int64, c: boolean, n: int64 }? }
+truth_grouped_top.sql: many () -> { o: json { t: boolean | int64, i: boolean | int64, nt: boolean | int64, bt: boolean | int64, lk: boolean | int64, isn: boolean | int64, c: boolean, mx: boolean?, n: int64 } }
+truth_split_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: int64, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, c: int64 }? }
+truth_split_top.sql: many () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: int64, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, jc: (boolean | int64)?, c: int64 } }
+truth_unsplit_grouped_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, it: boolean | int64, co: int64, if: int64, a: (boolean | int64)[] }? }
+window_in_grouped_sub.sql: one () -> { o: json { r: any, s: any, l: any, c: any }? }
+with_sub.sql: one () -> { o: json { m: int32?, a: int32?[], k: string? }? }

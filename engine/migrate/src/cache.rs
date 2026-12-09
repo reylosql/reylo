@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 23;
+const READER: u32 = 24;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -227,15 +227,8 @@ impl Cache {
         let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
-        // A replay read with another list of what the project leaves out, or of the schemas it owns,
-        // reads another schema.
+        // A replay read with another list of what the project leaves out reads another schema.
         h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
-        if let Some(owned) = &crate::exclude::owned().check {
-            h.part(b"owned");
-            for s in owned {
-                h.part(s.as_bytes());
-            }
-        }
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
@@ -468,21 +461,20 @@ impl Cache {
 async fn server_state(server: &mut Server) -> Result<String, Error> {
     match server {
         Server::Postgres { admin, create, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, copy_schema_grants, platform_privileges, platform_schema_grants, publication, began_extensions, .. } => {
-            // The server and its settings as a session sees them, the roles a grant may name, the
-            // extensions a migration may create, and template1, which a new shadow is a copy of: a
-            // change to it moves its counters of rows written.
+            // The server and its settings as a session sees them, the roles a grant may name, and the
+            // extensions a migration may create. A new shadow is a copy of template0, which nothing
+            // changes, with what `create` says.
             let rows = pg_rows(
                 admin,
                 "select version() as version, current_user as role,
                   (select string_agg(name || '=' || setting, E'\\n' order by name) from pg_settings) as settings,
                   (select string_agg(concat_ws(':', rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls), E'\\n' order by rolname) from pg_roles) as roles,
                   (select string_agg(format('%s>%s:%s', roleid::regrole, member::regrole, admin_option), E'\\n' order by roleid::regrole::text, member::regrole::text) from pg_auth_members) as members,
-                  (select string_agg(name || ' ' || coalesce(default_version, ''), E'\\n' order by name) from pg_available_extensions) as extensions,
-                  (select concat_ws(':', tup_inserted, tup_updated, tup_deleted, stats_reset) from pg_stat_database where datname = 'template1') as template",
+                  (select string_agg(name || ' ' || coalesce(default_version, ''), E'\\n' order by name) from pg_available_extensions) as extensions",
             )
             .await?;
             let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
-            let mut out = ["version", "role", "settings", "roles", "members", "extensions", "template"].map(|k| r.text(k).to_string()).join("\n\x1f");
+            let mut out = ["version", "role", "settings", "roles", "members", "extensions"].map(|k| r.text(k).to_string()).join("\n\x1f");
             out.push_str(&format!("\n\x1fcreate {create}\n\x1fsettings {}\n\x1fprivileges {copy_privileges} {}", settings.join("\n"), privileges.join("\n")));
             let copied: Vec<String> = extensions.iter().filter(|(e, _)| !leave.contains(&e.to_lowercase())).map(|(e, s)| format!("{e} {s}")).collect();
             out.push_str(&format!("\n\x1fextensions {}\n\x1fschema grants {copy_schema_grants} {}\n\x1fenvironment {} {}", copied.join("\n"), schema_grants.join("\n"), environment_role.as_deref().unwrap_or_default(), environment.join("\n")));
@@ -897,7 +889,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "e026b89bfafc";
+    const READER_CODE: &str = "8aceb964a817";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

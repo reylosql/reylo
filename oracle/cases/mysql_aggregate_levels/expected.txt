@@ -21,8 +21,8 @@ bare_own_distinct.sql: many () -> { n: bigint }
 bare_own_empty.sql: many () -> { n: bigint }
 bare_own_expression.sql: many () -> { n: bigint }
 bare_own_join.sql: many () -> { n: bigint }
-bare_own_json.sql: many () -> { titles: json varchar(≤20)[] }
-bare_own_json_object.sql: many () -> { titles: json ({ title: varchar(≤20) })[] }
+bare_own_json.sql: many () -> { titles: json string[] }
+bare_own_json_object.sql: many () -> { titles: json ({ title: string })[] }
 bare_own_mixed.sql: many () -> { n: bigint? }
 bare_own_sum.sql: many () -> { n: decimal }
 bare_own_view.sql: many () -> { n: bigint }
@@ -31,8 +31,8 @@ bit_or_outer.sql: many () -> { n: bigint? }
 bit_or_own.sql: many () -> { n: bigint }
 constant.sql: many () -> { n: bigint }
 field_bare_outer_count.sql: many () -> { o: json? }
-field_outer_count.sql: many () -> { o: json { id: bigint, n: unknown? } }
-field_own_count.sql: many () -> { o: json { id: bigint, n: bigint } }
+field_outer_count.sql: many () -> { o: json { id: int64, n: any } }
+field_own_count.sql: many () -> { o: json { id: int64, n: int64 } }
 group_concat_outer.sql: many () -> { n: text? }
 max_own.sql: many () -> { id: bigint, last: bigint? }
 no_column.sql: many () -> { n: bigint }

@@ -54,16 +54,14 @@ export type Kind = string;
 export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: string])[];
 
 /**
- * What the run time reads inside a document a statement builds (src/render.ts, `jsonNumbers`):
- * where it holds a float or a decimal that may be NaN or an infinity, which Postgres writes there
- * as text, `true` for such a value; where it holds an integer wider than a double holds exactly,
- * `"integer"`, or `"unsigned"` for an unsigned one; for an array, `items` for its elements (`false` where they need nothing), the first
- * of them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
- * where it is a Postgres array held to one level; and `keys` for an object's fields, `others` for
- * every key they don't name.
+ * What the run time reads inside a JSON value (src/render.ts, `jsonNumbers`): where it holds an
+ * integer wider than a double holds exactly, `"integer"`, or `"unsigned"` for one never below
+ * zero; for an array, `items` for its elements (`false` where they need nothing), the first of
+ * them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
+ * where it is held to one level; and `keys` for an object's fields, `others` for every key they
+ * don't name.
  */
 export type JsonNumbers =
-  | true
   | "integer"
   | "unsigned"
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
@@ -97,13 +95,12 @@ const SIGNED_64 = 2 ** 63;
 const UNSIGNED_64 = 2 ** 64;
 
 /**
- * A parsed JSON value with the text Postgres writes for each non-finite float or decimal at
- * `at`, `"NaN"`, `"Infinity"` or `"-Infinity"`, as that number, in place: JSON has no number for
- * one, and a float outside a document is one already. A Postgres array there is written with as
- * many levels as its value has, which Postgres doesn't hold to the one its type has, so one of
- * more is refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past
- * 2^53 - 1 where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column
- * of the integer is an exact BigInt, and a number refuses such a value rather than round it.
+ * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
+ * levels as its value has, which Postgres doesn't hold to the one its type has, so one of more is
+ * refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past 2^53 - 1
+ * where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column of the
+ * integer is an exact BigInt, and a number refuses such a value rather than round it. The value is
+ * the JSON the database wrote, which the run time leaves as it is.
  */
 export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown {
   try {
@@ -116,7 +113,6 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown
 }
 
 function read(v: unknown, at: JsonNumbers, column: string): unknown {
-  if (at === true) return v === "NaN" ? NaN : v === "Infinity" ? Infinity : v === "-Infinity" ? -Infinity : v;
   if (at === "integer" || at === "unsigned") {
     if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Rounded(v);
     return v;

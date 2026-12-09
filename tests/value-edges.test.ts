@@ -34,7 +34,7 @@ installReaders(allReaders);
 test("every Postgres type's values at its edges decode as the type the module declares", () => {
   for (const [name, texts] of Object.entries(EDGES)) {
     const t = pgType(name);
-    const declared = renderType(t, false, "postgres");
+    const declared = renderType(t, "postgres");
     for (const text of texts) {
       const value = textDecoder(columnKind(t, "postgres"))(text);
       assert.equal(value instanceof Uint8Array ? "Uint8Array" : typeof value, declared, `${name} ${text}`);
