@@ -39,14 +39,13 @@ Reylo wraps your statement unchanged inside an outer query:
 
 ```sql
 select * from (
-  select id, title, published_at from posts where user_id = $1
-) reylo_query
-where (reylo_query."title" ilike $2)
-order by reylo_query."published_at" desc nulls last
-limit $3
+select id, title, published_at
+from posts
+where user_id = $1
+) reylo_query where (reylo_query."title" ilike $2) order by reylo_query."published_at" desc nulls last limit $3
 ```
 
-Postgres, MySQL, and SQLite merge the wrapper into plain statements so the planner uses your indexes. If the statement groups or aggregates rows, or uses `DISTINCT` or window functions, outer filters run afterward. With `count()`, Reylo wraps the query as `select count(*) from (…) reylo_query where …`.
+Postgres, MySQL, and SQLite merge the wrapper into plain statements so the planner uses your indexes. If the statement groups or aggregates rows, or uses `DISTINCT` or window functions, outer filters may run afterward. With `count()`, Reylo selects `count(*)` over the same wrapper.
 
 </Accordion>
 </Accordions>
@@ -75,8 +74,10 @@ Multiple `where` filters join with `and`, each wrapped in parentheses so an `or`
 
 | Allowed | Refused |
 | --- | --- |
-| Strings, numbers, bigints, booleans, `null`, and `Uint8Array` | `undefined` (add optional filters only when defined) |
-| Arrays of those values, and plain objects (bound as JSON) | `Date`, decimal, Temporal, and other class instances (bind `date.toISOString()` or `decimal.toString()` and cast where needed) |
+| Strings, numbers, bigints, booleans, `null`, and bytes (`Uint8Array`, `Buffer`) | `undefined`, arrays outside Postgres, nested clauses, and queries |
+| Arrays of those values on Postgres (for `= any(${ids}::int[])`) | All objects, including plain objects, `Date`, and class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
+
+Match how the column stores dates: SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, not ISO `T`.
 
 Use the `sql` tag for reusable or dynamic fragments. Nesting a `sql` fragment inside `where` or `orderBy` inlines its SQL:
 
@@ -133,7 +134,7 @@ const rows = await userPosts
   .run(db, { user_id: 3 });
 ```
 
-Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$points} - ${target})` ``, are allowed.
+Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$id} - ${target})` ``, are allowed.
 
 ### Pagination
 
