@@ -26,7 +26,7 @@ import (
 
 // Version is the reylo release this module runs, which is reylo's own version: the release tags this
 // module go/v<Version> on the commit it tags v<Version>.
-const Version = "0.10.0"
+const Version = "0.11.0"
 
 const releases = "https://github.com/reylosql/reylo/releases/download"
 

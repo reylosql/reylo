@@ -1,5 +1,6 @@
 // Package gen writes Go code for .sql files: for each statement, a struct of its parameters whose
-// Run method returns its rows on pgx, typed from what the reylo engine infers on the database.
+// Run method returns its rows, typed from what the reylo engine infers on the database. go-pgx
+// writes Postgres's statements for pgx, and go-sql the other databases' for database/sql.
 package gen
 
 import (
@@ -21,22 +22,28 @@ import (
 	"github.com/reylosql/reylo/go/internal/engine"
 )
 
-const usage = `Usage: reylo generate go [paths] [--url <url>]
+const usage = `Usage: reylo generate <go-pgx | go-sql> [paths] [--url <url>]
 
 Writes a <name>.sql.go beside each .sql file, in the package of its directory, and a reylo.go
-with what the package's statements share. A path is a .sql file, a directory (its .sql files), or
-a directory followed by /... (every directory under it that holds .sql files); with none, the
+with what the package's statements share: go-pgx for Postgres on pgx, go-sql for MySQL, SQLite
+and SQL Server on database/sql. A path is a .sql file, a directory (its .sql files), or a
+directory followed by /... (every directory under it that holds .sql files); with none, the
 current directory, as //go:generate runs it:
 
-	//go:generate go tool reylo generate go
+	//go:generate go tool reylo generate go-pgx
 
 The database is --url, else what reylo analyze reads: the project file's direct_url, else
 DATABASE_URL, from the environment or the .env files.
 `
 
-// Main runs `reylo generate go` and returns its exit code.
-func Main(args []string, stdout, stderr io.Writer) int {
-	fl := flag.NewFlagSet("reylo generate go", flag.ContinueOnError)
+// Targets names the generators by the name reylo generate takes.
+var Targets = []string{string(pgx), string(sqlLib)}
+
+// Main runs `reylo generate go-pgx` or `reylo generate go-sql` and returns its exit code.
+func Main(name string, args []string, stdout, stderr io.Writer) int {
+	t := target(name)
+	cmd := "reylo generate " + name
+	fl := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	fl.Usage = func() { fmt.Fprint(stderr, usage) }
 	url := fl.String("url", "", "the database")
@@ -48,11 +55,11 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	dirs, err := inputs(fl.Args())
 	if err != nil {
-		fmt.Fprintln(stderr, "reylo generate go:", err)
+		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}
 	if len(dirs) == 0 {
-		fmt.Fprintln(stderr, "reylo generate go: no .sql files")
+		fmt.Fprintln(stderr, cmd+": no .sql files")
 		return 2
 	}
 	var files []string
@@ -61,7 +68,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	out, code, err := engine.Analyze(files, *url, stderr)
 	if err != nil {
-		fmt.Fprintln(stderr, "reylo generate go:", err)
+		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}
 	if code == 2 {
@@ -69,7 +76,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	descs, err := parse(out, files)
 	if err != nil {
-		fmt.Fprintln(stderr, "reylo generate go:", err)
+		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}
 	failed := false
@@ -79,7 +86,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if failed || code != 0 {
-		fmt.Fprintln(stderr, "reylo generate go: wrote nothing, since a statement has an error")
+		fmt.Fprintln(stderr, cmd+": wrote nothing, since a statement has an error")
 		return 1
 	}
 	written, failedDirs := 0, 0
@@ -88,40 +95,43 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		for _, f := range d.files {
 			ds = append(ds, descs[f])
 		}
-		outs, err := Generate(d.name, d.files, ds)
+		outs, err := Generate(t, d.name, d.files, ds)
 		if err != nil {
 			for _, line := range strings.Split(err.Error(), "\n") {
-				fmt.Fprintln(stderr, "reylo generate go:", line)
+				fmt.Fprintln(stderr, cmd+":", line)
 			}
 			failedDirs++
 			continue
 		}
 		n, err := write(d.path, outs)
 		if err != nil {
-			fmt.Fprintln(stderr, "reylo generate go:", err)
+			fmt.Fprintln(stderr, cmd+":", err)
 			return 1
 		}
 		written += n
 	}
 	if failedDirs > 0 {
-		fmt.Fprintf(stderr, "reylo generate go: %d of %d packages not written\n", failedDirs, len(dirs))
+		fmt.Fprintf(stderr, "%s: %d of %d packages not written\n", cmd, failedDirs, len(dirs))
 		return 1
 	}
-	fmt.Fprintf(stdout, "reylo generate go: %d statements in %d packages, %d files changed\n", len(files), len(dirs), written)
+	fmt.Fprintf(stdout, "%s: %s in %s, %s changed\n", cmd, count(len(files), "statement"), count(len(dirs), "package"), count(written, "file"))
 	return 0
 }
 
 // Generate writes one package's files from its statements' descriptors, keyed by file name.
-func Generate(pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
-	p := &pkg{name: pkgName, enums: map[string]*enum{}}
+func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+	p := &pkg{name: pkgName, target: t, enums: map[string]*enum{}, uses: map[string]bool{}}
 	outs := map[string][]byte{}
 	names := map[string]string{}
 	var errs []error
 	for i, path := range files {
 		d := descs[i]
-		if d.Dialect.Name != "" && d.Dialect.Name != "postgres" {
-			errs = append(errs, fmt.Errorf("%s: only Postgres is written for Go so far, not %s", path, d.Dialect.Name))
+		if err := t.takes(d.Dialect.Name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
+		}
+		if p.dialect == "" {
+			p.dialect = d.Dialect.Name
 		}
 		base := filepath.Base(path)
 		name := exported(strings.TrimSuffix(base, ".sql"))
@@ -322,6 +332,35 @@ func write(path string, outs map[string][]byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// count writes n things, as 1 file or 2 files.
+func count(n int, thing string) string {
+	if n == 1 {
+		return "1 " + thing
+	}
+	return fmt.Sprintf("%d %ss", n, thing)
+}
+
+// takes says why a generator writes no code for a database's statements, or nil where it does.
+func (t target) takes(dialect string) error {
+	switch t {
+	case pgx:
+		if dialect != "postgres" {
+			return fmt.Errorf("go-pgx writes Postgres's statements, and this is %s: reylo generate go-sql writes it for database/sql", dialect)
+		}
+	case sqlLib:
+		switch dialect {
+		case "mysql", "sqlite", "sqlserver":
+		case "postgres":
+			return fmt.Errorf("go-sql writes MySQL's, SQLite's and SQL Server's statements: reylo generate go-pgx writes Postgres's for pgx")
+		default:
+			return fmt.Errorf("no Go generator writes %s's statements yet", dialect)
+		}
+	default:
+		return fmt.Errorf("no generator %s", t)
+	}
+	return nil
 }
 
 // reorder puts flags before paths, so `reylo generate go ./... --url x` reads as the flag package expects.

@@ -43,6 +43,7 @@ type Type struct {
 	Unsigned     bool        `json:"unsigned"`
 	MantissaBits int         `json:"mantissa_bits"`
 	Infinity     bool        `json:"infinity"`
+	Distinct     bool        `json:"distinct"`
 	Element      *Slot       `json:"element"`
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`

@@ -6,15 +6,28 @@ import (
 	"strings"
 )
 
-// pkg is what one package's files share: the Postgres enum types, declared once in reylo.go.
+// target is the Go database library a package's statements run on: pgx for Postgres, and the
+// standard library's database/sql for MySQL, SQLite and SQL Server.
+type target string
+
+const (
+	pgx    target = "go-pgx"
+	sqlLib target = "go-sql"
+)
+
+// pkg is what one package's files share: the target, the database enums declared once in reylo.go,
+// and the helpers its statements use there.
 type pkg struct {
-	name  string
-	enums map[string]*enum // by Go name
+	name    string
+	target  target
+	dialect string
+	enums   map[string]*enum // by Go name
+	uses    map[string]bool  // helpers reylo.go declares, by name
 }
 
 type enum struct {
 	name   string
-	label  string // the database's name for it, empty for a CHECK's list
+	label  string // the database's name for it, empty for a column's own list
 	values []EnumValue
 }
 
@@ -34,24 +47,37 @@ type mapper struct {
 	query string // the statement's Go name, which names its nested types
 }
 
+// place is where a type stands: its name, how an error names it, and whether it is a parameter's
+// or a value inside a JSON document, which encoding/json reads rather than the driver.
+type place struct {
+	name   string
+	where  string
+	param  bool
+	inJSON bool
+}
+
+func (p place) inside(name, where string) place {
+	return place{name: name, where: where, param: p.param, inJSON: p.inJSON}
+}
+
 // slotType is the Go type of a parameter, a column or a field: a pointer where it may be null,
-// except a slice or raw JSON, whose nil is the null.
-func (m *mapper) slotType(s Slot, name, where string, param bool) (string, error) {
-	t, err := m.goType(s.Type, name, where, param)
+// except a slice, raw JSON or a value of no known type, whose nil is the null.
+func (m *mapper) slotType(s Slot, at place) (string, error) {
+	t, err := m.goType(s.Type, at)
 	if err != nil {
 		return "", err
 	}
-	if (s.Nullable || (param && s.Optional)) && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" {
+	if (s.Nullable || (at.param && s.Optional)) && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
 	return t, nil
 }
 
-func (m *mapper) goType(t *Type, name, where string, param bool) (string, error) {
+func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
-		return "", fmt.Errorf("%s has no type", where)
+		return "", fmt.Errorf("%s has no type", at.where)
 	}
-	if t.Label == "inet" || t.Label == "cidr" {
+	if m.pkg.target == pgx && (t.Label == "inet" || t.Label == "cidr") {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
 		m.file.imports["net/netip"] = true
 		return "netip.Prefix", nil
@@ -87,77 +113,110 @@ func (m *mapper) goType(t *Type, name, where string, param bool) (string, error)
 	case "uuid":
 		m.file.imports["github.com/google/uuid"] = true
 		return "uuid.UUID", nil
-	case "date", "datetime", "instant", "zoned_datetime":
+	case "instant", "zoned_datetime":
+		if at.inJSON && m.pkg.target != pgx {
+			// MySQL writes a TIMESTAMP into a document with no offset, which encoding/json can't read.
+			return "string", nil
+		}
+		m.file.imports["time"] = true
+		return "time.Time", nil
+	case "date", "datetime", "time":
+		if at.inJSON {
+			// Its text as the database writes it into the document: encoding/json reads a time.Time
+			// only from text with an offset.
+			return "string", nil
+		}
+		if t.Kind == "time" {
+			break
+		}
 		m.file.imports["time"] = true
 		return "time.Time", nil
 	case "enum":
-		return m.enumType(t, name)
+		return m.enumType(t, at.name)
 	case "array":
 		if t.Element == nil {
-			return "", fmt.Errorf("%s is an array with no element type", where)
+			return "", fmt.Errorf("%s is an array with no element type", at.where)
+		}
+		if m.pkg.target == sqlLib && !at.inJSON && !(t.Distinct && t.Element.Type != nil && t.Element.Type.Kind == "enum") {
+			// database/sql reads no array but MySQL's SET, whose members it splits.
+			break
 		}
 		el := *t.Element
-		if param {
+		if at.param {
 			// A slice bound as a parameter holds no nulls.
 			el.Nullable = false
 		}
-		inner, err := m.slotType(el, singular(name), "each element of "+where, param)
+		inner, err := m.slotType(el, at.inside(singular(at.name), "each element of "+at.where))
 		if err != nil {
 			return "", err
 		}
 		return "[]" + inner, nil
 	case "struct":
-		return m.structType(t.Fields, name, where, param)
+		return m.structType(t.Fields, at)
 	case "json":
 		if t.Content == nil {
 			m.file.imports["encoding/json"] = true
 			return "json.RawMessage", nil
 		}
-		return m.slotType(*t.Content, name, where, param)
+		inner := at
+		inner.inJSON = true
+		return m.slotType(*t.Content, inner)
 	case "decimal":
-		// Exact, with infinity and NaN; which decimal package to offer instead is still open.
-		m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-		return "pgtype.Numeric", nil
+		if m.pkg.target == pgx {
+			// Exact, with infinity and NaN.
+			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
+			return "pgtype.Numeric", nil
+		}
+		// Exact: the number as the database writes it, which it reads back the same way.
+		return "string", nil
 	case "duration":
-		// Exact: months, days and microseconds apart, since a month has no fixed length.
-		m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-		return "pgtype.Interval", nil
+		if m.pkg.target == pgx {
+			// Exact: months, days and microseconds apart, since a month has no fixed length.
+			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
+			return "pgtype.Interval", nil
+		}
+		if at.inJSON {
+			return "string", nil
+		}
+		m.file.imports["time"] = true
+		return "time.Duration", nil
+	case "unknown":
+		if at.param {
+			break
+		}
+		if at.inJSON {
+			m.file.imports["encoding/json"] = true
+			return "json.RawMessage", nil
+		}
+		// A value whose type the analysis can't infer: whatever the driver gives.
+		return "any", nil
 	}
 	label := t.Label
 	if label == "" {
 		label = t.Kind
 	}
-	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", where, label)
+	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", at.where, label)
 }
 
 // structType declares a struct for an object inside JSON or a row of a rows parameter, named after
 // the statement and the field that holds it.
-func (m *mapper) structType(fields []Slot, name, where string, param bool) (string, error) {
-	goName := m.query + exported(name)
-	if m.file.names[goName] {
-		for i := 2; ; i++ {
-			if n := fmt.Sprintf("%s%d", goName, i); !m.file.names[n] {
-				goName = n
-				break
-			}
-		}
-	}
-	m.file.names[goName] = true
+func (m *mapper) structType(fields []Slot, at place) (string, error) {
+	goName := m.fresh(m.query + exported(at.name))
 	var b strings.Builder
-	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(where), goName)
+	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {
-			return "", fmt.Errorf("%s has the keys %q and %q, which are both the Go field %s", where, other, f.Name, field)
+			return "", fmt.Errorf("%s has the keys %q and %q, which are both the Go field %s", at.where, other, f.Name, field)
 		}
 		seen[field] = f.Name
-		ft, err := m.slotType(f, f.Name, fmt.Sprintf("%s's key %q", where, f.Name), param)
+		ft, err := m.slotType(f, at.inside(f.Name, fmt.Sprintf("%s's key %q", at.where, f.Name)))
 		if err != nil {
 			return "", err
 		}
 		tag := f.Name
-		if param && f.Optional {
+		if at.param && f.Optional {
 			tag += ",omitempty"
 		}
 		if f.Comment != "" {
@@ -170,10 +229,24 @@ func (m *mapper) structType(fields []Slot, name, where string, param bool) (stri
 	return goName, nil
 }
 
-// enumType is a database enum type, declared once per package and named after it, or the values a
-// CHECK lists, declared beside the statement and named after the column.
+// fresh is name, or name with a number after it where the file already declares name.
+func (m *mapper) fresh(name string) string {
+	if m.file.names[name] {
+		for i := 2; ; i++ {
+			if n := fmt.Sprintf("%s%d", name, i); !m.file.names[n] {
+				name = n
+				break
+			}
+		}
+	}
+	m.file.names[name] = true
+	return name
+}
+
+// enumType is a Postgres enum type, declared once per package and named after it, or the values of
+// one column (a MySQL ENUM, a CHECK's list), declared beside the statement and named after it.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
-	if t.Label != "" {
+	if m.pkg.target == pgx && t.Label != "" {
 		label := strings.TrimPrefix(t.Label, "public.")
 		goName := exported(label)
 		if e, ok := m.pkg.enums[goName]; ok {
@@ -185,8 +258,7 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	goName := m.query + exported(name)
-	m.file.names[goName] = true
+	goName := m.fresh(m.query + exported(name))
 	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
 	return goName, nil
 }
@@ -196,7 +268,7 @@ func enumDecl(e *enum) string {
 	if e.label != "" {
 		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, e.label)
 	} else {
-		fmt.Fprintf(&b, "// %s is one of the values the column's CHECK constraint allows.\n", e.name)
+		fmt.Fprintf(&b, "// %s is one of the values its column allows.\n", e.name)
 	}
 	fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
 	used := map[string]bool{}
