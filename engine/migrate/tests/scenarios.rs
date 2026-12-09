@@ -8379,7 +8379,7 @@ mod adversarial {
     /// every database, so no other role can change its grants in a shadow, and a target whose
     /// `public` lost them is told apart.
     pub async fn a_public_schema_that_grants_nothing_to_public_is_no_drift_for_a_role_that_is_no_superuser(mut p: P) {
-        if p.rows("select current_setting('server_version_num')::int >= 150000 as on").await[0].text("on") != "true" {
+        if p.rows("select (current_setting('server_version_num')::int >= 150000)::text as on").await[0].text("on") != "true" {
             return;
         }
         p.changes_server().await;
