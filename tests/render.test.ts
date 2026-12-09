@@ -9,9 +9,9 @@ import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./de
 // A table's row type as the engine renders it once the catalog gave its columns.
 const users: EngineType = record([field("id", pg("int8")), field("seen", pg("timestamptz"), true), field("tags", array(pg("text")), true), field("mood", enumOf("public.mood", ["ok", "sad"]))], "public.users");
 
-/** An integer's JSON Schema inside a document, as the engine writes it: a number between its bounds. */
+/** An integer's JSON Schema inside a document, as the engine writes it: its width's format, and its bounds where a double holds them. */
 const int4 = { type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 };
-const int8 = { type: "integer", format: "int64", minimum: -9223372036854775808, maximum: 9223372036854775807 };
+const int8 = { type: "integer", format: "int64" };
 
 /** An object of `properties`, every key required but `optional`'s, and no other key, as the engine writes a built object's schema. */
 const object = (properties: Record<string, unknown>, optional: string[] = []) => ({ type: "object", properties, required: Object.keys(properties).filter((k) => !optional.includes(k)), additionalProperties: false });
@@ -246,11 +246,12 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
 });
 
 test("the run time refuses an integer past 2^53 - 1 where a 64-bit integer stands inside JSON, on every dialect but ClickHouse", () => {
-  // `json_build_object('id', id, 'big', big, 'o', o)`, and its SQLite and MySQL forms: each integer's bounds say whether it may pass 2^53 - 1.
-  const u64 = { type: "integer", minimum: 0, maximum: 18446744073709551615 };
+  // `json_build_object('id', id, 'big', big, 'o', o)`, and its SQLite and MySQL forms: each integer's format says whether it may pass 2^53 - 1, or with none its bounds.
+  const u64 = { type: "integer", format: "uint64", minimum: 0 };
   assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, o: { type: "string" } }))), { keys: [["big", "integer"]] });
   assert.deepEqual(jsonNumbers(checked({ type: "array", items: object({ amount: int8, n: int8, lead: { type: "integer", format: "int32", minimum: -128, maximum: 127 } }) }), "sqlite"), { items: { keys: [["amount", "integer"], ["n", "integer"]] } });
   assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, u: u64 })), "mysql"), { keys: [["big", "integer"], ["u", "unsigned"]] });
+  assert.deepEqual(jsonNumbers(checked(object({ huge: { type: "integer", minimum: -(2 ** 127), maximum: 2 ** 127 - 1 } })), "mysql"), { keys: [["huge", "integer"]] });
   assert.equal(jsonNumbers(checked(object({ big: int8 })), "clickhouse"), undefined);
   // Outside JSON a 64-bit integer is a BigInt already, and a float is a number inside JSON too.
   assert.equal(jsonNumbers(pg("int8")), undefined);

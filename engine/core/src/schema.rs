@@ -244,7 +244,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
             Kind::Date(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}( BC)?$")), d.infinity)),
             Kind::DateTime(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}( BC)?$")), d.infinity)),
             Kind::Instant(i) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?$")), i.infinity)),
-            Kind::Time(t) if t.offset => Some(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
+            Kind::Time(t) if t.offset => Some(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
             Kind::Time(_) => Some(postgres_text(&format!("^{PG_TIME}$"))),
             Kind::Uuid(_) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})),
             _ => None,
@@ -268,8 +268,9 @@ fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
             Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
             _ => None,
         },
-        // SQLite writes a value as its storage class: a number or text. A blob is no JSON value: a
-        // statement that writes one into a document fails, so no document holds one.
+        // SQLite writes a value as its storage class: a number or text. A blob it reads as JSONB,
+        // and fails on one that isn't: of what a column may keep, the blob is left out, as the
+        // engine's own NUMERIC leaves it.
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Some(json!({"type": "number"})),
             Kind::Bytes(_) => Some(Value::Bool(false)),
@@ -277,8 +278,8 @@ fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
             Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
             _ => Some(json!({})),
         },
-        // SQL Server's and ClickHouse's floats hold no NaN; their documents write each value as JSON
-        // writes it, binary data as base64 and an instant as RFC 3339.
+        // SQL Server's floats hold no NaN, and ClickHouse builds no document; each writes a value
+        // as JSON writes it, binary data as base64 and an instant as RFC 3339.
         // SQL Server writes a uniqueidentifier in upper case.
         Dialect::Sqlserver if matches!(ty.kind, Kind::Uuid(_)) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"})),
         Dialect::Sqlserver | Dialect::Clickhouse => match &ty.kind {
@@ -326,14 +327,26 @@ fn beside_text(number: Value, text: Vec<&'static str>) -> Value {
     if text.is_empty() { number } else { json!({"anyOf": [number, {"enum": text}]}) }
 }
 
-/// An integer's least and greatest value, where JSON's numbers write them: to 64 bits.
-fn integer_bounds(i: &IntegerType) -> Option<(Value, Value)> {
+/// An integer's least and greatest value, to 64 bits.
+fn integer_bounds(i: &IntegerType) -> Option<(i128, i128)> {
     match (i.bits, i.unsigned) {
-        (0, _) => None,
-        (bits @ 1..=64, true) => Some((json!(0), json!(u64::MAX >> (64 - bits)))),
-        (bits @ 1..=64, false) => Some((json!(i64::MIN >> (64 - bits)), json!(i64::MAX >> (64 - bits)))),
+        (bits @ 1..=64, true) => Some((0, i128::from(u64::MAX >> (64 - bits)))),
+        (bits @ 1..=64, false) => Some((i128::from(i64::MIN >> (64 - bits)), i128::from(i64::MAX >> (64 - bits)))),
         _ => None,
     }
+}
+
+/// The OpenAPI format registry's name for an integer's width, `int8` to `uint64`.
+pub const WIDTH_FORMATS: [&str; 8] = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"];
+fn width_format(i: &IntegerType) -> Option<&'static str> {
+    let at = match i.bits {
+        8 => 0,
+        16 => 2,
+        32 => 4,
+        64 => 6,
+        _ => return None,
+    };
+    Some(WIDTH_FORMATS[at + usize::from(i.unsigned)])
 }
 
 /// A JSON Schema in one short line, as [`Type::short`] writes a type: an object's keys
@@ -389,6 +402,7 @@ fn kind_short(kind: &str, m: &Map<String, Value>) -> String {
             (Some(format), None) => format!("string({format})"),
             (None, None) => "string".into(),
         },
+        "integer" if format.is_some_and(|f| WIDTH_FORMATS.contains(&f)) => format.unwrap_or_default().into(),
         "integer" => {
             let bound = |key: &str| m.get(key).and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
             match (bound("minimum"), bound("maximum")) {
@@ -439,38 +453,62 @@ impl Type {
         match &self.kind {
             Kind::Boolean(_) => json!({"type": "boolean"}),
             // An enum's values as its base writes them: a boolean or a number as itself where its
-            // schema is a JSON number or boolean, else as its text.
+            // schema, or one of its members (a number's beside the text of its NaN), is a JSON
+            // number or boolean, else as its text; with its base's schema where that is one kind.
             Kind::Enum(e) => {
                 let mut base = e.ty.json_schema(opts);
+                let kind = |s: &Value| s.get("type").and_then(Value::as_str).map(str::to_owned);
+                let kinds: Vec<String> = match base.get("anyOf").and_then(Value::as_array) {
+                    Some(members) => members.iter().filter_map(kind).collect(),
+                    None => kind(&base).into_iter().collect(),
+                };
                 let as_json = |v: &str| -> Value {
-                    match base.get("type").and_then(Value::as_str) {
-                        Some("boolean") => Value::Bool(v == "true"),
-                        Some("integer" | "number") => serde_json::from_str::<serde_json::Number>(v).map(Value::Number).unwrap_or_else(|_| Value::String(v.into())),
-                        _ => Value::String(v.into()),
+                    if kinds.iter().any(|k| k == "boolean") {
+                        Value::Bool(v == "true")
+                    } else if kinds.iter().any(|k| k == "integer" || k == "number") {
+                        serde_json::from_str::<serde_json::Number>(v).map(Value::Number).unwrap_or_else(|_| Value::String(v.into()))
+                    } else {
+                        Value::String(v.into())
                     }
                 };
                 let values: Vec<Value> = e.texts().map(as_json).collect();
-                if let Value::Object(map) = &mut base {
-                    map.insert("enum".into(), Value::Array(values));
-                    base
-                } else {
-                    json!({"enum": values})
+                match &mut base {
+                    Value::Object(map) if !map.contains_key("anyOf") => {
+                        map.insert("enum".into(), Value::Array(values));
+                        base
+                    }
+                    _ => json!({"enum": values}),
                 }
             }
             // An oid is not one of the numbers JSON has a number for: Postgres writes its text.
             Kind::Integer(_) if bare_name(self) == "oid" => text_of(self),
-            // A wide integer is its digits where the caller decodes it, unless `int8_as_number`;
-            // inside a document, a number between the integer's bounds.
+            // Inside a document, a number: its width as the OpenAPI format registry names it, and
+            // its bounds, which a validator asserts where it asserts no format, but a bound a
+            // double can't hold exactly where the format says it, as a JavaScript reader would
+            // round it.
+            Kind::Integer(i) if opts.in_json.is_some() => {
+                let mut schema = json!({"type": "integer"});
+                let width = width_format(i);
+                if let Some(width) = width {
+                    schema["format"] = json!(width);
+                }
+                if let Some((min, max)) = integer_bounds(i) {
+                    let exact = |n: i128| width.is_none() || n.unsigned_abs() <= (1 << 53) - 1;
+                    for (key, bound) in [("minimum", min), ("maximum", max)] {
+                        if exact(bound) {
+                            schema[key] = json!(bound);
+                        }
+                    }
+                }
+                schema
+            }
+            // A wide integer is its digits where the caller decodes it, unless `int8_as_number`.
             Kind::Integer(i) => {
                 let format = integer_format(i);
-                let digits = format != Some("int32") && opts.in_json.is_none() && !opts.int8_as_number;
+                let digits = format != Some("int32") && !opts.int8_as_number;
                 let mut schema = json!({"type": if digits { "string" } else { "integer" }});
                 if let Some(format) = format {
                     schema["format"] = json!(format);
-                }
-                if let (Some(_), Some((min, max))) = (opts.in_json, integer_bounds(i)) {
-                    schema["minimum"] = min;
-                    schema["maximum"] = max;
                 }
                 schema
             }
@@ -648,7 +686,7 @@ mod tests {
 
     /// A 64-bit integer inside a document: a JSON number between its bounds.
     fn int64() -> Value {
-        json!({"type": "integer", "format": "int64", "minimum": i64::MIN, "maximum": i64::MAX})
+        json!({"type": "integer", "format": "int64"})
     }
 
     fn numeric() -> Type {
@@ -749,6 +787,8 @@ mod tests {
         assert_eq!(Type::one_of(Type::integer(32), vec!["1".into()]).json_schema(WIRE), json!({"type": "integer", "format": "int32", "enum": [1]}));
         assert_eq!(Type::one_of(Type::integer(64), vec!["1".into()]).json_schema(WIRE), json!({"type": "string", "format": "int64", "enum": ["1"]}));
         assert_eq!(Type::one_of(Type::boolean(), vec!["true".into()]).json_schema(WIRE), json!({"type": "boolean", "enum": [true]}));
+        // Inside a document, of a number written beside the text of its NaN: each value a number.
+        assert_eq!(Type::one_of(float8(), vec!["1.5".into(), "2".into()]).json_schema(IN_JSON), json!({"enum": [1.5, 2]}));
         // A result's elements may be NULL, as any Postgres array's may, unless the statement shows
         // they are not; a parameter's are strict.
         let ints = Type::array(Slot::nullable(Type::integer(32)));
@@ -832,8 +872,11 @@ mod tests {
     #[test]
     fn an_integer_past_a_signed_64_bits_takes_no_format() {
         let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits, unsigned: true, ..IntegerType::default() }));
-        assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "int64", "minimum": 0, "maximum": u32::MAX}));
-        assert_eq!(unsigned(64).json_schema(IN_JSON), json!({"type": "integer", "minimum": 0, "maximum": u64::MAX}));
+        assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "uint32", "minimum": 0, "maximum": u32::MAX}));
+        // A bound past 2^53 is the format's alone: a JavaScript reader would round it.
+        assert_eq!(unsigned(64).json_schema(IN_JSON), json!({"type": "integer", "format": "uint64", "minimum": 0}));
+        // A width the registry names no format for keeps its bounds.
+        assert_eq!(Type::integer(24).json_schema(IN_JSON), json!({"type": "integer", "minimum": -8388608, "maximum": 8388607}));
         assert_eq!(unsigned(64).json_schema(WIRE), json!({"type": "string"}));
         assert_eq!(unsigned(64).json_schema(INT8N), json!({"type": "integer"}));
         assert_eq!(Type::integer(128).json_schema(IN_JSON), json!({"type": "integer"}));
@@ -1002,6 +1045,7 @@ mod tests {
         assert_eq!(short(&json!({"type": "object", "properties": {"a": {"type": "string", "format": "uuid"}}, "required": [], "additionalProperties": {"type": "integer"}})), "{ a?: string(uuid), *: integer }");
         assert_eq!(short(&json!({"type": "array", "prefixItems": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": ["string", "null"]}], "items": false})), "[uint8, string?]");
         assert_eq!(short(&json!({"type": "integer", "minimum": 1, "maximum": 10})), "integer(1..10)");
+        assert_eq!(short(&json!({"type": "integer", "format": "uint64", "minimum": 0})), "uint64");
         assert_eq!((short(&json!(true)), short(&json!({})), short(&json!(false)), short(&json!({"type": "object"}))), ("any".into(), "any".into(), "never".into(), "object".into()));
     }
 

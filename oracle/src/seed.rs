@@ -1523,6 +1523,18 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
         _ => return None,
     };
     let number = |key: &str| m.get(key).and_then(Value::as_number);
+    // An integer's width as its format names it, `int8` to `uint64`, beside its bounds.
+    let width = |n: &serde_json::Number| match m.get("format").and_then(Value::as_str) {
+        Some("int8") => n.as_i64().is_some_and(|v| i8::try_from(v).is_ok()),
+        Some("uint8") => n.as_u64().is_some_and(|v| u8::try_from(v).is_ok()),
+        Some("int16") => n.as_i64().is_some_and(|v| i16::try_from(v).is_ok()),
+        Some("uint16") => n.as_u64().is_some_and(|v| u16::try_from(v).is_ok()),
+        Some("int32") => n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+        Some("uint32") => n.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+        Some("int64") => n.is_i64(),
+        Some("uint64") => n.is_u64(),
+        _ => true,
+    };
     let within = |n: &serde_json::Number| number("minimum").is_none_or(|min| !below(n, min)) && number("maximum").is_none_or(|max| !below(max, n));
     let reasons: Vec<Option<String>> = kinds
         .iter()
@@ -1534,7 +1546,7 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
             },
             ("number", Value::Number(n)) if within(n) => None,
             // A number written with a fraction or an exponent is no integer a database writes.
-            ("integer", Value::Number(n)) if within(n) && (n.is_i64() || n.is_u64()) => None,
+            ("integer", Value::Number(n)) if within(n) && width(n) && (n.is_i64() || n.is_u64()) => None,
             ("array", Value::Array(items)) => {
                 let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let rest = m.get("items").unwrap_or(&Value::Bool(true));

@@ -158,8 +158,8 @@ const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX
 
 /**
  * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): an integer that may
- * pass 2^53 - 1, which its bounds say, or with none a 64-bit integer's `format`, and on Postgres an
- * array whose items hold no array.
+ * pass 2^53 - 1, which a 64-bit integer's `format` says or its bounds, and on Postgres an array
+ * whose items hold no array.
  */
 function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
@@ -177,9 +177,9 @@ function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefin
   }
   const kinds = kindsOf(m);
   if (kinds.includes("integer") && kinds.every((k) => k === "integer" || k === "null")) {
+    if (m.format === "int64" || m.format === "uint64") return m.format === "uint64" ? "unsigned" : "integer";
     const bounded = typeof m.minimum === "number" && typeof m.maximum === "number";
-    if (bounded ? unsafe(m.minimum) || unsafe(m.maximum) : m.format === "int64") return bounded && (m.minimum as number) >= 0 ? "unsigned" : "integer";
-    return undefined;
+    return bounded && (unsafe(m.minimum) || unsafe(m.maximum)) ? ((m.minimum as number) >= 0 ? "unsigned" : "integer") : undefined;
   }
   if (kinds.includes("array")) {
     const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect) ?? null) : [];

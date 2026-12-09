@@ -114,7 +114,7 @@ What a database writes inside its own JSON:
       - a binary value, a `BIT` among them, is `"base64:type15:…"`, the number its protocol type;
       - a spatial value is GeoJSON;
       - the last duplicate key wins.
-  - SQLite: ±Infinity is the number `9e999`, and a blob is never a JSON value.
+  - SQLite: ±Infinity is the number `9e999`, and a blob is read as JSONB (`x'01'` is `true`) or refused.
 
 Bounds no field states:
   - offsets: Postgres's run to ±15:59:59, SQL Server's to ±14:00;
