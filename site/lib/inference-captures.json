@@ -232,7 +232,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: String,\n    pub posts: Vec<UsersItemPostsItem>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct UsersItemPostsItem {\n    pub title: String,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: String,\n    pub posts: Vec<UsersItemPostsItem>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct UsersItemPostsItem {\n    pub title: String,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -287,7 +287,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i32 }>"
         }
       }
@@ -2144,7 +2144,7 @@
           }
         },
         "rust": {
-          "params": "Query { kind: Kind, payload: Json<Payload> }\n\npub enum Kind {\n    Click,\n    Key,\n}\n\npub struct Payload {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { kind: Kind, payload: Json<Payload> }\n\npub enum Kind {\n    Click,\n    Key,\n}\n\npub struct Payload {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "{ id: i64 }"
         }
       }
@@ -2575,7 +2575,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -2711,7 +2711,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -3211,7 +3211,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<\n        chrono::DateTime<chrono::Utc>,\n    >,\n}>"
+          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<chrono::DateTime<chrono::Utc>>,\n}>"
         }
       }
     },
@@ -3638,7 +3638,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -4455,7 +4455,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    x: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}"
+          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    x: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}"
         }
       }
     },
@@ -4699,7 +4699,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -4835,7 +4835,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -5389,7 +5389,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i64 }>"
         }
       }
@@ -6317,7 +6317,7 @@
           }
         },
         "rust": {
-          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { payload: Json<Payload> }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -6453,7 +6453,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<\n        String,\n        serde_json::Value,\n    >,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
