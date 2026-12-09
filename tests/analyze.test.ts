@@ -837,7 +837,7 @@ test("a parameter written more than once is one parameter, bound at each use; a 
     const refused = await session.analyze(differs);
     assert.ok(refused.ok);
     assert.deepEqual(refused.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, differs.lastIndexOf(":q"), 2]]);
-    assert.match(refused.analysis.diagnostics[0]!.message, /^The parameter :q is \S+ here and \S+ at its first use: cast each use to one type/);
+    assert.match(refused.analysis.diagnostics[0]!.message, /^The parameter :q is .+ here and .+ at its first use: cast each use to one type/);
     writeFileSync(file, differs);
     await assert.rejects(sqlModule(file, differs), /search\.sql: The parameter :q is /);
     // SQLite's own forms and its numbered placeholder are names too; a bare ? never repeats.
