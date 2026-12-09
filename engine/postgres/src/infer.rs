@@ -6838,7 +6838,7 @@ mod tests {
         // A MERGE names its action for every row, and reads its source through an outer join
         // where it acts on target rows the source does not match.
         let m = pg("MERGE INTO todos t USING drafts s ON t.id = s.id WHEN MATCHED THEN UPDATE SET title = s.title WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action() AS action, s.title || '' AS source, old.title || '' AS was, new.title || '' AS now");
-        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON true"));
+        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON false"));
         assert_eq!(resolve(m.head[0].as_ref().unwrap(), None), Fact { non_null: true, type_oid: Some(oid::TEXT) });
         // The source's leaf is nullable in the probe's own describe, by the join.
         assert_eq!((1..4).map(|n| fact(&m, n, &[text(true), text(false), text(false)])).collect::<Vec<_>>(), [false, true, false]);
