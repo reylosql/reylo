@@ -1,15 +1,15 @@
-# Reylo for Go (prototype)
+# Reylo for Go (preview)
 
-Typed Go for each `.sql` file, inferred from your Postgres database and run on pgx.
+Typed Go for each `.sql` file, inferred from your database.
 
 ```sql title="db/get_user.sql"
 select id, email, name, bio, role, created_at from users where id = :id
 ```
 
 ```go
-//go:generate go tool reylo generate go
+//go:generate go tool reylo generate go-pgx
 
-user, err := db.GetUser{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there's no row
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there's no row
 ```
 
 ## Setup
@@ -18,15 +18,20 @@ user, err := db.GetUser{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there'
 go get -tool github.com/reylosql/reylo/go/cmd/reylo
 ```
 
-Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...`. The command downloads the `reylo` engine of its own version once, checks it against the SHA-256 sums in this module, and caches it. `REYLO_ENGINE_PATH` names another binary.
+Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...`. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
 The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`.
+
+| Generator | Databases | Runs on |
+| --- | --- | --- |
+| `go-pgx` | Postgres | pgx v5: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
 
 ## What it writes
 
 Beside each `get_user.sql`, a `get_user.sql.go` with:
 
-- `GetUser`, a struct of the statement's parameters;
+- `GetUserQuery`, a struct of the statement's parameters;
 - `GetUserRow`, one row of its result, with `json` tags;
 - `Run`, whose result follows the statement's cardinality:
 
@@ -37,33 +42,40 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 | Any number of rows | `([]GetUserRow, error)`, and `All`, an `iter.Seq2` that streams them |
 | No rows | `(int64, error)`, the rows it changed |
 
-- `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
+- With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
 
-And one `reylo.go` per package: `DBTX` (satisfied by a pool, a connection and a transaction), the database enums the package's statements use, and the `Queued` result type.
+And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
 A `.sql.go` whose `.sql` file is gone is removed on the next run.
 
 ## Types
 
-| Postgres | Go |
-| --- | --- |
-| `smallint`, `integer`, `bigint` | `int16`, `int32`, `int64` |
-| `real`, `double precision` | `float32`, `float64` |
-| `text`, `varchar`, `char` | `string` |
-| `boolean` | `bool` |
-| `bytea` | `[]byte` |
-| `uuid` | `uuid.UUID` (github.com/google/uuid) |
-| `timestamptz`, `timestamp`, `date` | `time.Time`; `infinity` is an error when the row is read |
-| `numeric` | `pgtype.Numeric` |
-| `interval` | `pgtype.Interval` |
-| `inet`, `cidr` | `netip.Prefix` |
-| an enum, or a `CHECK` that lists values | a `string` type with a constant per value |
-| an array | a slice; a column's elements are pointers where they may be null |
-| JSON the statement builds | a struct per object, decoded by pgx |
-| other JSON | `json.RawMessage` |
+A value that may be null is a pointer; a slice or raw JSON is nil for null. A type with no Go mapping yet stops the run and says to cast it in the statement.
 
-A value that may be null is a pointer. A type with no Go mapping yet stops the run and says to cast it to text.
+| Database type | Go |
+| --- | --- |
+| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
+| floats | `float32`, `float64` |
+| text | `string` |
+| `boolean`, `bit` (SQL Server) | `bool` |
+| binary | `[]byte` |
+| `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
+| dates and timestamps | `time.Time`; a time with no zone is read as UTC, and Postgres's `infinity` is an error when the row is read |
+| `numeric`, `decimal`, `money` | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
+| `interval` (Postgres) | `pgtype.Interval` |
+| `time` (MySQL) | `time.Duration` |
+| `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| an enum, a `CHECK` that lists values | a `string` type with a constant per value |
+| `set` (MySQL) | a slice of a `string` type with a constant per member |
+| an array (Postgres) | a slice; a column's elements are pointers where they may be null |
+| JSON the statement builds | a struct per object |
+| other JSON | `json.RawMessage` |
+| a value inside JSON that is a date or a time | its text, as the database writes it |
+
+## Drivers
+
+`go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5. MySQL's `TIMESTAMP` comes back in the session's time zone, so set it to UTC (`time_zone=%27%2B00%3A00%27` in go-sql-driver/mysql's DSN) for the `time.Time` to be the instant the column holds.
 
 ## Status
 
-Postgres on pgx v5 only. The tests compare the generator's output for `internal/gen/testdata/sample` with its golden files, from descriptors the engine printed for those statements.
+A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above.

@@ -292,7 +292,14 @@ test("reylo generate names its generators, and needs the file to write", () => {
   assert.match(bare.out, /\n  rust-sqlx {2,}/);
   const unknown = reylo(project(), ["generate", "kotlin"]);
   assert.equal(unknown.status, 2);
-  assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript or rust-sqlx (reylo generate --help)\n");
+  assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript, rust-sqlx, go-pgx, go-sql (reylo generate --help)\n");
+  // The Go generators run from the reylo Go module, as the TypeScript one runs from the npm package.
+  for (const go of ["go-pgx", "go-sql"]) {
+    assert.match(bare.out, new RegExp(`\\n  ${go} {2,}`));
+    const redirected = reylo(project(), ["generate", go]);
+    assert.equal(redirected.status, 2);
+    assert.equal(redirected.err, `reylo generate: the ${go} generator runs from the reylo Go module: go get -tool github.com/reylosql/reylo/go/cmd/reylo, then go tool reylo generate ${go}\n`);
+  }
   const out = reylo(project(), ["generate", "rust-sqlx", "."]);
   assert.equal(out.status, 2);
   assert.equal(out.err, "reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)\n");
