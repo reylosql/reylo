@@ -51,7 +51,13 @@ func Path() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("no cache directory for the engine: %w (set REYLO_ENGINE_PATH)", err)
 	}
-	dir := filepath.Join(cache, "reylo", Version, strings.TrimSuffix(asset, ".tar.gz"))
+	return install(fmt.Sprintf("%s/v%s", releases, Version), filepath.Join(cache, "reylo", Version), asset)
+}
+
+// install returns the binary of the release archive asset, unpacked into a directory of its own
+// under cache, and downloads it from the release at base where it is not there yet.
+func install(base, cache, asset string) (string, error) {
+	dir := filepath.Join(cache, strings.TrimSuffix(asset, ".tar.gz"))
 	bin := filepath.Join(dir, exeName())
 	if exists(bin) {
 		return bin, nil
@@ -60,7 +66,7 @@ func Path() (string, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return "", err
 	}
-	sums, err := download(fmt.Sprintf("%s/v%s/SHA256SUMS", releases, Version))
+	sums, err := download(base + "/SHA256SUMS")
 	if err != nil {
 		return "", err
 	}
@@ -68,7 +74,7 @@ func Path() (string, error) {
 	if !ok {
 		return "", fmt.Errorf("reylo %s has no release archive %s", Version, asset)
 	}
-	url := fmt.Sprintf("%s/v%s/%s", releases, Version, asset)
+	url := base + "/" + asset
 	fmt.Fprintf(os.Stderr, "reylo: downloading the engine %s (%s)\n", Version, asset)
 	archive, err := download(url)
 	if err != nil {

@@ -403,10 +403,18 @@ jobs:
       - name: Run the generated code on every dialect
         run: REYLO_GO_E2E_ALL=1 go/e2e/run.sh
       # The launcher's own path to the engine, with none named: the release of its version, downloaded and
-      # checked against that release's SHA256SUMS.
+      # checked against that release's SHA256SUMS. A version's checks run before its release is published,
+      # so until it is, internal/engine's tests are what check the download.
       - name: Download the module's engine
         working-directory: go
-        run: env -u REYLO_ENGINE_PATH go run ./cmd/reylo --version
+        run: |
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/engine/engine.go)
+          code=$(curl -sSL -o /dev/null -w '%{http_code}' "https://github.com/reylosql/reylo/releases/download/v$version/SHA256SUMS")
+          case $code in
+            200) env -u REYLO_ENGINE_PATH go run ./cmd/reylo --version ;;
+            404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
+            *) echo "::error::the release v$version answered $code"; exit 1 ;;
+          esac
 
   # The type check on Windows (windows.yml): on each push to main, within each release and on a dispatch
   # of everything, never on a pull request, which does not wait on it.
