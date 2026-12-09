@@ -15290,16 +15290,20 @@ mod tests {
     async fn a_run_lock_left_on_another_session_is_named() {
         use crate::db::{open_postgres, with_database, Db};
         let Ok(base) = std::env::var("REYLO_TEST_PG") else { return };
-        let name = format!("reylo_run_lock_{}", std::process::id());
+        let (name, other) = (format!("reylo_run_lock_{}", std::process::id()), format!("reylo_run_lock_other_{}", std::process::id()));
         let mut admin = Db::Postgres(open_postgres(&base).await.unwrap(), false);
-        admin.exec(&format!("drop database if exists {name}")).await.unwrap();
-        admin.exec(&format!("create database {name}")).await.unwrap();
+        for db in [&name, &other] {
+            admin.exec(&format!("drop database if exists {db}")).await.unwrap();
+            admin.exec(&format!("create database {db}")).await.unwrap();
+        }
         let url = with_database(&base, &name);
         let (mut run, mut pooled) = (Db::Postgres(open_postgres(&url).await.unwrap(), false), Db::Postgres(open_postgres(&url).await.unwrap(), false));
+        let mut elsewhere = Db::Postgres(open_postgres(&with_database(&base, &other)).await.unwrap(), false);
         run.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
         super::release_session(&mut run).await.unwrap();
         // Another database's run lock is that database's, never named.
-        admin.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
+        elsewhere.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
+        super::release_session(&mut run).await.unwrap();
         // The lock taken on the pooler's other session, which the run's release finds there.
         let rows = pooled.rows(&format!("select pg_backend_pid()::text as pid from (select pg_advisory_lock({})) l", super::PG_RUN_LOCK)).await.unwrap();
         let pid = rows.first().unwrap().text("pid").to_string();
@@ -15308,9 +15312,10 @@ mod tests {
         // A host's release leaves another session's lock alone.
         super::unlock(&mut run).await.unwrap();
         super::release_session(&mut pooled).await.unwrap();
-        super::release_session(&mut admin).await.unwrap();
-        drop((run, pooled));
-        admin.exec(&format!("drop database {name} with (force)")).await.unwrap();
+        drop((run, pooled, elsewhere));
+        for db in [&name, &other] {
+            admin.exec(&format!("drop database {db} with (force)")).await.unwrap();
+        }
     }
 
     #[test]
