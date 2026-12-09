@@ -1062,7 +1062,7 @@ fn rowless(q: &Query, width: usize, columns: &crate::mysql_shape::Columns, hidde
     if !lone_aggregate(s) && !hidden {
         return (Vec::new(), false);
     }
-    let flagged = s.having.as_ref().is_some_and(has_aggregate) || s.projection.iter().filter_map(item_expr).any(has_aggregate);
+    let flagged = s.having.as_ref().is_some_and(has_aggregate) || s.projection.iter().filter_map(item_expr).any(has_aggregate) || windows_aggregate(s, has_aggregate);
     if s.projection.len() != width || s.projection.iter().any(|i| item_expr(i).is_none()) {
         return ((0..width).collect(), flagged);
     }
@@ -1082,15 +1082,43 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 /// ([`calls_aggregate`]).
 /// An aggregate in an ORDER BY alone is an error.
 pub(crate) fn lone_aggregate(s: &Select) -> bool {
-    let windows = s.named_window.iter().any(|w| matches!(&w.1, ast::NamedWindowExpr::WindowSpec(spec) if window_aggregates(spec)));
     matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty())
-        && (windows || s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
+        && (windows_aggregate(s, calls_aggregate) || s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
 }
 
-/// Whether a window's PARTITION BY or ORDER BY calls an aggregate, which is the query's own: a
-/// window is computed over the query's groups (`row_number() over (order by count(*))`).
-fn window_aggregates(spec: &ast::WindowSpec) -> bool {
-    spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate)
+/// Whether the PARTITION BY or ORDER BY of a window a SELECT's select list or WINDOW clause
+/// writes calls an aggregate, as `aggregates` reads one, which is the query's own: a window is
+/// computed over the query's groups (`row_number() over (order by count(*))`).
+fn windows_aggregate(s: &Select, aggregates: fn(&Expr) -> bool) -> bool {
+    let spec_aggregates = |spec: &ast::WindowSpec| spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(aggregates);
+    fn specs<'e>(e: &'e Expr, out: &mut Vec<&'e ast::WindowSpec>) {
+        if let Expr::Function(f) = e {
+            if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
+                out.push(spec);
+            }
+            for arg in call_args(f).0 {
+                specs(arg, out);
+            }
+        }
+        match e {
+            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => specs(inner, out),
+            Expr::BinaryOp { left, right, .. } => {
+                specs(left, out);
+                specs(right, out);
+            }
+            Expr::Case { operand, conditions, else_result, .. } => {
+                for part in operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()) {
+                    specs(part, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut inline = Vec::new();
+    for e in s.projection.iter().filter_map(item_expr) {
+        specs(e, &mut inline);
+    }
+    inline.into_iter().any(spec_aggregates) || s.named_window.iter().any(|w| matches!(&w.1, ast::NamedWindowExpr::WindowSpec(spec) if spec_aggregates(spec)))
 }
 
 /// The subqueries an expression holds, outside any subquery of them: scalar ones, EXISTS, IN and a
@@ -1182,7 +1210,7 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
             (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str()))
                 || call_args(f).0.into_iter().any(calls_aggregate)
                 || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
-                || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if window_aggregates(spec))
+                || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
         Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
