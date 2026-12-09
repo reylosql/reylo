@@ -2,7 +2,7 @@ binary_charset.sql: many () -> { prev_e: varbinary?, prev_s: varbinary?, maybe_e
 binary_columns.sql: many () -> { e: varbinary(≤1), s: varbinary(≤3) }
 case_of_enum.sql: many () -> { maybe_role: enum?, always_role: varchar, role_or_status: varchar?, role_or_text: varchar }
 case_of_set.sql: many () -> { maybe_perms: set{text}?, perms_or_text: varchar }
-in_json.sql: many () -> { o: json { prev: enum?, prev_perms: set{text}? } }
+in_json.sql: many () -> { o: json { prev: string?, prev_perms: string? } }
 lag_of_enum.sql: many () -> { role: enum('admin' | 'member' | 'guest'), prev: enum?, next_status: enum? }
 lag_of_set.sql: many () -> { prev_perms: set{text}?, next_perms: set{text}? }
 lag_with_default.sql: many () -> { prev: varchar, prev_perms: varchar, prev_or_status: varchar? }
