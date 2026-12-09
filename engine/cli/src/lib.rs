@@ -855,7 +855,9 @@ mod tests {
     #[test]
     fn a_named_url_is_checked_and_a_relative_sqlite_path_read_from_the_working_directory() {
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(super::named_url("file:x.db").unwrap(), format!("file:{}", cwd.join("x.db").display()));
+        assert_eq!(super::named_url("file:x.db").unwrap(), format!("sqlite:{}", cwd.join("x.db").display()));
+        // The URL's options go with it, which the type check passes to SQLite.
+        assert_eq!(super::named_url("file:x.db?immutable=1").unwrap(), format!("sqlite:{}?immutable=1", cwd.join("x.db").display()));
         assert_eq!(super::named_url("postgres://h/db").unwrap(), "postgres://h/db");
         assert!(super::named_url("redis://x").is_err());
     }
