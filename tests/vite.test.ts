@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import reylo from "../src/vite.ts";
@@ -99,7 +99,11 @@ test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuild
   listeners.unlink!(join(migrations, "20260102000000_name.sql"));
   listeners.addDir!(join(migrations, "stray"));
   listeners.unlinkDir!(join(migrations, "stray"));
+  // The same directory named another way, as a watcher on Windows may name it by its short 8.3 name.
+  const alias = `${root}-alias`;
+  symlinkSync(root, alias, "junction");
+  listeners.add!(join(alias, "reylo", "migrations", "20260102000000_name.sql"));
   listeners.add!(join(root, "get_user.sql"));
   listeners.addDir!(join(root, "src"));
-  assert.deepEqual(changed, [migrations, migrations, migrations, migrations]);
+  assert.deepEqual(changed, [migrations, migrations, migrations, migrations, migrations]);
 });

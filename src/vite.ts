@@ -8,7 +8,7 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
@@ -24,11 +24,21 @@ function makes(id: string): boolean {
   return id.endsWith(".sql") || isPlaceholder(id.replace(/\?.*$/, ""));
 }
 
+/** A directory's path as the file system names it, since a watcher may name it another way than the project's root does (on Windows, by its short 8.3 name or with another drive letter's case). */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
-  // The directories the placeholder lists, whose files added or removed change it.
-  const dirs = new Set<string>();
+  // The directories the placeholder lists, whose entries added or removed change it, by their
+  // canonical path, each to the path the build watches.
+  const dirs = new Map<string, string>();
   return {
     name: "reylo",
     enforce: "pre" as const,
@@ -66,7 +76,7 @@ export default function reylo() {
           const { code, watched, dirs: listed, warning } = await (await tooling(root)).embeddedModule(root);
           if (warning) this.warn(warning);
           for (const file of [...watched, ...listed]) this.addWatchFile(file);
-          for (const dir of listed) dirs.add(dir);
+          for (const dir of listed) dirs.set(canonical(dir), dir);
           return { code, map: null };
         }
         const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"), root);
@@ -95,7 +105,8 @@ export default function reylo() {
     // migration does.
     configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
       const listed = (path: string) => {
-        if (dirs.has(dirname(path))) server.watcher.emit("change", dirname(path));
+        const dir = dirs.size ? dirs.get(canonical(dirname(path))) : undefined;
+        if (dir !== undefined) server.watcher.emit("change", dir);
       };
       for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, listed);
     },
