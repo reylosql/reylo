@@ -15,7 +15,7 @@ pub(crate) const BINARY: u32 = 63;
 
 /// A whole number of `bits`, unsigned where the flags say so.
 fn integer(bits: u32, flags: u32, name: &str) -> Type {
-    Type::new(Kind::Integer(IntegerType { bits, unsigned: flags & UNSIGNED != 0, ..IntegerType::default() })).named(name)
+    Type::new(Kind::Integer(IntegerType { bits: Some(bits), unsigned: flags & UNSIGNED != 0, ..IntegerType::default() })).named(name)
 }
 
 /// MySQL's `SET`: each of its members once, as text.
@@ -105,7 +105,7 @@ const EARLIEST: &str = "0000-01-01";
 /// A `DATETIME`: wall-clock time with no zone.
 pub(crate) fn datetime() -> Type {
     let bounds = Bounds { min: Some(format!("{EARLIEST}T00:00:00")), ..Bounds::default() };
-    Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), bounds, ..DateTimeType::default() })).named("datetime")
+    Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), bounds, ..DateTimeType::default() })).named("datetime")
 }
 
 pub(crate) fn date() -> Type {
@@ -114,7 +114,7 @@ pub(crate) fn date() -> Type {
 
 /// A `TIME`, which is a length of time, up to 838:59:59 either way.
 pub(crate) fn time() -> Type {
-    Type::new(Kind::Duration(DurationType { max: "PT838H59M59S".into(), tick: Some(MICROSECOND.into()), infinity: false })).named("time")
+    Type::new(Kind::Duration(DurationType { max: Some("PT838H59M59S".into()), tick: Some(MICROSECOND.into()), infinity: false })).named("time")
 }
 
 pub(crate) fn bigint() -> Type {
@@ -142,11 +142,11 @@ pub(crate) fn of(code: u32, flags: u32, charset: u32, length: Option<u32>) -> Ty
         8 => integer(64, flags, "bigint"),
         // A YEAR column holds 0 and 1901 to 2155 ([`declared`]), but the protocol's YEAR is any
         // value of its type: `year(d)` is up to 9999.
-        13 => Type::new(Kind::Integer(IntegerType { bits: 16, ..IntegerType::default() })).named("year"),
+        13 => Type::new(Kind::Integer(IntegerType { bits: Some(16), ..IntegerType::default() })).named("year"),
         4 => Type::single().named("float"),
         5 => double(),
         0 | 246 => decimal(),
-        7 => Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), bounds: Bounds::between("1970-01-01T00:00:01Z", "2038-01-19T03:14:07.999999Z"), infinity: false })).named("timestamp"),
+        7 => Type::new(Kind::Instant(InstantType { tick: Some(MICROSECOND.into()), bounds: Bounds::between("1970-01-01T00:00:01Z", "2038-01-19T03:14:07.999999Z"), infinity: false })).named("timestamp"),
         12 => datetime(),
         10 | 14 => date(),
         11 => time(),
@@ -213,9 +213,9 @@ pub(crate) fn declared(ty: Type, c: &MysqlColumn, charset: Option<&str>) -> Type
                 None => Kind::Decimal(decimal),
             }
         }
-        (Kind::DateTime(dt), _) => Kind::DateTime(DateTimeType { tick: fraction.map_or(dt.tick, tick), ..dt }),
+        (Kind::DateTime(dt), _) => Kind::DateTime(DateTimeType { tick: fraction.map(tick).or(dt.tick), ..dt }),
         (Kind::Instant(instant), _) => match fraction {
-            Some(digits) => Kind::Instant(InstantType { tick: tick(digits), bounds: Bounds { max: instant.bounds.max.map(|max| cut(&max, digits)), ..instant.bounds }, ..instant }),
+            Some(digits) => Kind::Instant(InstantType { tick: Some(tick(digits)), bounds: Bounds { max: instant.bounds.max.map(|max| cut(&max, digits)), ..instant.bounds }, ..instant }),
             None => Kind::Instant(instant),
         },
         (Kind::Duration(duration), _) => Kind::Duration(DurationType { tick: fraction.map(tick).or(duration.tick), ..duration }),

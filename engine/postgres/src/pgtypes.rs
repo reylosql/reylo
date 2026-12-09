@@ -621,7 +621,7 @@ impl TypeRegistry {
             let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
             let kind = match ty.kind {
                 Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
-                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns, extra: s.extra.map(|e| Box::new(slot(*e))) }),
+                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
                 Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
                 Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),
                 other => other,
@@ -720,9 +720,9 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
             let scale = ((packed & 0x7ff) ^ 0x400) - 0x400;
             Type { kind: Kind::Decimal(DecimalType { precision: Some(precision), min_scale: Some(scale), max_scale: Some(scale), nan: true, ..DecimalType::default() }), ..ty }
         }
-        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: tick(typmod), ..time }), ..ty },
-        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: tick(typmod), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
-        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: tick(typmod), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
+        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: Some(tick(typmod)), ..time }), ..ty },
+        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: Some(tick(typmod)), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
+        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: Some(tick(typmod)), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
         (true, "interval", Kind::Duration(duration)) => Type { kind: Kind::Duration(interval(duration, typmod)), ..ty },
         (true, "bit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size::exact(typmod as u64)), ..array }), ..ty },
         (true, "varbit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size { max: Some(typmod as u64), ..Size::default() }), ..array }), ..ty },
@@ -795,7 +795,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
     const WHOLE_HOURS: &str = "P2147483648M2147483648DT2562047788H";
     let range = (typmod >> 16) & 0x7fff;
     let precision = typmod & 0xffff;
-    let narrowed = |max: String, tick: Option<String>| DurationType { max, tick, infinity: duration.infinity };
+    let narrowed = |max: String, tick: Option<String>| DurationType { max: Some(max), tick, infinity: duration.infinity };
     if range == FULL_RANGE || range & SECOND != 0 {
         if precision == FULL_PRECISION || precision > 6 {
             return duration;
@@ -865,7 +865,7 @@ fn base_type(t: &PgType) -> Type {
     let address = |bytes: u64, prefix: u32| {
         Type::structure(vec![
             Field::new("address", Type::new(Kind::Bytes(BytesType { size: Some(Size::exact(bytes)), ..BytesType::default() })), false),
-            Field::new("prefix", Type::new(Kind::Integer(IntegerType { bits: 8, unsigned: true, bounds: Bounds { max: Some(prefix.to_string()), ..Bounds::default() }, ..IntegerType::default() })), false),
+            Field::new("prefix", Type::new(Kind::Integer(IntegerType { bits: Some(8), unsigned: true, bounds: Bounds { max: Some(prefix.to_string()), ..Bounds::default() }, ..IntegerType::default() })), false),
         ])
     };
     let builtin = t.namespace.as_deref().is_none_or(|n| n == "pg_catalog");
@@ -890,14 +890,14 @@ fn base_type(t: &PgType) -> Type {
         (true, "bytea") => Type::bytes(),
         (true, "uuid") => Type::uuid(),
         (true, "date") => Type::new(Kind::Date(DateType { bounds: Bounds::between(DATE_MIN, DATE_MAX), infinity: true })),
-        (true, "timestamp") => Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), bounds: Bounds::between("-4713-11-24T00:00:00", "+294276-12-31T23:59:59.999999"), infinity: true })),
-        (true, "timestamptz") => Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), bounds: Bounds::between("-4713-11-24T00:00:00Z", "+294276-12-31T23:59:59.999999Z"), infinity: true })),
-        (true, "time") => Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: false, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
-        (true, "timetz") => Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: true, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
+        (true, "timestamp") => Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), bounds: Bounds::between("-4713-11-24T00:00:00", "+294276-12-31T23:59:59.999999"), infinity: true })),
+        (true, "timestamptz") => Type::new(Kind::Instant(InstantType { tick: Some(MICROSECOND.into()), bounds: Bounds::between("-4713-11-24T00:00:00Z", "+294276-12-31T23:59:59.999999Z"), infinity: true })),
+        (true, "time") => Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), offset: false, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
+        (true, "timetz") => Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), offset: true, bounds: Bounds { max: Some("24:00:00".into()), ..Bounds::default() } })),
         // Infinite intervals came with version 17, which the engine does not tell apart: an
         // interval may be infinite.
         (true, "interval") => Type::new(Kind::Duration(DurationType {
-            max: "P2147483648M2147483648DT2562047788H54.775808S".into(),
+            max: Some("P2147483648M2147483648DT2562047788H54.775808S".into()),
             tick: Some(MICROSECOND.into()),
             infinity: true,
         })),

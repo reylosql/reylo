@@ -129,9 +129,8 @@ pub fn postgres_text_in_json(ty: &Type) -> bool {
 /// An integer's format: OpenAPI's `int32` or `int64` where its range fits one, an unsigned type
 /// needing a bit more, and none past 64 bits, as an unsigned 64-bit integer reaches.
 fn integer_format(i: &IntegerType) -> Option<&'static str> {
-    match i.bits + u32::from(i.unsigned) {
-        // An integer of no stated width has no format.
-        _ if i.bits == 0 => None,
+    // An integer of no stated width has no format.
+    match i.bits? + u32::from(i.unsigned) {
         ..=32 => Some("int32"),
         ..=64 => Some("int64"),
         _ => None,
@@ -330,7 +329,7 @@ fn beside_text(number: Value, text: Vec<&'static str>) -> Value {
 
 /// An integer's least and greatest value, to 64 bits.
 fn integer_bounds(i: &IntegerType) -> Option<(i128, i128)> {
-    match (i.bits, i.unsigned) {
+    match (i.bits?, i.unsigned) {
         (bits @ 1..=64, true) => Some((0, i128::from(u64::MAX >> (64 - bits)))),
         (bits @ 1..=64, false) => Some((i128::from(i64::MIN >> (64 - bits)), i128::from(i64::MAX >> (64 - bits)))),
         _ => None,
@@ -340,7 +339,7 @@ fn integer_bounds(i: &IntegerType) -> Option<(i128, i128)> {
 /// The OpenAPI format registry's name for an integer's width, `int8` to `uint64`.
 pub const WIDTH_FORMATS: [&str; 8] = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"];
 fn width_format(i: &IntegerType) -> Option<&'static str> {
-    let at = match i.bits {
+    let at = match i.bits? {
         8 => 0,
         16 => 2,
         32 => 4,
@@ -453,17 +452,19 @@ impl Type {
         }
         match &self.kind {
             Kind::Boolean(_) => json!({"type": "boolean"}),
-            // An enum's values as its base writes them: a boolean or a number as itself where its
-            // schema, or one of its members (a number's beside the text of its NaN), is a JSON
-            // number or boolean, else as its text; with its base's schema where that is one kind.
+            // An enum's values each as the type it is of writes it, over a union the first member
+            // that holds it: a boolean or a number as itself where that type's schema, or one of its
+            // members (a number's beside the text of its NaN), is a JSON number or boolean, else as
+            // its text; with its base's schema where that is one kind.
             Kind::Enum(e) => {
                 let mut base = e.ty.json_schema(opts);
                 let kind = |s: &Value| s.get("type").and_then(Value::as_str).map(str::to_owned);
-                let kinds: Vec<String> = match base.get("anyOf").and_then(Value::as_array) {
-                    Some(members) => members.iter().filter_map(kind).collect(),
-                    None => kind(&base).into_iter().collect(),
-                };
                 let as_json = |v: &str| -> Value {
+                    let schema = e.type_of(v).json_schema(opts);
+                    let kinds: Vec<String> = match schema.get("anyOf").and_then(Value::as_array) {
+                        Some(members) => members.iter().filter_map(kind).collect(),
+                        None => kind(&schema).into_iter().collect(),
+                    };
                     if kinds.iter().any(|k| k == "boolean") {
                         Value::Bool(v == "true")
                     } else if kinds.iter().any(|k| k == "integer" || k == "number") {
@@ -499,6 +500,8 @@ impl Type {
                             schema[key] = json!(bound);
                         }
                     }
+                } else if i.unsigned {
+                    schema["minimum"] = json!(0);
                 }
                 schema
             }
@@ -562,6 +565,11 @@ impl Type {
                         (true, false) => nullable(schema),
                     }
                 });
+                // A pattern field's keys, whole, as an ECMAScript expression finds them.
+                let patterns: Map<String, Value> = r.patterns.iter().map(|p| (ecma_pattern(&p.pattern), slot_schema(&Slot::new(p.ty.clone(), p.nullable), opts))).collect();
+                if !patterns.is_empty() {
+                    schema["patternProperties"] = Value::Object(patterns);
+                }
                 schema["additionalProperties"] = r.extra.as_ref().map_or(Value::Bool(false), |extra| slot_schema(extra, opts));
                 schema
             }
@@ -578,6 +586,8 @@ impl Type {
                 if content.nullable { nullable(schema) } else { schema }
             }
             Kind::Json(_) | Kind::Unknown => json!({}),
+            // A named type as JSON Schema names one, in the `$defs` written beside it.
+            Kind::Ref(r) => json!({"$ref": format!("#/$defs/{}", r.target.trim_start_matches("#/types/"))}),
             Kind::Null => json!({"type": "null"}),
             Kind::Map(_) if bare_name(self) == "hstore" => text_of(self),
             // A map as its entries, each a key and its value, in order.
@@ -737,16 +747,16 @@ mod tests {
         let tick = || MICROSECOND.to_string();
         // Postgres writes an infinite date or timestamp as the text `infinity`, which no date format admits.
         let infinite = |schema: Value| json!({"anyOf": [schema, {"enum": ["infinity", "-infinity"]}]});
-        let time = |offset: bool, max: Option<&str>| Type::new(Kind::Time(TimeType { tick: tick(), offset, bounds: Bounds { max: max.map(Into::into), ..Bounds::default() } }));
+        let time = |offset: bool, max: Option<&str>| Type::new(Kind::Time(TimeType { tick: Some(tick()), offset, bounds: Bounds { max: max.map(Into::into), ..Bounds::default() } }));
         let wall = json!({"type": "string", "$comment": "a date and time without a time zone, as the database wrote it (2026-10-20T10:00:00.123456)"});
         for opts in [WIRE, WIRE.as_input()] {
-            assert_eq!(Type::new(Kind::DateTime(DateTimeType { tick: tick(), ..DateTimeType::default() })).named("timestamp").json_schema(opts), wall);
-            assert_eq!(Type::new(Kind::Instant(InstantType { tick: tick(), ..InstantType::default() })).named("timestamptz").json_schema(opts), json!({"type": "string", "format": "date-time"}));
-            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: tick(), offset_only: true, ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "format": "date-time"}));
-            assert_eq!(Type::new(Kind::Instant(InstantType { tick: tick(), infinity: true, ..InstantType::default() })).named("timestamptz").json_schema(opts), infinite(json!({"type": "string", "format": "date-time"})));
+            assert_eq!(Type::new(Kind::DateTime(DateTimeType { tick: Some(tick()), ..DateTimeType::default() })).named("timestamp").json_schema(opts), wall);
+            assert_eq!(Type::new(Kind::Instant(InstantType { tick: Some(tick()), ..InstantType::default() })).named("timestamptz").json_schema(opts), json!({"type": "string", "format": "date-time"}));
+            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: Some(tick()), offset_only: true, ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "format": "date-time"}));
+            assert_eq!(Type::new(Kind::Instant(InstantType { tick: Some(tick()), infinity: true, ..InstantType::default() })).named("timestamptz").json_schema(opts), infinite(json!({"type": "string", "format": "date-time"})));
             assert_eq!(Type::new(Kind::Date(DateType { infinity: true, ..DateType::default() })).named("date").json_schema(opts), infinite(json!({"type": "string", "format": "date"})));
             assert_eq!(Type::new(Kind::Date(DateType::default())).named("date").json_schema(opts), json!({"type": "string", "format": "date"}));
-            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: tick(), ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "$comment": "a date and time with its time zone, a region or an offset"}));
+            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: Some(tick()), ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "$comment": "a date and time with its time zone, a region or an offset"}));
             assert_eq!(time(false, Some("24:00:00")).named("time").json_schema(opts), json!({"type": "string", "$comment": "a time of day without a time zone (10:00:00.5)"}));
             assert_eq!(time(false, None).json_schema(opts), json!({"type": "string", "$comment": "a time of day without a time zone (10:00:00.5)"}));
             // Postgres's timetz reaches 24:00:00.
@@ -875,7 +885,7 @@ mod tests {
     /// a wider one. Inside one, each width the registry names takes its own, `uint64` among them.
     #[test]
     fn an_integers_width_is_its_format() {
-        let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits, unsigned: true, ..IntegerType::default() }));
+        let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits: Some(bits), unsigned: true, ..IntegerType::default() }));
         assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "uint32", "minimum": 0, "maximum": u32::MAX}));
         // A bound past 2^53 is the format's alone: a JavaScript reader would round it.
         assert_eq!(unsigned(64).json_schema(IN_JSON), json!({"type": "integer", "format": "uint64", "minimum": 0}));
@@ -916,8 +926,8 @@ mod tests {
     #[test]
     fn inside_json_each_database_writes_its_own_json() {
         use crate::types::{ArrayType, DateTimeType, InstantType, MICROSECOND};
-        let instant = Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), ..InstantType::default() })).named("timestamp");
-        let wall = Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), ..DateTimeType::default() })).named("datetime");
+        let instant = Type::new(Kind::Instant(InstantType { tick: Some(MICROSECOND.into()), ..InstantType::default() })).named("timestamp");
+        let wall = Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), ..DateTimeType::default() })).named("datetime");
         let mysql = SchemaOptions::in_json(Dialect::Mysql);
         // MySQL writes a DATETIME or a TIMESTAMP with a space, which RFC 3339 refuses.
         for ty in [&instant, &wall] {
@@ -958,7 +968,7 @@ mod tests {
             assert_eq!(choice.json_schema(SchemaOptions::in_json(dialect)), json!({}));
         }
         // SQL Server writes a datetimeoffset as RFC 3339.
-        let offset = Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: "1/10000000".into(), offset_only: true, ..ZonedDateTimeType::default() })).named("datetimeoffset");
+        let offset = Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: Some("1/10000000".into()), offset_only: true, ..ZonedDateTimeType::default() })).named("datetimeoffset");
         assert_eq!(offset.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
         // SQLite's INTEGER that may hold a REAL is either number.
         let either = Type::union(vec![Type::integer(64), Type::double()]);
@@ -986,10 +996,10 @@ mod tests {
             move |text: &str| re.is_match(text)
         };
         let date = pattern(Type::new(Kind::Date(DateType { infinity: true, ..DateType::default() })));
-        let timestamp = pattern(Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), infinity: true, ..DateTimeType::default() })));
-        let instant = pattern(Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), infinity: true, ..InstantType::default() })));
-        let time = pattern(Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), ..TimeType::default() })));
-        let timetz = pattern(Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: true, ..TimeType::default() })));
+        let timestamp = pattern(Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), infinity: true, ..DateTimeType::default() })));
+        let instant = pattern(Type::new(Kind::Instant(InstantType { tick: Some(MICROSECOND.into()), infinity: true, ..InstantType::default() })));
+        let time = pattern(Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), ..TimeType::default() })));
+        let timetz = pattern(Type::new(Kind::Time(TimeType { tick: Some(MICROSECOND.into()), offset: true, ..TimeType::default() })));
         for (form, good, bad) in [
             (&date, &["2026-01-01", "0044-03-15 BC", "294276-12-31"][..], &["2026-01-01T00:00:00", "26-01-01"][..]),
             (&timestamp, &["2026-01-01T12:00:00", "2026-01-01T12:00:00.5", "4714-11-24T00:00:00 BC"][..], &["2026-01-01 12:00:00", "2026-01-01T12:00:00+00:00"][..]),

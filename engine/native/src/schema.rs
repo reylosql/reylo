@@ -1915,7 +1915,7 @@ mod tests {
                 comment: None,
                 columns: vec![SchemaColumn {
                     name: "id".into(),
-                    ty: Type { kind: Kind::Integer(reylo_engine_core::types::IntegerType { bits: 64, ..Default::default() }), label: Some("INTEGER".into()), comment: None, title: None, ext: None },
+                    ty: Type { kind: Kind::Integer(reylo_engine_core::types::IntegerType { bits: Some(64), ..Default::default() }), label: Some("INTEGER".into()), comment: None, title: None, ext: None },
                     nullable: false,
                     has_default: true,
                     default_sql: None,

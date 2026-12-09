@@ -225,7 +225,7 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 One of a list of values.
 
-Its `type` is the type of every value, or a union of kinds with canonical text. Each entry in `values` writes its `value` as canonical text and belongs to the first matching union member. Values are unique by text, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
+Its `type` is the type of every value, or a union of kinds with canonical text. Each entry in `values` uses canonical text, and over a union belongs to the first member that holds it. No value appears twice, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
 
 <TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"], "clickhouse": ["Enum8", "Enum16"]}}>
 
@@ -393,7 +393,7 @@ Its `elements` are always there. Its `optional_elements` may be missing from the
 
 Named fields, in order.
 
-Each field is a slot with a `name`, or a `pattern` matching any key of that regex. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. A pattern field is never optional and has no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
+Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/rfc/rfc9485) `pattern` matching whole keys. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. A pattern field is never optional and has no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
 
 <TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"], "clickhouse": ["a Tuple with names"]}}>
 
@@ -430,7 +430,7 @@ Each field is a slot with a `name`, or a `pattern` matching any key of that rege
   "kind": "struct",
   "fields": [
     { "name": "id", "type": { "kind": "integer", "bits": 64 } },
-    { "pattern": "^x-", "type": { "kind": "text" } }
+    { "pattern": "x-.*", "type": { "kind": "text" } }
   ],
   "extra": { "type": { "kind": "text" } }
 }
@@ -600,7 +600,7 @@ Every value carries its tag beside the value, even where the value is null. Unli
 
 A reference to a named type.
 
-Its `ref` is a JSON Pointer from the document's root into its top-level `types` object, beside `params` and `result`. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must name an entry in `types`, and no chain of refs alone may cycle back to itself. Reylo's engine doesn't emit refs yet.
+Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` object beside `params` and `result`. A name is letters, digits, `.`, `-` and `_`, so it needs no JSON Pointer escaping. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must target an entry in `types`, and no named type may be `null`. A type cannot cycle back to itself through refs, unions, and intersections alone. Reylo's engine doesn't emit refs yet.
 
 <TypeDef holds={["{ \"body\": \"hi\", \"replies\": [] }"]} types={{}}>
 

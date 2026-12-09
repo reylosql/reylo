@@ -298,10 +298,10 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
     use ColumnData::*;
     let label = ty.label.as_deref().unwrap_or_default();
     let ok = match (&ty.base().kind, value) {
-        (Kind::Integer(i), U8(_)) => i.bits == 8,
-        (Kind::Integer(i), I16(_)) => i.bits == 16,
-        (Kind::Integer(i), I32(_)) => i.bits == 32,
-        (Kind::Integer(i), I64(_)) => i.bits == 64,
+        (Kind::Integer(i), U8(_)) => i.bits == Some(8),
+        (Kind::Integer(i), I16(_)) => i.bits == Some(16),
+        (Kind::Integer(i), I32(_)) => i.bits == Some(32),
+        (Kind::Integer(i), I64(_)) => i.bits == Some(64),
         (Kind::Boolean(_), Bit(_)) => true,
         (Kind::Float(_), F32(_)) => label == "real" || label == "float",
         (Kind::Float(_), F64(_)) => label == "float",
@@ -364,11 +364,12 @@ fn sized_contradiction(ty: &Type, value: &ColumnData<'_>, text: &str) -> Option<
         }
         (Kind::Bytes(b), ColumnData::Binary(Some(bytes))) => b.size.as_ref().and_then(|size| length_contradiction(size, bytes.len() as u64, "bytes")),
         (Kind::ZonedDateTime(z), ColumnData::DateTimeOffset(Some(_))) => {
-            let allowed = tick_digits(&z.tick)?;
+            let tick = z.tick.as_deref()?;
+            let allowed = tick_digits(tick)?;
             let time = text.split('T').nth(1)?;
             let seconds = time.split(['+', '-']).next()?;
             let digits = seconds.split_once('.').map_or(0, |(_, f)| f.len());
-            (digits > allowed).then(|| format!("ticking by {} holds {text}", z.tick))
+            (digits > allowed).then(|| format!("ticking by {tick} holds {text}"))
         }
         _ => None,
     }
@@ -671,7 +672,7 @@ fn declaration(ty: &Type) -> String {
         _ => None,
     };
     let length = || size.map_or("max".to_string(), |n| n.to_string());
-    let scale = |tick: &str| tick_digits(tick).unwrap_or(7);
+    let scale = |tick: &Option<String>| tick.as_deref().and_then(tick_digits).unwrap_or(7);
     match (&ty.base().kind, label) {
         (Kind::Decimal(d), "decimal" | "numeric") => format!("{label}({}, {})", d.precision.unwrap_or(18), d.max_scale.unwrap_or(0)),
         (_, "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary") => format!("{label}({})", length()),

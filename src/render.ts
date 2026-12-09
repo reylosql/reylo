@@ -67,7 +67,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // A Postgres row value, and a geometric type, is an object of its fields, each as a column
       // of its type is (src/values.ts), and so is a ClickHouse tuple whose elements have names. Of
       // two fields of one name the object keeps the last, as the decoder does.
-      if (dialect === "postgres" || dialect === "clickhouse") return t.fields.length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
+      if (dialect === "postgres" || dialect === "clickhouse") return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
       break;
     // A JSON value: the JSON its schema describes, what a statement built as its database writes
     // it or what a CHECK admits, or any JSON.
@@ -407,7 +407,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     if (t.kind === "array") {
       return `${grouped(slot(t.element))}[]`;
     }
-    if (t.kind === "struct") return t.fields.length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${slot(f)}`).join("; ")} }` : "Record<never, never>";
+    if (t.kind === "struct") return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${slot(f)}`).join("; ")} }` : "Record<never, never>";
     if (t.kind === "tuple") return `[${t.elements.map(slot).join(", ")}]`;
     if (kind === "int8") return "number | bigint";
   }
@@ -439,7 +439,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // takes it, null where the field may be; a geometric type the object it returns.
   if (dialect === "postgres" && t.kind === "struct" && members === undefined && kind !== "text") {
     if (!isRowKind(kind)) return renderType(t, dialect, codecs);
-    return t.fields.length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
+    return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
   }
   if (dialect !== "sqlite") {
     if (kind === "int8") return "number | bigint | string";

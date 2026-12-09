@@ -225,7 +225,7 @@
           "minimum": 1
         },
         "unsigned": {
-          "description": "From 0 to 2^bits − 1.",
+          "description": "From 0, and up to 2^bits − 1 where `bits` is stated.",
           "const": true
         },
         "multiple_of": {
@@ -522,7 +522,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member whose text it is. Never itself an enum.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member that holds it. Never itself an enum.",
           "$ref": "#/$defs/Type"
         },
         "values": {
@@ -723,7 +723,7 @@
           "pattern": "^P(?:[0-9]+M(?:[0-9]+D)?(?:T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))?|[0-9]+D(?:T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))?|T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\\.[0-9]+)?S)?|[0-9]+(?:\\.[0-9]+)?S))$"
         },
         "tick": {
-          "description": "The time part's smallest step, written exactly when `max` has a time part.",
+          "description": "The time part's smallest step: with a `max`, written exactly when that `max` has a time part; with none, absent where the source states no step.",
           "type": "string"
         },
         "infinity": {
@@ -1241,6 +1241,14 @@
       "properties": {
         "kind": {
           "const": "null"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
@@ -1276,6 +1284,14 @@
       "properties": {
         "kind": {
           "const": "unknown"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
@@ -1291,9 +1307,17 @@
           "const": "ref"
         },
         "ref": {
-          "description": "`#/types/` and the name, each `~` written `~0` and each `/` written `~1`.",
+          "description": "`#/types/` and the type's name.",
           "type": "string",
-          "pattern": "^#/types/"
+          "pattern": "^#/types/[A-Za-z0-9._-]+$"
+        },
+        "ext": {
+          "description": "A tool's own facts, by its namespace: `{ \"heyapi\": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know.",
+          "type": "object",
+          "propertyNames": {
+            "title": "namespace"
+          },
+          "additionalProperties": {}
         }
       },
       "required": [
@@ -1343,10 +1367,16 @@
           "$ref": "#/$defs/TableType"
         },
         "types": {
-          "description": "The named types its `ref`s point to, by name. Present only where a type refers to one.",
+          "description": "The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot.",
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/Type"
+            "$ref": "#/$defs/Type",
+            "not": {
+              "$ref": "#/$defs/NullType"
+            }
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9._-]+$"
           }
         },
         "capabilities": {
@@ -1472,7 +1502,7 @@
       ],
       "properties": {
         "pattern": {
-          "description": "The keys this field covers: every key the pattern matches, in the dialect of a text's `pattern`.",
+          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`.",
           "type": "string"
         },
         "title": {

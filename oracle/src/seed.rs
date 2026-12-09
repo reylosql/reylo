@@ -1078,9 +1078,9 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
             _ => None,
         },
         Kind::Decimal(decimal) => decimal_contradiction(decimal, text),
-        Kind::Time(time) => fraction_contradiction(&time.tick, text),
-        Kind::DateTime(dt) => fraction_contradiction(&dt.tick, text),
-        Kind::Instant(instant) => fraction_contradiction(&instant.tick, text),
+        Kind::Time(time) => fraction_contradiction(time.tick.as_deref()?, text),
+        Kind::DateTime(dt) => fraction_contradiction(dt.tick.as_deref()?, text),
+        Kind::Instant(instant) => fraction_contradiction(instant.tick.as_deref()?, text),
         Kind::Duration(duration) => interval_contradiction(duration, text),
         // A bit string's length is its bits (`bit(7)`, `varbit(5)`), and a vector's its elements.
         Kind::Array(ArrayType { size: Some(size), .. }) if matches!(ty.label.as_deref(), Some("bit" | "varbit")) => length_contradiction(size, text.chars().count() as u64, "bits"),
@@ -1255,16 +1255,14 @@ pub(crate) fn fact_contradiction(ty: &Type, text: &str) -> Option<String> {
 /// holds anything.
 fn width_contradiction(i: &reylo_engine_core::types::IntegerType, text: &str) -> Option<String> {
     use std::cmp::Ordering::{Greater, Less};
-    if i.bits == 0 || i.bits > 128 {
-        return None;
-    }
+    let bits = i.bits.filter(|bits| (1..=128).contains(bits))?;
     let (min, max) = if i.unsigned {
-        ("0".to_string(), (u128::MAX >> (128 - i.bits)).to_string())
+        ("0".to_string(), (u128::MAX >> (128 - bits)).to_string())
     } else {
-        ((i128::MIN >> (128 - i.bits)).to_string(), (i128::MAX >> (128 - i.bits)).to_string())
+        ((i128::MIN >> (128 - bits)).to_string(), (i128::MAX >> (128 - bits)).to_string())
     };
     let signed = if i.unsigned { "an unsigned" } else { "a signed" };
-    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {}-bit integer holds {text}", i.bits))
+    (decimal_cmp(text, &min) == Some(Less) || decimal_cmp(text, &max) == Some(Greater)).then(|| format!("typed as {signed} {bits}-bit integer holds {text}"))
 }
 
 /// Two plain decimals in text compared exactly; `None` where either is not one, as a non-finite
@@ -1370,7 +1368,8 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
 
 /// Why an interval's text has a part its type leaves out, or is finer than its tick, if it does.
 fn interval_contradiction(duration: &DurationType, text: &str) -> Option<String> {
-    let has_days = duration.max.split('T').next().is_some_and(|date| date.contains('D'));
+    // A duration of no stated max may carry any part, at any step.
+    let has_days = duration.max.as_deref().is_none_or(|max| max.split('T').next().is_some_and(|date| date.contains('D')));
     if !has_days && text.contains("day") {
         return Some(format!("typed without days holds {text}"));
     }
@@ -1379,7 +1378,7 @@ fn interval_contradiction(duration: &DurationType, text: &str) -> Option<String>
     let zero = hours.trim_start_matches('-').chars().all(|c| c == '0') && minutes == "00" && seconds.chars().all(|c| c == '0' || c == '.');
     // A duration has a tick exactly when it has a time part.
     let Some(tick) = &duration.tick else {
-        return (!zero).then(|| format!("typed without a time holds {text}"));
+        return (duration.max.is_some() && !zero).then(|| format!("typed without a time holds {text}"));
     };
     let fraction = seconds.split_once('.').map_or(0, |(_, f)| f.len());
     let whole_seconds = seconds.split('.').next().unwrap_or("");

@@ -169,8 +169,10 @@ impl CheckFacts {
         let Type { kind, label, comment, title, ext } = ty;
         let kind = match kind {
             Kind::Integer(mut i) => {
-                let lowest = if i.unsigned { 0 } else { -(1i128 << (i.bits.min(127) - 1)) };
-                let highest = if i.unsigned { (1i128 << i.bits.min(126)) - 1 } else { (1i128 << (i.bits.min(127) - 1)) - 1 };
+                // A width of none, or past i128's, reaches as far as i128 does.
+                let bits = i.bits.unwrap_or(128);
+                let lowest = if i.unsigned { 0 } else { -(1i128 << (bits.min(127) - 1)) };
+                let highest = if i.unsigned { (1i128 << bits.min(126)) - 1 } else { (1i128 << (bits.min(127) - 1)) - 1 };
                 let whole = |bound: &Option<(String, bool)>, step: i128| bound.as_ref().and_then(|(v, exclusive)| Some(v.parse::<i128>().ok()? + if *exclusive { step } else { 0 }));
                 let (min, max) = (whole(&self.min, 1), whole(&self.max, -1));
                 if min.unwrap_or(lowest) > max.unwrap_or(highest) {

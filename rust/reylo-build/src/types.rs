@@ -413,11 +413,11 @@ impl Types {
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), false),
             Kind::Integer(i) => match (i.bits, i.unsigned) {
-                (8, false) => (quote!(i8), false),
-                (16, false) => (quote!(i16), false),
-                (32, false) => (quote!(i32), false),
-                (64, false) => (quote!(i64), false),
-                (32, true) if name == "oid" => {
+                (Some(8), false) => (quote!(i8), false),
+                (Some(16), false) => (quote!(i16), false),
+                (Some(32), false) => (quote!(i32), false),
+                (Some(64), false) => (quote!(i64), false),
+                (Some(32), true) if name == "oid" => {
                     self.serialize = false;
                     (quote!(::reylo::sqlx::postgres::types::Oid), false)
                 }
@@ -504,14 +504,14 @@ impl Types {
             Kind::Integer(_) if name == "year" => (quote!(u16), false),
             // sqlx reads an UNSIGNED column only into an unsigned integer, and a MEDIUMINT into 32 bits.
             Kind::Integer(i) => match (i.bits, i.unsigned) {
-                (8, false) => (quote!(i8), false),
-                (16, false) => (quote!(i16), false),
-                (24 | 32, false) => (quote!(i32), false),
-                (64, false) => (quote!(i64), false),
-                (8, true) => (quote!(u8), false),
-                (16, true) => (quote!(u16), false),
-                (24 | 32, true) => (quote!(u32), false),
-                (64, true) => (quote!(u64), false),
+                (Some(8), false) => (quote!(i8), false),
+                (Some(16), false) => (quote!(i16), false),
+                (Some(24 | 32), false) => (quote!(i32), false),
+                (Some(64), false) => (quote!(i64), false),
+                (Some(8), true) => (quote!(u8), false),
+                (Some(16), true) => (quote!(u16), false),
+                (Some(24 | 32), true) => (quote!(u32), false),
+                (Some(64), true) => (quote!(u64), false),
                 _ => return Err(self.unsupported(label, t, "")),
             },
             Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), false),

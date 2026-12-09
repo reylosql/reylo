@@ -404,6 +404,7 @@ fn column_kind(t: &Value, dialect: Dialect) -> String {
             }
             let fields: Vec<String> = items(&t["fields"])
                 .iter()
+                .filter(|f| f.get("name").is_some())
                 .map(|f| {
                     let kind = column_kind(&f["type"], dialect);
                     let delim = if self::kind(&f["type"]) == "array" && kind.ends_with("[]") { delimiter_of(&f["type"]["element"]["type"]) } else { None };
@@ -645,11 +646,11 @@ fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String {
         }
         "struct" => {
             if dialect == Dialect::Postgres || dialect == Dialect::Clickhouse {
-                let fields = items(&t["fields"]);
+                let fields = last_of_each_name(items(&t["fields"]));
                 if fields.is_empty() {
                     return "Record<never, never>".into();
                 }
-                let each: Vec<String> = last_of_each_name(fields)
+                let each: Vec<String> = fields
                     .into_iter()
                     .map(|f| {
                         let ty = render_type(&f["type"], dialect, codecs);
@@ -908,10 +909,12 @@ fn grouped(ts: &str) -> String {
     ts.into()
 }
 
-/// The last of each name, as an object keeps the last of two keys of one name.
-fn last_of_each_name(items: &[Value]) -> Vec<&Value> {
+/// The last of each name, as an object keeps the last of two keys of one name. A pattern field,
+/// which names no key, is left out, as `namedFields` leaves it out in src/engine-type.ts.
+fn last_of_each_name<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let items: Vec<&Value> = items.into_iter().filter(|item| item.get("name").is_some()).collect();
     let last: HashMap<String, usize> = items.iter().enumerate().map(|(i, item)| (item["name"].to_string(), i)).collect();
-    items.iter().enumerate().filter(|(i, item)| last[&item["name"].to_string()] == *i).map(|(_, item)| item).collect()
+    items.iter().enumerate().filter(|(i, item)| last[&item["name"].to_string()] == *i).map(|(_, item)| *item).collect()
 }
 
 /// The type a parameter accepts (src/render.ts, `renderParamType`).
@@ -934,11 +937,11 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         match self::kind(t) {
             "array" => return format!("{}[]", grouped(&slot(&t["element"]))),
             "struct" => {
-                let fields = items(&t["fields"]);
+                let fields = last_of_each_name(items(&t["fields"]));
                 if fields.is_empty() {
                     return "Record<never, never>".into();
                 }
-                let each: Vec<String> = last_of_each_name(fields).into_iter().map(|f| format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), slot(f))).collect();
+                let each: Vec<String> = fields.into_iter().map(|f| format!("{}: {}", ident(f["name"].as_str().unwrap_or_default()), slot(f))).collect();
                 return format!("{{ {} }}", each.join("; "));
             }
             "tuple" => return format!("[{}]", items(&t["elements"]).iter().map(slot).collect::<Vec<_>>().join(", ")),
@@ -982,11 +985,11 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         if !is_row_kind(&kind) {
             return render_type(t, dialect, codecs);
         }
-        let fields = items(&t["fields"]);
+        let fields = last_of_each_name(items(&t["fields"]));
         if fields.is_empty() {
             return "Record<never, never>".into();
         }
-        let each: Vec<String> = last_of_each_name(fields)
+        let each: Vec<String> = fields
             .into_iter()
             .map(|f| {
                 let ty = render_param_type(&f["type"], dialect, true, None, codecs);

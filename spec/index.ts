@@ -80,7 +80,7 @@ export interface IntegerType extends Base, InclusivelyBounded {
   kind: "integer";
   /** Its width in bits. Absent where the source states none. */
   bits?: number;
-  /** From 0 to 2^bits − 1. */
+  /** From 0, and up to 2^bits − 1 where `bits` is stated. */
   unsigned?: true;
   multiple_of?: string;
 }
@@ -205,7 +205,7 @@ export interface UuidType extends Base {
 /** One of a fixed list of values of `type`, in that type's canonical text: an enum's labels, a `CHECK (x IN (…))`, or a constant a statement writes. An enum of one value is a literal: `select 'user' as kind` is `{ kind: "enum", type: { kind: "text" }, values: [{ value: "user" }] }`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member whose text it is. Never itself an enum. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member that holds it. Never itself an enum. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
@@ -269,7 +269,7 @@ export interface DurationType extends Base {
   kind: "duration";
   /** The parts its values have, each at the largest magnitude it reaches, of either sign, as one ISO 8601 duration: months in `M`, days in `D`, then time in `H`, `M` and `S`, its minutes and seconds below 60. A part the type lacks is left out, and a part it has is never 0. A two's complement part reaches one unit further below zero than above it, so it is written at the negative side's magnitude: 32-bit months are `2147483648M`. Absent where the source states none: any part, at any magnitude. */
   max?: string;
-  /** The time part's smallest step, written exactly when `max` has a time part. */
+  /** The time part's smallest step: with a `max`, written exactly when that `max` has a time part; with none, absent where the source states no step. */
   tick?: string;
   /** Also holds infinity and -infinity. */
   infinity?: true;
@@ -399,6 +399,8 @@ export interface XmlFragment extends Base {
 /** The value that is always null, in a slot marked `nullable`: the field of a `json_build_object('a', null)`. */
 export interface NullType {
   kind: "null";
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** A type the source knows and the format does not structure: an extension's own type, or one that holds a value of any type, each carrying its own. Its `label` is all the format says; what a value looks like is the driver's to decide. */
@@ -410,13 +412,17 @@ export interface OpaqueType extends Base {
 /** Nothing is known about the values, but whether one may be null, which its slot says. */
 export interface UnknownType {
   kind: "unknown";
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`. It stands for that type wherever it appears, so a type may hold itself, as a comment holds its replies. */
 export interface RefType {
   kind: "ref";
-  /** `#/types/` and the name, each `~` written `~0` and each `/` written `~1`. */
+  /** `#/types/` and the type's name. */
   ref: string;
+  /** A tool's own facts, by its namespace: `{ "heyapi": { … } }`. None of them changes which values the type holds, and a consumer ignores a namespace it doesn't know. */
+  ext?: { [namespace: string]: unknown; };
 }
 
 /** What introspecting one statement returns. A tool may write keys of its own beside these, as `reylo analyze` writes the file a statement was read from. */
@@ -433,7 +439,7 @@ export interface StatementDescriptor {
   params: Param[];
   /** What the statement returns, a table: a row of columns per row, and its cardinality. A statement that returns one value is still a row of one column, which keeps the column's name. A row is an object keyed by its columns' names, which keeps only the last of two with one name, so a statement whose result repeats a name (`select a.id, b.id`) has a diagnostic at each later column of it, asking for another name with `as`. The name the database gives a column stands: Postgres calls `select 1`'s `?column?`. */
   result: TableType;
-  /** The named types its `ref`s point to, by name. Present only where a type refers to one. */
+  /** The named types its `ref`s point to, each by a name of letters, digits, `.`, `-` and `_`, as OpenAPI's component names are, which a ref writes as it is. A named type is never the `null` kind, which stands only in a nullable slot. */
   types?: { [keyword: string]: Type; };
   /** What running the statement may do, an upper bound: a flag it lacks, or a table it does not name, is something it cannot do, so a statement whose tables are all `read` and that has no flag only reads. Absent, nothing is said. */
   capabilities?: Capabilities;
@@ -477,7 +483,7 @@ export interface Field extends Slot {
 
 /** A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys. */
 export interface PatternField extends Slot {
-  /** The keys this field covers: every key the pattern matches, in the dialect of a text's `pattern`. */
+  /** The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`. */
   pattern: string;
   /** A short name for the field, as JSON Schema's `title`. */
   title?: string;
