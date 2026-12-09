@@ -268,9 +268,11 @@ fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
             Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
             _ => None,
         },
-        // SQLite writes a value as its storage class: a number or text; a blob is no JSON value.
+        // SQLite writes a value as its storage class: a number or text. A blob is no JSON value: a
+        // statement that writes one into a document fails, so no document holds one.
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Some(json!({"type": "number"})),
+            Kind::Bytes(_) => Some(Value::Bool(false)),
             Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => None,
             Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
             _ => Some(json!({})),
@@ -305,7 +307,13 @@ fn beside_infinity(text: Value, infinity: bool) -> Value {
 
 /// A GeoJSON geometry, as PostGIS and MySQL write a spatial value inside a document.
 fn geojson() -> Value {
-    json!({"type": "object", "properties": {"type": {"type": "string"}}, "required": ["type"], "additionalProperties": true, "$comment": "a GeoJSON geometry"})
+    json!({
+        "type": "object",
+        "properties": {"type": {"type": "string"}, "coordinates": {}, "geometries": {}, "bbox": {}, "crs": {}},
+        "required": ["type"],
+        "additionalProperties": false,
+        "$comment": "a GeoJSON geometry"
+    })
 }
 
 /// Binary data as MySQL writes it inside a document: `base64:type15:AQI=`, the number its protocol type.
@@ -877,8 +885,8 @@ mod tests {
         assert_eq!(float8().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!({"type": "number"}));
         // SQL Server writes binary data as base64.
         assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "byte", "contentEncoding": "base64"}));
-        // A blob is no JSON value SQLite writes, so a document holding one is no document.
-        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!({}));
+        // A blob is no JSON value SQLite writes, so no document holds one.
+        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!(false));
     }
 
     /// What the TypeScript printer once held in a table of its own, now the engine's: each value
