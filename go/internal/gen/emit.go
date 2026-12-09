@@ -359,6 +359,14 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
+	case (t.Kind == "date" || t.Kind == "datetime") && m.pkg.dialect == "mysql":
+		// MySQL's driver moves a time.Time to the zone its DSN names before it writes it.
+		m.pkg.uses["wallClockText"] = true
+		layout := "2006-01-02 15:04:05.999999"
+		if t.Kind == "date" {
+			layout = "2006-01-02"
+		}
+		return fmt.Sprintf("wallClockText(%s, %q)", field, layout)
 	case t.Kind == "date" || t.Kind == "datetime":
 		return use("wallClockArg", field)
 	case t.Kind == "duration":

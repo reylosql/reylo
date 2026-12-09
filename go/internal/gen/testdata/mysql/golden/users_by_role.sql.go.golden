@@ -42,7 +42,7 @@ const (
 
 // Run runs the statement and returns every row.
 func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, error) {
-	rows, err := db.QueryContext(ctx, usersByRoleSQL, q.Role, wallClockArg(q.Since))
+	rows, err := db.QueryContext(ctx, usersByRoleSQL, q.Role, wallClockText(q.Since, "2006-01-02 15:04:05.999999"))
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +51,7 @@ func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRoleRow, error] {
-	return each(ctx, db, usersByRoleSQL, []any{q.Role, wallClockArg(q.Since)}, scanUsersByRoleRow)
+	return each(ctx, db, usersByRoleSQL, []any{q.Role, wallClockText(q.Since, "2006-01-02 15:04:05.999999")}, scanUsersByRoleRow)
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {

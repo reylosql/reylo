@@ -4,7 +4,6 @@ package db
 
 import (
 	"context"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -21,9 +20,9 @@ type DatesInJSONRow struct {
 
 // DatesInJSONDoc is the object in the column doc.
 type DatesInJSONDoc struct {
-	D  string    `json:"d"`
-	Ts string    `json:"ts"`
-	Tz time.Time `json:"tz"`
+	D  string `json:"d"`
+	Ts string `json:"ts"`
+	Tz string `json:"tz"`
 }
 
 // Run runs the statement and returns its one row.

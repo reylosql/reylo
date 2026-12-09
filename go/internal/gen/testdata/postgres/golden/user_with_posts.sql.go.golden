@@ -4,7 +4,6 @@ package db
 
 import (
 	"context"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -36,9 +35,9 @@ type UserWithPostsProfile struct {
 
 // UserWithPostsPost is each element of the column posts.
 type UserWithPostsPost struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	PublishedAt *time.Time `json:"published_at"`
+	ID          int64   `json:"id"`
+	Title       string  `json:"title"`
+	PublishedAt *string `json:"published_at"`
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.

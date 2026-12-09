@@ -34,7 +34,7 @@ type JSONValuesDoc struct {
 	N      JSONFloat      `json:"n"`
 	I      JSONFloat      `json:"i"`
 	F      JSONFloat      `json:"f"`
-	B      string         `json:"b"`
+	B      JSONBytes      `json:"b"`
 	Iv     string         `json:"iv"`
 	IP     string         `json:"ip"`
 	Amount pgtype.Numeric `json:"amount"`

@@ -46,6 +46,7 @@ type Type struct {
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`
 	Element      *Slot       `json:"element"`
+	Of           *Type       `json:"type"` // an enum's: the kind its values are
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
 	Content      *Slot       `json:"content"`

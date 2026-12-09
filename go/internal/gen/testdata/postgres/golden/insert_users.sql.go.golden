@@ -24,10 +24,10 @@ type InsertUsersRow struct {
 
 // InsertUsersUser is each element of the parameter :users.
 type InsertUsersUser struct {
-	Email  string  `json:"email"`
-	Name   string  `json:"name"`
-	Bio    *string `json:"bio,omitempty"`
-	Avatar *string `json:"avatar,omitempty"`
+	Email  string     `json:"email"`
+	Name   string     `json:"name"`
+	Bio    *string    `json:"bio,omitempty"`
+	Avatar *JSONBytes `json:"avatar,omitempty"`
 }
 
 // Run runs the statement and returns every row.

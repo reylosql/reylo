@@ -5,12 +5,14 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -88,6 +90,27 @@ const (
 	UserRoleAdmin  UserRole = "admin"
 	UserRoleMember UserRole = "member"
 )
+
+// JSONBytes is a bytea inside a JSON document Postgres builds or reads: the text \x and its hex,
+// as Postgres writes it there and reads it back.
+type JSONBytes []byte
+
+func (b *JSONBytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(s, "\\x") {
+		return fmt.Errorf("reylo: %q is no bytea in hex", s)
+	}
+	v, err := hex.DecodeString(s[2:])
+	*b = v
+	return err
+}
+
+func (b JSONBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal("\\x" + hex.EncodeToString(b))
+}
 
 // JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
 // SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.

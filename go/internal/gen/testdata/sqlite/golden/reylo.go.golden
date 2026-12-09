@@ -90,6 +90,8 @@ func each[T any](ctx context.Context, db DBTX, query string, args []any, scan fu
 		}
 		if err := rows.Err(); err != nil {
 			yield(zero, err)
+		} else if err := rows.Close(); err != nil {
+			yield(zero, err)
 		}
 	}
 }

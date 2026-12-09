@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"time"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -24,13 +25,13 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	bio := "hi"
-	avatar := `\x00ff`
+	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
 	// A rows parameter's bytea travels as the text Postgres reads, and a nil one inserts nothing.
-	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff" {
+	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff\\0" {
 		t.Fatalf("avatar %v %v", a, err)
 	}
 	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
@@ -38,7 +39,7 @@ func TestPgx(t *testing.T) {
 	}
 	// Inside a document, each value is the JSON Postgres writes there.
 	j, err := pgdb.JSONValuesQuery{Label: json.RawMessage(`"{\"admin\":true}"`), ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || j.Doc.B != `\x00ff` || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
+	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
 		t.Fatalf("json values %+v %v", j, err)
 	}
 	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {
@@ -59,7 +60,9 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
 	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)
-	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || d.Doc.Tz.Nanosecond() != 500000000 {
+	// A timestamptz inside a document is its text in the session's time zone.
+	tz, _ := time.Parse(time.RFC3339Nano, d.Doc.Tz)
+	if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) {
 		t.Fatalf("dates %+v %v", d, err)
 	}
 	// One batch: a write, a read and a count, each typed.

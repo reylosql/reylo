@@ -225,17 +225,49 @@ func (j jsonValue) Value() (driver.Value, error) {
 	return string(b), err
 }
 `},
-	"jsonOrNull": {imports: []string{"database/sql/driver", "reflect"}, needs: []string{"jsonArg"}, src: `// jsonOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map.
-func jsonOrNull(v any) driver.Valuer {
+	"jsonOrNull": {imports: []string{"reflect"}, needs: []string{"jsonArg"}, src: `// jsonOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
+// untyped nil, which every driver binds as NULL.
+func jsonOrNull(v any) any {
 	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
-		return nullValue{}
+		return nil
 	}
 	return jsonValue{v}
 }
+`},
+	"wallClockText": {imports: []string{"time"}, src: `// wallClockText binds a date or a time with no zone as the text of the value's own wall clock, in
+// layout, which MySQL's driver writes as it is, whatever zone its DSN names, or nil for a nil pointer.
+func wallClockText[T time.Time | *time.Time](v T, layout string) any {
+	switch v := any(v).(type) {
+	case time.Time:
+		return v.Format(layout)
+	case *time.Time:
+		if v != nil {
+			return v.Format(layout)
+		}
+	}
+	return nil
+}
+`},
+	"JSONBytes": {imports: []string{"encoding/hex", "encoding/json", "fmt", "strings"}, src: `// JSONBytes is a bytea inside a JSON document Postgres builds or reads: the text \x and its hex,
+// as Postgres writes it there and reads it back.
+type JSONBytes []byte
 
-type nullValue struct{}
+func (b *JSONBytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(s, "\\x") {
+		return fmt.Errorf("reylo: %q is no bytea in hex", s)
+	}
+	v, err := hex.DecodeString(s[2:])
+	*b = v
+	return err
+}
 
-func (nullValue) Value() (driver.Value, error) { return nil, nil }
+func (b JSONBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal("\\x" + hex.EncodeToString(b))
+}
 `},
 	"orEmpty": {src: `// orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func orEmpty[S ~[]E, E any](s S) S {

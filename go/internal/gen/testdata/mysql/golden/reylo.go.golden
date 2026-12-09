@@ -93,6 +93,8 @@ func each[T any](ctx context.Context, db DBTX, query string, args []any, scan fu
 		}
 		if err := rows.Err(); err != nil {
 			yield(zero, err)
+		} else if err := rows.Close(); err != nil {
+			yield(zero, err)
 		}
 	}
 }
@@ -252,18 +254,16 @@ func text(src any) (string, error) {
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
 
-// wallClockArg binds a date or a time with no zone as the value's own wall clock, written as UTC so
-// that no driver moves it to another zone first, or nil for a nil pointer.
-func wallClockArg[T time.Time | *time.Time](v T) any {
-	var t time.Time
+// wallClockText binds a date or a time with no zone as the text of the value's own wall clock, in
+// layout, which MySQL's driver writes as it is, whatever zone its DSN names, or nil for a nil pointer.
+func wallClockText[T time.Time | *time.Time](v T, layout string) any {
 	switch v := any(v).(type) {
 	case time.Time:
-		t = v
+		return v.Format(layout)
 	case *time.Time:
-		if v == nil {
-			return nil
+		if v != nil {
+			return v.Format(layout)
 		}
-		t = *v
 	}
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	return nil
 }

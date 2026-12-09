@@ -35,7 +35,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "exactlyOne", "collect", "closeRows")
 	}
-	shared = append(shared, "jsonValue", "nullValue")
+	shared = append(shared, "jsonValue")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -160,6 +160,11 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		m.file.imports["time"] = true
 		return "time.Time", nil
 	case "enum":
+		if t.Of != nil && t.Of.Kind != "text" {
+			// Constants of a number or a boolean, `select 1 as one`: the value is its kind's, which no
+			// driver reads into a string type.
+			return m.goType(t.Of, at)
+		}
 		return m.enumType(t, at.name)
 	case "array":
 		if t.Element == nil {
@@ -242,12 +247,13 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 	case t.Kind == "decimal" && !postgres:
 		m.file.imports["encoding/json"] = true
 		return "json.Number", true
-	case isSet(t):
-		// MySQL writes a SET as its members joined by commas.
+	case isSet(t), !postgres && t.Kind == "array" && t.Label == "bit":
+		// MySQL writes a SET as its members joined by commas, and a BIT as its base64.
 		return "string", true
-	case t.Kind == "instant" && postgres:
-		// ISO 8601 with its offset, which time.Time reads.
-		return "", false
+	case t.Kind == "bytes" && postgres:
+		// Postgres writes a bytea as \x and its hex, and reads one back from that text.
+		m.pkg.uses["JSONBytes"] = true
+		return "JSONBytes", true
 	}
 	switch t.Kind {
 	case "bytes", "date", "datetime", "time", "instant", "zoned_datetime", "duration", "range", "multirange", "xml":
@@ -274,9 +280,13 @@ func (m *mapper) unread(t *Type, at place) string {
 	case postgresText(t) && t.Kind != "integer":
 		// pgx has no codec for most of these, or one that fills its own types alone.
 		return label
-	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum":
-		// An array of a type pgx doesn't know until the program registers it.
+	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum" && t.Element.Type.Label != "":
+		// An array of an enum type, which pgx doesn't know until the program registers it; an
+		// array of text a CHECK narrows is no such type.
 		return "an array of the enum " + t.Element.Type.Label
+	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "json":
+		// pgx reads each element with its own JSON codec, which gives a text element its raw JSON.
+		return "an array of JSON documents (aggregate them into one with json_agg)"
 	case t.Kind == "struct" && !at.param:
 		// A composite value, which pgx reads only into a type the program registers.
 		return "the composite " + label
