@@ -55,3 +55,6 @@ CREATE TABLE t0_590 (c0 Nullable(Int32)) ENGINE = MergeTree ORDER BY tuple();
 
 -- crossed_bounds.sql (--generate clickhouse --seed 48368210480 --case 1097): a BETWEEN whose lower bound, a parameter, passes what the UInt8 max(1) can be folds to 0, its aggregates with it.
 CREATE TABLE t1_1097 (c0 Array(Int32)) ENGINE = Memory;
+
+-- tuple_compared.sql: a tuple compared with a parameter's becomes, once the parameter is a value, an AND of its parts' comparisons, which folds to 0 with its aggregates where a part passes what the UInt8 column can be.
+CREATE TABLE t2_tuple (c0 UInt8) ENGINE = Memory;

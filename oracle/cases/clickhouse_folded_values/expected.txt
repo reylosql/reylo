@@ -17,3 +17,4 @@ nested_bool_branch.sql: many (p2: String(UTF-8, ill-formed), p3: String(UTF-8, i
 null_branch.sql: many (p1: Float64) -> { c0: UInt8, c1: Float64?, c2: UInt8, c3: UInt8 }
 null_decimal_branch.sql: many (p1: Int64) -> { c0: Decimal(19,2)?, c1: Bool, c2: UInt8[], c3: UInt8 }
 parameter_branch.sql: many (p1: Bool) -> { c0: Float64 }
+tuple_compared.sql: many (p1: (Int16, Int16)) -> { c0: UInt8 }
