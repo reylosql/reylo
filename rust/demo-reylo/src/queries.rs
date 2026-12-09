@@ -280,3 +280,11 @@ pub mod halfvec_from_text {
         pub v: String,
     }
 }
+
+/// A domain over each of them, read as its base type.
+#[reylo::query("select addr, net, mac, flags, mask, half, embedding from domained where id = :id")]
+pub mod get_domained {}
+
+/// A domain over each of them, bound as its base type: the cidr one declared a cidr.
+#[reylo::query("update domained set addr = :addr, net = :net, mac = :mac, flags = :flags, mask = :mask, half = :half, embedding = :embedding where id = :id")]
+pub mod set_domained {}

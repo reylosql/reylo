@@ -206,5 +206,24 @@ async fn main() -> Result<(), sqlx::Error> {
     let shown = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&pool).await?.shown;
     assert!(format!("{shown:?}").contains("[1,2]"), "{shown:?}");
     println!("29. halfvec     {:?}", half.to_vec());
+
+    let d = get_domained::Query { id: 1 }.run(&pool).await?.expect("domained 1");
+    let (addr, net, mac): (IpNetwork, IpNetwork, MacAddress) = (d.addr, d.net, d.mac);
+    let (flags, mask, half, embedding): (&BitVec, &BitVec, &pgvector::HalfVector, &pgvector::Vector) = (&d.flags, &d.mask, &d.half, &d.embedding);
+    assert_eq!((addr.to_string(), net.to_string(), mac.to_string()), ("10.0.0.5/8".into(), "10.0.0.0/8".into(), "08:00:2B:01:02:03".into()));
+    assert_eq!((flags.len(), mask.len(), half.to_vec().len(), embedding.to_vec()), (3, 2, 3, vec![1.0, 2.5, -3.0]));
+    let set = |addr: IpNetwork, net: IpNetwork| set_domained::Query { addr, net, mac, flags: flags.clone(), mask: mask.clone(), half: half.clone(), embedding: embedding.clone(), id: 1 };
+    let mut tx = pool.begin().await?;
+    assert_eq!(set(addr, net).run(&mut *tx).await?, 1);
+    tx.rollback().await?;
+    // The domain's own check, run by the database: an IPv6 address refused.
+    let mut tx = pool.begin().await?;
+    assert!(set("::1".parse().expect("an address"), net).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    // A cidr domain bound as a cidr: host bits refused, not zeroed.
+    let mut tx = pool.begin().await?;
+    assert!(set(addr, "10.0.0.5/8".parse().expect("a network")).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    println!("30. domains     {d:?}");
     Ok(())
 }

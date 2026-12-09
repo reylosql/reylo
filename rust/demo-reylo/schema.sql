@@ -23,3 +23,13 @@ create table hosts (id int primary key, addr inet not null, net cidr, mac macadd
 insert into hosts values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '{192.168.0.0/16}'), (2, '::1', null, '00:00:00:00:00:01', B'000', null, '{}');
 create table halves (id int primary key, half halfvec(3) not null);
 insert into halves values (1, '[1,2.5,-3]'), (2, '[0,0,1]');
+-- A domain over each, typed as its base, its own check run by the database.
+create domain address as inet check (family(value) = 4);
+create domain network as cidr;
+create domain hardware as macaddr;
+create domain flag_bits as bit(3);
+create domain mask_bits as varbit;
+create domain half_embedding as halfvec(3);
+create domain embedding as vector(3);
+create table domained (id int primary key, addr address not null, net network not null, mac hardware not null, flags flag_bits not null, mask mask_bits not null, half half_embedding not null, embedding embedding not null);
+insert into domained values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '[1,2.5,-3]', '[1,2.5,-3]');

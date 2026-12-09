@@ -20,6 +20,7 @@ use crate::{Dates, Decimals, Dialect, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::types::{Kind, Type};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How a value at the bottom of a column's or a parameter's type is read and written.
@@ -358,6 +359,7 @@ impl Types {
 
     /// Whether the type's values are text, so that a parameter of it takes a `&str`.
     fn is_string(&self, t: &Type) -> bool {
+        let t = &*self.based(t);
         match (&t.kind, self.dialect) {
             (Kind::Text(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
@@ -368,6 +370,8 @@ impl Types {
     }
 
     fn value(&mut self, t: &Type, label: &str, at: Use) -> syn::Result<Shape> {
+        let based = self.based(t);
+        let t: &Type = &based;
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
                 let element = self.value(&a.element.ty, label, at)?;
@@ -599,12 +603,22 @@ impl Types {
         })
     }
 
-    /// A Postgres enum type, as against text whose values a CHECK or a constant lists, or a
-    /// domain over text: an enum type is named by its schema and is no domain.
+    /// A Postgres enum type, as against text whose values a CHECK or a constant lists: an enum
+    /// type is named by its schema, where a domain is already named by its base ([`Types::based`]).
     fn is_postgres_enum(&self, t: &Type) -> bool {
-        matches!(&t.kind, Kind::Enum(_))
-            && self.dialect == Dialect::Postgres
-            && t.label.as_deref().is_some_and(|n| n.contains('.') && !self.domains.contains_key(n))
+        matches!(&t.kind, Kind::Enum(_)) && self.dialect == Dialect::Postgres && t.label.as_deref().is_some_and(|n| n.contains('.'))
+    }
+
+    /// `t` named by its base type where it is a domain, which the analysis maps to its base: a
+    /// domain is its base's values under its own name, so every type picked by its name (a network
+    /// address, a vector, a geometric type, an enum type, an array type) is its base's, with its
+    /// base's codec, and the domain's checks run in the database. Every value passes through here,
+    /// an array's elements included, before its name is read.
+    fn based<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
+        match t.label.as_deref().and_then(|name| self.domains.get(name)) {
+            Some(base) => Cow::Owned(Type { label: Some(base.clone()), ..t.clone() }),
+            None => Cow::Borrowed(t),
+        }
     }
 
     /// An item's stand-in name, until [`Types::finish`] names it.
@@ -1411,6 +1425,57 @@ mod tests {
         assert_eq!(addr.encode(quote!(&self.addr)).to_string().replace(' ', ""), "::core::clone::Clone::clone(&self.addr)");
         // A cidr column is read as it is.
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
+    }
+
+    /// Each type picked by its name, behind a domain, as a column, a parameter and an array's
+    /// element: the domain's base's Rust type, decode type and binding.
+    #[test]
+    fn a_domain_is_typed_as_its_base_wherever_a_type_is_picked_by_name() {
+        use reylo_engine_core::types::{Field, MapType, Slot};
+        let on = Options { pgvector: true, networks: Some(Networks::IpNet), mac_address: true, bit_vec: true, ..Options::default() };
+        let point = || Type::structure(vec![Field::new("x", Type::double(), false), Field::new("y", Type::double(), false)]);
+        let net = || Type::union(vec![Type::bytes(), Type::bytes()]);
+        let bits = || Type::array(Slot::non_null(Type::boolean()));
+        let floats = |e: u32, m: u32| Type::array(Slot::non_null(Type::float(e, m)));
+        let hstore = Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None }));
+        let bases = [
+            ("inet", net()),
+            ("cidr", net()),
+            ("macaddr", Type::bytes()),
+            ("bit", bits()),
+            ("varbit", bits()),
+            ("extensions.vector", floats(8, 23)),
+            ("extensions.halfvec", floats(5, 10)),
+            ("point", point()),
+            ("polygon", Type::array(Slot::non_null(point().named("point")))),
+            ("circle", Type::structure(vec![Field::new("center", point(), false), Field::new("radius", Type::double(), false)])),
+            ("extensions.hstore", hstore),
+            ("money", Type::opaque("money")),
+            ("oid", Type::unsigned(32)),
+            ("bytea", Type::bytes()),
+            ("_int4", Type::array(Slot::nullable(Type::integer(32)))),
+            ("public.mood", Type::text_of(vec!["ok".into(), "sad".into()])),
+        ];
+        // A column, a parameter and an array parameter's element, each as its type, decode type and binding.
+        let typed = |domains: BTreeMap<String, String>, t: Type| {
+            let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
+            let column = types.column(&t, false, "c").map(|s| (s.ty().to_string(), s.decode_ty().to_string())).map_err(|e| e.to_string());
+            let param = types.param(&t, true, "p").map(|(s, _)| (s.ty().to_string(), s.encode(quote!(&self.p)).to_string())).map_err(|e| e.to_string());
+            let array = Type::array(Slot::non_null(t)).named("public._d");
+            let element = types.param(&array, false, "e").map(|(s, _)| (s.ty().to_string(), s.encode(quote!(&self.e)).to_string())).map_err(|e| e.to_string());
+            (column, param, element, types.serialize)
+        };
+        for (base, ty) in bases {
+            let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
+            let by_base = typed(BTreeMap::new(), ty.clone().named(base));
+            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok(), "{base}: {by_base:?}");
+            assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
+        }
+        // A cidr behind a domain is still bound declared a cidr.
+        let cidr = typed(BTreeMap::from([("public.d".to_string(), "cidr".to_string())]), net().named("public.d"));
+        assert!(cidr.1.unwrap().1.contains("PgCidr") && cidr.2.unwrap().1.contains("PgCidr"));
+        // A name the analysis maps to no base is its own, never its name without a schema.
+        assert!(typed(BTreeMap::new(), net().named("public.inet")).0.unwrap_err().contains("no Rust type for public.inet"));
     }
 
     #[test]
