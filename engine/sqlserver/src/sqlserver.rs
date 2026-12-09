@@ -252,6 +252,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: None,
         value: false,
         rewritten,
         sql_mode: None,

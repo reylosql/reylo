@@ -204,6 +204,33 @@ impl Column {
     }
 }
 
+/// What about a query a query written around it, which filters, sorts and pages its rows, would
+/// undo or could not take: an ORDER BY at its outermost level, whose order the query around it need
+/// not keep; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
+/// filters them; a locking clause, which would lock every row before the query around it filters
+/// and pages them; and a data-modifying WITH, which a database takes only at the top of a statement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Outer {
+    /// It ends with an ORDER BY.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub order: bool,
+    /// It ends with a LIMIT, an OFFSET or a FETCH.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub limit: bool,
+    /// It locks the rows it reads (`FOR UPDATE`, `FOR SHARE`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lock: bool,
+    /// It writes, in a WITH query that inserts, updates or deletes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
+    /// Where in the rewritten statement its last token ends, as a byte offset, where comments or
+    /// semicolons follow it ([`crate::lex::body_end`]): a query written around the statement takes
+    /// it up to there, since a semicolon can't stand inside the parentheses around it and SQLite
+    /// reads a block comment left open to the end of the text. Absent where only whitespace follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
@@ -238,6 +265,10 @@ pub struct Analysis {
     /// than one row, as `key` is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ordered: bool,
+    /// For a statement the engine read as a query, what about it a query written around it would
+    /// undo or could not take ([`Outer`]); absent for any other statement, and one it could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<Outer>,
     /// Whether the result is its one column's values, not rows that hold them: the statement's one
     /// column is an expression it gives no name, so the only name it has is one the database makes
     /// up ([`crate::analysis::names`]).
@@ -298,26 +329,6 @@ pub struct Analysis {
     pub places: Vec<Option<Place>>,
 }
 
-/// One round of the analysis of `sql`, as every host asks for it, the request protocol's [`call`]
-/// and the replay of a host that answers the engine itself ([`crate::replay`]): the file's text read
-/// as its database reads a statement, refused where it holds none, then the database's own round.
-pub(crate) fn analyze<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
-    let sql = unmarked(sql);
-    let sql = sql.as_ref();
-    if holds_no_statement(sql, D::DIALECT) {
-        let mut analysis = crate::analysis::bare_of(sql, D::DIALECT, vec![crate::analysis::diag(lex::no_statement(), 0, sql.trim_end().len(), 10)]);
-        finish(&mut analysis, sql, D::DIALECT);
-        return Response::Analysis { analysis };
-    }
-    match D::round(sql, answers) {
-        Response::Analysis { mut analysis } => {
-            finish(&mut analysis, sql, D::DIALECT);
-            Response::Analysis { analysis }
-        }
-        other => other,
-    }
-}
-
 /// The text of a `.sql` file saved as UTF-8 with a byte order mark, which opens it and is no part of
 /// the statement, with the mark read as blank space: three spaces in its three bytes, so that every
 /// offset into the text is still one into the file. An analysis and a lex read it so alike.
@@ -362,12 +373,41 @@ impl Analysis {
     }
 }
 
+/// One round of `D`'s analysis of `sql` over `answers`, and the analysis finished ([`finish`]), on
+/// the engine's stack: every walk of an analysis, the writing of the documents it builds as much
+/// as the passes over the statement's tree, is as deep as the statement nests, so none may run on
+/// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
+/// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
+/// as its database reads a statement (a byte order mark as blank space), and refused where it holds
+/// none, before the database's own round.
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> Response {
+    crate::stack::run(|| {
+        let sql = unmarked(sql);
+        let sql = sql.as_ref();
+        if holds_no_statement(sql, D::DIALECT) {
+            let mut analysis = crate::analysis::bare_of(sql, D::DIALECT, vec![crate::analysis::diag(lex::no_statement(), 0, sql.trim_end().len(), 10)]);
+            finish(&mut analysis, sql, D::DIALECT);
+            return Response::Analysis { analysis };
+        }
+        match D::round(sql, answers) {
+            Response::Analysis { mut analysis } => {
+                finish(&mut analysis, sql, D::DIALECT);
+                Response::Analysis { analysis }
+            }
+            other => other,
+        }
+    })
+}
+
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
 /// comment above the statement, where the statement writes each column's name, and each JSON
 /// document the statement builds as the JSON Schema of what the database writes there.
-pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
+fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
     analysis.write_documents(dialect);
+    if let Some(outer) = analysis.outer.as_mut() {
+        outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
+    }
     #[cfg(feature = "reading")]
     {
         let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
@@ -479,7 +519,7 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, mut answers, .. }) => {
                 D::unbundle(&mut answers);
-                analyze::<D>(&sql, &answers)
+                round::<D>(&sql, &answers)
             }
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },

@@ -1,6 +1,7 @@
 import { toAgentMarkdown } from 'darjeeling/remark-sections';
 import { hashOf, INFERENCE_CARD, nativeText, readModules, type Dialect, type Modules } from './remark-mapper.ts';
 import { DIALECTS } from './dialects.ts';
+import { readQueryModule } from '../../src/query-module.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 import { NO_PARAMS } from '../../src/query-module.ts';
 
@@ -40,9 +41,9 @@ function cardMarkdown(body: string, modules: Modules): string {
     const hash = hashOf(schema === undefined ? statement.text : `${schema}\n\0\n${statement.text}`);
     const module = modules[dialect]?.[statement.name]?.[hash];
     if (module === undefined) return body;
-    const params = /^export type Params = (.*);$/m.exec(module)?.[1];
-    const row = /^export type Row = (.*);$/m.exec(module)?.[1] ?? 'never';
-    const cardinality = /, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", QueryError> & \{/.exec(module)?.[1] ?? 'many';
+    const read = readQueryModule(module);
+    if (read === undefined) throw new Error(`a module lib/inference-card-markdown.ts cannot read:\n${module}`);
+    const { params, row, cardinality } = read;
     const types = [
       `// Params\n${params && params !== NO_PARAMS ? formatType(params, 64) : 'void'}`,
       `// Returns\n${formatType(resultType(row, cardinality), 64)}`,

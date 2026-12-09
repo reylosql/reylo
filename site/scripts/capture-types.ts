@@ -109,7 +109,7 @@ async function render(session: Session, source: string, written: string, sql: st
     const leading = leadingComment(written, project.dialect);
     const prose = leading.prose;
     const shown = statementAfter(written, leading);
-    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names }, columns, ordered });
+    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names, sqlDoc: docComment('', compiled.trim(), '', '  ') }, columns, ordered });
   };
   let names: string[] = [];
   try {
