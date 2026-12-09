@@ -4786,6 +4786,7 @@ on!(
     autovacuum_in_template1_moves_no_cache_key,
     an_object_added_to_template1_is_in_no_shadow,
     a_public_schema_that_grants_nothing_to_public_is_no_drift,
+    a_public_schema_that_grants_nothing_to_public_is_no_drift_for_a_role_that_is_no_superuser,
     an_object_the_comparison_does_not_read_is_not_a_match,
     a_failed_concurrent_index_leaves_nothing,
     a_database_with_its_own_sys_jobs_migrates_as_postgres,
@@ -8364,6 +8365,27 @@ mod adversarial {
     /// way has it (revoked here on the database itself, which is the same), is no drift: each shadow,
     /// a copy of template0, takes back template0's grant before it is given the target's.
     pub async fn a_public_schema_that_grants_nothing_to_public_is_no_drift(mut p: P) {
+        p.exec("revoke all on schema public from public").await;
+        p.file("20261027100000_t.sql", "create table t (id int);");
+        p.schema("create table t (id int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    }
+
+    /// The same, run as the role a hosted Postgres gives, which owns its database and is no
+    /// superuser: from Postgres 15 `public` is the database owner's, so the role takes back
+    /// template0's grant in each shadow it makes. On 14 `public` is the bootstrap superuser's in
+    /// every database, so no other role can change its grants in a shadow, and a target whose
+    /// `public` lost them is told apart.
+    pub async fn a_public_schema_that_grants_nothing_to_public_is_no_drift_for_a_role_that_is_no_superuser(mut p: P) {
+        if p.rows("select current_setting('server_version_num')::int >= 150000 as on").await[0].text("on") != "true" {
+            return;
+        }
+        p.changes_server().await;
+        p.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec(&format!("alter database {} owner to madv_hosted", p.name)).await;
+        p.url = as_role(&p.url, "madv_hosted");
         p.exec("revoke all on schema public from public").await;
         p.file("20261027100000_t.sql", "create table t (id int);");
         p.schema("create table t (id int);");
