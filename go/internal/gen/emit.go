@@ -18,6 +18,17 @@ type query struct {
 	desc   Descriptor
 }
 
+// declare takes the names the statement's file declares for itself: its Query, its Row, its SQL
+// constant and its row's scan function.
+func (q query) declare(p *pkg) error {
+	for _, n := range []string{q.name + "Query", q.name + "Row", unexported(q.name) + "SQL", "scan" + q.name + "Row"} {
+		if err := p.declare(n, q.source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // column is one column of a statement's row as the generated code reads it.
 type column struct {
 	slot  Slot
@@ -28,12 +39,10 @@ type column struct {
 // emitQuery writes one statement's Go file: the statement as a constant, a struct of its
 // parameters, a struct of its row, and Run (and All, for any number of rows) by its cardinality.
 func emitQuery(p *pkg, q query) ([]byte, error) {
-	f := newFile()
+	f := newFile(q.source)
 	m := &mapper{pkg: p, file: f, query: q.name}
 	f.imports["context"] = true
 	queryName, rowName := q.name+"Query", q.name+"Row"
-	f.names[queryName] = true
-	f.names[rowName] = true
 	sqlConst := unexported(q.name) + "SQL"
 
 	var params []string // "Field Type" lines

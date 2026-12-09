@@ -111,7 +111,7 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 		written += n
 	}
 	if failedDirs > 0 {
-		fmt.Fprintf(stderr, "%s: %d of %d packages not written\n", cmd, failedDirs, len(dirs))
+		fmt.Fprintf(stderr, "%s: %d of %s not written\n", cmd, failedDirs, count(len(dirs), "package"))
 		return 1
 	}
 	fmt.Fprintf(stdout, "%s: %s in %s, %s changed\n", cmd, count(len(files), "statement"), count(len(dirs), "package"), count(written, "file"))
@@ -120,10 +120,12 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 
 // Generate writes one package's files from its statements' descriptors, keyed by file name.
 func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
-	p := &pkg{name: pkgName, target: t, enums: map[string]*enum{}, uses: map[string]bool{}}
+	p := newPkg(pkgName, t)
 	outs := map[string][]byte{}
-	names := map[string]string{}
 	var errs []error
+	// Every statement's own names first, so that a type nested in one statement's row gives way to
+	// another statement's Query or Row rather than taking its name.
+	var queries []query
 	for i, path := range files {
 		d := descs[i]
 		if err := t.takes(d.Dialect.Name); err != nil {
@@ -133,19 +135,20 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 		if p.dialect == "" {
 			p.dialect = d.Dialect.Name
 		}
-		base := filepath.Base(path)
-		name := exported(strings.TrimSuffix(base, ".sql"))
-		if other, ok := names[name]; ok {
-			errs = append(errs, fmt.Errorf("%s and %s are both the Go type %s: rename one", other, path, name))
-			continue
-		}
-		names[name] = path
-		src, err := emitQuery(p, query{source: base, name: name, desc: d})
-		if err != nil {
+		q := query{source: filepath.Base(path), name: exported(strings.TrimSuffix(filepath.Base(path), ".sql")), desc: d}
+		if err := q.declare(p); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		outs[base+".go"] = src
+		queries = append(queries, q)
+	}
+	for _, q := range queries {
+		src, err := emitQuery(p, q)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(files[0]), q.source), err))
+			continue
+		}
+		outs[q.source+".go"] = src
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)

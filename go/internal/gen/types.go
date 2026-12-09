@@ -16,13 +16,41 @@ const (
 )
 
 // pkg is what one package's files share: the target, the database enums declared once in reylo.go,
-// and the helpers its statements use there.
+// the helpers its statements use there, and every name the package declares.
 type pkg struct {
 	name    string
 	target  target
 	dialect string
-	enums   map[string]*enum // by Go name
-	uses    map[string]bool  // helpers reylo.go declares, by name
+	enums   map[string]*enum  // by Go name
+	uses    map[string]bool   // helpers reylo.go declares, by name
+	names   map[string]string // each name the package declares, and what declares it
+}
+
+// newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
+func newPkg(name string, t target) *pkg {
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, names: map[string]string{}}
+	shared := []string{"DBTX", "atMostOne", "each"}
+	if t == pgx {
+		shared = append(shared, "Queued", "ErrNotRun")
+	} else {
+		shared = append(shared, "ErrTooManyRows", "exactlyOne", "collect", "jsonValue")
+		for h := range sqlHelpers {
+			shared = append(shared, h)
+		}
+	}
+	for _, n := range shared {
+		p.names[n] = "reylo.go"
+	}
+	return p
+}
+
+// declare takes name for by, or says what already declares it.
+func (p *pkg) declare(name, by string) error {
+	if other, ok := p.names[name]; ok && other != by {
+		return fmt.Errorf("%s would declare %s, which %s declares: rename one", by, name, other)
+	}
+	p.names[name] = by
+	return nil
 }
 
 type enum struct {
@@ -33,12 +61,12 @@ type enum struct {
 
 // file collects one generated file's imports and the types it declares beside its query.
 type file struct {
+	source  string // the .sql file's base name
 	imports map[string]bool
 	decls   []string
-	names   map[string]bool
 }
 
-func newFile() *file { return &file{imports: map[string]bool{}, names: map[string]bool{}} }
+func newFile(source string) *file { return &file{source: source, imports: map[string]bool{}} }
 
 // mapper writes the Go type of each slot of one statement.
 type mapper struct {
@@ -229,17 +257,17 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 	return goName, nil
 }
 
-// fresh is name, or name with a number after it where the file already declares name.
+// fresh is name, or name with a number after it where the package already declares name.
 func (m *mapper) fresh(name string) string {
-	if m.file.names[name] {
+	if _, ok := m.pkg.names[name]; ok {
 		for i := 2; ; i++ {
-			if n := fmt.Sprintf("%s%d", name, i); !m.file.names[n] {
-				name = n
+			if _, ok := m.pkg.names[fmt.Sprintf("%s%d", name, i)]; !ok {
+				name = fmt.Sprintf("%s%d", name, i)
 				break
 			}
 		}
 	}
-	m.file.names[name] = true
+	m.pkg.names[name] = m.file.source
 	return name
 }
 
@@ -254,6 +282,9 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 				return "", fmt.Errorf("the enums %s and %s are both the Go type %s", e.label, t.Label, goName)
 			}
 			return goName, nil
+		}
+		if err := m.pkg.declare(goName, "the enum "+t.Label); err != nil {
+			return "", err
 		}
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
