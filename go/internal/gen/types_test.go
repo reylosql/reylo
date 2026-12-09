@@ -122,6 +122,12 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
 		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
+		// What a CHECK's schema may admit: an integer of no stated range (1.0, or past 64 bits), text
+		// beside a number that is no float's NaN, and keys an object doesn't name.
+		{sqlLib, `{"type": "integer"}`, "json.Number"},
+		{sqlLib, `{"type": "integer", "minimum": 1}`, "json.Number"},
+		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
@@ -133,5 +139,14 @@ func TestSchemaType(t *testing.T) {
 		if !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s %s: got %q, want %q", c.target, c.schema, got, c.want)
 		}
+		if strings.Contains(got, "json.") && !m.file.imports["encoding/json"] {
+			t.Errorf("%s %s: %s without encoding/json imported", c.target, c.schema, got)
+		}
+	}
+	// A JSON value that may be null reads SQL's NULL and JSON's null both as nil.
+	m := &mapper{pkg: newPkg("db", sqlLib), file: newFile("q.sql"), query: "Q"}
+	doc := column{slot: Slot{Name: "doc", Type: &Type{Kind: "json", Schema: []byte(`{"type": ["string", "null"]}`)}}, field: "Doc", typ: "*string"}
+	if got, want := m.scan(doc), "reyloScanOrNil(&r.Doc, reyloParseJSON[*string])"; got != want {
+		t.Errorf("scan: got %q, want %q", got, want)
 	}
 }

@@ -120,6 +120,14 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		return mm.values != nil
 	}
+	nonFinite := func(mm schemaMember) bool {
+		for _, v := range mm.values {
+			if v != "NaN" && v != "Infinity" && v != "-Infinity" {
+				return false
+			}
+		}
+		return mm.values != nil
+	}
 	// Text beside a string, as an infinite date's `infinity` beside its date: the string.
 	if has("string") {
 		kept := members[:0:0]
@@ -151,7 +159,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			// A number that may be an integer or a float, as SQLite writes an INTEGER column's: as written.
 			m.file.imports["encoding/json"] = true
 			return "json.Number", nil
-		case number.kind == "number" && text(other):
+		case number.kind == "number" && nonFinite(other):
 			// A float beside the text of its NaN and infinities, as Postgres writes one.
 			m.pkg.uses["JSONFloat"] = true
 			return "JSONFloat", nil
@@ -171,7 +179,11 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	case "boolean":
 		return "bool", nil
 	case "integer":
-		return schemaInteger(mm.keywords), nil
+		t := schemaInteger(mm.keywords)
+		if t == "json.Number" {
+			m.file.imports["encoding/json"] = true
+		}
+		return t, nil
 	case "number":
 		switch mm.keywords.str("format") {
 		case "float":
@@ -250,9 +262,15 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 }
 
 // schemaObject is the Go type of an object: a struct of the keys it names, each one it may leave
-// out or that may be null a pointer; else a map of its other keys' values.
+// out or that may be null a pointer, where it holds no other key; a map of its other keys' values,
+// where it names none; and raw JSON for one that names keys and holds others, as a CHECK's schema
+// may, whose others a struct would drop.
 func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	keys := orderedKeys(n["properties"])
+	if len(keys) > 0 && strings.TrimSpace(string(n["additionalProperties"])) != "false" {
+		m.file.imports["encoding/json"] = true
+		return "json.RawMessage", nil
+	}
 	if len(keys) == 0 {
 		value := n["additionalProperties"]
 		if t := strings.TrimSpace(string(value)); t == "" || t == "true" || t == "false" {
@@ -314,9 +332,9 @@ func orderedKeys(raw json.RawMessage) []string {
 }
 
 // schemaInteger is the Go integer of the values an integer's JSON Schema admits: the one its width's
-// format names, which the engine writes for an integer inside a document; else an int64, as a
-// CHECK's schema reads, or a uint64 where its bounds need one; and a json.Number where they pass 64
-// bits.
+// format names, which the engine writes for an integer inside a document; else, where both its
+// bounds are written, an int64 or the uint64 they need; and a json.Number for one of no stated
+// range, as a CHECK's schema may write, which admits 1.0 and an integer past 64 bits.
 func schemaInteger(n schemaNode) string {
 	switch f := n.str("format"); f {
 	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
@@ -339,10 +357,10 @@ func schemaInteger(n schemaNode) string {
 	min, _, hasMin, minOK := bound("minimum")
 	_, maxU, hasMax, maxOK := bound("maximum")
 	switch {
-	case !minOK || !maxOK:
+	case !hasMin || !hasMax || !minOK || !maxOK:
 		return "json.Number"
-	case hasMax && maxU > math.MaxInt64:
-		if hasMin && min >= 0 {
+	case maxU > math.MaxInt64:
+		if min >= 0 {
 			return "uint64"
 		}
 		return "json.Number"

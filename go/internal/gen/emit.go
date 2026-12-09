@@ -293,6 +293,10 @@ func (m *mapper) scan(c column) string {
 		parse = fmt.Sprintf("%s[%s]", reader, base)
 	}
 	switch {
+	case reader == "reyloParseJSON" && base != c.typ:
+		// A JSON value that may be null: SQL's NULL and JSON's null are both nil.
+		m.pkg.uses["reyloScanOrNil"] = true
+		return fmt.Sprintf("reyloScanOrNil(%s, reyloParseJSON[%s])", dst, c.typ)
 	case base != c.typ:
 		m.pkg.uses["reyloScanIntoNull"] = true
 		return fmt.Sprintf("reyloScanIntoNull(%s, %s)", dst, parse)
