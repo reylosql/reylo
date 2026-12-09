@@ -2956,9 +2956,18 @@ impl<'a> Engine<'a> {
             return Some(Vec::new());
         }
         let spans = self.star_spans(sql, &reads, &places, trust)?;
+        // The subqueries joined LEFT on `true` that return exactly one row, which the join never
+        // pads with NULLs ([`infer::ItemQuery::paired`]).
+        let mut exact: HashSet<usize> = HashSet::new();
+        for (i, query) in queries.iter().enumerate().filter(|(i, q)| q.paired && read(*i)) {
+            if self.exactly_one(&query.sql, trust)? {
+                exact.insert(i);
+            }
+        }
         // An item an outer join nulls, but for a WHERE test strict in one of its columns that holds
-        // of NULL nowhere, its operands' types unread ([`witness_holds`]).
-        let nulled = |item: usize| queries[item].with.is_none() && queries[item].nulled && !queries[item].reduced.iter().any(|w| witness_holds(w, "", &[], trust));
+        // of NULL nowhere, its operands' types unread ([`witness_holds`]), or one paired with every
+        // row that returns exactly one.
+        let nulled = |item: usize| queries[item].with.is_none() && queries[item].nulled && !exact.contains(&item) && !queries[item].reduced.iter().any(|w| witness_holds(w, "", &[], trust));
         let answer = |item: usize, column: &ItemColumn| (queries[item].with.clone().filter(|_| queries[item].nulled), ItemColumn { nullable: column.nullable || nulled(item), ..column.clone() });
         // A column the item did not settle, of an item an outer join nulls by its place: NULL
         // wherever the join finds no row, whatever it reads. By its provenance it may be a column
@@ -3308,6 +3317,35 @@ impl<'a> Engine<'a> {
             if pending {
                 return None;
             }
+            // A scalar subquery is its one row's value where it returns exactly one row, as the
+            // row-count proof finds of it alone, and NULL only where that value is: what a describe
+            // of it over the statement's FROM says.
+            let subqueries = match infer::scalar_subqueries(sql).filter(|s| s.iter().any(Option::is_some)) {
+                Some(s) => crate::analysis::by_column(s, &self.places(sql, described.columns.len(), trust)?, described.columns.len(), None),
+                None => Vec::new(),
+            };
+            let mut pending = false;
+            for (col, subquery) in described.columns.iter_mut().zip(&subqueries) {
+                let Some((alone, around)) = subquery.as_ref().filter(|_| col.nullable) else { continue };
+                // The value is described only where the row count holds, which most scalar
+                // lookups do not.
+                match self.exactly_one(alone, trust) {
+                    Some(true) => match self.probe(around, trust) {
+                        Some(Some(settled)) => {
+                            if let [only] = settled.columns.as_slice() {
+                                col.nullable = only.nullable;
+                            }
+                        }
+                        Some(None) => {}
+                        None => pending = true,
+                    },
+                    Some(false) => {}
+                    None => pending = true,
+                }
+            }
+            if pending {
+                return None;
+            }
         }
         // A read of a JSON column at literal keys holds what the column's schema says is there:
         // that schema, or the strings it keeps a text read to.
@@ -3319,6 +3357,14 @@ impl<'a> Engine<'a> {
             }
         }
         Some(())
+    }
+
+    /// Whether the row-count proof finds that `sql`, a statement of its own, returns exactly one
+    /// row, under the catalog an analysis of it reads ([`catalog`]).
+    fn exactly_one(&self, sql: &str, trust: &Trust) -> Lazy<bool> {
+        let Ok(parsed) = analyze::analyze(sql) else { return Some(false) };
+        let catalog = catalog(self.host, &parsed.functions, &relations_of(Some(&parsed)))?;
+        Some(cardinality::exactly_one(sql, Dialect::Postgres, trust, &catalog).is_ok())
     }
 
     /// Describe a synthesized statement the way the main one is described, refinement included.

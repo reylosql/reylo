@@ -22,5 +22,5 @@ star_then_column.sql: many () -> { id: int8, inserted_at: timestamptz, payload: 
 two_stars.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, dag_id: int8?, j: jsonb ({ id: int8 })[]? } key (id)
 unnamed_subquery_beside.sql: many () -> { id: int8, inserted_at: timestamptz, payload: jsonb?, j: jsonb { id: int4 } } key (id)
 unnamed_subquery_star.sql: one () -> { j: jsonb { id: int4 } }
-values_row_star.sql: at_most_one () -> { column1: text(¬NUL)?, column2: text(¬NUL)?, column3: text(¬NUL)? }
+values_row_star.sql: one () -> { column1: text(¬NUL)?, column2: text(¬NUL)?, column3: text(¬NUL)? }
 with_renamed_duplicate.sql: many () -> { a: jsonb?, b: jsonb { n: int8 } }

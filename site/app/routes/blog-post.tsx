@@ -31,11 +31,29 @@ export default function BlogPost({ loaderData }: Route.ComponentProps<typeof loa
   return useMemo(() => <PostContent loaderData={loaderData} />, [loaderData]);
 }
 
+const APPENDIX_TOC_HASH_RE = /^#(?:upgrading\b|upgrading-|changelog$|all-changes$|contributors$)/i;
+
 /** A post under the site's top bar and footer, with an author byline and right-hand table of contents. */
 function PostContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, 'loaderData'>) {
   const { post, stars } = loaderData;
   const file = use(loadPost(post.path));
-  const toc = file.toc.filter((item) => item.depth <= 3);
+  const rawToc = file.toc.filter((item) => item.depth <= 3);
+  // On release posts, fold sub-headings under Upgrading / Changelog / Contributors out of the TOC
+  // and mark those trailing top-level sections as a quieter appendix group.
+  let inAppendix = false;
+  const toc = [];
+  for (const item of rawToc) {
+    if (item.depth === 2 && APPENDIX_TOC_HASH_RE.test(item.url)) {
+      inAppendix = true;
+      toc.push({ ...item, appendix: true });
+      continue;
+    }
+    if (inAppendix) {
+      if (item.depth === 2) toc.push({ ...item, appendix: true });
+      continue;
+    }
+    toc.push(item);
+  }
   return (
     <BlogPostView post={post} toc={toc.length < 2 ? [] : toc} stars={stars}>
       <file.default components={getMDXComponents()} />

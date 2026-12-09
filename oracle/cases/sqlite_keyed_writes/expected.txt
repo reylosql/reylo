@@ -4,7 +4,7 @@ delete_key_in_limit.sql: at_most_one (u: int64) -> { id: INTEGER }
 delete_key_in_many.sql: many (u: int64) -> { id: INTEGER }
 delete_key_max.sql: at_most_one () -> { id: INTEGER }
 insert_select_aggregate.sql: one () -> { id: INTEGER }
-insert_select_conflict.sql: at_most_one (id: unknown) -> { id: INTEGER }
+insert_select_conflict.sql: one (id: unknown) -> { id: INTEGER }
 insert_select_filtered.sql: at_most_one (id: unknown) -> { id: INTEGER }
 insert_select_ignore.sql: at_most_one (id: int64) -> { id: INTEGER }
 insert_select_joined.sql: at_most_one (id: int64, n: text(UTF-8, ill-formed)?, acct: int64) -> { id: INTEGER }

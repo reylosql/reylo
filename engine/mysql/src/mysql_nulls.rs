@@ -68,8 +68,8 @@ fn strict_args(name: &str, count: usize) -> Option<Strict> {
 
 /// The statement with every outer join inner whose null-extended rows a strict test rejects: a
 /// LEFT JOIN whose right side holds a column the test is strict in, and a RIGHT JOIN whose left
-/// side does. The tests are the WHERE's, and the ON clause of each inner join, which rejects such
-/// rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
+/// side does; and every LEFT JOIN that never null-extends ([`paired`]). The tests are the WHERE's,
+/// and the ON clause of each inner join, which rejects such rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
 /// Only a column qualified with the name of a FROM item counts, and only in a plain SELECT. `None`
 /// when no join changes.
 pub fn reduce(q: &Query) -> Option<Query> {
@@ -122,7 +122,7 @@ fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -
             }
             _ => Vec::new(),
         };
-        if nulled.iter().any(|n| quals.contains(n)) {
+        if nulled.iter().any(|n| quals.contains(n)) || paired(&item.joins[i]) {
             if let JoinOperator::Left(c) | JoinOperator::LeftOuter(c) | JoinOperator::Right(c) | JoinOperator::RightOuter(c) = &item.joins[i].join_operator {
                 item.joins[i].join_operator = JoinOperator::Inner(c.clone());
                 changed = true;
@@ -134,6 +134,30 @@ fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -
         changed |= nested(&mut item.joins[i].relation, &quals, scope);
     }
     changed | nested(&mut item.relation, &quals, scope)
+}
+
+/// Whether a LEFT JOIN never null-extends its right side: its ON holds whatever the rows, and the
+/// right side is a derived table of exactly one row, which every row of the left side pairs with
+/// (`left join (select count(*) as n from posts) c on true`, LATERAL too). It returns what an
+/// inner join returns.
+fn paired(join: &ast::Join) -> bool {
+    match (&join.join_operator, &join.relation) {
+        (JoinOperator::Left(JoinConstraint::On(on)) | JoinOperator::LeftOuter(JoinConstraint::On(on)), TableFactor::Derived { subquery, .. }) => always_holds(on) && crate::mysql::exactly_one(subquery).is_ok(),
+        _ => false,
+    }
+}
+
+/// Whether a condition holds whatever the rows: TRUE, or a number other than 0.
+fn always_holds(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => always_holds(inner),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Boolean(b) => *b,
+            ast::Value::Number(n, _) => n.parse::<f64>().is_ok_and(|n| n != 0.0),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &[String]) -> bool {
@@ -791,6 +815,17 @@ mod tests {
         assert!(reduced(sql).is_some());
         assert_eq!(crate::mysql::with_not_builtin(&["md5"], || reduced(sql)), None);
         assert_eq!(crate::mysql::with_not_builtin(&["md5"], || strict("md5(p.a) = 'x' and lower(p.b) = 'y'")), ["p.b"]);
+    }
+
+    #[test]
+    fn a_left_join_on_true_of_one_row_is_inner() {
+        assert!(reduced("select c.n from users u left join (select count(*) as n from posts) c on true").is_some_and(|q| !q.contains("LEFT")));
+        assert!(reduced("select c.n from users u left join lateral (select count(*) as n from posts p where p.user_id = u.id) c on 1").is_some_and(|q| !q.contains("LEFT")));
+        // An ON that can fail, a grouped count and a LIMIT that can remove the row null-extend.
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts) c on c.n > 0"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts group by user_id) c on true"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts limit 0) c on true"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts) c on 0"), None);
     }
 
     #[test]

@@ -53,8 +53,9 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, or a built-in
-                           generator
+  generate [generator]     Run generators from .reylo.yaml, a command after --,
+                           or a built-in generator
+    -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
   migrate <command>        Write, check and run migrations
@@ -72,11 +73,13 @@ Flags:
 
 pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...]
                       [--url <url>]
+       reylo generate [<file.sql | directory | 'glob'> ...] [--url <url>]
+                      -- <command> [<args>...]
        reylo generate <typescript | rust-sqlx>
                       [<file.sql | directory | 'glob'> ...] --out <file>
 
-Runs generators configured under `generators:` in .reylo.yaml, or a built-in
-generator.
+Runs generators configured under `generators:` in .reylo.yaml, a command passed
+after `--`, or a built-in generator.
 
 Generators:
   typescript                Each query as an export, with .run() and its types;
@@ -85,16 +88,19 @@ Generators:
   rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
                             writes them, for the crate's reylo dependency
 
-Third-party generators (configured in .reylo.yaml):
+Third-party generators (configured in .reylo.yaml, or passed after `--`):
   generators:
     zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
+  reylo generate 'queries/*.sql' -- node scripts/gen-zod.ts
 
 With no generator name, `reylo generate` runs every generator declared under
-`generators:`. Passing paths or globs scopes the `queries` array to matching
-.sql files and sets `scoped: true`. Each generator receives a one-shot NDJSON
-JSON-RPC 2.0 `generate` request on stdin carrying the database `schema` and
-analyzed `queries`, writes its own files, and replies with one JSON-RPC response
-line on stdout. Exits with 1 when any statement or generator fails.";
+`generators:`. Pass `-- <command> [<args>...]` to run one command directly with
+no .reylo.yaml required (using DATABASE_URL or --url). Passing paths or globs
+scopes the `queries` array to matching .sql files and sets `scoped: true`. Each
+generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin
+carrying the database `schema` and analyzed `queries`, writes its own files,
+and replies with one JSON-RPC response line on stdout. Exits with 1 when any
+statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
@@ -603,11 +609,14 @@ fn ci(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0"))
 }
 
-/// `reylo generate [generator] [paths...] [--url <url>] [--out <file>]`.
+/// `reylo generate [generator] [paths...] [--url <url>] [--out <file>] [-- <command> ...]`.
 fn generate_command(args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
         println!("{GENERATE_USAGE}");
         return 0;
+    }
+    if args.iter().any(|a| a == "--") {
+        return generators::run(args);
     }
     if let Some("typescript") = args.first().map(String::as_str) {
         eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");

@@ -5,7 +5,17 @@ export type BlogTocItem = {
   title: ReactNode;
   url: string;
   depth: number;
+  appendix?: boolean;
 };
+
+/** If a hash targets a heading inside a collapsed changelog `<details>`, open it before scrolling. */
+function openDrawerForHash(url: string) {
+  const id = url.startsWith('#') ? url.slice(1) : url;
+  if (!id) return;
+  const target = document.getElementById(id);
+  const drawer = target?.closest<HTMLDetailsElement>('details[data-appendix-drawer]');
+  if (drawer && !drawer.open) drawer.open = true;
+}
 
 /** Lucide's text-align-start, matching Darjeeling's docs TOC header. */
 function TocIcon({ className }: { className?: string }) {
@@ -96,14 +106,19 @@ function useActiveId(items: readonly BlogTocItem[]): string | null {
     };
 
     update();
+    openDrawerForHash(window.location.hash);
+    const onHash = () => {
+      openDrawerForHash(window.location.hash);
+      schedule();
+    };
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule, { passive: true });
-    window.addEventListener('hashchange', schedule);
+    window.addEventListener('hashchange', onHash);
     return () => {
       if (raf) window.cancelAnimationFrame(raf);
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
-      window.removeEventListener('hashchange', schedule);
+      window.removeEventListener('hashchange', onHash);
     };
   }, [ids]);
 
@@ -218,6 +233,7 @@ export function BlogToc({ items }: { items: readonly BlogTocItem[] }) {
               const id = idOf(item.url);
               const first = index === 0;
               const last = index === items.length - 1;
+              const firstAppendix = Boolean(item.appendix) && (index === 0 || !items[index - 1]?.appendix);
               const l1 = lineOffset(item.depth);
               const l0 = first ? l1 : lineOffset(items[index - 1]!.depth);
               const l2 = last ? l1 : lineOffset(items[index + 1]!.depth);
@@ -227,8 +243,17 @@ export function BlogToc({ items }: { items: readonly BlogTocItem[] }) {
                 <a
                   key={item.url}
                   href={item.url}
+                  onClick={() => openDrawerForHash(item.url)}
                   data-active={isActive ? 'true' : undefined}
-                  className={['bl-toc-item', first && 'bl-toc-item-first', last && 'bl-toc-item-last'].filter(Boolean).join(' ')}
+                  className={[
+                    'bl-toc-item',
+                    first && 'bl-toc-item-first',
+                    last && 'bl-toc-item-last',
+                    item.appendix && 'bl-toc-item-appendix',
+                    firstAppendix && 'bl-toc-item-appendix-start',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
                   style={{ paddingInlineStart: itemOffset(item.depth) }}
                 >
                   <svg
@@ -274,13 +299,31 @@ export function BlogTocMobile({ items }: { items: readonly BlogTocItem[] }) {
       {open ? (
         <nav className="bl-toc-mobile-panel" aria-label="On this page">
           <ul className="bl-toc-mobile-list">
-            {items.map((item) => (
-              <li key={item.url} className={item.depth > 2 ? 'bl-toc-mobile-sub' : undefined}>
-                <a href={item.url} onClick={() => setOpen(false)}>
-                  {item.title}
-                </a>
-              </li>
-            ))}
+            {items.map((item, index) => {
+              const firstAppendix = Boolean(item.appendix) && (index === 0 || !items[index - 1]?.appendix);
+              return (
+                <li
+                  key={item.url}
+                  className={[
+                    item.depth > 2 && 'bl-toc-mobile-sub',
+                    item.appendix && 'bl-toc-mobile-appendix',
+                    firstAppendix && 'bl-toc-mobile-appendix-start',
+                  ]
+                    .filter(Boolean)
+                    .join(' ') || undefined}
+                >
+                  <a
+                    href={item.url}
+                    onClick={() => {
+                      openDrawerForHash(item.url);
+                      setOpen(false);
+                    }}
+                  >
+                    {item.title}
+                  </a>
+                </li>
+              );
+            })}
           </ul>
         </nav>
       ) : null}

@@ -3606,6 +3606,10 @@ pub struct ItemQuery {
     /// such test holds of NULL nowhere, no row of the result is (the planner's outer-join
     /// reduction, which a table and a WITH query get by name).
     pub reduced: Vec<crate::analyze::Witness>,
+    /// Whether the one outer join that nulls this subquery is a LEFT JOIN on `true`, which pairs
+    /// every row of its left side with every row of the subquery: the subquery's columns are NULL
+    /// only where it returns no row, never where it returns exactly one.
+    pub paired: bool,
 }
 
 /// The columns of a FROM item the SQL settles ([`ItemQuery::known`]).
@@ -3905,9 +3909,19 @@ impl Items<'_> {
                     t if t == JoinType::JoinRight as i32 => (true, nulled),
                     _ => (true, true),
                 };
+                // A subquery joined LEFT on `true`, which no other outer join nulls: paired with every
+                // row of the left side ([`ItemQuery::paired`]).
+                let paired = j.jointype == JoinType::JoinLeft as i32
+                    && !nulled
+                    && matches!(j.rarg.as_deref().and_then(|r| r.node.as_ref()), Some(NodeEnum::RangeSubselect(_)))
+                    && matches!(j.quals.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::AConst(c)) if !c.isnull && matches!(&c.val, Some(protobuf::a_const::Val::Boolval(b)) if b.boolval));
                 self.read(j.larg.as_deref()?, left)?;
                 self.beside.extend(j.larg.as_deref().cloned());
+                let before = self.queries.len();
                 self.read(j.rarg.as_deref()?, right)?;
+                if paired && self.queries.len() == before + 1 {
+                    self.queries[before].paired = true;
+                }
                 self.beside = beside;
                 return Some(());
             }
@@ -3946,7 +3960,7 @@ impl Items<'_> {
                         NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_) => write_text(self.version, body, scope.as_ref())?,
                         _ => return None,
                     };
-                    Some(ItemQuery { sql, columns: names, with: Some(cte.ctename.clone()), nulled, known: None, ordinality: None, lateral: false, around: None, extra, reduced: Vec::new() })
+                    Some(ItemQuery { sql, columns: names, with: Some(cte.ctename.clone()), nulled, known: None, ordinality: None, lateral: false, around: None, extra, reduced: Vec::new(), paired: false })
                 });
                 let name = Some(alias(rv.alias.as_ref()).unwrap_or_else(|| rv.relname.clone()));
                 if cte.is_none() {
@@ -3960,7 +3974,7 @@ impl Items<'_> {
             Some(NodeEnum::RangeSubselect(r)) => {
                 let query = r.subquery.as_deref().and_then(as_select).and_then(|body| {
                     let around = r.lateral.then(|| Around::of(self.version, &self.beside, self.with)).flatten();
-                    Some(ItemQuery { sql: arm_text(self.version, body, self.with)?, columns: columns(r.alias.as_ref()), with: None, nulled, known: None, ordinality: None, lateral: r.lateral, around, extra: 0, reduced: Vec::new() })
+                    Some(ItemQuery { sql: arm_text(self.version, body, self.with)?, columns: columns(r.alias.as_ref()), with: None, nulled, known: None, ordinality: None, lateral: r.lateral, around, extra: 0, reduced: Vec::new(), paired: false })
                 });
                 (alias(r.alias.as_ref()), query)
             }
@@ -4002,7 +4016,7 @@ impl Items<'_> {
                     // A call that reads a column reads one of the items before it: the probe reads
                     // it over them, as the statement does.
                     let before = if reads_a_column(call) { self.before.as_deref().unwrap_or(&[]) } else { &[] };
-                    Some(ItemQuery { sql: value_text(self.version, call, before, self.with)?, columns: vec![column], with: None, nulled, known, ordinality, lateral: false, around: None, extra: 0, reduced: Vec::new() })
+                    Some(ItemQuery { sql: value_text(self.version, call, before, self.with)?, columns: vec![column], with: None, nulled, known, ordinality, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false })
                 });
                 self.shows.push(match &query {
                     Some(ItemQuery { known: Some(known), .. }) => Shows::Names { query: self.queries.len(), names: known.columns.iter().map(|c| c.name.clone()).collect(), builtin: known.builtin },
@@ -4024,7 +4038,7 @@ impl Items<'_> {
             // (a path that finds nothing, a nested path's columns in its sibling's rows).
             Some(NodeEnum::JsonTable(t)) => {
                 let columns = json_table_columns(&t.columns, true);
-                let query = columns.map(|columns| ItemQuery { sql: String::new(), columns: Vec::new(), with: None, nulled, known: Some(Known { builtin: None, columns }), ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new() });
+                let query = columns.map(|columns| ItemQuery { sql: String::new(), columns: Vec::new(), with: None, nulled, known: Some(Known { builtin: None, columns }), ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false });
                 (alias(t.alias.as_ref()), query)
             }
             _ => (None, None),
@@ -4149,6 +4163,39 @@ impl Around {
     pub fn with(&self, subquery: &str) -> String {
         format!("{} {} LATERAL ({subquery}) AS reylo_arm", self.statement, if self.has_items { "," } else { "FROM" })
     }
+}
+
+/// Per target of a SELECT that is a scalar subquery, `(SELECT …)` whole, that subquery as a
+/// statement of its own, the statement's WITH clause in front of it, and what reads it over the
+/// statement's FROM; [`places`] puts each in its column. `None` as for [`array_subqueries`].
+pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let version = parsed.protobuf.version;
+        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
+            return None;
+        }
+        let around = std::cell::OnceCell::new();
+        select
+            .target_list
+            .iter()
+            .map(|target| {
+                let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
+                match target.val.as_deref()?.node.as_ref()? {
+                    _ if spreads(target.val.as_deref()?) => Some(None),
+                    NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32 => {
+                        let sub = s.subselect.as_deref().and_then(as_select);
+                        let alone = sub.and_then(|sub| arm_text(version, sub, select.with_clause.as_ref()));
+                        let text = sub.and_then(|sub| arm_text(version, sub, None));
+                        let around = around.get_or_init(|| Around::of(version, &select.from_clause, select.with_clause.as_ref()));
+                        Some(alone.zip(text).zip(around.as_ref()).map(|((alone, text), around)| (alone, around.with(&text))))
+                    }
+                    _ => Some(None),
+                }
+            })
+            .collect()
+    })
 }
 
 /// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
@@ -6938,7 +6985,7 @@ mod tests {
         // A MERGE names its action for every row, and reads its source through an outer join
         // where it acts on target rows the source does not match.
         let m = pg("MERGE INTO todos t USING drafts s ON t.id = s.id WHEN MATCHED THEN UPDATE SET title = s.title WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action() AS action, s.title || '' AS source, old.title || '' AS was, new.title || '' AS now");
-        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON true"));
+        assert_eq!(m.leaves.as_deref(), Some("SELECT s.title AS a0, t.title AS a1, t.title AS a2 FROM todos t LEFT JOIN drafts s ON false"));
         assert_eq!(resolve(m.head[0].as_ref().unwrap(), None), Fact { non_null: true, type_oid: Some(oid::TEXT) });
         // The source's leaf is nullable in the probe's own describe, by the join.
         assert_eq!((1..4).map(|n| fact(&m, n, &[text(true), text(false), text(false)])).collect::<Vec<_>>(), [false, true, false]);
@@ -7194,7 +7241,7 @@ mod tests {
         let column = |item: usize, column: &str| ItemRead::Column { item, column: column.into() };
         let (reads, queries) = item_reads("WITH c AS (SELECT 1 AS one) SELECT s.n, u.id FROM users u LEFT JOIN (SELECT count(*) AS n FROM c) s (total) ON true").unwrap();
         assert_eq!(reads, vec![column(0, "n"), ItemRead::Table]);
-        assert_eq!(queries, vec![ItemQuery { sql: "WITH c AS (SELECT 1 AS one) SELECT count(*) AS n FROM c".into(), columns: vec!["total".into()], with: None, nulled: true, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new() }]);
+        assert_eq!(queries, vec![ItemQuery { sql: "WITH c AS (SELECT 1 AS one) SELECT count(*) AS n FROM c".into(), columns: vec!["total".into()], with: None, nulled: true, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: true }]);
         // The preserved side of an outer join is not nulled; a FULL JOIN nulls both.
         let nulled = |sql: &str| item_reads(sql).unwrap().1.iter().map(|q| q.nulled).collect::<Vec<_>>();
         assert_eq!(nulled("SELECT a.x, b.y FROM (SELECT 1 AS x) a LEFT JOIN (SELECT 2 AS y) b ON true"), vec![false, true]);
@@ -7205,7 +7252,7 @@ mod tests {
         // item's one column goes by.
         let (reads, queries) = item_reads("SELECT * FROM lower($1)").unwrap();
         assert_eq!(reads, vec![ItemRead::Star { items: Some(vec![(Some("lower".to_string()), Item::Query(0))]) }]);
-        assert_eq!(queries, vec![ItemQuery { sql: "SELECT lower($1) AS value".into(), columns: vec!["lower".into()], with: None, nulled: false, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new() }]);
+        assert_eq!(queries, vec![ItemQuery { sql: "SELECT lower($1) AS value".into(), columns: vec!["lower".into()], with: None, nulled: false, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new(), paired: false }]);
         assert_eq!(item_reads("SELECT t FROM now() AS t").unwrap().1[0].columns, vec!["t"]);
         assert_eq!(item_reads("SELECT v FROM now() AS t (v)").unwrap().1[0].columns, vec!["v"]);
         assert_eq!(item_reads("SELECT * FROM CURRENT_DATE AS d").unwrap().1[0].sql, "SELECT current_date AS value");

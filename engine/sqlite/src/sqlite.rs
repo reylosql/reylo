@@ -1279,7 +1279,8 @@ struct Analyzer<'a> {
 struct Level {
     /// Columns (cursor, name) a strict WHERE test rejects NULL in: not NULL in a returned row.
     narrowed: HashSet<(i64, String)>,
-    /// Cursors of outer-joined items a strict WHERE test reads: a returned row has their row.
+    /// Cursors of outer-joined items a returned row has a row of: a strict WHERE test reads them,
+    /// or the join never null-extends them ([`Analyzer::paired`]).
     reduced: HashSet<i64>,
     /// A plain GROUP BY: no group is empty.
     grouped: bool,
@@ -2718,6 +2719,7 @@ impl Analyzer<'_> {
     fn level_within(&self, sel: &Sel) -> Level {
         let mut level = level_of(sel, self.extras);
         level.tested = self.tested(sel);
+        level.reduced.extend(self.paired(sel));
         let outer = self.level.borrow();
         level.around = outer.around.clone();
         if outer.aggregating == 0 {
@@ -3425,12 +3427,26 @@ impl Analyzer<'_> {
     /// A VALUES in a FROM is any number of rows: SQLite reads a list of several rows as one such
     /// item, which does not say how many it lists.
     fn never_empty(&self, sel: &Sel) -> bool {
-        let holds = |t: &Node| match (t.op.as_str(), t.left.as_deref().and_then(integer), t.right.as_deref().and_then(integer)) {
-            ("=", Some(l), Some(r)) => l == r,
-            _ => integer(t).is_some_and(|n| n != 0),
-        };
-        sel.from.iter().all(|f| !f.right && (f.outer || f.subquery.as_ref().is_some_and(|sub| !sub.values && self.exactly_one(sub).is_ok())))
-            && conjuncts(sel.where_.as_ref()).iter().all(|t| t.outer_on || holds(t))
+        sel.from.iter().all(|f| !f.right && (f.outer || self.one_row_item(f)))
+            && conjuncts(sel.where_.as_ref()).iter().all(|t| t.outer_on || always_holds(t))
+    }
+
+    /// Whether a FROM item is a subquery or a WITH query of exactly one row.
+    fn one_row_item(&self, f: &From) -> bool {
+        f.subquery.as_ref().is_some_and(|sub| !sub.values && self.exactly_one(sub).is_ok())
+    }
+
+    /// The cursors of an arm's items that sit on the nullable side of a LEFT JOIN and are never
+    /// null-extended: the join's ON holds whatever the rows, and the item is exactly one row, which
+    /// every row of the other side pairs with (`left join (select count(*) as n from t) c on true`).
+    fn paired(&self, sel: &Sel) -> HashSet<i64> {
+        let terms = conjuncts(sel.where_.as_ref());
+        sel.from.iter()
+            .filter(|f| f.outer && !f.right && !f.left_of_right && f.on.as_ref().is_none_or(always_holds))
+            .filter(|f| terms.iter().filter(|t| t.outer_on && t.join == f.cursor).all(|t| always_holds(t)))
+            .filter(|f| self.one_row_item(f))
+            .map(|f| f.cursor)
+            .collect()
     }
 
     fn at_most_one(&self, sel: &Sel) -> Result<(), String> {
@@ -4163,6 +4179,16 @@ const KNOWN_FUNCTIONS: &[&str] = &[
 ];
 
 /// An integer literal's value.
+/// Whether a WHERE or ON term holds whatever the rows: TRUE, a nonzero integer, or two equal
+/// integers compared (`1 = 1`).
+fn always_holds(t: &Node) -> bool {
+    match (t.op.as_str(), t.left.as_deref().and_then(integer), t.right.as_deref().and_then(integer)) {
+        ("=", Some(l), Some(r)) => l == r,
+        ("truefalse", ..) => t.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        _ => integer(t).is_some_and(|n| n != 0),
+    }
+}
+
 fn integer(n: &Node) -> Option<i64> {
     if n.op == "integer" { n.value.as_deref().and_then(|v| v.parse().ok()) } else { None }
 }
