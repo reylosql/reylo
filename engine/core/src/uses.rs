@@ -218,7 +218,8 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
         return bare(sql, lexed, dialect, differ);
     }
     let diagnostics = match typing {
-        // The statement the database types is the one apart, whose checks place each error at its use.
+        // The statement the database types is the one apart, whose checks place each error at its
+        // use.
         Typing::Apart => {
             let mut out: Vec<Diagnostic> = Vec::new();
             for d in &each.diagnostics {
@@ -228,6 +229,9 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
                     out.push(d);
                 }
             }
+            // And what only the statement as it runs reports, which places an error by its name.
+            let said: Vec<String> = out.iter().map(|d| d.message.clone()).collect();
+            out.extend(whole.diagnostics.iter().filter(|d| !said.contains(&d.message)).cloned());
             out
         }
         Typing::Shared(_) => whole.diagnostics.clone(),

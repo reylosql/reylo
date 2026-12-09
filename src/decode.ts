@@ -1221,7 +1221,7 @@ function slonikTemplate(text: string, marks: Marks | undefined, values: readonly
   // Slonik's tag binds every value on its own, so a parameter used twice would be two parameters,
   // each of its own type, where the analysis typed one.
   if (new Set(numbers).size < numbers.length) {
-    throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag binds each use on its own, so the server would type each one separately. Use each parameter once, and select it in a with to read it twice.`);
+    throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag assigns each value its own $n placeholder. Select the parameter once in a WITH clause to run it on Slonik, or use another Postgres driver.`);
   }
   const strings: string[] = [];
   let last = 0;

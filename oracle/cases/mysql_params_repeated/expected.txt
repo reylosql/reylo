@@ -1,5 +1,6 @@
 guard_nullable.sql: many (min: int32?) -> { id: int }
 same_type.sql: many (q: varchar) -> { id: int }
 type_differs.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is varchar here and int32 at its first use: cast each use to one type, as in :q::varchar.
+written_and_cast_both.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
 written_and_cast_nullable.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
 written_and_compared.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email is varchar here and varchar(≤40) at its first use: cast each use to one type.
