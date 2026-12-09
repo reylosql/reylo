@@ -1,0 +1,10 @@
+beside_column.sql: many () -> { id: int4, n: int4 } key (id)
+column_json.sql: many () -> { b: bool? }
+domain_json_null.sql: one () -> { n: int4? }
+json_null.sql: one () -> { n: int4? }
+own_aggregate.sql: one () -> { b: bool, c: int8 }
+own_function.sql: one () -> { b: bool }
+own_function_row.sql: many () -> { b: bool }
+own_text_int.sql: many () -> { n: int4 }
+setting_boolean.sql: one () -> { b: bool }
+setting_int.sql: one () -> { n: int4 }
