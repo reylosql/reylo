@@ -1006,7 +1006,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
             ) : view === 'rust' ? (
               shown.rust && 'error' in shown.rust && !blank ? (
                 <div className="play-row">
-                  <p className="play-rust-error">{shown.rust.error}</p>
+                  {/* Why `#[reylo::query]` types none of it, as the attribute says it, its code in backticks. */}
+                  <p className="play-rust-error">{shown.rust.error.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
                 </div>
               ) : (
                 <>
