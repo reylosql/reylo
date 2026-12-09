@@ -196,7 +196,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         NodeEnum::SelectStmt(s) if crate::infer::untested(s, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
         _ => std::collections::HashSet::new(),
     };
-    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), entered_tested: std::collections::HashSet::new(), own_aggregates: 0 };
+    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), entered_tested: std::collections::HashSet::new(), sublinks: std::collections::HashSet::new(), own_aggregates: 0 };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -468,6 +468,8 @@ struct Builder<'a> {
     /// The contexts of nested SELECTs entered where the context around read rows that passed its
     /// WHERE and inner joins' ON ([`Builder::tested`]).
     entered_tested: std::collections::HashSet<usize>,
+    /// The contexts of subqueries in an expression, whose aggregates may be a query's around them.
+    sublinks: std::collections::HashSet<usize>,
     /// How many of its context's own aggregates the walk stands in, windows left out: a window's
     /// argument is read in the rows the group gives, which the WHERE of an untested context never
     /// tested.
@@ -716,6 +718,7 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
+                self.sublinks.insert(self.next_ctx);
                 self.enter(select, &Level::of(&select.from_clause, &withs, self.columns));
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
@@ -749,6 +752,7 @@ impl Builder<'_> {
                 if let Some(group) = self.subquery_group(select, &inner, &level) {
                     self.groups.insert(self.next_ctx, group);
                 }
+                self.sublinks.insert(self.next_ctx);
                 self.enter(select, &level);
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
@@ -801,6 +805,7 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
+                self.sublinks.insert(self.next_ctx);
                 self.enter(select, &Level::of(&select.from_clause, &withs, self.columns));
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
@@ -838,7 +843,7 @@ impl Builder<'_> {
         // Only rows its FILTER passes reach an aggregate: its argument is read in a
         // context of its own whose probe filters by it too, so `FILTER (WHERE p.id IS
         // NOT NULL)` over a LEFT JOIN reads `p` as a row that exists.
-        let own = usize::from(f.over.is_none());
+        let own = usize::from(f.over.is_none() && self.owns(f));
         let Some(filter) = f.agg_filter.as_deref() else {
             self.in_aggregate += 1;
             self.own_aggregates += own;
@@ -1196,6 +1201,19 @@ impl Builder<'_> {
 
     /// Marks the context a nested SELECT opens, numbered `next_ctx`, untested where it may
     /// return a row its WHERE never passed ([`crate::infer::untested`]).
+    /// Whether a call where the walk stands is an aggregate of the context's own query, for
+    /// certain. Postgres refuses an aggregate of a query around in a FROM item, so only a
+    /// subquery's in an expression may hold one ([`Level::surely_owns`]).
+    fn owns(&self, f: &protobuf::FuncCall) -> bool {
+        let depth = self.stack.len() - 1;
+        if !self.sublinks.contains(&self.stack[depth].0) {
+            return true;
+        }
+        let mut levels: Vec<Level> = self.stack.iter().zip(&self.withs).map(|((_, from, _), withs)| Level::of(from, withs, self.columns)).collect();
+        let Some(level) = levels.pop() else { return false };
+        serde_json::to_value(f).is_ok_and(|call| level.surely_owns(&call, &levels))
+    }
+
     fn enter(&mut self, select: &SelectStmt, level: &Level) {
         if crate::infer::untested(select, self.trust, Some(level)) {
             self.untested.insert(self.next_ctx);

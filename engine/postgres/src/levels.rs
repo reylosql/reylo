@@ -463,6 +463,25 @@ impl Level {
         })
     }
 
+    /// Whether an aggregate call, as its JSON holds it, is this query's for certain, where the
+    /// queries around it are `outside`: Postgres gives an aggregate to the innermost query a
+    /// column its arguments read belongs to, so it is this one's where one it reads outside its
+    /// subqueries is a column of this FROM for certain (qualified by an item's name, or bare and
+    /// shown here, or bare and neither a column nor an item of any query around), or where it
+    /// reads no column and holds no subquery, whose reads the walk does not place.
+    pub fn surely_owns(&self, call: &Value, outside: &[Level]) -> bool {
+        let mut reads = Vec::new();
+        let mut subquery = false;
+        for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
+            subquery |= references(part, &mut reads);
+        }
+        (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
+            [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || outside.iter().all(|l| l.lacks(column) && l.items.iter().all(|i| i.name.as_deref() != Some(column.as_str()))),
+            [Some(item), _] => self.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())),
+            _ => false,
+        })
+    }
+
     fn owns_reads(&self, reads: &[Vec<Option<String>>], subquery: bool) -> bool {
         (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
             [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || self.whole_row(column),

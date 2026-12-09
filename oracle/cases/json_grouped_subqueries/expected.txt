@@ -45,7 +45,7 @@ nested_agg_mid.sql: one () -> { j: jsonb { m: int64?, k: int32 }? }
 nested_inner_own.sql: one () -> { j: jsonb { t: string, c: int64, m: { x: int32, a: int64[] }? }? }
 nested_mid_level.sql: one () -> { j: jsonb { t: string, m: int64?, a: int64[]? }? }
 nested_outermost_agg.sql: many () -> { j: jsonb { t: string, m: int64? }? }
-no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: int32?, s: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, a: int64[]? } } key (id)
+no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: any, s: any, a: any[]? } } key (id)
 no_from_own.sql: many () -> { j: jsonb { m: int32?, c: int64, a: int32[]? } }
 null_funcs_grouped_sub.sql: one () -> { j: jsonb { ni: int32?, y: int32?, m: string?, c: int64, z: int32? }? }
 order_outer.sql: many () -> { j: jsonb { t: any, s: any }? }

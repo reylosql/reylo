@@ -11,6 +11,7 @@ lateral_nested_object.sql: many () -> { j: jsonb { x: any, n: any } }
 lateral_rollup.sql: many () -> { j: jsonb }
 lateral_to_jsonb.sql: many () -> { j: jsonb? }
 outer_agg_of_lateral.sql: one () -> { js: jsonb ({ x: string? })[]? }
+outer_owned_aggregate.sql: many () -> { id: int4, j: jsonb ({ a: string?, v: string? }?)[]? } key (id)
 outer_then_agg.sql: many () -> { j: jsonb { x: string?, xs: string[]? } }
 scalar_count.sql: many () -> { j: jsonb { x: any, n: any } }
 scalar_inner_join_on.sql: one () -> { j: jsonb { v: string? }, c: int8 }
