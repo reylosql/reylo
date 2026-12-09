@@ -372,7 +372,6 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |
-| A parameter used twice, as in `@name is null or name = @name`, which SQL Server can't describe | Read it once into a variable: `declare @n nvarchar(100) = @name; select … from users where @n is null or name = @n` |
 | `rows(…)` and `row(…)` parameters | A parameter per value |
 | An interactive, device-code, or password sign-in with Microsoft Entra ID | `az login`, then `authentication=ActiveDirectoryAzureCli` |
 | A statement that ends in `for json`, which SQL Server sends as text split over several rows | Select it as a subquery: `select (select … for json path) as rows` |

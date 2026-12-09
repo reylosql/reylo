@@ -3004,7 +3004,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -5051,7 +5051,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -5078,7 +5078,9 @@
                 "name": "name",
                 "type": {
                   "kind": "text",
+                  "encoding": "UTF-8",
                   "size": {
+                    "unit": "byte",
                     "max": 65535
                   },
                   "label": "text"
@@ -6688,7 +6690,7 @@
       }
     },
     "sort_users.sql": {
-      "21366187c699bf9d": {
+      "07bbde36c9f37d3b": {
         "descriptor": {
           "params": [
             {
@@ -8242,7 +8244,7 @@
       }
     },
     "sort_users.sql": {
-      "4fd373f305f651cb": {
+      "bbabcef2c064f5ca": {
         "descriptor": {
           "params": [
             {
