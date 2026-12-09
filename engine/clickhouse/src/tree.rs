@@ -215,15 +215,18 @@ fn proved(lines: &[&str], valued: bool) -> Rows {
     // comparisons hold contradict each other, aggregates or not (`count() >= 5 AND count() <= 2`, a
     // `BETWEEN` whose bounds a parameter crosses); in one of `or` beside one that holds none; in one past an
     // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
-    // into a constant. Each of those folds only where the call holds a value the run knows and this
-    // check doesn't: a parameter, whose every stand-in and value the statement's text marks
-    // `/*reylo k*/`, or a subquery's answer. A call of aggregates and of constants the statement
-    // writes folds as it is checked as it does when it runs, and the tree after the passes shows it.
+    // into a constant. Each of those folds only where the call holds a value the server computes,
+    // which it may compute otherwise when the statement runs: a parameter, whose every stand-in and
+    // value the statement's text marks `/*reylo k*/`, a subquery, or any constant the server
+    // computed, with what it was computed from under it (`now()`, which the server computes as it
+    // reads the statement, a subquery's answer). A call of aggregates and of the numbers and
+    // strings the statement writes folds as it is checked as it does when it runs, and the tree
+    // after the passes shows it.
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
-    let run_known = |j: usize| valued || (j..tree.end(j)).any(|k| !tree.names[k] && (tree.nodes[k].1.contains("/*reylo ") || (k != j && tree.kind(k) == "QUERY")));
     // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
     // sort's expression stands under the sort's.
     let under_constant = |k: usize| tree.nodes[k].1 == "EXPRESSION" && parent(k).is_some_and(|c| tree.kind(c) == "CONSTANT");
+    let computed = |j: usize| valued || (j..tree.end(j)).any(|k| under_constant(k) || (!tree.names[k] && (tree.nodes[k].1.contains("/*reylo ") || (k != j && tree.kind(k) == "QUERY"))));
     // An aggregate of this query's own: one in a subquery is that query's, and one the server
     // folded into a constant is a constant.
     let holds_aggregate = |j: usize| {
@@ -255,7 +258,7 @@ fn proved(lines: &[&str], valued: bool) -> Rows {
             let siblings = tree.children(up);
             let place = siblings.iter().position(|&a| a == child).unwrap_or(0);
             let name = function(tree.nodes[call].1).map_or("", |(name, _)| name);
-            let dropped = run_known(call) && match tree.results(call) {
+            let dropped = computed(call) && match tree.results(call) {
                 Some(results) if place > 0 => siblings.iter().filter(|&&a| a != child && !results.contains(&a)).any(|&condition| !holds_aggregate(condition)),
                 _ => match name {
                     "and" => true,
@@ -1414,6 +1417,10 @@ mod tests {
         // them shows it.
         assert_eq!(read("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: and, function_type: ordinary, result_type: UInt8\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            FUNCTION id: 4, function_name: greaterOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 7, function_name: materialize, function_type: ordinary, result_type: Int64\n                    ARGUMENTS\n                      LIST id: 8, nodes: 1\n                        CONSTANT id: 9, constant_value: Int64_0, constant_value_type: Int64\n                          EXPRESSION\n                            FUNCTION id: 10, function_name: defaultValueOfTypeName, function_type: ordinary, result_type: Int64\n                              ARGUMENTS\n                                LIST id: 11, nodes: 1\n                                  CONSTANT id: 12, constant_value: \\'Int64 /*reylo 0*/\\', constant_value_type: String\n            FUNCTION id: 13, function_name: lessOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 14, nodes: 2\n                  FUNCTION id: 15, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 16, function_name: max, function_type: aggregate, result_type: UInt8\n                    ARGUMENTS\n                      LIST id: 17, nodes: 1\n                        CONSTANT id: 18, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 19, alias: __table1, table_name: app.t1").aggregate, false);
         assert_eq!(read("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: and, function_type: ordinary, result_type: UInt8\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            FUNCTION id: 4, function_name: greaterOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: count, function_type: aggregate, result_type: UInt64\n                  CONSTANT id: 7, constant_value: UInt64_9223372036854775807, constant_value_type: UInt64\n            FUNCTION id: 8, function_name: lessOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 9, nodes: 2\n                  FUNCTION id: 10, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 11, function_name: max, function_type: aggregate, result_type: UInt8\n                    ARGUMENTS\n                      LIST id: 12, nodes: 1\n                        CONSTANT id: 13, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 14, alias: __table1, table_name: app.t1").aggregate, true);
+        // A value the server computes as it reads the statement may be another when it runs:
+        // `if(toHour(now()) < 12, count(), 0)`, as ClickHouse 26.9 trees it before its passes,
+        // keeps its aggregate in the morning and drops it in the afternoon.
+        assert!(!read("QUERY id: 0\n  PROJECTION COLUMNS\n    a UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8\n              EXPRESSION\n                FUNCTION id: 5, function_name: less, function_type: ordinary, result_type: UInt8\n                  ARGUMENTS\n                    LIST id: 6, nodes: 2\n                      CONSTANT id: 7, constant_value: UInt64_14, constant_value_type: UInt8\n                        EXPRESSION\n                          FUNCTION id: 8, function_name: toHour, function_type: ordinary, result_type: UInt8\n                            ARGUMENTS\n                              LIST id: 9, nodes: 1\n                                CONSTANT id: 10, constant_value: UInt64_1796854232, constant_value_type: DateTime\n                                  EXPRESSION\n                                    FUNCTION id: 11, function_name: now, function_type: ordinary, result_type: DateTime\n                      CONSTANT id: 12, constant_value: UInt64_12, constant_value_type: UInt8\n            FUNCTION id: 13, function_name: count, function_type: aggregate, result_type: UInt64\n            CONSTANT id: 14, constant_value: UInt64_0, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 15, alias: __table1, table_name: probe.t").aggregate);
         // Aggregates beside aggregates, with nothing only the run knows: `count() > 0 OR sum(n) > 0`,
         // `count() > 0 AND sum(n) > 0`.
         let both = |call: &str| around_with(call, 2, 1, &written).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64");

@@ -58,3 +58,5 @@ CREATE TABLE t1_1097 (c0 Array(Int32)) ENGINE = Memory;
 
 -- tuple_compared.sql: a tuple compared with a parameter's becomes, once the parameter is a value, an AND of its parts' comparisons, which folds to 0 with its aggregates where a part passes what the UInt8 column can be.
 CREATE TABLE t2_tuple (c0 UInt8) ENGINE = Memory;
+
+-- server_clock.sql: a condition on now(), which the server computes as it reads the statement, takes the choice to the aggregate in the morning and past it in the afternoon, so the type check can't count on the aggregate's one row.
