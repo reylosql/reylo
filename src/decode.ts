@@ -1145,8 +1145,9 @@ function byType(v: unknown, name: string): unknown {
 // milliseconds and an interval into seconds. A tag made by the app's own `createSqlTag` with
 // `typeParsers` (Slonik 49.12.0 and later) overrides them for its queries alone, so Reylo's passes
 // every type that pg or Slonik converts through as the server's text, and decodes the rows itself.
-// Each parameter appears once in a statement (engine/core/src/lex.rs), so the statement is the
-// tag's template as it stands: its text between the placeholders, and the values in their order.
+// The statement is the tag's template as it stands: its text between the placeholders, and the
+// values in their order. The tag binds each value on its own, so a statement that uses a parameter
+// twice is refused (`slonikTemplate`).
 
 type SlonikTypeParser = { name: string; parse(value: string): unknown };
 type SlonikTag = { unsafe(strings: TemplateStringsArray, ...values: unknown[]): { typeParsers?: unknown } };

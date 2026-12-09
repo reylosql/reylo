@@ -10,7 +10,10 @@ pattern_twice.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key 
 pattern_with.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
 positional_repeated.sql: many (1: int4) -> { id: int4 } key (id)
 server_refuses.sql: many (q: unknown) -> {  } !! reylo6: operator does not exist: text = integer (42883)
+set_and_compare.sql: many (n: unknown, id: unknown) -> {  } !! reylo3: The parameter :n takes null at its first use and not here: cast it here to nullable(…), as in :n::nullable(int4), or its first use to its type alone.
+set_converts.sql: many (q: unknown, id: unknown) -> {  } !! reylo3: The parameter :q is numeric here and int4 at its first use: cast each use to one type, as in :q::numeric.
 written_and_cast_nullable.sql: none (email: text(¬NUL)?, id: int4) -> {  }
 written_and_compared.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email takes null at its first use and not here: cast it here to nullable(…), as in :email::nullable(text), or its first use to its type alone.
 written_to_two_columns.sql: many (id: unknown, name: unknown) -> {  } !! reylo3: The parameter :name takes null here and not at its first use: cast it here to its type alone, as in :name::text, or its first use to nullable(…).
 written_twice_cast.sql: one (id: int4, name: text(¬NUL)) -> { email: text(¬NUL) }
+written_two_lengths.sql: many (name: unknown) -> {  } !! reylo3: The parameter :name is varchar(≤50, ¬NUL) here and varchar(≤20, ¬NUL) at its first use: cast each use to one type.

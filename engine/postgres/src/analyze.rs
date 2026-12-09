@@ -580,13 +580,15 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
     out
 }
 
-/// The numbers of the parameters that stand directly under a cast (`$1::int`, `cast($1 as int)`),
-/// each of which the server types as the cast's type where it is the parameter's only use.
-pub fn cast_params(sql: &str) -> Vec<usize> {
+/// The numbers of the parameters whose place converts the value to a type of its own: one directly
+/// under a cast (`$1::int`, `cast($1 as int)`), and one written whole to a column, which takes the
+/// column's type. Each is the type the server gives a parameter used there alone.
+pub fn converted_params(sql: &str) -> Vec<usize> {
     crate::stack::run(|| {
         let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
         let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
-        let mut out = Vec::new();
+        let written = analyze(sql).map(|a| a.filled.iter().chain(&a.selected).map(|(n, _, _)| *n as usize).collect()).unwrap_or_default();
+        let mut out: Vec<usize> = written;
         visit(&tree, &mut |key, node| {
             if key == "TypeCast" {
                 if let Some(n) = node.get("arg").and_then(bare_param_number) {

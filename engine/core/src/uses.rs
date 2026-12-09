@@ -11,8 +11,8 @@
 //! ([`Apart`]), beside the statement as written, which is the analysis. What differs by database
 //! is how it types a use ([`Typing`]): MySQL's and SQLite's `?`, and SQL Server's describe, type
 //! each use on its own, and Postgres types every use of `$1` as one parameter, so there a use takes
-//! that one type unless it is cast. ClickHouse's parameters declare their type at each use, and
-//! its engine holds them to one.
+//! that one type unless a cast or a column it is written to converts it. ClickHouse's parameters
+//! declare their type at each use, and its engine holds them to one.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
@@ -28,9 +28,10 @@ pub const CODE: u32 = 3;
 pub enum Typing<'a> {
     /// Each use on its own: MySQL's and SQLite's `?`, and SQL Server's describe.
     Apart,
-    /// Every use as one parameter, as Postgres types each `$n`: a use under a cast has the cast's
-    /// type, and any other use the one type the database gives the parameter. The function names,
-    /// by number, the `$n` of a statement as the database runs it that stand directly under a cast.
+    /// Every use as one parameter, as Postgres types each `$n`: a use whose place converts the value
+    /// (a cast, a column it is written to) has the type it converts to, and any other use the one
+    /// type the database gives the parameter. The function names, by number, the `$n` of a
+    /// statement as the database runs it whose place converts the value.
     Shared(&'a dyn Fn(&str) -> Vec<usize>),
 }
 
@@ -103,6 +104,30 @@ impl Apart {
         Some(Apart { sql: out, names, spans })
     }
 
+    /// `message`, said of `sql`, as the author wrote the statement: each later use's placeholder
+    /// named as it is written there (`:q_2` is `:q`).
+    fn authored(&self, message: &str, sql: &str) -> String {
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$';
+        let mut out = message.to_string();
+        for &(os, oe, s, e) in &self.spans {
+            let (here, written) = (&self.sql[s..e], &sql[os..oe]);
+            if here == written {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(at) = out[from..].find(here).map(|at| from + at) {
+                let end = at + here.len();
+                if out[end..].starts_with(name) {
+                    from = end;
+                    continue;
+                }
+                out.replace_range(at..end, written);
+                from = at + written.len();
+            }
+        }
+        out
+    }
+
     /// The bytes `start..end` of `sql` in the author's text: a placeholder's are its own.
     fn to_author(&self, start: usize, end: usize) -> (usize, usize) {
         let at = |pos: usize, end: bool| {
@@ -126,8 +151,9 @@ impl Apart {
 /// parameter's first, with the parameter as its uses type it; else the uses that differ, each an
 /// error at its place.
 fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analysis, whole: Analysis, typing: &Typing) -> Analysis {
-    // The names in `apart.sql` of the uses under a cast, where the database types every use as one.
-    let cast: Option<Vec<&String>> = match typing {
+    // The names in `apart.sql` of the uses whose place converts the value, where the database types
+    // every use as one.
+    let converted: Option<Vec<&String>> = match typing {
         Typing::Apart => None,
         Typing::Shared(under) => Some(under(&each.rewritten.sql).into_iter().filter_map(|n| each.rewritten.order.get(n.wrapping_sub(1))).collect()),
     };
@@ -141,8 +167,8 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
             .iter()
             .map(|&k| {
                 let p = own(k)?;
-                let ty = match &cast {
-                    Some(cast) if !cast.contains(&&apart.names[k]) => param.ty.clone(),
+                let ty = match &converted {
+                    Some(converted) if !converted.contains(&&apart.names[k]) => param.ty.clone(),
                     _ => p.ty.clone(),
                 };
                 Some((ty, p.nullable))
@@ -197,7 +223,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
             let mut out: Vec<Diagnostic> = Vec::new();
             for d in &each.diagnostics {
                 let (start, end) = apart.to_author(d.start, d.start + d.length);
-                let d = Diagnostic { start, length: end.saturating_sub(start).max(1), ..d.clone() };
+                let d = Diagnostic { start, length: end.saturating_sub(start).max(1), message: apart.authored(&d.message, sql), ..d.clone() };
                 if !out.contains(&d) {
                     out.push(d);
                 }
@@ -261,5 +287,7 @@ mod tests {
         let third = a.sql.find(":a_3").unwrap();
         assert_eq!(a.to_author(third, a.sql.len()), (23, 25));
         assert_eq!(a.to_author(0, a.sql.len()), (0, sql.len()));
+        // A message names each use as the author wrote it, and leaves a longer name alone.
+        assert_eq!(a.authored("group by :a_2 and :a_3, :a_20", sql), "group by :a and :a, :a_20");
     }
 }

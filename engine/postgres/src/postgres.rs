@@ -567,8 +567,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 }
 
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
-    // Postgres types every use of `$1` as one parameter.
-    let typing = crate::uses::Typing::Shared(&analyze::cast_params);
+    // Postgres types every use of `$1` as one parameter, which a cast or a column converts.
+    let typing = crate::uses::Typing::Shared(&analyze::converted_params);
     crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
         crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })
