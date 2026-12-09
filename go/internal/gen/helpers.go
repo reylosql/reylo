@@ -1,0 +1,378 @@
+package gen
+
+import (
+	"fmt"
+	"sort"
+)
+
+// helper is a declaration reylo.go holds only where a statement of the package uses it, with the
+// imports it needs and the other helpers it calls.
+type helper struct {
+	imports []string
+	needs   []string
+	src     string
+}
+
+// helpers are reylo.go's readers of a driver's values and writers of a parameter's, for both targets.
+var helpers = map[string]helper{
+	"scanFunc": {src: `// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
+type scanFunc func(src any) error
+
+func (f scanFunc) Scan(src any) error { return f(src) }
+`},
+	"discard": {src: `// discard is the destination of a column with nothing to read.
+type discard struct{}
+
+func (discard) Scan(any) error { return nil }
+`},
+	"scanInto": {imports: []string{"database/sql", "fmt"}, needs: []string{"scanFunc"}, src: `// scanInto fills a field that holds no null through a reader of the driver's value.
+func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return scanFunc(func(src any) error {
+		if src == nil {
+			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
+}
+`},
+	"scanIntoNull": {imports: []string{"database/sql"}, needs: []string{"scanFunc"}, src: `// scanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
+func scanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
+	return scanFunc(func(src any) error {
+		if src == nil {
+			*dst = nil
+			return nil
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = &v
+		return nil
+	})
+}
+`},
+	"scanOrNil": {imports: []string{"database/sql"}, needs: []string{"scanFunc"}, src: `// scanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+// driver's value.
+func scanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return scanFunc(func(src any) error {
+		if src == nil {
+			var zero T
+			*dst = zero
+			return nil
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
+}
+`},
+	"text": {imports: []string{"fmt"}, src: `// text is the text a driver gives a value as.
+func text(src any) (string, error) {
+	switch v := src.(type) {
+	case []byte:
+		return string(v), nil
+	case string:
+		return v, nil
+	}
+	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}
+`},
+	"parseTime": {imports: []string{"fmt", "time"}, needs: []string{"text"}, src: `// parseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
+// its DSN sets parseTime. Text with no offset is read as UTC.
+func parseTime(src any) (time.Time, error) {
+	if t, ok := src.(time.Time); ok {
+		return t, nil
+	}
+	s, err := text(src)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05.999999999", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
+}
+`},
+	"parseWallClock": {imports: []string{"time"}, needs: []string{"parseTime"}, src: `// parseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
+// driver gives it in.
+func parseWallClock(src any) (time.Time, error) {
+	t, err := parseTime(src)
+	if err != nil {
+		return t, err
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC), nil
+}
+`},
+	"wallClockArg": {imports: []string{"time"}, src: `// wallClockArg binds a date or a time with no zone as the value's own wall clock, written as UTC so
+// that no driver moves it to another zone first, or nil for a nil pointer.
+func wallClockArg[T time.Time | *time.Time](v T) any {
+	var t time.Time
+	switch v := any(v).(type) {
+	case time.Time:
+		t = v
+	case *time.Time:
+		if v == nil {
+			return nil
+		}
+		t = *v
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+`},
+	"parseDuration": {imports: []string{"fmt", "strconv", "strings", "time"}, needs: []string{"text"}, src: `// parseDuration reads MySQL's TIME, [-]H:MM:SS[.ffffff], which may pass 24 hours or be negative.
+func parseDuration(src any) (time.Duration, error) {
+	s, err := text(src)
+	if err != nil {
+		return 0, err
+	}
+	whole, frac, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
+	parts := strings.Split(whole, ":")
+	if len(parts) != 3 {
+		return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+	}
+	var d time.Duration
+	for i, unit := range []time.Duration{time.Hour, time.Minute, time.Second} {
+		n, err := strconv.ParseInt(parts[i], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+		}
+		d += time.Duration(n) * unit
+	}
+	if frac != "" {
+		n, err := strconv.ParseInt((frac + "000000000")[:9], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+		}
+		d += time.Duration(n)
+	}
+	if strings.HasPrefix(s, "-") {
+		d = -d
+	}
+	return d, nil
+}
+`},
+	"durationArg": {imports: []string{"fmt", "time"}, src: `// durationArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
+// MySQL rounds, or nil for a nil pointer.
+func durationArg[T time.Duration | *time.Duration](v T) any {
+	var d time.Duration
+	switch v := any(v).(type) {
+	case time.Duration:
+		d = v
+	case *time.Duration:
+		if v == nil {
+			return nil
+		}
+		d = *v
+	}
+	sign := ""
+	if d < 0 {
+		sign, d = "-", -d
+	}
+	d = d.Round(time.Microsecond)
+	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
+}
+`},
+	"parseRaw": {imports: []string{"encoding/json"}, needs: []string{"text"}, src: `// parseRaw reads a JSON document as it is, in a copy of the driver's bytes.
+func parseRaw(src any) (json.RawMessage, error) {
+	s, err := text(src)
+	return json.RawMessage(s), err
+}
+`},
+	"rawArg": {imports: []string{"encoding/json"}, src: `// rawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+func rawArg(v json.RawMessage) any {
+	if v == nil {
+		return "null"
+	}
+	return string(v)
+}
+`},
+	"rawOrNull": {imports: []string{"encoding/json"}, src: `// rawOrNull binds a JSON document as its text, or SQL NULL for nil.
+func rawOrNull(v json.RawMessage) any {
+	if v == nil {
+		return nil
+	}
+	return string(v)
+}
+`},
+	"parseJSON": {imports: []string{"encoding/json"}, needs: []string{"text"}, src: `// parseJSON reads a JSON document into the type the statement's analysis gave it.
+func parseJSON[T any](src any) (T, error) {
+	var v T
+	s, err := text(src)
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal([]byte(s), &v)
+	return v, err
+}
+`},
+	"jsonArg": {imports: []string{"database/sql/driver", "encoding/json"}, src: `// jsonArg binds a value as its JSON text, nil as JSON's null.
+func jsonArg(v any) driver.Valuer { return jsonValue{v} }
+
+type jsonValue struct{ v any }
+
+func (j jsonValue) Value() (driver.Value, error) {
+	b, err := json.Marshal(j.v)
+	return string(b), err
+}
+`},
+	"jsonOrNull": {imports: []string{"database/sql/driver", "reflect"}, needs: []string{"jsonArg"}, src: `// jsonOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map.
+func jsonOrNull(v any) driver.Valuer {
+	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+		return nullValue{}
+	}
+	return jsonValue{v}
+}
+
+type nullValue struct{}
+
+func (nullValue) Value() (driver.Value, error) { return nil, nil }
+`},
+	"orEmpty": {src: `// orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
+func orEmpty[S ~[]E, E any](s S) S {
+	if s == nil {
+		return S{}
+	}
+	return s
+}
+`},
+	"parseSet": {imports: []string{"strings"}, needs: []string{"text"}, src: `// parseSet reads MySQL's SET, its members joined by commas.
+func parseSet[S ~[]E, E ~string](src any) (S, error) {
+	s, err := text(src)
+	if err != nil || s == "" {
+		return S{}, err
+	}
+	var out S
+	for _, m := range strings.Split(s, ",") {
+		out = append(out, E(m))
+	}
+	return out, nil
+}
+`},
+	"setArg": {imports: []string{"strings"}, src: `// setArg binds MySQL's SET as its members joined by commas, or NULL for nil.
+func setArg[S ~[]E, E ~string](v S) any {
+	if v == nil {
+		return nil
+	}
+	parts := make([]string, len(v))
+	for i, m := range v {
+		parts[i] = string(m)
+	}
+	return strings.Join(parts, ",")
+}
+`},
+	"parseUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// parseUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
+// order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
+func parseUUID(src any) (uuid.UUID, error) {
+	switch v := src.(type) {
+	case []byte:
+		if len(v) == 16 {
+			var u uuid.UUID
+			copy(u[:], v)
+			u[0], u[1], u[2], u[3] = u[3], u[2], u[1], u[0]
+			u[4], u[5] = u[5], u[4]
+			u[6], u[7] = u[7], u[6]
+			return u, nil
+		}
+		return uuid.ParseBytes(v)
+	case string:
+		return uuid.Parse(v)
+	}
+	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+}
+`},
+	"uuidArg": {imports: []string{"github.com/google/uuid"}, src: `// uuidArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
+// pointer, which go-mssqldb binds as no type at all.
+func uuidArg[T uuid.UUID | *uuid.UUID](v T) any {
+	switch v := any(v).(type) {
+	case uuid.UUID:
+		return v.String()
+	case *uuid.UUID:
+		if v != nil {
+			return v.String()
+		}
+	}
+	return nil
+}
+`},
+	"JSONFloat": {imports: []string{"encoding/json", "errors", "fmt", "math", "strconv"}, src: `// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
+// SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		switch s {
+		case "NaN":
+			*f = JSONFloat(math.NaN())
+		case "Infinity":
+			*f = JSONFloat(math.Inf(1))
+		case "-Infinity":
+			*f = JSONFloat(math.Inf(-1))
+		default:
+			return fmt.Errorf("reylo: %q is no float", s)
+		}
+		return nil
+	}
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsNaN(v):
+		return []byte(` + "`" + `"NaN"` + "`" + `), nil
+	case math.IsInf(v, 1):
+		return []byte(` + "`" + `"Infinity"` + "`" + `), nil
+	case math.IsInf(v, -1):
+		return []byte(` + "`" + `"-Infinity"` + "`" + `), nil
+	}
+	return json.Marshal(float64(f))
+}
+`},
+}
+
+// usedHelpers is every helper a package's statements use, with the ones those call, in order, and
+// the imports they need.
+func usedHelpers(p *pkg) ([]string, map[string]bool, error) {
+	used := map[string]bool{}
+	var add func(string)
+	add = func(name string) {
+		if used[name] {
+			return
+		}
+		used[name] = true
+		for _, n := range helpers[name].needs {
+			add(n)
+		}
+	}
+	for name := range p.uses {
+		if _, ok := helpers[name]; !ok {
+			return nil, nil, fmt.Errorf("reylo.go has no helper %s", name)
+		}
+		add(name)
+	}
+	names := make([]string, 0, len(used))
+	imports := map[string]bool{}
+	for name := range used {
+		names = append(names, name)
+		for _, imp := range helpers[name].imports {
+			imports[imp] = true
+		}
+	}
+	sort.Strings(names)
+	return names, imports, nil
+}

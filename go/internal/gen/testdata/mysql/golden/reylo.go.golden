@@ -38,8 +38,8 @@ func exactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, erro
 }
 
 // atMostOne reads the row of a statement that returns at most one: nil when there is none.
-func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (*T, error) {
-	defer rows.Close()
+func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+	defer closeRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
@@ -54,8 +54,8 @@ func atMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (*T, erro
 }
 
 // collect reads every row of a statement.
-func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, error) {
-	defer rows.Close()
+func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T, err error) {
+	defer closeRows(rows, &err)
 	out := []T{}
 	for rows.Next() {
 		r, err := scan(rows)
@@ -65,6 +65,14 @@ func collect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, error
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// closeRows closes rows, keeping the error a driver reports there, as an error the server sends
+// after the rows, where no earlier one was returned.
+func closeRows(rows *sql.Rows, err *error) {
+	if cerr := rows.Close(); *err == nil {
+		*err = cerr
+	}
 }
 
 // each runs a statement and yields its rows as they arrive, then its error, if any.
@@ -151,8 +159,8 @@ func parseSet[S ~[]E, E ~string](src any) (S, error) {
 	return out, nil
 }
 
-// parseTime reads a date or a time: the driver's time.Time, or its text, which MySQL's driver gives
-// unless its DSN sets parseTime. A time with no zone is read as UTC.
+// parseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
+// its DSN sets parseTime. Text with no offset is read as UTC.
 func parseTime(src any) (time.Time, error) {
 	if t, ok := src.(time.Time); ok {
 		return t, nil
@@ -169,7 +177,17 @@ func parseTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
 }
 
-// scanFunc is a column's destination in rows.Scan that reads the driver's value itself.
+// parseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
+// driver gives it in.
+func parseWallClock(src any) (time.Time, error) {
+	t, err := parseTime(src)
+	if err != nil {
+		return t, err
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC), nil
+}
+
+// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type scanFunc func(src any) error
 
 func (f scanFunc) Scan(src any) error { return f(src) }
@@ -232,4 +250,20 @@ func text(src any) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}
+
+// wallClockArg binds a date or a time with no zone as the value's own wall clock, written as UTC so
+// that no driver moves it to another zone first, or nil for a nil pointer.
+func wallClockArg[T time.Time | *time.Time](v T) any {
+	var t time.Time
+	switch v := any(v).(type) {
+	case time.Time:
+		t = v
+	case *time.Time:
+		if v == nil {
+			return nil
+		}
+		t = *v
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }

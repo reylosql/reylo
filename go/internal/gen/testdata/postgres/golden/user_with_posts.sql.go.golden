@@ -62,6 +62,6 @@ func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 }
 
 func scanUserWithPostsRow(row pgx.CollectableRow) (r UserWithPostsRow, err error) {
-	err = row.Scan(&r.ID, &r.Profile, &r.Posts)
+	err = row.Scan(&r.ID, scanInto(&r.Profile, parseJSON[UserWithPostsProfile]), scanInto(&r.Posts, parseJSON[[]UserWithPostsPost]))
 	return
 }

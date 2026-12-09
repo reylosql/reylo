@@ -33,10 +33,11 @@ func newPkg(name string, t target) *pkg {
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
-		shared = append(shared, "ErrTooManyRows", "exactlyOne", "collect", "jsonValue")
-		for h := range sqlHelpers {
-			shared = append(shared, h)
-		}
+		shared = append(shared, "ErrTooManyRows", "exactlyOne", "collect", "closeRows")
+	}
+	shared = append(shared, "jsonValue", "nullValue")
+	for h := range helpers {
+		shared = append(shared, h)
 	}
 	for _, n := range shared {
 		p.names[n] = "reylo.go"
@@ -105,6 +106,13 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)
 	}
+	if at.inJSON {
+		if g, ok := m.inDocument(t); ok {
+			return g, nil
+		}
+	} else if why := m.unread(t, at); why != "" {
+		return "", fmt.Errorf("%s is %s: cast it to text in the statement", at.where, why)
+	}
 	if m.pkg.target == pgx && (t.Label == "inet" || t.Label == "cidr") {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
 		m.file.imports["net/netip"] = true
@@ -115,6 +123,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		bits := t.Bits
+		if bits > 64 {
+			break
+		}
 		switch {
 		case bits <= 8:
 			bits = 8
@@ -130,6 +141,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return fmt.Sprintf("int%d", bits), nil
 	case "float":
+		if t.MantissaBits > 52 {
+			break
+		}
 		if t.MantissaBits > 0 && t.MantissaBits <= 23 {
 			return "float32", nil
 		}
@@ -141,22 +155,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "uuid":
 		m.file.imports["github.com/google/uuid"] = true
 		return "uuid.UUID", nil
-	case "instant", "zoned_datetime":
-		if at.inJSON && m.pkg.target != pgx {
-			// MySQL writes a TIMESTAMP into a document with no offset, which encoding/json can't read.
-			return "string", nil
-		}
-		m.file.imports["time"] = true
-		return "time.Time", nil
-	case "date", "datetime", "time":
-		if at.inJSON {
-			// Its text as the database writes it into the document: encoding/json reads a time.Time
-			// only from text with an offset.
-			return "string", nil
-		}
-		if t.Kind == "time" {
-			break
-		}
+	case "instant", "zoned_datetime", "date", "datetime":
 		m.file.imports["time"] = true
 		return "time.Time", nil
 	case "enum":
@@ -165,7 +164,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if t.Element == nil {
 			return "", fmt.Errorf("%s is an array with no element type", at.where)
 		}
-		if m.pkg.target == sqlLib && !at.inJSON && !(t.Distinct && t.Element.Type != nil && t.Element.Type.Kind == "enum") {
+		if m.pkg.target == sqlLib && !at.inJSON && !isSet(t) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
 		}
@@ -180,7 +179,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return "[]" + inner, nil
 	case "struct":
-		return m.structType(t.Fields, at)
+		// A row parameter's fields travel as JSON, which the statement reads back into its columns.
+		inner := at
+		inner.inJSON = inner.inJSON || at.param
+		return m.structType(t.Fields, inner)
 	case "json":
 		if t.Content == nil {
 			m.file.imports["encoding/json"] = true
@@ -203,9 +205,6 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
 			return "pgtype.Interval", nil
 		}
-		if at.inJSON {
-			return "string", nil
-		}
 		m.file.imports["time"] = true
 		return "time.Duration", nil
 	case "unknown":
@@ -226,6 +225,109 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", at.where, label)
 }
 
+// inDocument is the Go type of a value inside a JSON document, which encoding/json reads, where the
+// JSON the database writes there is no value of the type it has elsewhere (src/in-document.ts): text
+// where the database writes its text, json.Number for a decimal's exact digits, and JSONFloat for a
+// float that may be NaN or infinite. The other types read as they do outside a document.
+func (m *mapper) inDocument(t *Type) (string, bool) {
+	postgres := m.pkg.dialect == "postgres"
+	switch {
+	case postgres && postgresText(t):
+		return "string", true
+	case t.Kind == "float" && (t.NaN || t.Infinity):
+		// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
+		m.pkg.uses["JSONFloat"] = true
+		return "JSONFloat", true
+	case t.Kind == "decimal" && !postgres:
+		m.file.imports["encoding/json"] = true
+		return "json.Number", true
+	case isSet(t):
+		// MySQL writes a SET as its members joined by commas.
+		return "string", true
+	case t.Kind == "instant" && postgres:
+		// ISO 8601 with its offset, which time.Time reads.
+		return "", false
+	}
+	switch t.Kind {
+	case "bytes", "date", "datetime", "time", "instant", "zoned_datetime", "duration", "range", "multirange", "xml":
+		// Their text: Postgres's bytea in hex, MySQL's binary in base64, a date or a time with no offset.
+		return "string", true
+	case "opaque", "map", "geometry", "union", "tagged_union", "tuple", "intersection":
+		// A form the type doesn't say, or JSON of any shape.
+		m.file.imports["encoding/json"] = true
+		return "json.RawMessage", true
+	}
+	return "", false
+}
+
+// unread says why a driver can't read or bind a value of t outside a JSON document, where the
+// generator would otherwise write a Go type the driver refuses at run time, or "" where it can.
+func (m *mapper) unread(t *Type, at place) string {
+	if m.pkg.target != pgx {
+		return ""
+	}
+	label := t.Label
+	switch {
+	case (label == "inet" || label == "cidr"):
+		return ""
+	case postgresText(t) && t.Kind != "integer":
+		// pgx has no codec for most of these, or one that fills its own types alone.
+		return label
+	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum":
+		// An array of a type pgx doesn't know until the program registers it.
+		return "an array of the enum " + t.Element.Type.Label
+	case t.Kind == "struct" && !at.param:
+		// A composite value, which pgx reads only into a type the program registers.
+		return "the composite " + label
+	}
+	return ""
+}
+
+// isSet says whether t is MySQL's SET: a distinct array of its members.
+func isSet(t *Type) bool {
+	return t.Kind == "array" && t.Distinct && (t.Label == "set" || t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum")
+}
+
+// postgresText says whether Postgres writes a value of t inside a JSON document as its text, where
+// its kind would say a number, an array, an object or several: an oid, and each type
+// postgresTextInJSON names. A built-in's label is unqualified; a composite of the user's named
+// public.point is no built-in. The same rule as postgres_text_in_json in engine/core/src/schema.rs.
+func postgresText(t *Type) bool {
+	bare := t.Label[strings.LastIndex(t.Label, ".")+1:]
+	switch t.Kind {
+	case "integer":
+		return bare == "oid"
+	case "array":
+		if bare == "vector" || bare == "halfvec" || bare == "sparsevec" {
+			return true
+		}
+		return postgresTextInJSON[t.Label]
+	case "struct", "union":
+		return postgresTextInJSON[t.Label]
+	case "opaque", "geometry", "map", "zoned_datetime":
+		return postgresTextInJSON[bare]
+	}
+	return false
+}
+
+// postgresTextInJSON is engine/core/src/schema.rs's POSTGRES_TEXT_IN_JSON, which TestPostgresTextInJSON holds it to.
+var postgresTextInJSON = set(
+	"bit", "varbit", "vector", "halfvec", "sparsevec", "point", "line", "lseg", "box", "path", "polygon", "circle", "inet", "cidr", "money", "tsvector", "tsquery", "regclass", "regtype", "ltree", "lquery", "ltxtquery",
+	"oid", "pg_lsn", "jsonpath", "xid", "xid8", "oid8", "regdatabase", "regproc", "regprocedure", "regoper", "regoperator", "regnamespace", "regrole", "regcollation", "regconfig", "regdictionary",
+	"tid", "cid", "aclitem", "refcursor", "pg_snapshot", "txid_snapshot",
+	"geography", "box2d", "box3d", "spheroid", "raster", "cube", "seg", "ean13", "isbn", "isbn13", "ismn", "ismn13", "issn", "issn13", "upc", "query_int", "h3index", "hll", "hll_hashval",
+	"ip4", "ip4r", "ip6", "ip6r", "ipaddress", "iprange", "ulid", "prefix_range", "mol", "qmol", "xqmol", "reaction", "bfp", "sfp", "roaringbitmap", "s3vec",
+	"semver", "semverrange", "semvermultirange", "unit", "unitrange", "unitmultirange", "rabitq8", "rabitq4",
+)
+
+func set(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
 // structType declares a struct for an object inside JSON or a row of a rows parameter, named after
 // the statement and the field that holds it.
 func (m *mapper) structType(fields []Slot, at place) (string, error) {
@@ -244,7 +346,8 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 			return "", err
 		}
 		tag := f.Name
-		if at.param && f.Optional {
+		if at.param && f.Optional && strings.HasPrefix(ft, "*") {
+			// Left out, the key takes its column's default; a slice's nil stays apart from empty only as null.
 			tag += ",omitempty"
 		}
 		if f.Comment != "" {

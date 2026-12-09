@@ -63,9 +63,8 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			line = comment(prm.Comment, "\t")
 		}
 		params = append(params, line+fmt.Sprintf("\t%s %s\n", field, t))
-		arg := "q." + field
+		arg := m.bind(prm, t, "q."+field)
 		if p.target == sqlLib {
-			arg = m.bind(prm, arg)
 			if p.dialect == "sqlserver" {
 				// The statement names its parameters @p_1, @p_2 and so on.
 				f.imports["database/sql"] = true
@@ -116,7 +115,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	var err error
 	switch p.target {
 	case pgx:
-		body, err = pgxBody(f, q, card, sqlConst, args, cols)
+		body, err = pgxBody(m, q, card, sqlConst, args, cols)
 	default:
 		body, err = sqlBody(m, q, card, sqlConst, args, cols)
 	}
@@ -154,7 +153,8 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 }
 
 // pgxBody writes Run, All, Queue and the row's scan on pgx.
-func pgxBody(f *file, q query, card, sqlConst string, args []string, cols []column) (string, error) {
+func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []column) (string, error) {
+	f := m.file
 	queryName, rowName := q.name+"Query", q.name+"Row"
 	f.imports["github.com/jackc/pgx/v5"] = true
 	if card == "many" {
@@ -212,7 +212,7 @@ func pgxBody(f *file, q query, card, sqlConst string, args []string, cols []colu
 			if c.field == "" {
 				targets = append(targets, "nil")
 			} else {
-				targets = append(targets, "&r."+c.field)
+				targets = append(targets, m.scan(c))
 			}
 		}
 		fmt.Fprintf(&b, "func %s(row pgx.CollectableRow) (r %s, err error) {\n\terr = row.Scan(%s)\n\treturn\n}\n", scan, rowName, strings.Join(targets, ", "))
@@ -273,12 +273,11 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	return b.String(), nil
 }
 
-// scan is what rows.Scan fills for a column on database/sql: the row's field where the driver's
-// value converts to it, else the field through one of reylo.go's readers.
+// scan is what a row's Scan fills for a column: the row's field where the driver's value converts
+// to it, else the field through one of reylo.go's readers.
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
-	pointer := base != c.typ
 	reader := m.reader(c.slot.Type, base)
 	if reader == "" {
 		return dst
@@ -289,7 +288,7 @@ func (m *mapper) scan(c column) string {
 		parse = fmt.Sprintf("%s[%s]", reader, base)
 	}
 	switch {
-	case pointer:
+	case base != c.typ:
 		m.pkg.uses["scanIntoNull"] = true
 		return fmt.Sprintf("scanIntoNull(%s, %s)", dst, parse)
 	case c.slot.Nullable:
@@ -302,12 +301,19 @@ func (m *mapper) scan(c column) string {
 	}
 }
 
-// reader names the reylo.go function that reads a column's value from what a database/sql driver
-// gives, or "" where database/sql converts it itself.
+// reader names the reylo.go function that reads a column's value from what the driver gives, or ""
+// where the driver converts it itself. A JSON document is read with encoding/json on both targets,
+// since pgx gives a document whose content is text as its raw JSON.
 func (m *mapper) reader(t *Type, goType string) string {
 	switch {
 	case t == nil:
 		return ""
+	case t.Kind == "json" && t.Content != nil:
+		return "parseJSON"
+	case m.pkg.target == pgx:
+		return ""
+	case t.Kind == "date" || t.Kind == "datetime":
+		return "parseWallClock"
 	case goType == "time.Time":
 		// MySQL's driver gives text unless the DSN asks for parseTime.
 		return "parseTime"
@@ -317,35 +323,50 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "parseUUID"
 	case goType == "json.RawMessage":
 		return "parseRaw"
-	case t.Kind == "json":
-		return "parseJSON"
-	case t.Kind == "array":
+	case isSet(t):
 		return "parseSet"
 	}
 	return ""
 }
 
-// bind is the value a parameter is bound as on database/sql: the field itself where the driver
-// takes it, else the field through one of reylo.go's writers.
-func (m *mapper) bind(s Slot, field string) string {
+// bind is the value a parameter is bound as: the field itself where the driver takes it, else the
+// field through one of reylo.go's writers. A nil slice for a parameter that takes no null binds as
+// an empty one, and a JSON document as its text, on both targets.
+func (m *mapper) bind(s Slot, goType, field string) string {
 	t := s.Type
+	nullable := s.Nullable || s.Optional
+	use := func(name, arg string) string {
+		m.pkg.uses[name] = true
+		return fmt.Sprintf("%s(%s)", name, arg)
+	}
+	if t == nil {
+		return field
+	}
 	switch {
-	case t == nil:
-		return field
-	case t.Kind == "duration":
-		m.pkg.uses["durationArg"] = true
-		return fmt.Sprintf("durationArg(%s)", field)
+	case t.Kind == "json" && t.Content == nil && nullable:
+		return use("rawOrNull", field)
 	case t.Kind == "json" && t.Content == nil:
-		m.pkg.uses["rawArg"] = true
-		return fmt.Sprintf("rawArg(%s)", field)
+		return use("rawArg", field)
+	case t.Kind == "json" && nullable:
+		return use("jsonOrNull", field)
 	case t.Kind == "json":
-		m.pkg.uses["jsonArg"] = true
-		return fmt.Sprintf("jsonArg(%s)", field)
-	case t.Kind == "array" && !(t.Distinct && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum"):
+		return use("jsonArg", field)
+	}
+	if strings.HasPrefix(goType, "[]") && !nullable {
+		field = use("orEmpty", field)
+	}
+	if m.pkg.target == pgx {
 		return field
-	case t.Kind == "array":
-		m.pkg.uses["setArg"] = true
-		return fmt.Sprintf("setArg(%s)", field)
+	}
+	switch {
+	case t.Kind == "date" || t.Kind == "datetime":
+		return use("wallClockArg", field)
+	case t.Kind == "duration":
+		return use("durationArg", field)
+	case t.Kind == "uuid":
+		return use("uuidArg", field)
+	case isSet(t):
+		return use("setArg", field)
 	}
 	return field
 }
@@ -359,18 +380,30 @@ func emitPackage(p *pkg) ([]byte, error) {
 }
 
 func emitPgxPackage(p *pkg) ([]byte, error) {
+	names, imports, err := usedHelpers(p)
+	if err != nil {
+		return nil, err
+	}
+	for _, imp := range []string{"context", "errors", "iter", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgconn"} {
+		imports[imp] = true
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\n", header, p.target, p.name)
-	b.WriteString(`import (
-	"context"
-	"errors"
-	"iter"
+	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
+	for _, imp := range sortedImports(imports) {
+		fmt.Fprintf(&b, "\t%q\n", imp)
+	}
+	b.WriteString(")\n\n" + pgxBase)
+	for _, e := range sortedEnums(p) {
+		b.WriteString("\n" + enumDecl(e))
+	}
+	for _, name := range names {
+		b.WriteString("\n" + helpers[name].src)
+	}
+	return gofmt("reylo.go", b.String())
+}
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-)
-
-// DBTX is what this package's statements run on: *pgxpool.Pool, *pgx.Conn and pgx.Tx all have
+// pgxBase is what every pgx package declares: DBTX, Queued, and the readers of a statement's rows.
+const pgxBase = `// DBTX is what this package's statements run on: *pgxpool.Pool, *pgx.Conn and pgx.Tx all have
 // these methods.
 type DBTX interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -434,12 +467,7 @@ func each[T any](ctx context.Context, db DBTX, sql string, args []any, scan pgx.
 		}
 	}
 }
-`)
-	for _, e := range sortedEnums(p) {
-		b.WriteString("\n" + enumDecl(e))
-	}
-	return gofmt("reylo.go", b.String())
-}
+`
 
 func sortedImports(imports map[string]bool) []string {
 	var std, other []string

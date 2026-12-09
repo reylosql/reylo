@@ -47,6 +47,6 @@ func (q DatesInJSONQuery) Queue(b *pgx.Batch) *Queued[DatesInJSONRow] {
 }
 
 func scanDatesInJSONRow(row pgx.CollectableRow) (r DatesInJSONRow, err error) {
-	err = row.Scan(&r.Doc)
+	err = row.Scan(scanInto(&r.Doc, parseJSON[DatesInJSONDoc]))
 	return
 }

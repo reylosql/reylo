@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const insertUsersSQL = `insert into users ("email", "name", "bio") SELECT "users"."email", "users"."name", "users"."bio" FROM ROWS FROM (json_to_recordset($1::json) AS ("email" text, "name" text, "bio" text)) WITH ORDINALITY AS "users"("email", "name", "bio", "reylo.n") ORDER BY "users"."reylo.n"
+const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar" FROM ROWS FROM (json_to_recordset($1::json) AS ("email" text, "name" text, "bio" text, "avatar" bytea)) WITH ORDINALITY AS "users"("email", "name", "bio", "avatar", "reylo.n") ORDER BY "users"."reylo.n"
 returning id`
 
 // InsertUsersQuery is the statement in insert_users.sql, with its parameters.
@@ -24,14 +24,15 @@ type InsertUsersRow struct {
 
 // InsertUsersUser is each element of the parameter :users.
 type InsertUsersUser struct {
-	Email string  `json:"email"`
-	Name  string  `json:"name"`
-	Bio   *string `json:"bio,omitempty"`
+	Email  string  `json:"email"`
+	Name   string  `json:"name"`
+	Bio    *string `json:"bio,omitempty"`
+	Avatar *string `json:"avatar,omitempty"`
 }
 
 // Run runs the statement and returns every row.
 func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, error) {
-	rows, err := db.Query(ctx, insertUsersSQL, q.Users)
+	rows, err := db.Query(ctx, insertUsersSQL, orEmpty(q.Users))
 	if err != nil {
 		return nil, err
 	}
@@ -40,13 +41,13 @@ func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRow, error] {
-	return each(ctx, db, insertUsersSQL, []any{q.Users}, scanInsertUsersRow)
+	return each(ctx, db, insertUsersSQL, []any{orEmpty(q.Users)}, scanInsertUsersRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q InsertUsersQuery) Queue(b *pgx.Batch) *Queued[[]InsertUsersRow] {
 	r := new(Queued[[]InsertUsersRow])
-	b.Queue(insertUsersSQL, q.Users).Query(func(rows pgx.Rows) error {
+	b.Queue(insertUsersSQL, orEmpty(q.Users)).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanInsertUsersRow)
 		r.done = true
 		return r.err

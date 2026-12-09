@@ -2,6 +2,8 @@ package pgcheck
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"os"
 	"testing"
 
@@ -22,9 +24,25 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	bio := "hi"
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	avatar := `\x00ff`
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
+	}
+	// A rows parameter's bytea travels as the text Postgres reads, and a nil one inserts nothing.
+	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff" {
+		t.Fatalf("avatar %v %v", a, err)
+	}
+	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
+		t.Fatalf("insert none %v %v", none, err)
+	}
+	// Inside a document, each value is the JSON Postgres writes there.
+	j, err := pgdb.JSONValuesQuery{Label: json.RawMessage(`"{\"admin\":true}"`), ID: ids[0].ID}.Run(ctx, pool)
+	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || j.Doc.B != `\x00ff` || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
+		t.Fatalf("json values %+v %v", j, err)
+	}
+	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {
+		t.Fatalf("amount %v %v", v, err)
 	}
 	if _, err := pool.Exec(ctx, `insert into posts (user_id, title, status, published_at) values ($1, 'P1', 'published', now())`, ids[0].ID); err != nil {
 		t.Fatal(err)

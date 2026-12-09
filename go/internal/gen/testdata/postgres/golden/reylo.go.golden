@@ -4,8 +4,13 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
+	"math"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -83,3 +88,100 @@ const (
 	UserRoleAdmin  UserRole = "admin"
 	UserRoleMember UserRole = "member"
 )
+
+// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
+// SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		switch s {
+		case "NaN":
+			*f = JSONFloat(math.NaN())
+		case "Infinity":
+			*f = JSONFloat(math.Inf(1))
+		case "-Infinity":
+			*f = JSONFloat(math.Inf(-1))
+		default:
+			return fmt.Errorf("reylo: %q is no float", s)
+		}
+		return nil
+	}
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsNaN(v):
+		return []byte(`"NaN"`), nil
+	case math.IsInf(v, 1):
+		return []byte(`"Infinity"`), nil
+	case math.IsInf(v, -1):
+		return []byte(`"-Infinity"`), nil
+	}
+	return json.Marshal(float64(f))
+}
+
+// orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
+func orEmpty[S ~[]E, E any](s S) S {
+	if s == nil {
+		return S{}
+	}
+	return s
+}
+
+// parseJSON reads a JSON document into the type the statement's analysis gave it.
+func parseJSON[T any](src any) (T, error) {
+	var v T
+	s, err := text(src)
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal([]byte(s), &v)
+	return v, err
+}
+
+// rawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+func rawArg(v json.RawMessage) any {
+	if v == nil {
+		return "null"
+	}
+	return string(v)
+}
+
+// scanFunc is a column's destination in a row's Scan that reads the driver's value itself.
+type scanFunc func(src any) error
+
+func (f scanFunc) Scan(src any) error { return f(src) }
+
+// scanInto fills a field that holds no null through a reader of the driver's value.
+func scanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return scanFunc(func(src any) error {
+		if src == nil {
+			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
+}
+
+// text is the text a driver gives a value as.
+func text(src any) (string, error) {
+	switch v := src.(type) {
+	case []byte:
+		return string(v), nil
+	case string:
+		return v, nil
+	}
+	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}

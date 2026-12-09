@@ -54,6 +54,6 @@ func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
 }
 
 func scanGetUserRow(rows *sql.Rows) (r GetUserRow, err error) {
-	err = rows.Scan(&r.ID, scanInto(&r.UID, parseUUID), &r.Email, &r.Name, &r.Bio, &r.Active, &r.Balance, &r.Wallet, &r.Score, &r.Ratio, &r.Tiny, &r.Small, &r.Big, &r.Avatar, scanIntoNull(&r.Born, parseTime), scanInto(&r.CreatedAt, parseTime), scanIntoNull(&r.SeenAt, parseTime), scanIntoNull(&r.Legacy, parseTime))
+	err = rows.Scan(&r.ID, scanInto(&r.UID, parseUUID), &r.Email, &r.Name, &r.Bio, &r.Active, &r.Balance, &r.Wallet, &r.Score, &r.Ratio, &r.Tiny, &r.Small, &r.Big, &r.Avatar, scanIntoNull(&r.Born, parseWallClock), scanInto(&r.CreatedAt, parseWallClock), scanIntoNull(&r.SeenAt, parseTime), scanIntoNull(&r.Legacy, parseWallClock))
 	return
 }

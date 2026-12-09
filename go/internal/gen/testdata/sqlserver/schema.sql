@@ -16,7 +16,8 @@ create table users (
   born date,
   created_at datetime2(3) not null default sysutcdatetime(),
   seen_at datetimeoffset(3),
-  legacy datetime
+  legacy datetime,
+  ref uniqueidentifier
 );
 create table posts (
   id int identity primary key,

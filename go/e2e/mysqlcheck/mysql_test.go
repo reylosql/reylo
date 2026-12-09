@@ -79,6 +79,21 @@ func mysqlRun(t *testing.T, dsn string) {
 		j, _ := json.Marshal(p2)
 		t.Fatalf("profile b: %s %v", j, err)
 	}
+	// Inside a document, each value is the JSON MySQL writes there: a TIME's text there is MySQL's own,
+	// which keeps no more than a day of it (-838:59:59 is "-06:59:59.000000").
+	j, err := mysqldb.JSONValuesQuery{ID: list[0].ID}.Run(ctx, db)
+	if err != nil || j.Doc.Balance != "12.50" || *j.Doc.Tags != "a,c" || j.Doc.Avatar == nil || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || j.Doc.Created == "" {
+		b, _ := json.Marshal(j)
+		t.Fatalf("json values %s %v", b, err)
+	}
+	// A date given in a zone east of UTC is its own day, not UTC's.
+	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {
+		t.Fatal(err)
+	}
+	born, err := mysqldb.UsersBornQuery{Born: time.Date(1990, 5, 1, 0, 0, 0, 0, time.FixedZone("", 3600))}.Run(ctx, db)
+	if err != nil || len(born) != 1 || born[0].ID != list[1].ID {
+		t.Fatalf("born %v %v", born, err)
+	}
 	var seen int
 	for r, err := range (mysqldb.UsersByRoleQuery{Role: mysqldb.UsersByRoleRoleAdmin, Since: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}).All(ctx, db) {
 		if err != nil {

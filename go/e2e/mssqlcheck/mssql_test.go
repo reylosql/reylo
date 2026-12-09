@@ -82,6 +82,18 @@ func TestSQLServer(t *testing.T) {
 	if len(found) != 1 || found[0] != "Bob" {
 		t.Fatalf("by uid %v", found)
 	}
+	// A nil UUID binds as NULL, and decimals inside a document read exactly.
+	if _, err := (mssqldb.SetRefQuery{ID: a.ID}).Run(ctx, db); err != nil {
+		t.Fatalf("set nil ref: %v", err)
+	}
+	if _, err := (mssqldb.SetRefQuery{Ref: &a.UID, ID: a.ID}).Run(ctx, db); err != nil {
+		t.Fatalf("set ref: %v", err)
+	}
+	jv, err := mssqldb.JSONValuesQuery{ID: a.ID}.Run(ctx, db)
+	if err != nil || len(jv.Doc) != 1 || jv.Doc[0].Balance != "12.50" || *jv.Doc[0].Wallet != "922337203685477.5807" {
+		j, _ := json.Marshal(jv)
+		t.Fatalf("json values %s %v", j, err)
+	}
 	pa, err := mssqldb.UserWithPostsQuery{ID: a.ID}.Run(ctx, db)
 	if err != nil || len(pa.Posts) != 2 || pa.Posts[1].Title != "P2" {
 		t.Fatalf("posts a %+v %v", pa, err)
