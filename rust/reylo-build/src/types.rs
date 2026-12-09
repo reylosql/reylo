@@ -635,7 +635,7 @@ impl Types {
         // i64 its declared type names, as outside a document, where a REAL is an error when the row
         // is read.
         if let [SchemaMember::Kind("integer", i), SchemaMember::Kind("number", n)] = members.as_slice() {
-            if i.get("format").and_then(|f| f.as_str()) == Some("int64") && n.get("format").and_then(|f| f.as_str()) == Some("double") {
+            if i.get("format").and_then(|f| f.as_str()) == Some("int64") && n.get("format").and_then(|f| f.as_str()).is_none_or(|f| f == "double") {
                 return Ok(Some((quote!(i64), null)));
             }
         }
@@ -1215,13 +1215,29 @@ mod tests {
     fn a_value_written_as_text_inside_a_document_is_a_string() {
         use reylo_engine_core::types::{Field, Slot};
         let point = || Type::structure(vec![Field::new("x", Type::double(), false), Field::new("y", Type::double(), false)]);
-        let in_json = |t: Type| Type::json_of(Slot::non_null(t));
+        // A document as the analysis writes it: the JSON Schema of what its database wrote.
+        let in_json = |dialect: Dialect, t: Type| {
+            let written = match dialect {
+                Dialect::Postgres => reylo_engine_core::dialect::Dialect::Postgres,
+                Dialect::Mysql => reylo_engine_core::dialect::Dialect::Mysql,
+                Dialect::Sqlite => reylo_engine_core::dialect::Dialect::Sqlite,
+            };
+            Type::json_of(Slot::non_null(t)).with_documents_written(written, &|_| None)
+        };
         let string = Ok(("::reylo::sqlx::types::Json<::std::string::String>".to_string(), true));
-        assert_eq!(column(Dialect::Postgres, in_json(point().named("point"))), string);
-        assert_eq!(column(Dialect::Postgres, in_json(Type::unsigned(32).named("oid"))), string);
-        assert_eq!(column(Dialect::Postgres, in_json(Type::opaque("ltree"))), string);
-        assert_eq!(column(Dialect::Mysql, in_json(Type::array(Slot::non_null(Type::boolean())).named("bit"))), string);
-        assert_ne!(column(Dialect::Postgres, in_json(point().named("public.point"))), string);
+        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, point().named("point"))), string);
+        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::unsigned(32).named("oid"))), string);
+        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::opaque("ltree"))), string);
+        assert_eq!(column(Dialect::Mysql, in_json(Dialect::Mysql, Type::array(Slot::non_null(Type::boolean())).named("bit"))), string);
+        assert_ne!(column(Dialect::Postgres, in_json(Dialect::Postgres, point().named("public.point"))), string);
+        // An integer is the narrowest Rust integer that holds its type's bounds, and a decimal no Rust number reads exactly.
+        let row = |ty: Type| Type::structure(vec![Field::new("n", ty, false)]);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        types.column(&in_json(Dialect::Postgres, row(Type::integer(16))), false, "c").unwrap();
+        types.column(&in_json(Dialect::Mysql, row(Type::unsigned(64))), false, "d").unwrap();
+        let items = types.items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
+        assert!(items.contains("pubn:i16") && items.contains("pubn:u64"), "{items}");
+        assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::decimal(Default::default()))).unwrap_err().contains("holds a decimal inside JSON"));
     }
 
     #[test]
@@ -1267,7 +1283,7 @@ mod tests {
         use reylo_engine_core::types::{Field, Slot};
         let either = Type::union(vec![Type::integer(64), Type::double()]).named("INTEGER");
         assert_eq!(column(Dialect::Sqlite, either.clone()), Ok(("i64".into(), true)));
-        let built = Type::json_of(Slot::non_null(Type::structure(vec![Field::new("n", either, false)])));
+        let built = Type::json_of(Slot::non_null(Type::structure(vec![Field::new("n", either, false)]))).with_documents_written(reylo_engine_core::dialect::Dialect::Sqlite, &|_| None);
         let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
         types.column(&built, false, "c").unwrap();
         let items = types.items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();

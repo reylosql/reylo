@@ -70,7 +70,7 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
 use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
@@ -1619,12 +1619,6 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
     (fraction.chars().all(|c| c.is_ascii_digit()) && fraction.len() > allowed).then(|| format!("ticking by {tick} holds {text}"))
 }
 
-
-/// How many bytes a document's `"base64:type<code>:…"` holds.
-fn base64_length(text: &str) -> Option<u64> {
-    let encoded: String = text.strip_prefix("base64:")?.split_once(':')?.1.chars().filter(|c| !c.is_whitespace()).collect();
-    Some((encoded.len() / 4 * 3 - encoded.chars().rev().take_while(|&c| c == '=').count()) as u64)
-}
 
 /// Why a JSON document contradicts the schema the engine gave it, if it does ([`schema_contradiction`]),
 /// but for the JSON null at the top of a document whose place may hold SQL's NULL, which a document

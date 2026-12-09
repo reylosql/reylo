@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, JsonType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, TextType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
