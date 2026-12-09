@@ -89,14 +89,15 @@ func (p place) inside(name, where string) place {
 	return place{name: name, where: where, param: p.param, inJSON: p.inJSON}
 }
 
-// slotType is the Go type of a parameter, a column or a field: a pointer where it may be null,
-// except a slice, raw JSON or a value of no known type, whose nil is the null.
+// slotType is the Go type of a parameter, a column or a field: a pointer where it may be null or
+// left out (a key a document may lack), except a slice, raw JSON or a value of no known type, whose
+// nil is the null.
 func (m *mapper) slotType(s Slot, at place) (string, error) {
 	t, err := m.goType(s.Type, at)
 	if err != nil {
 		return "", err
 	}
-	if (s.Nullable || (at.param && s.Optional)) && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
+	if (s.Nullable || s.Optional) && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
 	return t, nil
