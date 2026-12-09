@@ -225,7 +225,7 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 One of a list of values.
 
-Its `type` is the type of every value, or a union of kinds with canonical text. Each entry in `values` uses canonical text. Over a union, each value belongs to the first member whose kind matches its text form. It must then be a value of that member. No value appears twice, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
+Its `type` is a kind with canonical text, or a union of booleans, numbers, and text. Each entry in `values` uses canonical text. Over a union, each value takes the first member whose canonical text form it matches, ignoring constraints. It must then be a value of that member, so `300` over an 8-bit integer and text is refused. No value appears twice, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
 
 <TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"], "clickhouse": ["Enum8", "Enum16"]}}>
 

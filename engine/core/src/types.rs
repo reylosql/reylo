@@ -1810,13 +1810,14 @@ impl Type {
             Kind::Text(t) => check_text(t).or_else(fail)?,
             Kind::Bytes(b) => unsized_(&b.size)?,
             Kind::Enum(e) => {
-                let written_as_text = |k: &Kind| k.has_canonical_text();
+                // A union mixes JSON's own scalars, whose forms tell each value's member exactly.
+                let scalar = |k: &Kind| matches!(k, Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Text(_));
                 let of_kinds = match &e.ty.kind {
-                    Kind::Union(u) => u.members.iter().all(|m| written_as_text(&m.kind)),
-                    kind => written_as_text(kind),
+                    Kind::Union(u) => u.members.iter().all(|m| scalar(&m.kind)),
+                    kind => kind.has_canonical_text(),
                 };
                 if !of_kinds {
-                    return fail(format!("an enum lists values of a kind written as text, or of a union of such kinds, not of {}", e.ty.kind.name()));
+                    return fail(format!("an enum lists values of a kind written as text, or of a union of booleans, numbers and text, not of {}", e.ty.kind.name()));
                 }
                 if e.values.is_empty() {
                     return fail("an enum lists at least one value".into());
@@ -1825,8 +1826,17 @@ impl Type {
                 e.ty.check_at(&format!("{at}<enum>"))?;
                 let mut values = Vec::new();
                 for (i, v) in e.texts().enumerate() {
-                    // A value the check reads is told apart by what it is, and one it does not by its text.
-                    let value = enum_value(&e.ty.kind, v).map_err(|why| format!("{here}: value {v:?} is {why}"))?.ok_or(v);
+                    // A value is told apart by its member and what it is, or by its text where the
+                    // check does not read it.
+                    let member = match &e.ty.kind {
+                        Kind::Union(u) => u.members.iter().position(|m| of_form(&m.kind, v)),
+                        _ => None,
+                    };
+                    let of = |why: Refused| match member {
+                        Some(at) => format!("{here}: value {v:?} is of its union's member {at}, {}, and {why}", e.type_of(v).kind.name()),
+                        None => format!("{here}: value {v:?} is {why}"),
+                    };
+                    let value = (member, enum_value(&e.ty.kind, v).map_err(of)?.ok_or(v));
                     if values.contains(&value) {
                         return fail(format!("value {v:?} is listed twice, at {i}"));
                     }
@@ -2083,7 +2093,6 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, Refused> {
             }
             Ok(Some(format!("{time}.{fraction}")))
         }
-        Kind::Duration(_) if !duration_form(text) => Err(Form("no ISO 8601 duration in canonical text")),
         _ => Ok(None),
     }
 }
@@ -2108,35 +2117,6 @@ impl std::fmt::Display for Refused {
 /// what an enum over a union reads its members by.
 fn of_form(kind: &Kind, text: &str) -> bool {
     !matches!(enum_value(kind, text), Err(Refused::Form(_)))
-}
-
-/// Whether a text is an ISO 8601 duration as rule 5 writes one: `P`, then its parts, each with a
-/// sign of its own where it needs one, months and days before a `T` and the time after it, the
-/// seconds alone with a fraction (`P1M-1D`, `PT-0.5S`).
-fn duration_form(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('P') else { return false };
-    let (date, time) = rest.split_once('T').map_or((rest, None), |(date, time)| (date, Some(time)));
-    let parts = |mut text: &str, units: &str| -> Option<usize> {
-        let mut count = 0;
-        while !text.is_empty() {
-            let body = text.strip_prefix('-').unwrap_or(text);
-            let end = body.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
-            let (number, unit) = (&body[..end], body[end..].chars().next()?);
-            let (whole, fraction) = number.split_once('.').map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
-            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            if !units.contains(unit) || !digits(whole) || fraction.is_some_and(|f| unit != 'S' || !digits(f)) {
-                return None;
-            }
-            count += 1;
-            text = &body[end + unit.len_utf8()..];
-        }
-        Some(count)
-    };
-    match (parts(date, "YMWD"), time.map(|time| parts(time, "HMS"))) {
-        (Some(date), None) => date > 0,
-        (Some(_), Some(Some(time))) => time > 0,
-        _ => false,
-    }
 }
 
 /// Whether a number is written in its canonical text (rule 5): in decimal, with no exponent and no
@@ -2884,13 +2864,11 @@ mod tests {
         assert_eq!(["1", "x", "true"].map(|v| e.type_of(v).kind.name()), ["integer", "text", "boolean"]);
         assert!(Type::new(Kind::Enum(small(json!([{"value": "300"}])))).check().unwrap_err().contains("past its type's width"));
         assert!(Type::new(Kind::Enum(small(json!([{"value": "true"}, {"value": "false"}, {"value": "x"}])))).check().unwrap_err().contains("both booleans"));
-        // A kind whose values the check does not read still reads its form: 5 is no duration, and a
-        // text's pattern is no part of its form.
-        let e = of(json!([{"kind": "duration"}, {"kind": "integer"}]), json!([{"value": "P1D"}, {"value": "5"}]));
-        assert_eq!(["P1D", "5"].map(|v| e.type_of(v).kind.name()), ["duration", "integer"]);
-        Type::new(Kind::Enum(e)).check().unwrap();
-        assert!(Type::new(Kind::Enum(of(json!([{"kind": "duration"}, {"kind": "integer"}]), json!([{"value": "abc"}])))).check().is_err());
+        // A union of booleans, numbers and text alone, whose forms tell its members apart: a text's
+        // pattern is no part of its form, and a float's 1 and the text 1e0 are two values.
+        assert!(Type::new(Kind::Enum(of(json!([{"kind": "duration"}, {"kind": "integer"}]), json!([{"value": "5"}])))).check().unwrap_err().contains("booleans, numbers and text"));
         assert_eq!(of(json!([{"kind": "text", "pattern": "[a-z]+"}, {"kind": "integer"}]), json!([{"value": "5"}])).type_of("5").kind.name(), "text");
+        Type::new(Kind::Enum(of(json!([{"kind": "float", "exponent_bits": 11, "mantissa_bits": 52}, {"kind": "text"}]), json!([{"value": "1"}, {"value": "1e0"}])))).check().unwrap();
         // A field read or written alone, a tool's own facts, and pattern fields after the named ones.
         let object = json!({"kind": "struct", "ext": {"heyapi": {"x": 1}}, "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}, "read_only": true},

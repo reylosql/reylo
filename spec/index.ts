@@ -205,7 +205,7 @@ export interface UuidType extends Base {
 /** One of a fixed list of values of `type`, in that type's canonical text: an enum's labels, a `CHECK (x IN (…))`, or a constant a statement writes. An enum of one value is a literal: `select 'user' as kind` is `{ kind: "enum", type: { kind: "text" }, values: [{ value: "user" }] }`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member whose kind's canonical text form it is written in, and must then be one of that member's values. Never itself an enum. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of booleans, numbers and text (`boolean`, `integer`, `float`, `decimal` and `text` members), read in order: each value is of the first member whose canonical text form it is written in, whatever that member's bounds, and must then be one of its values. Never itself an enum. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
