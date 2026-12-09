@@ -42,6 +42,8 @@ test("a document is the JSON its schema describes: a composite inside one an obj
   const inJson = `{ id: number; seen: string | null; tags: (string | null)[] | null; mood: "ok" | "sad" }`;
   const built = checked(object({ author: user, posts: { anyOf: [{ type: "array", items: { anyOf: [user, { type: "null" }] } }, { type: "null" }] }, n: int8 }));
   assert.equal(renderType(built, "postgres"), `{ author: ${inJson}; posts: (${inJson} | null)[] | null; n: number }`);
+  // A primitive takes its own literals beside it, and no other member of a union of them.
+  assert.equal(renderType(checked({ type: "array", items: { anyOf: [{ type: "string" }, { enum: ["auto", 1] }] } }), "postgres"), '(string | "auto" | 1)[]');
 });
 
 test("one type per SQL type, on every driver: what the run time returns (src/values.ts)", () => {

@@ -827,14 +827,14 @@ fn literal_type(v: &Value) -> String {
     }
 }
 
-/// Whether a literal type is a value of `primitive`: `"a"` of `string`, `1` of `number`, `true` of `boolean`.
+/// Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `true` of `boolean`.
 fn literal_of(part: &str, primitive: &str) -> bool {
-    match primitive {
-        "string" => part.starts_with('"'),
-        "number" => part.strip_prefix('-').unwrap_or(part).starts_with(|c: char| c.is_ascii_digit()),
-        "boolean" => part == "true" || part == "false",
+    part.split(" | ").all(|p| match primitive {
+        "string" => serde_json::from_str::<String>(p).is_ok(),
+        "number" => serde_json::from_str::<serde_json::Number>(p.strip_suffix('n').unwrap_or(p)).is_ok(),
+        "boolean" => p == "true" || p == "false",
         _ => false,
-    }
+    })
 }
 
 /// A union of JSON types: `Json` absorbs the rest, a primitive its literals (`string` takes the
@@ -1652,6 +1652,9 @@ mod tests {
         let schema = json!({ "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": ["integer", "null"] } }, "required": ["a"], "additionalProperties": false });
         assert_eq!(schema_type(&schema, false, false), "{ a: string; b?: number | null }");
         assert_eq!(schema_type(&json!({ "enum": ["x", 1, 1.5, true, null] }), false, false), r#""x" | 1 | 1.5 | true | null"#);
+        // A primitive takes its own literals beside it, and no other member of a union of them.
+        assert_eq!(schema_type(&json!({ "type": "array", "items": { "anyOf": [{ "type": "string" }, { "enum": ["auto", 1] }] } }), false, false), r#"(string | "auto" | 1)[]"#);
+        assert_eq!(schema_type(&json!({ "anyOf": [{ "type": "string" }, { "enum": ["infinity", "-infinity"] }] }), false, false), "string");
         assert_eq!(schema_type(&json!({ "type": "object" }), false, false), "Record<string, Json>");
         // An array index comes first, as JavaScript orders an object's keys.
         let keyed = json!({ "type": "object", "properties": { "name": { "type": "string" }, "10": { "type": "null" }, "2": { "type": "boolean" }, "01": { "type": "null" } }, "required": ["name"], "additionalProperties": false });

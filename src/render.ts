@@ -291,8 +291,18 @@ function literalType(v: unknown): string {
   return "unknown";
 }
 
-/** Whether a literal type is a value of `primitive`: `"a"` of `string`, `1` of `number`, `true` of `boolean`. */
-const literalOf = (part: string, primitive: string) => (primitive === "string" ? part.startsWith('"') : primitive === "number" ? /^-?\d/.test(part) : primitive === "boolean" && (part === "true" || part === "false"));
+/** Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `true` of `boolean`. */
+const literalOf = (part: string, primitive: string) =>
+  part.split(" | ").every((p) => (primitive === "string" ? stringLiteral(p) : primitive === "number" ? /^-?\d+(\.\d+)?([eE][+-]?\d+)?n?$/.test(p) : primitive === "boolean" && (p === "true" || p === "false")));
+
+/** Whether a type is one string's literal, as `literalType` writes it. */
+function stringLiteral(part: string): boolean {
+  try {
+    return typeof JSON.parse(part) === "string";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * A union of JSON types: `Json` absorbs the rest, a primitive its literals (`string` takes the
