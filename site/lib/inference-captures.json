@@ -101,43 +101,25 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -400,38 +382,28 @@
                 "name": "recent_posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int4"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -879,48 +851,42 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "createdAt": {
+                          "anyOf": [
                             {
-                              "name": "id",
-                              "type": {
-                                "kind": "uuid",
-                                "label": "uuid"
-                              }
+                              "type": "string",
+                              "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
                             },
                             {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            },
-                            {
-                              "name": "createdAt",
-                              "type": {
-                                "kind": "instant",
-                                "tick": "1/1000000",
-                                "min": "-4713-11-24T00:00:00Z",
-                                "max": "+294276-12-31T23:59:59.999999Z",
-                                "infinity": true,
-                                "label": "timestamptz"
-                              }
+                              "enum": [
+                                "infinity",
+                                "-infinity"
+                              ]
                             }
                           ]
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title",
+                        "createdAt"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -930,7 +896,7 @@
         },
         "rust": {
           "params": "Query { id: &'a str }",
-          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: String,\n}"
+          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: serde_json::Value,\n}"
         }
       }
     },
@@ -1715,38 +1681,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int4"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -1998,20 +1954,21 @@
                 "name": "big_order",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "id",
-                          "type": {
-                            "kind": "integer",
-                            "bits": 64,
-                            "label": "int8"
-                          }
-                        }
-                      ]
-                    }
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "format": "int64",
+                        "minimum": -9223372036854776000,
+                        "maximum": 9223372036854776000
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 },
@@ -2022,7 +1979,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ big_order: Option<Json<BigOrder>> }>\n\npub struct BigOrder {\n    pub id: i64,\n}"
+          "returns": "Vec<{ big_order: Option<Json<BigOrder>> }>\n\npub struct BigOrder {\n    pub id: serde_json::Number,\n}"
         }
       }
     },
@@ -2038,33 +1995,25 @@
                 "name": "summary",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "name",
-                          "type": {
-                            "kind": "text",
-                            "code_points": [
-                              [
-                                1,
-                                1114111
-                              ]
-                            ],
-                            "label": "text"
-                          }
-                        },
-                        {
-                          "name": "orders",
-                          "type": {
-                            "kind": "integer",
-                            "bits": 64,
-                            "label": "int8"
-                          }
-                        }
-                      ]
-                    }
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "orders": {
+                        "type": "integer",
+                        "format": "int64",
+                        "minimum": -9223372036854776000,
+                        "maximum": 9223372036854776000
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "orders"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -2074,7 +2023,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ summary: Json<Summary> }>\n\npub struct Summary {\n    pub name: String,\n    pub orders: i64,\n}"
+          "returns": "Vec<{ summary: Json<Summary> }>\n\npub struct Summary {\n    pub name: String,\n    pub orders: serde_json::Number,\n}"
         }
       }
     },
@@ -2229,21 +2178,22 @@
                 "name": "totals",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "decimal",
-                          "precision": 12,
-                          "min_scale": 2,
-                          "max_scale": 2,
-                          "min": "0",
-                          "nan": true,
-                          "label": "numeric"
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "format": "decimal"
+                        },
+                        {
+                          "enum": [
+                            "NaN"
+                          ]
                         }
-                      }
-                    }
+                      ]
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -2252,7 +2202,8 @@
           }
         },
         "rust": {
-          "error": "totals_item holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    totals: Json<Vec<serde_json::Value>>,\n}>"
         }
       }
     },
@@ -3348,38 +3299,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int4"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "code_points": [
-                                  [
-                                    1,
-                                    1114111
-                                  ]
-                                ],
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "jsonb"
                 }
@@ -3743,35 +3684,28 @@
                 "name": "recent_posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "size": {
-                                  "max": 65535
-                                },
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 }
@@ -4342,35 +4276,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "size": {
-                                  "max": 65535
-                                },
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 }
@@ -4460,17 +4387,15 @@
                 "name": "ids",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "integer",
-                          "bits": 64,
-                          "label": "bigint"
-                        }
-                      }
-                    }
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": -9223372036854776000,
+                      "maximum": 9223372036854776000
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 }
@@ -4480,7 +4405,7 @@
         },
         "rust": {
           "params": "Query { user_id: i32 }",
-          "returns": "{ ids: Json<Vec<i64>> }"
+          "returns": "{ ids: Json<Vec<serde_json::Number>> }"
         }
       }
     },
@@ -4496,35 +4421,30 @@
                 "name": "wrapped",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "p",
-                          "type": {
-                            "kind": "json",
-                            "schema": {
-                              "type": "object",
-                              "properties": {
-                                "x": {
-                                  "type": "integer"
-                                },
-                                "code": {
-                                  "type": "string"
-                                }
-                              },
-                              "required": [
-                                "x"
-                              ],
-                              "additionalProperties": true,
-                              "$schema": "https://json-schema.org/draft/2020-12/schema"
-                            },
-                            "label": "json"
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "p": {
+                        "type": "object",
+                        "properties": {
+                          "x": {
+                            "type": "integer"
+                          },
+                          "code": {
+                            "type": "string"
                           }
-                        }
-                      ]
-                    }
+                        },
+                        "required": [
+                          "x"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "required": [
+                      "p"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 }
@@ -5230,35 +5150,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "size": {
-                                  "max": 65535
-                                },
-                                "label": "text"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 }
@@ -5267,30 +5180,25 @@
                 "name": "latest_post",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "id",
-                          "type": {
-                            "kind": "integer",
-                            "bits": 32,
-                            "label": "int"
-                          }
-                        },
-                        {
-                          "name": "title",
-                          "type": {
-                            "kind": "text",
-                            "size": {
-                              "max": 65535
-                            },
-                            "label": "text"
-                          }
-                        }
-                      ]
-                    }
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "format": "int32",
+                        "minimum": -2147483648,
+                        "maximum": 2147483647
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "title"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
                   "label": "json"
                 },
@@ -5525,32 +5433,28 @@
                 "name": "recent_posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 64
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-8",
-                                "ill_formed": true
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int64",
+                          "minimum": -9223372036854776000,
+                          "maximum": 9223372036854776000
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               }
@@ -5559,7 +5463,7 @@
         },
         "rust": {
           "params": "Query { limit: i64 }",
-          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
         }
       }
     },
@@ -5992,32 +5896,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 64
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-8",
-                                "ill_formed": true
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int64",
+                          "minimum": -9223372036854776000,
+                          "maximum": 9223372036854776000
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               }
@@ -6026,7 +5926,7 @@
         },
         "rust": {
           "params": "Query { since: &'a str }",
-          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
         }
       }
     },
@@ -6909,32 +6809,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 64
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-8",
-                                "ill_formed": true
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int64",
+                          "minimum": -9223372036854776000,
+                          "maximum": 9223372036854776000
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               },
@@ -6942,27 +6838,25 @@
                 "name": "latest_post",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "id",
-                          "type": {
-                            "kind": "integer",
-                            "bits": 64
-                          }
-                        },
-                        {
-                          "name": "title",
-                          "type": {
-                            "kind": "text",
-                            "encoding": "UTF-8",
-                            "ill_formed": true
-                          }
-                        }
-                      ]
-                    }
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "format": "int64",
+                        "minimum": -9223372036854776000,
+                        "maximum": 9223372036854776000
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "title"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 },
                 "nullable": true
@@ -6972,7 +6866,7 @@
         },
         "rust": {
           "params": "Query { id: i64 }",
-          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: serde_json::Number,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: serde_json::Number,\n    pub title: String,\n}"
         }
       }
     },
@@ -7308,38 +7202,28 @@
                 "name": "recent_posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-16",
-                                "ill_formed": true,
-                                "size": {
-                                  "unit": "code_unit",
-                                  "max": 200
-                                },
-                                "label": "nvarchar"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               }
@@ -7779,38 +7663,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-16",
-                                "ill_formed": true,
-                                "size": {
-                                  "unit": "code_unit",
-                                  "max": 200
-                                },
-                                "label": "nvarchar"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               }
@@ -8429,38 +8303,28 @@
                 "name": "posts",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "array",
-                      "element": {
-                        "type": {
-                          "kind": "struct",
-                          "fields": [
-                            {
-                              "name": "id",
-                              "type": {
-                                "kind": "integer",
-                                "bits": 32,
-                                "label": "int"
-                              }
-                            },
-                            {
-                              "name": "title",
-                              "type": {
-                                "kind": "text",
-                                "encoding": "UTF-16",
-                                "ill_formed": true,
-                                "size": {
-                                  "unit": "code_unit",
-                                  "max": 200
-                                },
-                                "label": "nvarchar"
-                              }
-                            }
-                          ]
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "format": "int32",
+                          "minimum": -2147483648,
+                          "maximum": 2147483647
+                        },
+                        "title": {
+                          "type": "string"
                         }
-                      }
-                    }
+                      },
+                      "required": [
+                        "id",
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 }
               },
@@ -8468,33 +8332,25 @@
                 "name": "latest_post",
                 "type": {
                   "kind": "json",
-                  "content": {
-                    "type": {
-                      "kind": "struct",
-                      "fields": [
-                        {
-                          "name": "id",
-                          "type": {
-                            "kind": "integer",
-                            "bits": 32,
-                            "label": "int"
-                          }
-                        },
-                        {
-                          "name": "title",
-                          "type": {
-                            "kind": "text",
-                            "encoding": "UTF-16",
-                            "ill_formed": true,
-                            "size": {
-                              "unit": "code_unit",
-                              "max": 200
-                            },
-                            "label": "nvarchar"
-                          }
-                        }
-                      ]
-                    }
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "format": "int32",
+                        "minimum": -2147483648,
+                        "maximum": 2147483647
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "title"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
                   }
                 },
                 "nullable": true

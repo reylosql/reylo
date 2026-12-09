@@ -86,15 +86,6 @@ const ownPages = sitePages(site);
 const known = new Set(ownPages.flat());
 const pages: string[][] = [...ownPages, ...files.filter((file) => !known.has(file)).map((file) => [file])];
 
-/** A block that shows a change with `[!code --]` and `[!code ++]` notes, as the schema it ends with: the removed lines out, and each note gone. */
-function asItEnds(text: string): string {
-  return text
-    .split('\n')
-    .filter((line) => !line.includes('[!code --]'))
-    .map((line) => line.replace(/[ \t]*(?:--|\/\/) \[!code [^\]]*\]/g, ''))
-    .join('\n');
-}
-
 function fail(message: string): never {
   console.error(`capture: ${message}`);
   process.exit(1);
@@ -322,7 +313,7 @@ try {
     const schemas: Partial<Record<Dialect, string>> = { ...schemaFiles };
     for (const d of ORDER) {
       const own = blocks.filter((b) => b.name === SCHEMA_FILE && b.dialect === d);
-      if (own.length) schemas[d] = own.map((b) => asItEnds(b.node.value)).join('\n\n');
+      if (own.length) schemas[d] = own.map((b) => b.node.value).join('\n\n');
     }
     for (const dialect of ORDER) {
       const mine = statements.filter((b) => b.dialect === dialect);
