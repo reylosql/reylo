@@ -1973,7 +1973,7 @@ pub enum Server {
     Postgres {
         admin: tokio_postgres::Client,
         url: String,
-        /// What follows `create database "<name>"`: the target's encoding and locale, where they are not template1's.
+        /// What follows `create database "<name>"`: template0, with the target's encoding and locale.
         create: String,
         /// Why a shadow's `create database` may refuse the target's locale: a name the shadow server
         /// knows by no spelling, as the refusal says.
@@ -2147,8 +2147,8 @@ impl Server {
                     )
                 };
                 let mine = target.rows(&props("datname = current_database()")).await?.into_iter().next();
-                let template = pg_rows(&admin, &props("datname = 'template1'")).await?.into_iter().next();
-                let key = |r: &Row| ["enc", "collate", "ctype", "provider", "locale"].map(|k| r.get(k).map(String::from));
+                // The maintenance database's, which the refusal of an unknown locale names.
+                let own = pg_rows(&admin, "select datcollate as collate from pg_database where datname = current_database()").await?.first().map(|r| r.text("collate").to_string()).unwrap_or_default();
                 // A libc locale is named as the shadow server's system names it, which another
                 // system may spell otherwise (Linux's `en_US.utf8` is macOS's `en_US.UTF-8`).
                 let known: Vec<String> = pg_rows(
@@ -2162,8 +2162,12 @@ impl Server {
                 .filter_map(|r| r.get("n").map(String::from))
                 .collect();
                 let mut unknown_locale = None;
-                let create = match (&mine, &template) {
-                    (Some(m), Some(t)) if key(m) != key(t) => {
+                // Every shadow is a copy of template0, which holds only what initdb puts in every
+                // database, with the target's encoding and locale: not of template1, which anyone may
+                // add to and whose statistics autovacuum rewrites, so that nothing of it is in a shadow
+                // or in a cache's key.
+                let create = match &mine {
+                    Some(m) => {
                         let provider = match m.text("provider") {
                             "i" => "icu",
                             "b" => "builtin",
@@ -2180,17 +2184,14 @@ impl Server {
                         let mut spelled = |name: &str| match locale_spelled(name, &known) {
                             Some(on_shadow) => on_shadow,
                             None => {
-                                unknown_locale = Some(format!(
-                                    "This database's locale, {name}, is one the shadow server has under no spelling (its own is {}): set shadow_url in .reylo.yaml to a server that has it",
-                                    t.text("collate")
-                                ));
+                                unknown_locale = Some(format!("This database's locale, {name}, is one the shadow server has under no spelling (its own is {own}): set shadow_url in .reylo.yaml to a server that has it"));
                                 name.to_string()
                             }
                         };
                         let (collate, ctype) = (spelled(m.text("collate")), spelled(m.text("ctype")));
                         format!(" template template0 encoding {} lc_collate {} lc_ctype {}{provider}", literal(m.text("enc")), literal(&collate), literal(&ctype))
                     }
-                    _ => String::new(),
+                    None => " template template0".to_string(),
                 };
                 let mut settings: Vec<String> = target
                     .rows("select unnest(setconfig) as s from pg_db_role_setting where setrole = 0 and setdatabase = (select oid from pg_database where datname = current_database())")

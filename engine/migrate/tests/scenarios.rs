@@ -195,7 +195,10 @@ impl P {
                         .await;
                 }
                 admin.exec(&format!("drop database if exists {name}{}", if d == Dialect::Postgres { " with (force)" } else { "" })).await.unwrap();
-                admin.exec(&format!("create database {name} {create}")).await.unwrap();
+                // On Postgres a copy of template0, as each shadow is, so that what a scenario adds to
+                // template1 reaches no other's database.
+                let template = if d == Dialect::Postgres { "template template0 " } else { "" };
+                admin.exec(&format!("create database {name} {template}{create}")).await.unwrap();
                 admin.close().await;
                 with_database(&base, &name)
             }
@@ -2983,7 +2986,7 @@ async fn a_shadow_left_by_a_killed_run_is_swept(mut p: P) {
     let mut server = Server::open(&mut target, &p.url, None).await.unwrap();
     let held = server.shadow().await.unwrap();
     let dead = format!("reylo_shadow_dead{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-    target.exec(&format!("create database {dead}")).await.unwrap();
+    target.exec(&format!("create database {dead} template template0")).await.unwrap();
     target.close().await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     // A run that makes shadows sweeps first, as a dry run does.
@@ -4780,6 +4783,8 @@ on!(
     a_role_grant_is_refused_by_deploy_too,
     a_role_in_schema_sql_is_refused_before_any_shadow,
     a_role_a_database_ran_is_refused_before_its_replay,
+    autovacuum_in_template1_moves_no_cache_key,
+    an_object_added_to_template1_is_in_no_shadow,
     an_object_the_comparison_does_not_read_is_not_a_match,
     a_failed_concurrent_index_leaves_nothing,
     a_database_with_its_own_sys_jobs_migrates_as_postgres,
@@ -7037,7 +7042,7 @@ mod adversarial {
         p.exec(&format!("alter database {} owner to madv_hosted", p.name)).await;
         // A shadow another role's run left on the server, which this role may not drop.
         let theirs = format!("reylo_shadow_theirs{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-        p.exec(&format!("create database {theirs}")).await;
+        p.exec(&format!("create database {theirs} template template0")).await;
         let admin = p.url.clone();
         p.url = as_role(&p.url, "madv_hosted");
         p.exec("create table users (id int primary key)").await;
@@ -7729,7 +7734,7 @@ mod adversarial {
         let second = format!("{}_second", p.name);
         let mut db = Db::connect(&admin, &p.dir).await.unwrap();
         db.exec(&format!("drop database if exists {second} with (force)")).await.unwrap();
-        db.exec(&format!("create database {second} owner madv_tiger")).await.unwrap();
+        db.exec(&format!("create database {second} template template0 owner madv_tiger")).await.unwrap();
         db.close().await;
         let mut db = Db::connect(&with_database(&admin, &second), &p.dir).await.unwrap();
         db.script(platform).await.unwrap();
@@ -7913,7 +7918,7 @@ mod adversarial {
         let empty = format!("{}_empty", p.name);
         let mut db = Db::connect(&admin, &p.dir).await.unwrap();
         db.exec(&format!("drop database if exists {empty} with (force)")).await.unwrap();
-        db.exec(&format!("create database {empty} owner madv_ext")).await.unwrap();
+        db.exec(&format!("create database {empty} template template0 owner madv_ext")).await.unwrap();
         db.close().await;
         p.url = as_role(&with_database(&admin, &empty), "madv_ext");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -8292,6 +8297,70 @@ mod adversarial {
         assert_eq!(p.dev().await, 1);
         assert_has!(p.output(), &refused);
         assert!(p.rows(&format!("select 1 from pg_roles where rolname = '{role}'")).await.is_empty(), "no shadow created the role on the server");
+    }
+
+    /// Autovacuum analyzes the server's shared catalogs from whichever database it is visiting,
+    /// template1 included, once they have changed enough, as every database a run makes and drops
+    /// changes pg_database: the statistics it writes there move no cache's key, so the check after it
+    /// is answered as the one before it was.
+    pub async fn autovacuum_in_template1_moves_no_cache_key(mut p: P) {
+        p.counts_on_the_cache().await;
+        p.file("20261027100000_t.sql", "create table t (id int);");
+        p.schema("create table t (id int);");
+        reylo_migrate::cache::set_enabled(Some(true));
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let written = async |p: &P| p.rows("select (tup_inserted + tup_updated + tup_deleted)::text as n from pg_stat_database where datname = 'template1'").await[0].text("n").parse::<i64>().unwrap();
+        let before = written(&p).await;
+        let mut template1 = Db::connect(&with_database(&p.url, "template1"), &p.dir).await.unwrap();
+        template1.exec("analyze pg_catalog.pg_database; analyze pg_catalog.pg_shdescription").await.unwrap();
+        template1.close().await;
+        // A session's counts reach the server as it ends.
+        let waited = std::time::Instant::now();
+        while written(&p).await == before {
+            assert!(waited.elapsed() < std::time::Duration::from_secs(30), "template1's counters never showed the analyze");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        p.output();
+        reylo_migrate::cache::take_stats();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(reylo_migrate::cache::take_stats().replayed, 0, "the check after autovacuum's statistics replays nothing");
+        reylo_migrate::cache::set_enabled(None);
+    }
+
+    /// A shadow is a copy of template0, even where the target's encoding and locale are template1's:
+    /// what someone added to template1 is in a database made from it, and in no shadow, so the check
+    /// names it as a change the migrations don't make. Every other database the scenarios make is a
+    /// copy of template0 too, so none takes the table while it is there.
+    pub async fn an_object_added_to_template1_is_in_no_shadow(mut p: P) {
+        p.changes_server().await;
+        let template1 = with_database(&p.url, "template1");
+        let mut t1 = Db::connect(&template1, &p.dir).await.unwrap();
+        t1.exec("create table if not exists reylo_from_template1 (id int)").await.unwrap();
+        t1.close().await;
+        // The target, made as `create database` makes one: from template1.
+        let mut admin = Db::connect(&with_database(&p.url, "postgres"), &p.dir).await.unwrap();
+        admin.exec(&format!("drop database if exists {} with (force)", p.name)).await.unwrap();
+        let made = admin.exec(&format!("create database {} template template1", p.name)).await;
+        admin.close().await;
+        p.file("20261027100000_t.sql", "create table t (id int);");
+        p.schema("create table t (id int);");
+        reylo_migrate::cache::set_enabled(Some(false));
+        // Checked while template1 still has the table, which is dropped before anything is asserted.
+        let checked = if made.is_ok() {
+            let same = p.rows("select count(distinct (datcollate, datctype, encoding))::text as n from pg_database where datname in (current_database(), 'template1')").await;
+            Some((same[0].text("n").to_string(), p.dry_run().await, p.output()))
+        } else {
+            None
+        };
+        reylo_migrate::cache::set_enabled(None);
+        let mut t1 = Db::connect(&template1, &p.dir).await.unwrap();
+        t1.exec("drop table reylo_from_template1").await.unwrap();
+        t1.close().await;
+        made.unwrap();
+        let (same, code, out) = checked.unwrap();
+        assert_eq!(same, "1", "the target's encoding and locale are template1's");
+        assert_eq!(code, 1, "{out}");
+        assert_has!(out, r"✗ This database was changed outside its migrations\n    create table reylo_from_template1 \(");
     }
 
     pub async fn an_object_the_comparison_does_not_read_is_not_a_match(mut p: P) {
