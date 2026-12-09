@@ -891,6 +891,12 @@ pub const PLATFORM_PUBLICATION: &str = "supabase_realtime";
 /// the platform's there, as the schema is.
 pub const PLATFORM_EXTENSIONS: &[&str] = &["pg_stat_statements", "pgcrypto", "uuid-ossp"];
 
+/// The extensions a hosting platform makes in every database it gives out, under a name of its own,
+/// which no project makes and no other server has: the platform's wherever they are, and left out of
+/// every read. Prisma Postgres's `prisma_postgres`, in `public`, holds its backups and diagnostics,
+/// owned by a superuser its migration role may act as, so no owner tells it apart.
+pub const PLATFORM_OWN_EXTENSIONS: &[&str] = &["prisma_postgres"];
+
 /// The roles Supabase's Data API connects as. A new Supabase database grants them `USAGE` on
 /// `public`, as it does `postgres`, and every privilege on each table, sequence and function
 /// `postgres` makes there, through `postgres`'s default privileges in `public`: the platform's,
@@ -1035,12 +1041,19 @@ pub(crate) async fn platform_owners(db: &mut Db) -> Result<Vec<String>, Error> {
 /// project's: one in a schema of the project's is, whoever owns it (Supabase makes the one its role
 /// creates its administrator's, while those it made with the database are the role's), and one a
 /// platform's owner owns is the platform's only in a schema of the platform's or in `pg_catalog`
-/// (Azure's `pgaadauth`).
+/// (Azure's `pgaadauth`). One of [`PLATFORM_OWN_EXTENSIONS`] never is.
 pub(crate) fn project_extension(x: &str, n: &str) -> String {
     // One in a schema the project's `migrate.exclude` names goes with it, and so does one in a schema
     // it doesn't own: the database's, which its migrations may need but never drop.
     let schema = format!("{n}.nspname");
-    format!("(({} or {}) and not {} and not {})", not_platform(&format!("{x}.extowner")), in_project_schema(n), crate::exclude::pg_named("schemas", &schema), crate::exclude::pg_unowned(&schema))
+    let own = PLATFORM_OWN_EXTENSIONS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(", ");
+    format!(
+        "(({} or {}) and {x}.extname not in ({own}) and not {} and not {})",
+        not_platform(&format!("{x}.extowner")),
+        in_project_schema(n),
+        crate::exclude::pg_named("schemas", &schema),
+        crate::exclude::pg_unowned(&schema)
+    )
 }
 
 /// Whether the schema `n` (a `pg_namespace` row) holds the project's extensions, by its owner alone:
@@ -2996,6 +3009,23 @@ mod tests {
         assert_eq!(fold_names("concat('it\\'s `X`', `Y`)"), "concat('it\\'s `X`', `y`)");
     }
     use super::*;
+
+    /// An extension a platform makes in every database under a name of its own is never the
+    /// project's, where one of the same owner and schema under any other name is, on the server
+    /// `REYLO_TEST_PG` names, and skipped without it.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_platforms_own_extension_is_never_the_projects() {
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+        let mut db = Db::Postgres(crate::db::open_postgres(&url).await.unwrap(), false);
+        for (name, project) in [("prisma_postgres", false), ("pgcrypto", true)] {
+            let read = format!(
+                "select ({}) as ok from (select '{name}'::name as extname, e.extowner from pg_extension e where e.extname = 'plpgsql') x, pg_namespace n where n.nspname = 'public'",
+                project_extension("x", "n")
+            );
+            assert_eq!(db.rows(&read).await.unwrap().first().unwrap().flag("ok"), project, "{name}");
+        }
+    }
 
     /// A Postgres catalog waits on the network twice whatever the schema holds, where a read at a
     /// time waits once for each of its dozens of reads: through a proxy that reads the protocol's

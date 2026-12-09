@@ -354,13 +354,23 @@ fn on_its_database(command: &str, development: bool) -> String {
     }
 }
 
+/// The key of the lock a run of `reylo migrate` holds on a Postgres database ([`lock`]).
+const PG_RUN_LOCK: &str = "hashtextextended('reylo_migrate', 0)";
+
+/// Whether the `pg_locks` row `l` is the run's lock, granted: an advisory lock on a 64-bit key, which
+/// the row splits into its high half (`classid`) and its low half (`objid`).
+fn pg_run_lock(l: &str) -> String {
+    format!("({l}.locktype = 'advisory' and {l}.granted and {l}.objsubid = 1 and ({l}.classid::bigint << 32 | {l}.objid::bigint) = {PG_RUN_LOCK})")
+}
+
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
     if db.is_dsql() {
         return Ok(());
     }
     match db.dialect() {
-        Dialect::Postgres => db.exec("select pg_advisory_unlock(hashtextextended('reylo_migrate', 0))").await,
+        // Only where this session holds it: another's, or none, would have the server warn.
+        Dialect::Postgres => db.exec(&format!("select pg_advisory_unlock({PG_RUN_LOCK}) from pg_locks l where l.pid = pg_backend_pid() and {}", pg_run_lock("l"))).await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
         Dialect::Sqlserver => db.exec("exec sp_releaseapplock @Resource = N'reylo_migrate', @LockOwner = 'Session'").await,
         // The file's lock is released with the file, which the run dropped.
@@ -1271,6 +1281,7 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
     // A file held beside the row is released after the row is deleted, as this function returns, so that
     // a run on this machine waiting for the file finds the row gone.
     let (table, holder, _file) = match held {
+        Held::Session if db.dialect() == Dialect::Postgres => return release_session(db).await,
         Held::Session => return Ok(()),
         #[cfg(not(target_family = "wasm"))]
         Held::File(file) => {
@@ -1281,6 +1292,26 @@ async fn release(db: &mut Db, held: Held) -> Result<(), Error> {
     };
     let delete = format!("delete from {table} where id = 1 and holder = {}", crate::db::literal(&holder));
     retried(db, &delete).await.map(|_| ()).map_err(|e| Error::new(format!("couldn't mark this run finished on the database ({}), so the next run will refuse it: once nothing else is running, free it with reylo migrate release", e.message)))
+}
+
+/// Releases a Postgres run's session lock, which closing the connection would release too, to learn
+/// whether this session still holds it. A transaction pooler gives each transaction whichever server
+/// session is free, so the lock stays on the session it was taken on, which the pooler keeps open past
+/// the run, and the next run waits for it: where the release finds the lock elsewhere, the run says
+/// so, naming that session. A release that fails leaves the lock to the connection's close.
+async fn release_session(db: &mut Db) -> Result<(), Error> {
+    let freed = match db.rows(&format!("select pg_advisory_unlock({PG_RUN_LOCK}) as ok")).await {
+        Ok(rows) => rows.first().is_some_and(|r| r.flag("ok")),
+        Err(_) => return Ok(()),
+    };
+    if freed {
+        return Ok(());
+    }
+    let holder = db.rows(&format!("select l.pid::text as pid from pg_locks l where l.pid <> pg_backend_pid() and {} limit 1", pg_run_lock("l"))).await.ok();
+    let Some(pid) = holder.as_ref().and_then(|rows| rows.first()).map(|r| r.text("pid").to_string()) else { return Ok(()) };
+    Err(Error::new(format!(
+        "this run's lock stayed on another session of the server, {pid}, as a connection through a transaction pooler leaves it, and the next run will wait for it: connect without the pooler, and once nothing else is running end that session with select pg_terminate_backend({pid})"
+    )))
 }
 
 /// Runs a statement on Aurora DSQL, again where it lost a race to another transaction (40001), as
@@ -15247,6 +15278,34 @@ mod tests {
             assert!(matches!(&write, super::RowRead::Unread(why) if why == "reading the rows would write to this database"));
             assert!(matches!(&other, super::RowRead::Unread(why) if why == "the read failed on this database"));
         }
+    }
+
+    /// A run's lock that a transaction pooler left on another session is named there, and one this
+    /// session holds is released, on a database of the test's own on the server `REYLO_TEST_PG` names,
+    /// skipped without it.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_lock_left_on_another_session_is_named() {
+        use crate::db::{open_postgres, with_database, Db};
+        let Ok(base) = std::env::var("REYLO_TEST_PG") else { return };
+        let name = format!("reylo_run_lock_{}", std::process::id());
+        let mut admin = Db::Postgres(open_postgres(&base).await.unwrap(), false);
+        admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+        admin.exec(&format!("create database {name}")).await.unwrap();
+        let url = with_database(&base, &name);
+        let (mut run, mut pooled) = (Db::Postgres(open_postgres(&url).await.unwrap(), false), Db::Postgres(open_postgres(&url).await.unwrap(), false));
+        run.exec(&format!("select pg_advisory_lock({})", super::PG_RUN_LOCK)).await.unwrap();
+        super::release_session(&mut run).await.unwrap();
+        // The lock taken on the pooler's other session, which the run's release finds there.
+        let rows = pooled.rows(&format!("select pg_backend_pid()::text as pid from (select pg_advisory_lock({})) l", super::PG_RUN_LOCK)).await.unwrap();
+        let pid = rows.first().unwrap().text("pid").to_string();
+        let e = super::release_session(&mut run).await.unwrap_err();
+        assert!(e.message.contains(&format!("pg_terminate_backend({pid})")), "{}", e.message);
+        // A host's release leaves another session's lock alone.
+        super::unlock(&mut run).await.unwrap();
+        super::release_session(&mut pooled).await.unwrap();
+        drop((run, pooled));
+        admin.exec(&format!("drop database {name} with (force)")).await.unwrap();
     }
 
     #[test]

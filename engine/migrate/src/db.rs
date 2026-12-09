@@ -1302,7 +1302,8 @@ fn host_start(rest: &str) -> usize {
 }
 
 /// Why a run can't go through the transaction pooler a Postgres URL names, by the host its platform
-/// gives one (Neon's endpoint with `-pooler`, Supabase's pooler on port 6543), with the connection
+/// gives one (Neon's endpoint with `-pooler`, Supabase's pooler on port 6543, Prisma Postgres's
+/// `pooled.db.prisma.io`, PlanetScale Postgres's PgBouncer on port 6432, Xata's `-pooler` hosts), with the connection
 /// to use instead in `key`, the project file's setting that named it (`direct_url`, `shadow_url`). Such a pooler gives each transaction whichever server session is free, so a
 /// run's session lock outlives the run on the pooler's session and stops the next run that connects
 /// directly, and a setting a run makes for its session reaches the app's queries on it. An empty
@@ -1367,6 +1368,21 @@ pub fn transaction_pooler_at(host: &str, port: Option<u16>, shown: &str, key: &s
     if first == "db" && port == Some(6543) && domain.strip_suffix(".supabase.co").is_some_and(|project| !project.contains('.')) {
         return Some(format!(
             "{shown} is Supabase's dedicated transaction pooler, which shares server sessions between clients, and a run of reylo migrate holds one: use the direct connection, port 5432 on the same host{place}"
+        ));
+    }
+    if host == "pooled.db.prisma.io" {
+        return Some(format!(
+            "{shown} is Prisma Postgres's pooled connection, whose PgBouncer shares server sessions between clients, and a run of reylo migrate holds one: use the direct connection, host db.prisma.io{place}"
+        ));
+    }
+    if (domain == "psdb.cloud" || domain.ends_with(".psdb.cloud")) && port == Some(6432) {
+        return Some(format!(
+            "{shown} is PlanetScale's PgBouncer, which shares server sessions between clients, and a run of reylo migrate holds one: use the direct connection, port 5432 on the same host{place}"
+        ));
+    }
+    if first.ends_with("-pooler") && (domain == "xata.sh" || domain.ends_with(".xata.sh")) {
+        return Some(format!(
+            "{shown} is Xata's pooled connection, whose pooler shares server sessions between clients, and a run of reylo migrate holds one: use the branch's direct connection{place}"
         ));
     }
     None
@@ -3174,6 +3190,12 @@ mod url_tests {
         let dedicated = transaction_pooler("postgres://postgres:secret@db.abc.supabase.co:6543/postgres", "direct_url").expect("Supabase's dedicated pooler");
         assert!(dedicated.contains("dedicated") && dedicated.contains("direct connection, port 5432") && !dedicated.contains("secret"), "{dedicated}");
         assert!(transaction_pooler("postgres://postgres@DB.abc.supabase.co.:6543/postgres", "").is_some(), "the host's absolute form");
+        let prisma = transaction_pooler("postgres://abc:secret@pooled.db.prisma.io:5432/postgres?sslmode=require", "direct_url").expect("Prisma Postgres's pooled host");
+        assert!(prisma.contains("Prisma Postgres") && prisma.contains("host db.prisma.io, in direct_url") && !prisma.contains("secret"), "{prisma}");
+        assert!(transaction_pooler("postgres://abc@pooled.db.prisma.io/postgres", "").is_some(), "with no port");
+        let planetscale = transaction_pooler("postgresql://u.abc:secret@abc-us-east-3-1.horizon.psdb.cloud:6432/postgres?sslmode=verify-full", "").expect("PlanetScale's PgBouncer");
+        assert!(planetscale.contains("port 5432 on the same host") && !planetscale.contains("secret"), "{planetscale}");
+        assert!(transaction_pooler("postgres://u@abc123-pooler.us-east-1.xata.sh:5432/app", "").is_some(), "Xata's pooled host");
         // The direct connections, Supabase's session pooler and any other host are no transaction pooler.
         for url in [
             "postgresql://neondb_owner:secret@ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require",
@@ -3183,6 +3205,10 @@ mod url_tests {
             "postgres://u@my-pooler.example.com:6543/app",
             "postgres://u@localhost:5432/app",
             "postgres://u@[::1]:6543/app",
+            "postgres://abc:secret@db.prisma.io:5432/postgres?sslmode=require",
+            "postgresql://u.abc@abc-us-east-3-1.horizon.psdb.cloud:5432/postgres",
+            "postgres://u@abc123-rw.us-east-1.xata.sh:5432/app",
+            "postgres://u@pooled.db.prisma.io.example.com/app",
             "mysql://u@x-pooler.neon.tech/app",
         ] {
             assert_eq!(transaction_pooler(url, "direct_url"), None, "{url}");
