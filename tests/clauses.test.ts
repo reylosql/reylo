@@ -122,6 +122,10 @@ test("a query takes clauses where it returns any number of rows and leaves sorti
   assert.throws(() => define("insert into posts select * from posts where team_id = :team_id returning id, title, points, author", { cardinality: "many" }).extend(limit(1)), /where Reylo read its statement as a query, and this one is not/);
   // Two columns of one name can't be read by name from outside.
   assert.throws(() => define("select p.id, q.id from posts p, posts q where p.team_id = :team_id", { cardinality: "many", outer: {}, columns: [["id", "int"], ["id", "int"]] }).extend(limit(1)), /returns two named "id": name one with `as`\./);
+  // Only Postgres, MySQL and SQLite take clauses, whose placeholders and paging they write.
+  const onSqlServer = defineQuery<{}, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "select id from posts", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, source: "posts.sql" });
+  // @ts-expect-error A SQL Server query takes no clauses.
+  assert.throws(() => onSqlServer.extend(limit(1)), /^TypeError: posts\.sql: A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging they write, and this is a SQL Server statement\.$/);
 });
 
 test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgLive }, async () => {

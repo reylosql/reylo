@@ -157,7 +157,8 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
     throw new ParameterError(`${where}${why}`);
   };
   const dialect: Dialect = query.dialect;
-  if (dialect === "clickhouse") refuse("A query takes clauses on Postgres, MySQL and SQLite: a ClickHouse statement names each parameter's type in its text.");
+  // The clauses write Postgres's, MySQL's and SQLite's placeholders and paging, and no other dialect's.
+  if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") refuse(`A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging they write, and this is a ${dialect === "clickhouse" ? "ClickHouse" : "SQL Server"} statement.`);
   // The rows the clauses filter are the statement's, so its cardinality is theirs.
   if (query.cardinality !== "many") refuse(`A query takes clauses where it returns a list of rows, and this statement returns ${query.cardinality === "none" ? "none" : "one row at most"}.`);
   // The engine says what about a query a query around it would undo, for a statement it read as a

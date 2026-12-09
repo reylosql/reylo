@@ -111,6 +111,9 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Option<Analysis>> {
     let rows = host.query(ANALYZE_QUERY, vec![json!(sql)], Scope::Statement)?;
     let Some(value) = rows.ok().and_then(|r| r.into_iter().next()).and_then(|r| r.into_iter().next()) else { return Some(None) };
     let Ok(remote) = serde_json::from_value::<Remote>(json_value(value)) else { return Some(None) };
+    let rewritten = lex::rewrite(sql, &lexed, Target::Dollar);
+    // A lock anywhere in the statement, a WITH's or a subquery's too, read as the engine's own analysis reads it.
+    let outer = crate::cardinality::outer(&rewritten.sql, crate::analyze::analyze(&rewritten.sql).is_ok_and(|p| p.has_locking));
     Some(Some(Analysis {
         kind: remote.kind,
         comment: None,
@@ -122,9 +125,9 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Option<Analysis>> {
         unique: remote.unique,
         order: remote.order,
         ordered: remote.ordered,
-        outer: crate::cardinality::outer(&lex::rewrite(sql, &lexed, Target::Dollar).sql),
+        outer,
         value: remote.value,
-        rewritten: lex::rewrite(sql, &lexed, Target::Dollar),
+        rewritten,
         sql_mode: None,
         style: lexed.style,
         diagnostics: remote.diagnostics,

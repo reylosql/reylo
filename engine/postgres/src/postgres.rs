@@ -1332,9 +1332,7 @@ impl<'a> Engine<'a> {
             unique,
             order,
             ordered,
-            // A lock anywhere in the statement, a WITH's or a subquery's too, locks rows before a
-            // query around it filters them.
-            outer: cardinality::outer(&rewritten.sql).map(|o| reylo_engine_core::api::Outer { lock: o.lock || parsed.as_ref().is_some_and(|p| p.has_locking), ..o }),
+            outer: cardinality::outer(&rewritten.sql, parsed.as_ref().is_some_and(|p| p.has_locking)),
             value: false,
             rewritten,
             sql_mode: None,

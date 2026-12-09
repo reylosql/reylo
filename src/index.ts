@@ -162,12 +162,12 @@ interface QueryBase<Params, Row, C extends Cardinality, D extends Dialect, E>
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts, pages or counts
    * its rows, so the new query has this one's parameters and row, or one number after `count()`. It
-   * takes a query that returns any number of rows, and refuses one that sorts, pages or locks its
+   * takes a query on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages or locks its
    * rows itself.
    *
    * @preview A new release may change it.
    */
-  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? Cs : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
+  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? Cs : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
   /** The statement bound to a client, such as a transaction: `const get = q.bindClient(tx); await get({ id: 1 })`. */
   bindClient(client: ClientFor<D>): (...params: ParamsArg<Params>) => Promise<Materialize<Row, C>>;
   /** The statement with its parameters bound, which `batch()` runs: `await batch(env.DB, [q.bindParams({ id: 1 }), …])`. */
@@ -257,7 +257,7 @@ export type QueryDefinition = {
   key?: readonly string[];
   /** Whether the statement's ORDER BY orders its rows totally, so the order is the same on every run, where the analysis proves it. A build step puts it in the module; the query's Standard Query `ordered` (src/standard-query.ts). */
   ordered?: boolean;
-  /** For a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.with`'s clauses refuse (src/clauses.ts): a build step puts it in the module of every statement the engine read as a query, `{}` for one with none of them. A query defined by hand passes it to take clauses. */
+  /** For a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.extend()`'s clauses refuse (src/clauses.ts): a build step puts it in the module of every statement the engine read as a query, `{}` for one with none of them. A query defined by hand passes it to take clauses. */
   outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number };
   /** The columns that hold a family the project file's `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts): a build step writes them where there are any. */
   codecs?: Readonly<Record<string, Plan>>;

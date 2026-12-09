@@ -199,7 +199,7 @@ A query using `.extend()` clauses must follow these rules:
 - **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL and SQLite. Unnamed single-column expressions need an `as` alias.
 - **Matching query columns.** Columns in a filter or sort must belong to that query. Passing another query's column that this one lacks is a type error.
 - **Clause order.** Pass filters and sorts in any order before `limit()` or `offset()`. Place `count()` last, with no `limit()` or `offset()`.
-- **Postgres, MySQL, and SQLite.** ClickHouse is not supported.
+- **Postgres, MySQL, and SQLite.** ClickHouse and SQL Server are not supported.
 
 </Accordion>
 </Accordions>
