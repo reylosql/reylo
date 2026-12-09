@@ -415,31 +415,55 @@ impl<'a> From<'a> {
     /// Whether `e` is `column = value` for this column of item `i`, where the value reads no column
     /// of `i`, only columns of `done` items and of enclosing queries, gives every row one value,
     /// and compares the column as it is.
+    ///
+    /// A row compares field by field, each field against the value at its place: `(a, b) = (x,
+    /// y)`, `(a, b) = (SELECT x, y …)`, and `(a, b) IN (SELECT x, y …)` of one row at most. An IN
+    /// list of one value is that value's `=`.
     fn equates(&self, e: &Expr, i: usize, column: &str, class: Option<Class>, done: &[bool]) -> bool {
         let own = |side: &Expr| matches!(self.place_expr(side), Some(Placed::Item(j, c)) if j == i && c == column);
-        if let Expr::InSubquery { expr, subquery, negated: false } = e {
-            return own(expr) && self.subquery_value(subquery, class, i, done, true);
+        let eq = |left: &Expr, right: &Expr| Expr::BinaryOp { left: Box::new(left.clone()), op: ast::BinaryOperator::Eq, right: Box::new(right.clone()) };
+        match e {
+            Expr::InSubquery { expr, subquery, negated: false } => match expr.as_ref() {
+                Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), class, i, done, true)),
+                expr => own(expr) && self.subquery_value(subquery, 0, 1, class, i, done, true),
+            },
+            // `IN (v)` of one value compares as `= v` where the key is an exact number: IN converts
+            // its values by a type of its own, which for a temporal key and a number is not the
+            // key's. `IN ((SELECT …))` is an IN of the subquery's every row, however the
+            // parentheses read.
+            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done),
+            Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
+                (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done)),
+                (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false)),
+                _ => [(left, right), (right, left)].into_iter().any(|(side, value)| {
+                    own(side)
+                        && match value.as_ref() {
+                            Expr::Subquery(q) => self.subquery_value(q, 0, 1, class, i, done, false),
+                            value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value),
+                        }
+                }),
+            },
+            _ => false,
         }
-        let Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } = e else { return false };
-        [(left, right), (right, left)].into_iter().any(|(side, value)| {
-            own(side)
-                && match value.as_ref() {
-                    Expr::Subquery(q) => self.subquery_value(q, class, i, done, false),
-                    value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value),
-                }
-        })
     }
 
-    /// Whether subquery `q`, compared with a key column of item `i` that compares as `class`, is one
-    /// value for every row: a plain SELECT of one column over tables, which reads no column of `i`,
+    /// Whether the value at place `at` of subquery `q`'s row, compared with a key column of item `i`
+    /// that compares as `class`, is one value for every row: a plain SELECT over tables, which reads no column of `i`,
     /// of this FROM only `done` items' and otherwise only its own tables' and enclosing queries',
     /// calls nothing that changes from row to row, and returns an exact number, as the key is one:
     /// as with a column, both sides must be exact numbers ([`From::compares`]). The server refuses a
     /// scalar subquery of more than one row; IN takes any number, so for it (`bounded`) the
     /// subquery must be proved to return one row at most.
-    fn subquery_value(&self, q: &Query, class: Option<Class>, i: usize, done: &[bool], bounded: bool) -> bool {
+    fn subquery_value(&self, q: &Query, at: usize, count: usize, class: Option<Class>, i: usize, done: &[bool], bounded: bool) -> bool {
         let Some(s) = plain(q) else { return false };
-        let [SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }] = s.projection.as_slice() else { return false };
+        // The value at place `at` of a row of `count`, where every item is one value: a `*` is as
+        // many as it expands to.
+        let values: Option<Vec<&Expr>> = s.projection.iter().map(|item| match item {
+            SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => Some(value),
+            _ => None,
+        }).collect();
+        let Some(values) = values.filter(|v| v.len() == count) else { return false };
+        let value = values[at];
         let GroupByExpr::Expressions(group, modifiers) = &s.group_by else { return false };
         if q.with.is_some() || !modifiers.is_empty() || !class.is_some_and(Class::exact) {
             return false;
@@ -464,7 +488,9 @@ impl<'a> From<'a> {
         // theirs is an enclosing query's even where a sibling of the join holds it: only a
         // qualified name is placed there.
         let on = sub.conjuncts.iter().filter(|c| c.may_pin.is_some()).map(|c| c.expr);
-        let exprs = std::iter::once(value).chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
+        // Every value of the row, not the compared one alone: another may pick which row a LIMIT
+        // keeps (`ORDER BY 2`), and so read a column of the query around.
+        let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
         exprs.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, true)) && on.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, false))
             && sub.output_class(value).is_some_and(Class::exact)
             && (!bounded || at_most_one_in(q, &self.ctes, true, self.keys).is_ok())
@@ -1500,4 +1526,13 @@ pub(crate) fn tables_anywhere(q: &Query, schema: Option<&str>) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Whether `e` is a subquery, inside any parentheses.
+fn is_subquery(e: &Expr) -> bool {
+    match e {
+        Expr::Subquery(_) => true,
+        Expr::Nested(inner) => is_subquery(inner),
+        _ => false,
+    }
 }

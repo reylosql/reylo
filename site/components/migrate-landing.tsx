@@ -1,8 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { CompareTable } from './compare-table';
 import { DATABASES, HOSTS, type Logo } from './host-logos';
-import { Install, Nav } from './home-chrome';
-import { MigrateWordmark } from './migrate-wordmark';
+import { Foot, Install, Nav } from './home-chrome';
 import { VARIADIC_SQUARE, VARIADIC_SQUARES } from './variadic-mark';
 import { githubUrl, migrateCompareUrl, migrateDocsUrl } from '@/lib/layout.shared';
 
@@ -18,11 +17,9 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
     <div className="ml rh">
       <Nav
         stars={stars}
-        brand={{ href: '/migrate', label: 'Reylo Migrate', mark: <MigrateWordmark /> }}
         links={[
           ['Docs', migrateDocsUrl],
           ['Comparison', migrateCompareUrl],
-          ['Reylo', '/'],
           ['Blog', '/blog'],
         ]}
       />
@@ -32,7 +29,7 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
           <h1 className="ml-h1 rh-h1 ml-h1-migrate">
             <span>SQL-first</span> <em>schema and migrations.</em>
           </h1>
-          <p className="ml-lede">Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL and SQLite.</p>
+          <p className="ml-lede">Model your schema in <code>schema.sql</code>. Generate migrations, or write your own. Works on Postgres, MySQL, SQLite, and SQL Server (preview).</p>
           <Install docs={migrateDocsUrl} agentPrompt={agentPrompt} />
         </div>
         <div className="ml-hero-visual">
@@ -53,20 +50,16 @@ export function MigrateLanding({ stars, agentPrompt }: { stars?: number; agentPr
         <Install centered docs={migrateDocsUrl} />
       </section>
 
-      <footer className="ml-foot">
-        <a className="ml-variadic" href="https://variadic.sh">
-          <VariadicMark />A Variadic project
-        </a>
-        <div className="ml-foot-links">
-          <a href={migrateDocsUrl}>Docs</a>
-          <a href="/docs/migrate/cli">CLI</a>
-          <a href={migrateCompareUrl}>Comparison</a>
-          <a href="/">Reylo</a>
-          <a href={githubUrl}>GitHub</a>
-          <a href="https://www.npmjs.com/package/reylo">npm</a>
-        </div>
-        <span className="ml-license">Released under the MIT License.</span>
-      </footer>
+      <Foot
+        links={[
+          ['Docs', migrateDocsUrl],
+          ['CLI', '/docs/migrate/cli'],
+          ['Comparison', migrateCompareUrl],
+          ['Reylo', '/'],
+          ['GitHub', githubUrl],
+          ['npm', 'https://www.npmjs.com/package/reylo'],
+        ]}
+      />
     </div>
   );
 }
@@ -80,7 +73,7 @@ export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
     {
       title: 'Use the full power of your database',
       visual: <SchemaKinds />,
-      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, computed columns, and more.</p>,
+      body: <p>No lossy or limited DSLs. Declare views, functions, triggers, policies, checks, generated columns, and more.</p>,
     },
     {
       title: 'Fast iteration loops',
@@ -151,7 +144,7 @@ export function MigrateRows({ hosts = true }: { hosts?: boolean }) {
           {
             title: 'Works with your database',
             visual: <Hosts />,
-            body: <p>Works with Postgres, MySQL, SQLite—and all major database hosts and backends.</p>,
+            body: <p>Works with Postgres, MySQL, SQLite, and SQL Server (preview)—and all major database hosts and backends.</p>,
           },
         ]
       : []),
@@ -404,7 +397,7 @@ const RENAMES: Script = [
   'Nothing was changed.',
   '$ reylo migrate new rename_title --rename posts.title=heading',
   '✓ Wrote reylo/migrations/20261104150000_rename_title.sql',
-  '  ~ column posts.[-title-]{+heading+} character varying([-100-]{+200+})',
+  '  ~ renamed column posts.title → heading',
 ];
 
 /** With no schema.sql: DDL run on the database, the migration written from what it changed (`#edit` fills the editor above), and the migration recorded as run. */
@@ -435,8 +428,8 @@ const INTROSPECT: Script = [
 /** Lock-free: a migration that sorts before one the database ran is refused, then runs once it's given a later name. */
 const LOCK_FREE: Script = [
   '$ reylo migrate deploy',
-  '✗ Migration 20261105080000_no_nick.sql sorts before 20261105090000_nick.sql, which this database already ran',
-  '  Run in name order, as on a fresh database, the migrations end differently:',
+  '✗ Migration 20261105080000_no_nick.sql comes before 20261105090000_nick.sql, which this database already ran',
+  '  A fresh database, which runs them in name order, ends with a different schema:',
   '',
   '    --- this database',
   '    +++ a fresh database',
@@ -460,7 +453,7 @@ const PUSH: Script = [
   '✓ This database matches reylo/schema.sql',
   '$ reylo migrate new add_nick',
   '✓ Wrote reylo/migrations/20261104150000_add_nick.sql',
-  '  + column users.nick text',
+  '  + added column users.nick',
 ];
 
 const HAND_CHANGE: Script = [
@@ -469,7 +462,7 @@ const HAND_CHANGE: Script = [
   '',
   '  + column users.hotfix bigint',
   '',
-  '  If a migration makes this change, record it here, running nothing:',
+  '  If a migration makes this change, record it here without running it:',
   '    reylo migrate history push',
   '  If none does, write one and run it in development, then record it here:',
   '    reylo migrate new <name>',
@@ -481,11 +474,11 @@ const HAND_CHANGE: Script = [
 
 const INIT: Script = [
   '$ reylo migrate init',
-  '✓ Started reylo/ from postgres://localhost:5432/app',
+  '✓ Initialized reylo/ from postgres://localhost:5432/app',
   '  reylo/',
   "  ├── schema.sql          this database's schema",
   '  ├── migrations/',
-  '  │   └── init.sql        the same, recorded as run here',
+  '  │   └── init.sql        same schema, recorded as run here',
   '  └── reylo.lock          the order the migrations run in',
 ];
 
@@ -553,7 +546,7 @@ function SchemaToMigration() {
 
 /** SQL as the editor windows colour it: keywords pink and types and strings yellow (`.ml-kw`, `.ml-ty`), names plain. */
 const SQL_KW = new Set('create type as enum domain check value table generated always identity primary key not null unique default references on delete cascade stored index where desc view select from join is function returns trigger language begin end return before update for each row execute enable level security policy using alter add column constraint valid validate set drop insert into rename to foreign or replace'.split(' '));
-const SQL_TY = new Set('text bigint integer int boolean timestamptz jsonb numeric varchar plpgsql tinyint'.split(' '));
+const SQL_TY = new Set('text bigint integer int boolean timestamptz jsonb numeric varchar plpgsql tinyint nvarchar bit'.split(' '));
 
 function Sql({ text }: { text: string }) {
   return text.split(/('(?:[^']|'')*'|\$\$|\b[a-z_]+\b)/).map((t, i) =>
@@ -658,7 +651,7 @@ const KINDS: { name: string; sql: ReactNode }[] = [
     ),
   },
   {
-    name: 'Computed',
+    name: 'Generated',
     sql: (
       <>
         {kw('create table')} line_items ({'\n'}
@@ -760,7 +753,9 @@ const EDIT: [gutter: ' ' | '-' | '+' | '…', text: string][] = [
  * The migrations `reylo migrate new tighten_posts` wrote for that edit, run with reylo 0.8.1 on
  * Postgres 18, MySQL 8.4 and SQLite, where `comments` references `posts`: Postgres drops and
  * recreates the view and validates its new constraints apart, so no step blocks writes; MySQL takes
- * one statement per migration; SQLite rebuilds `posts` and the table that references it.
+ * one statement per migration; SQLite rebuilds `posts` and the table that references it. SQL Server's,
+ * for the same edit in its own types, changes the columns in place and alters the view in a batch of
+ * its own.
  */
 const MIGRATIONS: { name: string; files: [file: string, sql: string][] }[] = [
   {
@@ -795,6 +790,15 @@ const MIGRATIONS: { name: string; files: [file: string, sql: string][] }[] = [
       [
         "20261121090447_tighten_posts.sql",
         "drop view post_titles;\ncreate table new_posts (\n  id integer primary key,\n  author_id integer not null,\n  title text not null check (length(title) <= 200),\n  published boolean not null default false,\n  body text not null,\n  foreign key (author_id) references users (id)\n);\ncreate table new_comments (\n  id integer primary key,\n  post_id integer not null,\n  body text not null,\n  foreign key (post_id) references new_posts (id)\n);\ninsert into new_posts (id, author_id, title, body) select id, author_id, title, body from posts;\ninsert into new_comments (id, post_id, body) select id, post_id, body from comments;\ndrop table comments;\ndrop table posts;\nalter table new_posts rename to posts;\nalter table new_comments rename to comments;\ncreate index posts_author on posts (author_id);\ncreate view post_titles as\n  select p.id, p.title, p.published, u.name as author\n  from posts p join users u on u.id = p.author_id;"
+      ]
+    ]
+  },
+  {
+    name: "SQL Server (preview)",
+    files: [
+      [
+        "20261121090447_tighten_posts.sql",
+        "alter table posts add published bit not null default ((0));\nalter table posts alter column title nvarchar(max) not null;\nalter table posts add check (len([title])<=(200));\nGO\ncreate or alter view post_titles as\n  select p.id, p.title, p.published, u.name as author\n  from posts p join users u on u.id = p.author_id;"
       ]
     ]
   }
@@ -874,10 +878,7 @@ function Hosts() {
     </span>
   );
   return (
-    <div className="ml-hosts">
-      <div className="ml-dbs">{DATABASES.map(tile)}</div>
-      <div className="ml-hostgrid">{HOSTS.map(tile)}</div>
-    </div>
+    <div className="ml-hosts">{[...DATABASES, ...HOSTS].map(tile)}</div>
   );
 }
 

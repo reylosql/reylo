@@ -1,0 +1,89 @@
+# Reylo for Go (preview)
+
+Typed Go for each `.sql` file, inferred from your database.
+
+```sql title="db/get_user.sql"
+select id, email, name, bio, role, created_at from users where id = :id
+```
+
+```go
+//go:generate go tool reylo generate go-pgx
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there's no row
+```
+
+## Setup
+
+```sh
+go get -tool github.com/reylosql/reylo/go/cmd/reylo
+```
+
+Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
+
+The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`.
+
+| Generator | Databases | Runs on |
+| --- | --- | --- |
+| `go-pgx` | Postgres | pgx v5: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
+
+## What it writes
+
+Beside each `get_user.sql`, a `get_user.sql.go` with:
+
+- `GetUserQuery`, a struct of the statement's parameters;
+- `GetUserRow`, one row of its result, with `json` tags;
+- `Run`, whose result follows the statement's cardinality:
+
+| The statement returns | `Run` returns |
+| --- | --- |
+| Exactly one row | `(GetUserRow, error)` |
+| At most one row | `(*GetUserRow, error)`, nil when there's none |
+| Any number of rows | `([]GetUserRow, error)`, and `All`, an `iter.Seq2` that streams them |
+| No rows | `(int64, error)`, the rows it changed |
+
+- With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
+
+And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
+
+A package is written whole, so a path to one `.sql` file writes its whole directory. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
+
+## Types
+
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement.
+
+| Database type | Go |
+| --- | --- |
+| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
+| floats | `float32`, `float64` |
+| text | `string` |
+| `boolean`, `bit` (SQL Server) | `bool` |
+| binary | `[]byte` |
+| `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
+| a timestamp with a zone | `time.Time`; Postgres's `infinity` is an error when the row is read |
+| a date, a timestamp with no zone | `time.Time`, its wall clock in UTC, read and bound as such whatever zone a driver uses |
+| `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
+| `interval` (Postgres) | `pgtype.Interval` |
+| `time` (MySQL) | `time.Duration` |
+| `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
+| `set` (MySQL) | a slice of a `string` type with a constant per member |
+| an array (Postgres) | a slice; a column's elements are pointers where they may be null |
+| JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
+| JSON with no schema, and every JSON parameter | `json.RawMessage` |
+
+Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval, or a network address as a `string`, a decimal on `database/sql` or a number that may be an integer or a float (such as a SQLite `INTEGER` column, which may hold a `REAL`) as a `json.Number`, a float that may be NaN or infinite as `JSONFloat` (which reads Postgres's `"NaN"` and `"Infinity"`), Postgres's bytea as `JSONBytes` (its `\x` hex), and an enum (including a Postgres enum column) as a `string` type declared beside its statement and named after its key (such as `UserWithPostsRole`). A `::row(…)` or `::rows(…)` parameter's fields are typed the same way, since it is bound as JSON: a member that may be null is nil for NULL, and a `?` member is nil to leave its key out, so that its column's default applies. On MySQL, where leaving a key out takes a statement written for each call, `go-sql` stops at a `?` member.
+
+pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
+
+## Drivers
+
+`go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5.
+
+- MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
+- MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
+- A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
+
+## Status
+
+A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above.

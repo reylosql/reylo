@@ -374,6 +374,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             tables: None,
             domains: Default::default(),
             does: None,
+            places: Default::default(),
         });
     }
     let parsed = if misread.is_some() { None } else { read.clone() };
@@ -446,6 +447,14 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             return None;
         }
         typed.labelled.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
+    };
+    // A result column that is a spatial column itself has the shape and SRID its column declares.
+    let spatial_of = |c: &crate::api::MysqlColumn| -> Option<Type> {
+        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
+        if column.is_empty() || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        typed.spatial.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
     };
     // The character set a result column's table column stores its values in, by the same origin.
     let charset_of = |c: &crate::api::MysqlColumn| -> Option<String> {
@@ -536,9 +545,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 ty
             };
             let (not_null, shape) = never_null[position];
-            let ty = match shape.map(|i| &proven.shaped[i]) {
+            let ty = match shape.and_then(|i| proven.shaped[i].as_ref()) {
                 // A JSON column takes the shape's type; any other keeps the server's.
-                Some((_, shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
+                Some((shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
                 Some(_) => ty,
                 None => match documents.get(position).cloned().flatten() {
                     Some(schema) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema).kind, ..ty },
@@ -551,6 +560,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 (None, Some(labelled)) if matches!(ty.label.as_deref(), Some("enum" | "set")) => labelled,
                 _ => ty,
             };
+            // The prepare names a spatial column as any geometry.
+            let ty = match spatial_of(c) {
+                Some(declared) if matches!(ty.kind, TyKind::Geometry(_)) => declared,
+                _ => ty,
+            };
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
             let ty = match literals.get(position) {
                 Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
@@ -559,7 +573,23 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             Column { comment: comment_of(c), ..Column::new(c.name.clone(), ty, !not_null) }
         })
         .collect();
+    // A parameter MySQL types from a NULL beside it has NULL's type, a binary string, which says
+    // nothing of the value: each driver then returns what it reaches as text or as bytes by how it
+    // sends the value. Nothing types it, so it is an error at the parameter ([`typed_by_null`]).
+    let by_null = typed_by_null(&rewritten.sql, &raw, &dialect, host);
     let written = written_types(&typed, host)?;
+    let by_null = by_null?;
+    for name in &lexed.params {
+        let Some(i) = rewritten.order.iter().position(|n| n == name) else { continue };
+        let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
+        if !by_null.contains(&i) {
+            continue;
+        }
+        // The author's placeholder may take in the `::type` written on it.
+        let written = sql[at.start..at.end].split("::").next().unwrap_or_default().trim_end();
+        let message = format!("MySQL types {written} from the NULL beside it, or the one a CASE with no ELSE gives, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).");
+        diagnostics.push(Diagnostic { message, start: at.start, length: written.len().max(1), code: 6, server_code: None });
+    }
     // The first `?` a name binds carries the server's type for it.
     let params = lexed
         .params
@@ -574,6 +604,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let ty = match (described, typed.types.get(name)) {
                 (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
+                // So is a spatial column's shape and SRID, which the prepare describes as any geometry.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare
@@ -584,6 +616,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 Some(column) if !typed.types.contains_key(name) && column.kind.name() == ty.kind.name() => column.clone(),
                 _ => ty,
             };
+            let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
             Param { nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
         })
         .collect();
@@ -646,6 +679,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         tables: read.as_ref().map(crate::mysql_params::tables),
         domains: Default::default(),
         does,
+        places: Default::default(),
     };
     crate::analysis::names(sql, Dialect::Mysql, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)
@@ -808,8 +842,9 @@ struct Proven {
     flags: Vec<bool>,
     /// The columns the engine proves never NULL beyond the flags, by position.
     not_null: Vec<usize>,
-    /// The JSON shapes, by result column name: the type, and whether never NULL.
-    shaped: Vec<(String, Type, bool)>,
+    /// Per result column, the JSON shape its projection item builds: the type, and whether never
+    /// NULL.
+    shaped: Vec<Option<(Type, bool)>>,
     /// The columns that read a row where the query may have none to read ([`rowless`]), by
     /// position: NULL there, whatever the WHERE, the shapes and the probes say.
     rowless: Vec<usize>,
@@ -819,27 +854,23 @@ struct Proven {
 }
 
 impl Proven {
-    /// Per column: whether it is never NULL, and its shape, the first of its name that no column
-    /// before it took. A constructor never returns SQL NULL, whatever the server's flag says; an
-    /// aggregate over no rows does, unless guarded.
+    /// Per column: whether it is never NULL, and the column whose shape it takes, its own where it
+    /// has one. A constructor never returns SQL NULL, whatever the server's flag says; an aggregate
+    /// over no rows does, unless guarded.
     fn never_null(&self, columns: &[crate::api::MysqlColumn]) -> Vec<(bool, Option<usize>)> {
-        let mut used = vec![false; self.shaped.len()];
         columns
             .iter()
             .enumerate()
-            .map(|(position, c)| {
+            .map(|(position, _)| {
                 let flag = self.flags.get(position).copied().unwrap_or(false);
                 let not_null = flag || self.not_null.contains(&position);
                 // A column that reads a row the query may not have keeps the server's flag, where
                 // that holds, and nothing proven without the statement's aggregate.
                 let rowless = self.rowless.contains(&position);
                 let kept = flag && self.rowless_flagged;
-                match self.shaped.iter().enumerate().position(|(i, (name, _, _))| name == &c.name && !used[i]) {
-                    // The shape is taken all the same, so that a later column of the name takes its own.
-                    Some(i) => {
-                        used[i] = true;
-                        if rowless { (kept, None) } else { (not_null || self.shaped[i].2, Some(i)) }
-                    }
+                match self.shaped.get(position).and_then(Option::as_ref) {
+                    Some(_) if rowless => (kept, None),
+                    Some((_, non_null)) => (not_null || *non_null, Some(position)),
                     None => (if rowless { kept } else { not_null }, None),
                 }
             })
@@ -1001,14 +1032,19 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     let described = described.expect("a query described when nothing is pending");
     // What may reach each leaf: a placeholder in a document is the value it is given too.
     let flows: Vec<Vec<u8>> = plan.probes.iter().zip(&outcomes).map(|(probe, outcome)| outcome.as_ref().map(|d| probe_flow(&probe.sql, d, dialect)).unwrap_or_default()).collect();
-    let shaped = plan
-        .columns
-        .iter()
-        .map(|(name, shape)| {
-            let (ty, non_null) = resolve(shape, &outcomes, &plan, &flows, &documents, &unconverted, views, false);
-            (name.clone(), ty, non_null)
-        })
-        .collect();
+    // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
+    let widths: Vec<Option<usize>> = match q.body.as_ref() {
+        SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
+        _ => Vec::new(),
+    };
+    let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
+    for (target, shape) in &plan.columns {
+        if let Some(slot) = targets.get_mut(*target) {
+            *slot = Some(resolve(shape, &outcomes, &plan, &flows, &documents, &unconverted, views, false));
+        }
+    }
+    let count = described.columns.len();
+    let shaped = crate::analysis::by_column(targets, &crate::analysis::places(&widths, count), count, None);
     let read = read.unwrap_or_default();
     let hidden = hides_aggregate(written, &read, &mut Vec::new());
     let (rowless, rowless_flagged) = rowless(q, described.columns.len(), &read, hidden);
@@ -1034,7 +1070,7 @@ fn rowless(q: &Query, width: usize, columns: &crate::mysql_shape::Columns, hidde
     if !lone_aggregate(s) && !hidden {
         return (Vec::new(), false);
     }
-    let flagged = s.having.as_ref().is_some_and(has_aggregate) || s.projection.iter().filter_map(item_expr).any(has_aggregate);
+    let flagged = s.having.as_ref().is_some_and(has_aggregate) || s.projection.iter().filter_map(item_expr).any(has_aggregate) || windows_aggregate(s, has_aggregate);
     if s.projection.len() != width || s.projection.iter().any(|i| item_expr(i).is_none()) {
         return ((0..width).collect(), flagged);
     }
@@ -1049,12 +1085,48 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
-/// Whether a SELECT is an aggregate with no GROUP BY: its select list or its HAVING calls one, or
-/// a subquery's WHERE there does, where an aggregate is an outer query's ([`calls_aggregate`]).
+/// Whether a SELECT is an aggregate with no GROUP BY: its select list, its HAVING or a window it
+/// names calls one, or a subquery's WHERE there does, where an aggregate is an outer query's
+/// ([`calls_aggregate`]).
 /// An aggregate in an ORDER BY alone is an error.
 pub(crate) fn lone_aggregate(s: &Select) -> bool {
     matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty())
-        && (s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
+        && (windows_aggregate(s, calls_aggregate) || s.having.as_ref().is_some_and(calls_aggregate) || s.projection.iter().filter_map(item_expr).any(calls_aggregate))
+}
+
+/// Whether the PARTITION BY or ORDER BY of a window a SELECT's select list or WINDOW clause
+/// writes calls an aggregate, as `aggregates` reads one, which is the query's own: a window is
+/// computed over the query's groups (`row_number() over (order by count(*))`).
+fn windows_aggregate(s: &Select, aggregates: fn(&Expr) -> bool) -> bool {
+    let spec_aggregates = |spec: &ast::WindowSpec| spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(aggregates);
+    fn specs<'e>(e: &'e Expr, out: &mut Vec<&'e ast::WindowSpec>) {
+        if let Expr::Function(f) = e {
+            if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
+                out.push(spec);
+            }
+            for arg in call_args(f).0 {
+                specs(arg, out);
+            }
+        }
+        match e {
+            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => specs(inner, out),
+            Expr::BinaryOp { left, right, .. } => {
+                specs(left, out);
+                specs(right, out);
+            }
+            Expr::Case { operand, conditions, else_result, .. } => {
+                for part in operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()) {
+                    specs(part, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut inline = Vec::new();
+    for e in s.projection.iter().filter_map(item_expr) {
+        specs(e, &mut inline);
+    }
+    inline.into_iter().any(spec_aggregates) || s.named_window.iter().any(|w| matches!(&w.1, ast::NamedWindowExpr::WindowSpec(spec) if spec_aggregates(spec)))
 }
 
 /// The subqueries an expression holds, outside any subquery of them: scalar ones, EXISTS, IN and a
@@ -1143,7 +1215,10 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => false,
         Expr::Function(f) => {
-            (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str())) || call_args(f).0.into_iter().any(calls_aggregate) || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
+            (f.over.is_none() && AGGREGATES.contains(&builtin(f).as_str()))
+                || call_args(f).0.into_iter().any(calls_aggregate)
+                || matches!(&f.args, ast::FunctionArguments::Subquery(q) if hidden(q))
+                || matches!(&f.over, Some(ast::WindowType::WindowSpec(spec)) if spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).any(calls_aggregate))
         }
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_aggregate(inner),
         Expr::BinaryOp { left, right, .. } => calls_aggregate(left) || calls_aggregate(right),
@@ -2857,6 +2932,121 @@ fn error_name(code: u16) -> Option<&'static str> {
     })
 }
 
+/// The places, among the statement's `?`s, of the parameters MySQL types from a NULL beside them
+/// (`greatest(null, ?)`, `coalesce(?, null, 1)`, `if(c, ?, null)`): the server gives such a
+/// parameter NULL's own type, a binary string, as it gives one compared with a binary column, and
+/// no field of the prepare tells the two apart. The server does: prepared again with each NULL a
+/// `NULLIF('', '')` ([`nulls_written`]), a NULL of text that takes the collation beside it as a
+/// string literal does (`CAST(NULL AS CHAR)` brings one of its own, which a comparison with a
+/// column of another refuses), such a parameter turns to text, where one a binary column, a cast or
+/// a binary literal types stays binary. A statement with no binary string parameter or column, or
+/// no NULL, asks nothing more, and one whose second prepare fails keeps its types.
+///
+/// The NULL a CASE with no ELSE gives where no WHEN holds types what holds it too, though not the
+/// parameter beside it: `min(case when c then ? end)` prepares its parameter as text and its column
+/// as a binary string, which the binary protocol returns and the text protocol does not. Each such
+/// CASE is asked alone ([`implied_elses`]): where its NULL, written as `ELSE NULLIF('', '')`, turns a
+/// binary column to text, the parameters that NULL written as `ELSE NULL` types as a binary string,
+/// and the text one as text, are the ones it types. A CASE whose NULL types no column, as one the
+/// server types as text, leaves its parameters as they are.
+fn typed_by_null(sql: &str, raw: &MysqlDescribe, dialect: &SessionDialect, host: &Host) -> Lazy<HashSet<usize>> {
+    let binary = |code: u32, charset: u32| charset == 63 && matches!(code, 15 | 249..=254);
+    if raw.params.is_empty() {
+        return Some(HashSet::new());
+    }
+    let options = dialect.options();
+    // The parameters a NULL types as a binary string in `typed` and as text in `text`.
+    let typed_by = |typed: &MysqlDescribe, text: &MysqlDescribe| -> HashSet<usize> {
+        if typed.params.len() != raw.params.len() || text.params.len() != raw.params.len() {
+            return HashSet::new();
+        }
+        typed.params.iter().zip(&text.params).enumerate().filter(|(_, (was, now))| binary(was.r#type, was.charset) && !binary(now.r#type, now.charset)).map(|(i, _)| i).collect()
+    };
+    // A NULL the statement writes, every one at once; and each CASE's implied NULL as text, every
+    // such CASE in the same round.
+    let written = raw.params.iter().any(|p| binary(p.r#type, p.charset)).then(|| nulls_written(sql, options, TEXT_NULL)).flatten().map(|probe| host.describe(&probe));
+    let ends = if raw.columns.iter().any(|c| binary(c.r#type, c.charset)) { implied_elses(sql, options) } else { Vec::new() };
+    let texts: Vec<_> = ends.iter().map(|&at| host.describe(&with_else(sql, at, TEXT_NULL))).collect();
+    let mut out = match written {
+        Some(answer) => answer?.map(|text| typed_by(raw, &text)).unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    let texts: Vec<_> = texts.into_iter().collect::<Option<Vec<_>>>()?;
+    // The CASEs whose NULL as text turns a binary column to text, each with that prepare.
+    let typing: Vec<(usize, MysqlDescribe)> = ends
+        .iter()
+        .zip(texts)
+        .filter_map(|(&at, text)| text.ok().filter(|t| t.columns.len() == raw.columns.len() && raw.columns.iter().zip(&t.columns).any(|(was, now)| binary(was.r#type, was.charset) && !binary(now.r#type, now.charset))).map(|t| (at, t)))
+        .collect();
+    let nulls: Vec<_> = typing.iter().map(|(at, _)| host.describe(&with_else(sql, *at, "NULL"))).collect();
+    for ((_, text), null) in typing.iter().zip(nulls.into_iter().collect::<Option<Vec<_>>>()?) {
+        if let Ok(null) = null {
+            out.extend(typed_by(&null, text));
+        }
+    }
+    Some(out)
+}
+
+/// A NULL of text with no collation of its own ([`typed_by_null`]).
+const TEXT_NULL: &str = "NULLIF('', '')";
+
+/// `sql` with `ELSE value` written before the END at `at`.
+fn with_else(sql: &str, at: usize, value: &str) -> String {
+    format!("{}ELSE {value} {}", &sql[..at], &sql[at..])
+}
+
+/// The spans of `sql`'s lexemes.
+fn spans(sql: &str, options: syntax::mysql::Options) -> Vec<(usize, usize)> {
+    syntax::mysql::scan::lexemes(sql, options).0.iter().map(|l| (l.start as usize, l.end as usize)).collect()
+}
+
+/// Whether the lexeme at `i` is the keyword `w`, which a `.` before it makes a name instead
+/// (`e.end`, `t.null`).
+fn keyword(sql: &str, spans: &[(usize, usize)], i: Option<usize>, w: &str) -> bool {
+    let text = |i: usize| spans.get(i).map(|&(start, end)| &sql[start..end]);
+    i.is_some_and(|i| text(i).is_some_and(|t| t.eq_ignore_ascii_case(w)) && (i == 0 || text(i - 1) != Some(".")))
+}
+
+/// Where the END of each CASE of `sql` that has no ELSE stands, as an offset into it.
+fn implied_elses(sql: &str, options: syntax::mysql::Options) -> Vec<usize> {
+    let spans = spans(sql, options);
+    let word = |i: usize, w: &str| keyword(sql, &spans, Some(i), w);
+    // Per CASE open around the lexeme, whether it has its ELSE.
+    let (mut cases, mut out): (Vec<bool>, Vec<usize>) = (Vec::new(), Vec::new());
+    for (i, &(start, _)) in spans.iter().enumerate() {
+        if word(i, "case") {
+            cases.push(false);
+        } else if word(i, "else") {
+            if let Some(has) = cases.last_mut() {
+                *has = true;
+            }
+        } else if word(i, "end") && cases.pop() == Some(false) {
+            out.push(start);
+        }
+    }
+    out
+}
+
+/// `sql` with each NULL that is a value written `null`, or `None` where it has none: not the NULL
+/// of `IS NULL` or `IS NOT NULL`, nor of `NULL ON EMPTY` and `NULL ON ERROR`.
+fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Option<String> {
+    let spans = spans(sql, options);
+    let word = |i: Option<usize>, w: &str| keyword(sql, &spans, i, w);
+    let (mut out, mut from) = (String::with_capacity(sql.len() + 64), None);
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        let (before, after) = (|k: usize| i.checked_sub(k), Some(i + 1));
+        if !word(Some(i), "null") || word(before(1), "is") || (word(before(1), "not") && word(before(2), "is")) || word(after, "on") {
+            continue;
+        }
+        out.push_str(&sql[from.unwrap_or(0)..start]);
+        out.push_str(null);
+        from = Some(end);
+    }
+    let from = from?;
+    out.push_str(&sql[from..]);
+    Some(out)
+}
+
 /// A parameter's type from the server's context guess. Every integer context comes back as
 /// LONGLONG, whatever the column's width, so an integer parameter is a plain number (the run
 /// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A BIT
@@ -3979,6 +4169,40 @@ pub(crate) fn aggregate_where(e: &Expr, counts: &mut dyn FnMut(&ast::Function) -
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_null_value_is_written_as_text_for_the_second_prepare() {
+        let o = syntax::mysql::Options::default();
+        let nulls_as_text = |sql: &str, o| nulls_written(sql, o, TEXT_NULL);
+        assert_eq!(
+            nulls_as_text("select greatest(null, ?), coalesce(?, NULL, 1) from t where a is null and b is not null and c <=> null", o).as_deref(),
+            Some("select greatest(NULLIF('', ''), ?), coalesce(?, NULLIF('', ''), 1) from t where a is null and b is not null and c <=> NULLIF('', '')")
+        );
+        // Not a NULL in a string, a name or a comment, nor a function named for it, nor NULL ON EMPTY.
+        assert_eq!(nulls_as_text("select 'null', `null`, isnull(?), ifnull(?, 1), x from json_table(?, '$[*]' columns (x int path '$' null on empty)) j -- null", o), None);
+        let quoted = syntax::mysql::Options { ansi_quotes: true, ..o };
+        assert_eq!(nulls_as_text("select \"null\" from t", quoted), None);
+        // A name a `.` qualifies is no keyword.
+        assert_eq!(nulls_as_text("select greatest(null, ?), t.null from t", o).as_deref(), Some("select greatest(NULLIF('', ''), ?), t.null from t"));
+    }
+
+    #[test]
+    fn a_case_with_no_else_has_its_null_written_before_its_end() {
+        let o = syntax::mysql::Options::default();
+        // A CASE with no ELSE gives NULL where no WHEN holds, a nested one too; one with an ELSE,
+        // or whose ELSE or END is a name a `.` qualifies, gives none of its own.
+        let sql = "select min(case when a then ? end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else end, `end` from t e";
+        let written: Vec<String> = implied_elses(sql, o).into_iter().map(|at| with_else(sql, at, "NULL")).collect();
+        assert_eq!(
+            written,
+            [
+                "select min(case when a then ? ELSE NULL end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else end, `end` from t e",
+                "select min(case when a then ? end), case b when 1 then case when c then 2 ELSE NULL end else 3 end, case when e.end < 1 then e.else end, `end` from t e",
+                "select min(case when a then ? end), case b when 1 then case when c then 2 end else 3 end, case when e.end < 1 then e.else ELSE NULL end, `end` from t e",
+            ]
+        );
+        assert!(implied_elses("select case when a then ? else null end from t", o).is_empty());
+    }
 
     #[test]
     fn a_json_schema_check_as_information_schema_prints_it() {

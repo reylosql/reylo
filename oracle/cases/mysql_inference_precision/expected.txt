@@ -1,12 +1,12 @@
-grouped_arrayagg.sql: many () -> { kind: varchar(≤10), payloads: json (json {"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"code":{"type":"string"}},"additionalProperties":true})[] }
-grouped_arrayagg_nullable_items.sql: many () -> { id: int, dates: json datetime?[] }
-grouped_arrayagg_objects.sql: many () -> { id: int, posts: json ({ title: varchar(≤80), at: datetime? })[] }
-grouped_rollup.sql: many () -> { kind: varchar?, ids: json int[]? }
-grouped_subquery.sql: many () -> { id: int, titles: json varchar(≤80)[]? }
-grouped_window.sql: many () -> { id: int, next: json int[]? }
+grouped_arrayagg.sql: many () -> { kind: varchar(≤10), payloads: json ({ x?: integer, y?: integer, code?: string, *: any })[] }
+grouped_arrayagg_nullable_items.sql: many () -> { id: int, dates: json (string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?)[] }
+grouped_arrayagg_objects.sql: many () -> { id: int, posts: json ({ title: string, at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? })[] }
+grouped_rollup.sql: many () -> { kind: varchar?, ids: json int32[]? }
+grouped_subquery.sql: many () -> { id: int, titles: json string[]? }
+grouped_window.sql: many () -> { id: int, next: json int32[]? }
 later_inner_join.sql: many () -> { body: varchar(≤80), title: varchar(≤80), name: varchar(≤40) }
 later_left_join.sql: many () -> { body: varchar(≤80), title: varchar(≤80)?, name: varchar(≤40)? }
-ungrouped_arrayagg.sql: one () -> { payloads: json (json {"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"code":{"type":"string"}},"additionalProperties":true})[]? }
+ungrouped_arrayagg.sql: one () -> { payloads: json ({ x?: integer, y?: integer, code?: string, *: any })[]? }
 where_chain.sql: many () -> { name: varchar(≤40), title: varchar(≤80), body: varchar(≤80) }
 where_coalesce.sql: many () -> { name: varchar(≤40), title: varchar(≤80)?, published_at: datetime? }
 where_comparison.sql: many () -> { name: varchar(≤40), title: varchar(≤80), published_at: datetime? }

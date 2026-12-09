@@ -1,6 +1,6 @@
 ---
 title: Reylo Migrate
-description: Put your schema in schema.sql, and Reylo Migrate writes, checks and runs each migration, on Postgres, MySQL and SQLite.
+description: Put your schema in schema.sql, and Reylo Migrate writes, checks, and runs each migration on Postgres, MySQL, SQLite, and SQL Server (in preview).
 ---
 
 <p className="dk-subheader">Put your schema in a SQL file, and Reylo Migrate writes the migrations</p>
@@ -38,11 +38,11 @@ Start your migrations from your database:
 
 ```terminal
 $ reylo migrate init
-✓ Started reylo/ from postgres://localhost:5432/app
+✓ Initialized reylo/ from postgres://localhost:5432/app
   reylo/
   ├── schema.sql          this database's schema
   ├── migrations/
-  │   └── init.sql        the same, recorded as run here
+  │   └── init.sql        same schema, recorded as run here
   └── reylo.lock          the order the migrations run in
 ```
 
@@ -64,7 +64,7 @@ Write the migration:
 ```terminal
 $ reylo migrate new add_bio
 ✓ Wrote reylo/migrations/20261104140347_add_bio.sql
-  + column users.bio text
+  + added column users.bio
 ```
 
 The generated migration is plain SQL. Edit it directly to add data migrations:
@@ -91,12 +91,22 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
+## Dialects
+
+Each supported [dialect](/docs/migrate/dialects) has its own guide for SQL objects, locking behavior, and programmatic deploys:
+
+| Database | Highlights |
+| --- | --- |
+| [Postgres](/docs/migrate/postgres) | Concurrent indexes, split constraints, RLS, partitions, and `pg` or postgres.js deploys |
+| [MySQL](/docs/migrate/mysql) | Table-copy guards, strict-mode deploys, triggers, routines, events, and `mysql2` deploys |
+| [SQLite](/docs/migrate/sqlite) | Foreign-key-safe table rebuilds, `STRICT` tables, in-process deploys, Turso, D1, and Durable Objects |
+
 A coding agent can set it up for you:
 
 <AgentPrompt title="Set up Reylo Migrate with an agent">
 
 ```text
-Set up Reylo Migrate in this project. Reylo Migrate keeps the schema in a schema.sql file and writes, checks and runs each migration on Postgres, MySQL and SQLite. Its docs are https://reylo.dev/docs/migrate, https://reylo.dev/docs/migrate/usage and https://reylo.dev/docs/migrate/cli — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
+Set up Reylo Migrate in this project. Reylo Migrate keeps the schema in a schema.sql file and writes, checks, and runs each migration on Postgres, MySQL, SQLite, and SQL Server (in preview). Its docs are https://reylo.dev/docs/migrate, https://reylo.dev/docs/migrate/usage, and https://reylo.dev/docs/migrate/cli — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
 
 1. Install the reylo command: https://reylo.dev/docs/migrate#basic-usage
 2. Point it at the development database with DATABASE_URL, or with direct_url in .reylo.yaml. If the database role can't create databases, set shadow_url too: https://reylo.dev/docs/migrate/cli#configuration

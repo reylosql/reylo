@@ -5,6 +5,6 @@
 fn main() {
     reylo_engine_build::emit(
         "REYLO_ENGINE_HOST_HASH",
-        &["build.rs", "src", "Cargo.lock", "tokio-postgres-0.7.18.patch", "../native/Cargo.toml", "../native/src"],
+        &["build.rs", "src", "Cargo.lock", "../native/Cargo.toml", "../native/src"],
     );
 }

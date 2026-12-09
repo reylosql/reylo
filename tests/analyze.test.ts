@@ -494,6 +494,8 @@ test("an entry is named by its server and the URL's parameters that choose the d
     { case: "a ClickHouse database header before a bearer token", url: "clickhouse+http://127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics&access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a ClickHouse database header after a bearer token", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret&http_header_X-ClickHouse-Database=analytics", server: "clickhouse+http://@127.0.0.1:8123/?http_header_X-ClickHouse-Database=analytics" },
     { case: "a bearer token alone", url: "clickhouse+http://127.0.0.1:8123/?access_token=secret", server: "clickhouse+http://@127.0.0.1:8123/" },
+    // SQL Server's database setting, in any case, as the engine reads it, which reylo-build reads no URL of either; its password never reaches a name.
+    { case: "a SQL Server database setting", url: "sqlserver://sa:secret@127.0.0.1:1433?Database=app&encrypt=true", server: "sqlserver://sa@127.0.0.1:1433?Database=app" },
   );
   const root = mkdtempSync(join(tmpdir(), "reylo-entry-names-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -629,7 +631,7 @@ test("on a server, a URL that fails reads that server's own entry and no other's
       await sqlModule(join(root, "b.sql"), statement);
       const declared = (await mapper.transform!({ fileName: join(root, "a.sql"), content: statement, projectHandle })) as { text: string } & Reported;
       assert.deepEqual(reportedDiagnostics(declared), []);
-      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const query: /);
+      assert.match(declared.text, /\n \* reylo: cannot connect to the database at 127\.0\.0\.1:\d+\/reylo_offline_\d+ \(DATABASE_URL in \.env\): .+; building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n \*\/\ndeclare const a: /);
     } finally {
       await mapper.closeProject!({ projectHandle });
       for (const session of Session.opened()) await session.close();
@@ -738,8 +740,8 @@ test("the module a build step emits carries the analysis and reads nothing at ru
     const { code, entry, watched } = await sqlModule(file, SELECT);
     assert.ok(existsSync(entry));
     // A bundler watches the files the module's text reads besides the statement: here the .env
-    // file, the only one of the project's files that exists.
-    assert.deepEqual(watched, [join(root, ".env")]);
+    // file, and the package.json that says which SQLite drivers the statement is prepared on too.
+    assert.deepEqual(watched, [join(root, ".env"), join(root, "package.json")]);
     assert.equal(code, [
       `import { ${["defineSqliteQuery", "nonFiniteCheck", ...drivers].join(", ")} } from "reylo/module";`,
       `export const sql = "select id, name from users where id = ?";`,

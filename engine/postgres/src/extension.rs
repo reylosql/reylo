@@ -137,6 +137,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Option<Analysis>> {
         tables: remote.tables,
         domains: remote.domains,
         does: None,
+        places: Default::default(),
     }))
 }
 

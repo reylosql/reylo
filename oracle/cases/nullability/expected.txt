@@ -2,7 +2,7 @@ between.sql: many () -> { age: int4 }
 case_guard.sql: many () -> { n: text(¬NUL) }
 case_not_guard.sql: many () -> { n: text(¬NUL)? }
 filter_array.sql: many () -> { id: int4, nicks: text(¬NUL)[]? } key (id)
-filter_json.sql: many () -> { id: int4, posts: json ({ id: int4, title: text(¬NUL) })[]? } key (id)
+filter_json.sql: many () -> { id: int4, posts: json ({ id: int32, title: string })[]? } key (id)
 in_list.sql: many () -> { nickname: text(¬NUL) }
 later_inner_join.sql: many () -> { title: text(¬NUL), name: text(¬NUL), team: text(¬NUL) }
 later_left_join.sql: many () -> { title: text(¬NUL), name: text(¬NUL)? }

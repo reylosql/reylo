@@ -21,11 +21,13 @@ The attribute fills the module with the statement's types: `Query`, its paramete
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9 or 0.8**, with its Tokio runtime and your database's driver. SQLite needs sqlx 0.9.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8; SQLite needs 0.9.1 or later.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
   - **SQLite**
+
+ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
 
 <div className="dk-steps">
 
@@ -35,14 +37,14 @@ Add Reylo and sqlx to `Cargo.toml`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-reylo = { version = "0.8", features = ["chrono", "uuid"] }
+reylo = { version = "0.11", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres"] }
 ```
 
 Reylo's features choose the database and the Rust types the attribute writes:
 
 ```toml title="Cargo.toml"
-reylo = { version = "0.8", features = [
+reylo = { version = "0.11", features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "postgres",      # the default; or "mysql" or "sqlite"
   "chrono",        # dates and times as chrono's types; or "time"
@@ -59,7 +61,7 @@ On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-reylo = { version = "0.8", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
+reylo = { version = "0.11", default-features = false, features = ["sqlx_0_8", "postgres", "migrate", "chrono"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono"] }
 ```
 
@@ -104,7 +106,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-reylo-cli = "0.8"
+reylo-cli = "0.11"
 ```
 
 ```rust title="tools/src/main.rs"
@@ -327,10 +329,10 @@ let author = row.author.0;
 A JSON column a JSON Schema `CHECK` holds is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
-- An integer is an `i64`. Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
+- An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
 
-Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal inside built JSON fails to compile because no Rust float represents it exactly. Cast it to text inside the JSON instead.
+A JSON number that may be an integer or a float becomes `serde_json::Number`, keeping whichever was written. Examples include SQLite `BIGINT` columns (which may hold a `REAL`) and `sum()`. Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal inside built JSON fails to compile because no Rust float represents it exactly. That holds even when narrowed to listed values or beside Postgres's `"NaN"` text. Cast it to text inside the JSON instead.
 
 ### Errors
 
@@ -431,7 +433,15 @@ An edited query fails to compile until the file is written again.
 
 ### Build scripts
 
-To commit nothing generated, write the modules in `build.rs` instead:
+To commit nothing generated, write the modules in `build.rs` instead. Add `reylo-build` as a build dependency with your database's feature:
+
+```toml title="Cargo.toml"
+[build-dependencies]
+reylo-build = "0.11"                                       # Postgres
+# reylo-build = { version = "0.11", features = ["mysql"] } # or "sqlite"
+```
+
+Then generate the queries in `build.rs`:
 
 ```rust title="build.rs"
 fn main() {

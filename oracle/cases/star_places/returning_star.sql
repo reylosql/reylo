@@ -1,0 +1,1 @@
+with c as (select dag_id, jsonb_agg(jsonb_build_object('id', task_id)) as j from dag_tasks group by dag_id) update dags d set inserted_at = d.inserted_at from c where c.dag_id = d.id returning d.*, c.j

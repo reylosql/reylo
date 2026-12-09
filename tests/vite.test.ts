@@ -54,7 +54,7 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
   assert.deepEqual(plugin.configEnvironment().optimizeDeps.exclude, ["reylo"]);
   const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
   const watched: string[] = [];
-  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f) }, id) as Promise<{ code: string } | null>;
+  const load = (id: string) => plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f), warn: (message: string) => assert.fail(message) }, id) as Promise<{ code: string } | null>;
   for (const id of [placeholder, `${placeholder}?v=1a2b3c`]) {
     assert.ok(plugin.load.filter.id.test(id), id);
     // The locked migrations, for a Durable Object, and the files as they are, which `migrate(client)` hands the deploy.
@@ -70,4 +70,36 @@ test("reylo/vite fills reylo's migrations placeholder with the project's, and ke
 test("reylo/rollup and reylo/rolldown are reylo/vite's plugin", async () => {
   assert.equal((await import("reylo/rollup")).default, reylo);
   assert.equal((await import("reylo/rolldown")).default, reylo);
+});
+
+// Every module the plugin makes changes with more than its file, so Vitest's module cache keeps
+// none; and the placeholder lists the migrations directory, so a migration added or removed, which
+// the dev server's watcher reports as that file alone, is reported as a change to the directory.
+test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuilds the placeholder when an entry of the migrations directory is added or removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-vite-watch-"));
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
+  const migrations = join(root, "reylo", "migrations");
+  mkdirSync(migrations, { recursive: true });
+  writeFileSync(join(migrations, "init.sql"), "create table users (id integer primary key);\n");
+  const plugin = reylo();
+  plugin.configResolved({ root });
+  const placeholder = join(import.meta.dirname, "..", "src", "embedded-migrations.ts");
+  let key: ((module: { id: string }) => false | undefined) | undefined;
+  plugin.configureVitest({ defineCacheKeyGenerator: (generate) => (key = generate) });
+  for (const id of [placeholder, `${placeholder}?v=1a2b3c`, join(root, "get_user.sql")]) assert.equal(key?.({ id }), false, id);
+  for (const id of [join(root, "main.ts"), join(root, "embedded-migrations.ts")]) assert.equal(key?.({ id }), undefined, id);
+  const listeners: Record<string, (file: string) => void> = {};
+  const changed: string[] = [];
+  plugin.configureServer({ watcher: { on: (event, listener) => (listeners[event] = listener), emit: (_, file) => changed.push(file) > 0 } });
+  const watched: string[] = [];
+  await plugin.load.handler.call({ addWatchFile: (f: string) => watched.push(f), warn: (message: string) => assert.fail(message) }, placeholder);
+  assert.ok(watched.includes(migrations));
+  // A file or a directory, which the deploy names as a stray, added or removed.
+  listeners.add!(join(migrations, "20260102000000_name.sql"));
+  listeners.unlink!(join(migrations, "20260102000000_name.sql"));
+  listeners.addDir!(join(migrations, "stray"));
+  listeners.unlinkDir!(join(migrations, "stray"));
+  listeners.add!(join(root, "get_user.sql"));
+  listeners.addDir!(join(root, "src"));
+  assert.deepEqual(changed, [migrations, migrations, migrations, migrations]);
 });

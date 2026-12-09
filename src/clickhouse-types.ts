@@ -252,6 +252,93 @@ export function canonical(name: string): string {
   return parsed === undefined ? name.trim() : typeName(parsed);
 }
 
+/**
+ * Whether a column of the type `column` keeps every value of the type `from` as it is: the run
+ * time's copy of the engine's relation (engine/clickhouse/src/types.rs, `kept`), which the two
+ * change together and engine/clickhouse/kept.json holds both to. A result's column may come back
+ * as any type the one the type check read keeps: ClickHouse folds a value it knows as a statement
+ * runs into what the statement computes, so that a CASE one value settles takes its branch's type.
+ */
+export function kept(from: Named, column: Named): boolean {
+  return keeps(plainThrough(column), plainThrough(from));
+}
+
+/** `t` without the wrappers that change no value (`plain`), at every depth. */
+function plainThrough(t: Named): Named {
+  const top = plain(t);
+  return { name: top.name, args: top.args.map((a): Arg => ("type" in a ? { type: plainThrough(a.type) } : "member" in a ? { member: a.member, of: plainThrough(a.of) } : a)) };
+}
+
+/** A float type's bits of precision, by its name. */
+const FLOAT_BITS: Readonly<Record<string, number>> = { BFloat16: 8, Float32: 24, Float64: 53 };
+
+/** The digits of a whole number's furthest value, by its bits past the sign. */
+const INTEGER_DIGITS: Readonly<Record<number, number>> = { 7: 3, 8: 3, 15: 5, 16: 5, 31: 10, 32: 10, 63: 19, 64: 20, 127: 39, 128: 39, 255: 77, 256: 78 };
+
+function keeps(to: Named, from: Named): boolean {
+  // A Dynamic holds a value of any type as that type, a NULL included, and nothing has the type
+  // Nothing but the NULL of a `Nullable(Nothing)` and the elements of an empty array.
+  if (to.name === "Dynamic" || from.name === "Nothing") return true;
+  const nullable = (t: Named): Named | undefined => (t.name === "Nullable" && t.args.length === 1 && "type" in t.args[0]! ? t.args[0].type : undefined);
+  const [heldNull, intoNull] = [nullable(from), nullable(to)];
+  if (intoNull !== undefined) return keeps(intoNull, heldNull ?? from);
+  // A Variant holds NULL with no Nullable around it.
+  if (heldNull !== undefined) return to.name === "Variant" && keeps(to, heldNull);
+  if (typeName(to) === typeName(from)) return true;
+  if (to.name === "Variant") {
+    // A text written to a Variant is read as whichever of its types the text reads as (the
+    // server's cast_string_to_variant_use_inference), so only a Variant of text alone keeps one.
+    const members = to.args.flatMap((a) => ("type" in a ? [typeName(a.type)] : []));
+    const text = from.name === "String" || from.name === "FixedString";
+    return (!text || members.length === 1) && members.includes(typeName(from));
+  }
+  const [whole, intoWhole] = [integerOf(from.name), integerOf(to.name)];
+  if (whole && intoWhole) return whole.unsigned === intoWhole.unsigned ? whole.bits <= intoWhole.bits : whole.unsigned && whole.bits < intoWhole.bits;
+  const [float, intoFloat] = [FLOAT_BITS[from.name], FLOAT_BITS[to.name]];
+  if (float !== undefined && intoFloat !== undefined) return float <= intoFloat;
+  // A whole number in a float that holds every one of its width exactly: a signed one's furthest
+  // value is a power of two, which a float holds whatever its size.
+  if (whole && intoFloat !== undefined) return whole.bits - (whole.unsigned ? 0 : 1) <= intoFloat;
+  const [decimal, intoDecimal] = [decimalOf(from), decimalOf(to)];
+  // A whole number in a decimal with as many digits before the point as its furthest value has.
+  if (whole && intoDecimal) return INTEGER_DIGITS[whole.bits - (whole.unsigned ? 0 : 1)]! <= intoDecimal.precision - Math.min(intoDecimal.scale, intoDecimal.precision);
+  if (decimal && intoDecimal) {
+    // A decimal is stored as a whole number of 32, 64, 128 or 256 bits. With the same digits after
+    // the point in a storage as wide, the stored number is the same one.
+    const stored = (digits: number) => (digits <= 9 ? 32 : digits <= 18 ? 64 : digits <= 38 ? 128 : 256);
+    const before = (d: { precision: number; scale: number }) => d.precision - Math.min(d.scale, d.precision);
+    return decimal.scale <= intoDecimal.scale && (before(decimal) <= before(intoDecimal) || (decimal.scale === intoDecimal.scale && stored(decimal.precision) === stored(intoDecimal.precision)));
+  }
+  const number = (t: Named, fallback: number) => {
+    const a = t.args[0];
+    return a !== undefined && "number" in a ? Number(a.number) : fallback;
+  };
+  const enumOf = (t: Named) => t.name === "Enum8" || t.name === "Enum16";
+  if (enumOf(from) && enumOf(to)) return from.args.every((a) => "label" in a && to.args.some((b) => "label" in b && b.label === a.label && b.value === a.value));
+  if (from.name === "DateTime" && to.name === "DateTime") return true;
+  // A tick of a coarser clock is a whole number of a finer one's. A clock of nanoseconds ends in
+  // 2262, before the others' 2299, and an instant past its end wraps with no error.
+  if (from.name === "DateTime64" && to.name === "DateTime64") {
+    const [ticks, into] = [number(from, 3), number(to, 3)];
+    return ticks === into || (ticks < into && into < 9);
+  }
+  // A second is a tick of any finer clock, and a day of the narrower calendar one of the wider:
+  // both of the wider types reach further back and further on.
+  if ((from.name === "DateTime" && to.name === "DateTime64") || (from.name === "Date" && to.name === "Date32")) return true;
+  // True and false are 1 and 0, which every whole number holds.
+  if (from.name === "Bool") return intoWhole !== undefined;
+  if (from.name === to.name && (from.name === "Array" || from.name === "Map" || from.name === "Tuple")) {
+    const parts = (t: Named) => t.args.map((a) => ("type" in a ? { name: undefined, type: a.type } : "member" in a ? { name: a.member, type: a.of } : undefined));
+    const [held, into] = [parts(from), parts(to)];
+    if (held.includes(undefined) || into.includes(undefined) || held.length !== into.length) return false;
+    return held.every((part, i) => {
+      const other = into[i]!;
+      return (part!.name === undefined || other.name === undefined || part!.name === other.name) && keeps(other.type, part!.type);
+    });
+  }
+  return false;
+}
+
 /** What the geometric types are sugar for, each by its name. */
 const GEOMETRY: Readonly<Record<string, string>> = {
   Point: "Tuple(Float64, Float64)",

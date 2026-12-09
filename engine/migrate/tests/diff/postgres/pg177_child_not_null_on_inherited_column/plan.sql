@@ -1,5 +1,12 @@
 -- file 1 of 2
-alter table c add constraint d_not_null check (d is not null) not valid;
+do $$
+begin
+  if exists (select 1 from c where d is not distinct from null) then
+    raise exception 'existing rows in c have null values in column "d"'
+      using errcode = 'not_null_violation', schema = 'public', table = 'c', column = 'd';
+  end if;
+end $$;
+alter table c add constraint d_not_null check (d is distinct from null) not valid;
 -- file 2 of 2
 alter table c validate constraint d_not_null;
 alter table c alter column d set not null;

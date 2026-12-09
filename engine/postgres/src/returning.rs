@@ -87,17 +87,18 @@ impl Rows {
 
     /// The target relation and what the statement joined in, as the FROM a probe of the RETURNING
     /// list selects over. A source that a returned row may lack sits on the nullable side of an
-    /// outer join, where every rule already reads its columns as nullable.
+    /// outer join that matches nothing, where every rule already reads its columns as nullable (one
+    /// on `true` of a source of exactly one row would never null-extend it).
     pub fn from(&self, relation: &protobuf::RangeVar, joined: &[Node]) -> Vec<Node> {
         let target = Node { node: Some(NodeEnum::RangeVar(relation.clone())) };
         match joined {
             [source] if self.source_missing => {
-                let yes = protobuf::AConst { isnull: false, location: -1, val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean { boolval: true })) };
+                let no = protobuf::AConst { isnull: false, location: -1, val: Some(protobuf::a_const::Val::Boolval(protobuf::Boolean { boolval: false })) };
                 let join = protobuf::JoinExpr {
                     jointype: protobuf::JoinType::JoinLeft as i32,
                     larg: Some(Box::new(target)),
                     rarg: Some(Box::new(source.clone())),
-                    quals: Some(Box::new(Node { node: Some(NodeEnum::AConst(yes)) })),
+                    quals: Some(Box::new(Node { node: Some(NodeEnum::AConst(no)) })),
                     ..Default::default()
                 };
                 vec![Node { node: Some(NodeEnum::JoinExpr(Box::new(join))) }]
@@ -240,6 +241,19 @@ impl Rows {
         }
     }
 
+    /// One expression of the RETURNING list as a select list over the write's FROM reads it: a
+    /// reference to the old or the new row for certain as the same reference to the target, and
+    /// whether that row may be missing, which nulls it as a join nulls a relation.
+    pub fn returned(&self, expr: &Node) -> (Node, bool) {
+        match expr.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) => match self.read(c, &|_| false) {
+                Some((read, missing)) => (Node { node: Some(NodeEnum::ColumnRef(read)) }, missing),
+                None => (expr.clone(), false),
+            },
+            _ => (expr.clone(), false),
+        }
+    }
+
     /// The rows inside a subquery of the RETURNING list whose FROM is `from`: a FROM item there
     /// takes a name over, and one whose name the parse does not show may.
     pub fn under(&self, from: &[Node]) -> Rows {
@@ -247,6 +261,20 @@ impl Rows {
         let keep = |row: &Option<Row>| row.clone().filter(|r| level.names(&r.name) == Some(false));
         Rows { target: self.target.clone(), alone: self.alone, old: keep(&self.old), new: keep(&self.new), source_missing: self.source_missing }
     }
+}
+
+/// The relation a write writes, as [`crate::analyze::relation_name`] names it; `None` for any other
+/// statement.
+pub fn target(sql: &str) -> Option<String> {
+    let parsed = crate::stack::parse(sql).ok()?;
+    let relation = match parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()? {
+        NodeEnum::InsertStmt(s) => s.relation.as_ref()?,
+        NodeEnum::UpdateStmt(s) => s.relation.as_ref()?,
+        NodeEnum::DeleteStmt(s) => s.relation.as_ref()?,
+        NodeEnum::MergeStmt(s) => s.relation.as_ref()?,
+        _ => return None,
+    };
+    Some(crate::analyze::relation_name(&relation.schemaname, &relation.relname))
 }
 
 #[cfg(test)]
@@ -371,7 +399,7 @@ mod tests {
             let star = Node { node: Some(NodeEnum::ColumnRef(ColumnRef { fields: vec![Node { node: Some(NodeEnum::AStar(protobuf::AStar {})) }], location: -1 })) };
             crate::jsonshape::select_text(180000, &[star], &from, None, None).unwrap()
         };
-        assert_eq!(from(sql), "SELECT * FROM users u LEFT JOIN src s ON true");
+        assert_eq!(from(sql), "SELECT * FROM users u LEFT JOIN src s ON false");
         assert_eq!(from(nothing), "SELECT * FROM users u, src s");
     }
 }

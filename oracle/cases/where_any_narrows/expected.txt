@@ -1,0 +1,13 @@
+all_param.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL)? }
+any_array.sql: many () -> { a: text(¬NUL) }
+any_param.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL) }
+in_unnest.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL) }
+is_not_false.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL)? }
+not_any.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL)? }
+not_in.sql: many () -> { a: text(¬NUL)? }
+row_in.sql: many () -> { a: text(¬NUL), b: text(¬NUL) }
+row_less_than.sql: many () -> { a: text(¬NUL)?, b: text(¬NUL)? }
+row_not_equal.sql: many () -> { a: text(¬NUL)?, b: text(¬NUL)? }
+user_operator_array.sql: many () -> { a: text(¬NUL)? }
+user_operator_param.sql: many (xs: text(¬NUL)?[]) -> { a: text(¬NUL)? }
+user_operator_reduces_nothing.sql: many () -> { a: text(¬NUL)?, b: text(¬NUL)? }

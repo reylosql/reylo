@@ -1,0 +1,1 @@
+SELECT 'c' AS c0, CASE WHEN (NOT isNotDistinctFrom(2147483647, {p2:Int64}) AND 'a' >= {p3:String}) THEN false WHEN false >= true THEN isNull(CAST({p4:Float64} AS Int64)) END AS c1 FROM (SELECT {p1:Float64} AS c0 FROM t0_21 AS a2 JOIN t0_21 AS a3 ON a2.c0 = a3.c0 CROSS JOIN t0_21 AS a4) AS a1

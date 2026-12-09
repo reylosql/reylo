@@ -9,10 +9,11 @@ description: How Reylo infers types from SQL queries on SQLite. Each column's ty
 
 | | |
 | --- | --- |
-| SQLite versions | Reylo checks each query with its own SQLite 3.53, and again with the SQLite of each driver your `package.json` lists ([Functions](#functions)) |
+| SQLite versions | Reylo checks each query with its own SQLite 3.53, and again with your app's SQLite driver or `node:sqlite` ([Functions](#functions)) |
 | Connection | A `sqlite:` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url); a relative path starts at your `package.json` |
-| Drivers | <Rust>In TypeScript, </Rust>`better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite` and `Bun.sql`, Drizzle over one of them, and Knex over `better-sqlite3` or `sqlite3` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
+| Drivers | <Rust>In TypeScript, </Rust>`better-sqlite3`, `node:sqlite`, `bun:sqlite`, libSQL, Turso, SQLite Wasm, sql.js, Cloudflare D1 and Durable Objects, `sqlite3`, `sqlite` and `Bun.sql`, Drizzle over one of them, Knex over `better-sqlite3` or `sqlite3`, and Effect over `@effect/sql-sqlite-*`, `@effect/sql-d1` or `@effect/sql-libsql` ([Drivers](#drivers))<Rust>; in Rust, sqlx</Rust> |
 | Type checking | Reylo's engine reads the database file itself, so your project needs no driver for it |
+| Migrations | Declarative `schema.sql` diffing, safe table rebuilds, in-memory shadows, and in-process `migrate(db)` ([SQLite migrations](/docs/migrate/sqlite)) |
 
 <PageSchema>
 
@@ -140,7 +141,7 @@ from orders
 
 **Values of another kind**
 
-Outside a `STRICT` table, a value of another kind makes `.run()` throw a `TypeError` that names the column. An example is the text `'abc'` in an `INTEGER` column. The exception is a `REAL` such as `0.5` there, which `.run()` returns as the number it is. So that column, and what's computed from it, is typed as a number. To read whatever the column holds, cast it:
+Outside a `STRICT` table, a value of another kind makes `.run()` throw a `TypeError` that names the column. An example is the text `'abc'` in an `INTEGER` column. The exception is a `REAL` such as `0.5` there, which `.run()` returns as the number it is. So that column, and what's computed from it, is typed as a number. Integer arithmetic that can overflow 64 bits is typed as a number too, since SQLite returns it as a `REAL`. To read whatever the column holds, cast it:
 
 <InferenceCard>
 
@@ -345,6 +346,8 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
+Passing a duplicate key to `json_object()` is a type error.
+
 What changes inside JSON:
 
 <Rules>
@@ -465,7 +468,9 @@ select unhex('ff') as raw,
 
 </Rules>
 
-Your driver's SQLite may be older than Reylo's: libSQL ships SQLite 3.45.1, which has no `json_pretty`. So the type check also runs each query on every SQLite driver in your `package.json`. It reports each error in that driver's words. With `wrangler` and a D1 database or Durable Object, it also runs each query on Cloudflare's SQLite. D1 and Durable Objects block some functions, such as `power`. It can't check `bun:sqlite` or SQLite Wasm.
+Your driver's SQLite may be older than Reylo's or lack extensions Reylo loads for libSQL and Turso Cloud. For example, libSQL ships SQLite 3.45.1 with no `json_pretty`, and `node:sqlite` lacks `regexp` and `generate_series`. The type check prepares each query on every SQLite driver your app depends on, reporting errors in that driver's words. Set [`js.drivers`](/docs/configuration#jsdrivers) to name those drivers instead.
+
+That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, Astro DB and Payload that bring a driver. When no SQLite driver is listed and your app doesn't run on Bun, Reylo checks against the `node:sqlite` of the Node running the type check. With `wrangler` and a D1 database or Durable Object, it also runs each query on Cloudflare's SQLite. D1 and Durable Objects block some functions, such as `power`. It can't check `bun:sqlite`, `Bun.sql` or `@tursodatabase/serverless`.
 
 ## Nullability
 
@@ -560,7 +565,7 @@ where name = coalesce(:name::nullable(text), name)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL` or a `check (… is not null)` covers it.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL` or a `check (… is not null)` covers it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
 
 <InferenceCard>
 
@@ -613,7 +618,7 @@ When the query fires no trigger, its error type is narrowed. A unique, not-null 
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.
 
-A bundled query holds the code of the drivers your app depends on, and no other.
+Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](/docs/typescript#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
 
 Each example below runs this query:
 
@@ -718,7 +723,7 @@ const sameUser = userById(1);
 
 An integer past 2^53 comes back exact. Turso binds the number `2 ** 63` as 2^63 − 1, so Reylo rejects it.
 
-Reylo needs `@tursodatabase/database` 0.6.1 or later.
+Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass `@libsql/client` instead of `@tursodatabase/serverless`, which `.run()` refuses with a `TypeError`.
 
 ### SQLite Wasm
 
@@ -888,6 +893,50 @@ await db.transaction(async (trx) => {
 });
 ```
 
+An abort with `{ signal }` also stops waiting for a connection from Knex's pool.
+
+### Effect
+
+Run a query inside an Effect with `effect(query, params)` from `reylo/effect`. It reads `SqlClient` from context and uses the active transaction inside `sql.withTransaction()`:
+
+```ts twoslash tab="main.ts"
+import { Effect } from "effect";
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { SqlClient } from "effect/sql";
+import { effect } from "reylo/effect";
+import getUser from "./lite_get_user.sql";
+
+const db = SqliteClient.layer({ filename: "app.db" });
+
+const program = Effect.gen(function* () {
+  const user = yield* effect(getUser, { id: 1 });
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(effect(getUser, { id: 1 }));
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(db)));
+```
+
+Requires Effect 4.1.6 or later, and passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+
+Supported SQLite clients:
+
+- `@effect/sql-sqlite-node` and `@effect/sql-sqlite-bun`
+- `@effect/sql-sqlite-do` and `@effect/sql-d1`
+- `@effect/sql-libsql`
+
+## Migrations
+
+Model your SQLite schema in `reylo/schema.sql`, automate safe table rebuilds, and run migrations from the CLI or in-process:
+
+```terminal
+$ reylo migrate init
+$ reylo migrate new add_bio
+$ reylo migrate deploy --dry-run
+```
+
+Reylo Migrate automates foreign-key-safe table rebuilds and runs migrations in-process or on edge runtimes ([SQLite migrations](/docs/migrate/sqlite)).
+
 ## Limits
 
 What Reylo can't type on SQLite, and what to do instead:
@@ -899,9 +948,10 @@ What Reylo can't type on SQLite, and what to do instead:
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |
-| Virtual table modules on a driver the type check doesn't run the query on, such as `bun:sqlite`, SQLite Wasm or a Durable Object: Reylo's SQLite has FTS3, FTS4, FTS5, R-tree, Geopoly and `dbstat` | Check that driver's SQLite yourself |
+| Virtual table modules on a driver the type check doesn't run the query on, such as `bun:sqlite` or a Durable Object: Reylo's SQLite has FTS3, FTS4, FTS5, R-tree, Geopoly and `dbstat` | Check that driver's SQLite yourself |
 | `REAL` arithmetic with no answer, such as `1e999 * 0`, which SQLite returns as `NULL` where Reylo types a number | Write `coalesce(price * qty, 0)` where a `REAL` may hold an infinity |
-| Integer arithmetic past 64 bits, such as `9223372036854775807 + 1`, which SQLite returns as a `REAL` where Reylo types an integer: `node:sqlite` returns that number, and `better-sqlite3` and libSQL throw an error | Cast an operand to `real` where a result may pass 2^63, as `cast(n as real) * 2` |
+| Integer arithmetic that overflows 64 bits, such as `9223372036854775807 + 1` or `(9223372036854775807 + 1) / 2`: SQLite returns a `REAL`, and `.run()` throws on whole numbers from 2^53 through 2^63 (and their negatives) on `better-sqlite3`, libSQL and `sqlite3`, plus in built JSON where the number reads back in that range, because they can't be told from a rounded integer | Cast an operand to `real` where a result may overflow 64 bits, as `cast(n as real) + 1` |
 | A statement other than a query, such as `create index` or `pragma table_info(users)` | None: it returns nothing, or rows whose columns are all `unknown` and nullable |
 | A file of several statements, such as a migration | Put each statement in a file of its own |
+| A view, subquery or `WITH` query with six or more columns sharing one name (such as `select *` over joins): after `c0:4`, SQLite appends a random number each time it reads the schema or prepares the query, so the name differs between type checking and runtime and Reylo refuses a query that returns it | Give the columns distinct names with `as` where they're made |
 | A string in double quotes, such as `select "hello"`, which SQLite reads as text when no column has that name: `better-sqlite3`, `node:sqlite`, libSQL, Turso and SQLite Wasm refuse it, so the type check does too, with SQLite's message, though `sqlite3`, `sqlite` and `bun:sqlite` run it | Write the string in single quotes, `select 'hello'` |

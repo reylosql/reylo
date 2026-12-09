@@ -11,7 +11,7 @@ description = "SQL typed by Reylo's engine at compile time, run on sqlx: #[reylo
 [dependencies]
 reylo-macros.workspace = true
 # sqlx, 0.9 or 0.8 by the feature of its version: the expansion names the one enabled as `reylo::sqlx`.
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "json"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "json"], optional = true }
 # On 0.8, reylo turns on no feature of sqlx's that names its SQLite driver (json, chrono, time, uuid):
 # Cargo resolves the driver for such a feature even where it is never built, and its libsqlite3-sys
 # is older than the one the macro's SQLite client and the rest of this workspace take. A project on
@@ -49,8 +49,8 @@ sqlx_0_8 = ["dep:sqlx08"]
 # `reylo::migrate!()`, which runs the project's migrations from the app.
 migrate = ["dep:reylo-migrate"]
 # The databases the queries run on: each turns on sqlx's driver for it, and the macro's engine and
-# client for it. SQLite is on sqlx 0.9 alone, since sqlx 0.8's SQLite links an older libsqlite3-sys
-# than the one the macro's own SQLite client takes, and Cargo builds one per project.
+# client for it. SQLite is on sqlx 0.9.1 and later alone, since an older sqlx's SQLite links an older
+# libsqlite3-sys than the one the macro's own SQLite client takes, and Cargo builds one per project.
 postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros/postgres"]
 sqlite = ["sqlx?/sqlite", "reylo-macros/sqlite"]
 mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros/mysql"]

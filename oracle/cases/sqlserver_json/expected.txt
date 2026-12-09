@@ -1,0 +1,28 @@
+array.sql: many () -> { a: json [int32, string] }
+array_null_on_null.sql: many () -> { a: json [int32, string?] }
+array_skips_nulls.sql: many () -> { a: json (int32 | string)[] }
+auto_join.sql: one () -> { people: json any? }
+auto_single.sql: one () -> { people: json ({ id: int32, name: string })[]? }
+correlated_value.sql: many () -> { id: int, posts: json ({ id: int32, author: string })[]? }
+dotted.sql: one () -> { people: json ({ id: int32, who: { name: string, nick?: string } })[]? }
+dotted_deep.sql: one () -> { doc: json ({ id: int32, a?: { b?: { c?: string } } })[]? }
+include_nulls.sql: many () -> { id: int, posts: json ({ id: int32, body: string? })[]? }
+isnull_empty.sql: many () -> { id: int, posts: json ({ id: int32 })[] }
+isnull_object.sql: one (id: int) -> { o: json { id?: int32 } }
+json_query_path.sql: many () -> { c: json any?, whole: json { id: int32 } }
+json_query_promoted.sql: one () -> { doc: json ({ id: int32, first?: { title: string } })[]? }
+nested.sql: many () -> { id: int, posts: json ({ id: int32, title: string, body?: string, score: number(decimal), at: string, tag?: string(/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/) })[]? }
+nested_coalesce.sql: one () -> { doc: json ({ id: int32, posts?: string })[]? }
+nested_isnull.sql: one () -> { doc: json ({ id: int32, posts: ({ id: int32 })[] })[]? }
+nested_isnull_promoted.sql: one () -> { doc: json ({ id: int32, first: { id?: int32 } })[]? }
+nested_isnull_unwrapped.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
+nested_isnull_unwrapped_empty.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
+nested_two.sql: one () -> { tree: json ({ id: int32, posts?: ({ id: int32 })[] })[]? }
+nested_unwrapped.sql: one () -> { doc: json ({ id: int32, first?: string })[]? }
+object.sql: many () -> { id: int, o: json { id: int32, nick: string?, active: boolean } }
+object_absent.sql: many () -> { o: json { nick?: string } }
+object_in_for_json.sql: one () -> { doc: json ({ id: int32, o: { n: string } })[]? }
+param.sql: one (min: decimal(38,19)) -> { posts: json ({ id: int32 })[]? }
+root.sql: one () -> { doc: json { users: ({ id: int32 })[]? }? }
+single.sql: many () -> { id: int, first_post: json { title: string }? }
+unwrapped_many.sql: one () -> { doc: nvarchar(UTF-16, ill-formed)? }

@@ -1,0 +1,422 @@
+// Package gen writes Go code for .sql files: for each statement, a struct of its parameters whose
+// Run method returns its rows, typed from what the reylo engine infers on the database. go-pgx
+// writes Postgres's statements for pgx, and go-sql the other databases' for database/sql.
+package gen
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/reylosql/reylo/go/internal/engine"
+)
+
+const usage = `Usage: reylo generate <go-pgx | go-sql> [paths] [--url <url>]
+
+Writes a <name>.sql.go beside each .sql file, in the package of its directory, and a reylo.go
+with what the package's statements share: go-pgx for Postgres on pgx, go-sql for MySQL, SQLite
+and SQL Server on database/sql. A path is a directory (its .sql files), a directory followed by
+/... (every directory under it that holds .sql files), or a .sql file, which stands for its
+directory, since a package's files are written together; with none, the current directory, as
+//go:generate runs it:
+
+	//go:generate go tool reylo generate go-pgx
+
+The database is --url, else what reylo analyze reads: the project file's direct_url, else
+DATABASE_URL, from the environment or the .env files.
+`
+
+// Targets names the generators by the name reylo generate takes.
+var Targets = []string{string(pgx), string(sqlLib)}
+
+// Main runs `reylo generate go-pgx` or `reylo generate go-sql` and returns its exit code.
+func Main(name string, args []string, stdout, stderr io.Writer) int {
+	t := target(name)
+	cmd := "reylo generate " + name
+	fl := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	fl.Usage = func() { fmt.Fprint(stderr, usage) }
+	url := fl.String("url", "", "the database")
+	if err := fl.Parse(reorder(args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	dirs, err := inputs(fl.Args())
+	if err != nil {
+		fmt.Fprintln(stderr, cmd+":", err)
+		return 2
+	}
+	if len(dirs) == 0 {
+		fmt.Fprintln(stderr, cmd+": no .sql files")
+		return 2
+	}
+	var files []string
+	for _, d := range dirs {
+		files = append(files, d.files...)
+	}
+	descs := map[string]Descriptor{}
+	if len(files) > 0 {
+		out, code, err := engine.Analyze(files, *url, stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, cmd+":", err)
+			return 2
+		}
+		if code == 2 {
+			return 2
+		}
+		if descs, err = parse(out, files); err != nil {
+			fmt.Fprintln(stderr, cmd+":", err)
+			return 2
+		}
+		failed := false
+		for _, d := range descs {
+			if len(d.Diagnostics) > 0 {
+				failed = true // the engine printed each one, at its place
+			}
+		}
+		if failed || code != 0 {
+			fmt.Fprintln(stderr, cmd+": wrote nothing, since a statement has an error")
+			return 1
+		}
+	}
+	written, failedDirs := 0, 0
+	for _, d := range dirs {
+		// A directory whose .sql files are all gone keeps nothing this generator wrote for them.
+		outs := map[string][]byte{}
+		var err error
+		if len(d.files) > 0 {
+			var ds []Descriptor
+			for _, f := range d.files {
+				ds = append(ds, descs[f])
+			}
+			if outs, err = Generate(t, d.name, d.files, ds); err == nil {
+				err = foreign(d.path, outs)
+			}
+		}
+		if err != nil {
+			for _, line := range strings.Split(err.Error(), "\n") {
+				fmt.Fprintln(stderr, cmd+":", line)
+			}
+			failedDirs++
+			continue
+		}
+		n, err := write(d.path, outs)
+		if err != nil {
+			fmt.Fprintln(stderr, cmd+":", err)
+			return 1
+		}
+		written += n
+	}
+	if failedDirs > 0 {
+		fmt.Fprintf(stderr, "%s: %d of %s not written\n", cmd, failedDirs, count(len(dirs), "package"))
+		return 1
+	}
+	fmt.Fprintf(stdout, "%s: %s in %s, %s changed\n", cmd, count(len(files), "statement"), count(len(dirs), "package"), count(written, "file"))
+	return 0
+}
+
+// Generate writes one package's files from its statements' descriptors, keyed by file name.
+func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+	p := newPkg(pkgName, t)
+	outs := map[string][]byte{}
+	var errs []error
+	// Every statement's own names first, so that a type nested in one statement's row gives way to
+	// another statement's Query or Row rather than taking its name.
+	var queries []query
+	for i, path := range files {
+		d := descs[i]
+		if err := t.takes(d.Dialect.Name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if p.dialect == "" {
+			p.dialect = d.Dialect.Name
+		}
+		q := query{source: filepath.Base(path), name: exported(strings.TrimSuffix(filepath.Base(path), ".sql")), desc: d}
+		if err := q.declare(p); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		queries = append(queries, q)
+	}
+	for _, q := range queries {
+		src, err := emitQuery(p, q)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(files[0]), q.source), err))
+			continue
+		}
+		outs[q.source+".go"] = src
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	shared, err := emitPackage(p)
+	if err != nil {
+		return nil, err
+	}
+	outs["reylo.go"] = shared
+	return outs, nil
+}
+
+type dir struct {
+	path  string
+	name  string // the Go package
+	files []string
+}
+
+// inputs expands the paths given into directories of .sql files, each one Go package. A
+// directory that holds no .sql file but still holds the reylo.go this generator wrote is one too,
+// with no files, so that what was written for its statements goes with them.
+func inputs(args []string) ([]*dir, error) {
+	if len(args) == 0 {
+		args = []string{"."}
+	}
+	byPath := map[string]*dir{}
+	add := func(path string) error {
+		path = filepath.Clean(path)
+		if byPath[path] != nil {
+			return nil
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		d := &dir{path: path}
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+				d.files = append(d.files, filepath.Join(path, e.Name()))
+			}
+		}
+		if len(d.files) > 0 || generated(filepath.Join(path, "reylo.go")) {
+			byPath[path] = d
+		}
+		return nil
+	}
+	for _, a := range args {
+		recursive := false
+		if a == "..." || strings.HasSuffix(a, "/...") {
+			recursive = true
+			a = strings.TrimSuffix(strings.TrimSuffix(a, "..."), "/")
+			if a == "" {
+				a = "."
+			}
+		}
+		info, err := os.Stat(a)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			// A package's files are written together, so a statement's file stands for its directory.
+			if !strings.HasSuffix(a, ".sql") {
+				return nil, fmt.Errorf("%s is not a .sql file", a)
+			}
+			if err := add(filepath.Dir(a)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !recursive {
+			if err := add(a); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		err = filepath.WalkDir(a, func(p string, e fs.DirEntry, err error) error {
+			if err != nil || !e.IsDir() {
+				return err
+			}
+			base := e.Name()
+			if p != a && (strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules") {
+				return filepath.SkipDir
+			}
+			return add(p)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	var dirs []*dir
+	for _, d := range byPath {
+		name, err := packageOf(d.path)
+		if err != nil {
+			return nil, err
+		}
+		d.name = name
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].path < dirs[j].path })
+	return dirs, nil
+}
+
+// packageOf is the package the directory's own Go files declare, else its name as a package name.
+func packageOf(path string) (string, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || generated(filepath.Join(path, n)) {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly)
+		if err == nil {
+			return f.Name.Name, nil
+		}
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return packageName(filepath.Base(abs)), nil
+}
+
+func generated(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	line, _ := bufio.NewReader(f).ReadString('\n')
+	return strings.HasPrefix(line, header)
+}
+
+// parse reads the engine's output, one descriptor per line, naming the file of each. A run of one
+// file prints no file name, so it is that one.
+func parse(out []byte, files []string) (map[string]Descriptor, error) {
+	descs := map[string]Descriptor{}
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 1<<20), 1<<30)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var d Descriptor
+		if err := json.Unmarshal(line, &d); err != nil {
+			return nil, fmt.Errorf("reading the engine's output: %w", err)
+		}
+		if d.File == "" && len(files) == 1 {
+			d.File = files[0]
+		}
+		descs[filepath.Clean(d.File)] = d
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if _, ok := descs[f]; !ok {
+			return nil, fmt.Errorf("the engine printed nothing for %s", f)
+		}
+	}
+	return descs, nil
+}
+
+// foreign refuses to write over a file this generator did not write, such as a reylo.go of the
+// package's own.
+func foreign(path string, outs map[string][]byte) error {
+	var errs []error
+	for name := range outs {
+		p := filepath.Join(path, name)
+		if _, err := os.Lstat(p); err == nil && !generated(p) {
+			errs = append(errs, fmt.Errorf("%s is not a file reylo generate wrote, and it writes one of that name there: rename it", p))
+		}
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
+	return errors.Join(errs...)
+}
+
+// write writes a package's files where they changed, and removes the files this generator wrote
+// that the package no longer has: a .sql.go whose .sql file is gone, and reylo.go once every one
+// is. It returns how many files changed.
+func write(path string, outs map[string][]byte) (int, error) {
+	n := 0
+	for name, src := range outs {
+		p := filepath.Join(path, name)
+		if old, err := os.ReadFile(p); err == nil && bytes.Equal(old, src) {
+			continue
+		}
+		if err := os.WriteFile(p, src, 0o644); err != nil {
+			return n, err
+		}
+		n++
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return n, err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".sql.go") && name != "reylo.go" || outs[name] != nil {
+			continue
+		}
+		p := filepath.Join(path, name)
+		if generated(p) {
+			if err := os.Remove(p); err != nil {
+				return n, err
+			}
+			n++
+		}
+	}
+	return n, nil
+}
+
+// count writes n things, as 1 file or 2 files.
+func count(n int, thing string) string {
+	if n == 1 {
+		return "1 " + thing
+	}
+	return fmt.Sprintf("%d %ss", n, thing)
+}
+
+// takes says why a generator writes no code for a database's statements, or nil where it does.
+func (t target) takes(dialect string) error {
+	switch t {
+	case pgx:
+		if dialect != "postgres" {
+			return fmt.Errorf("go-pgx writes Postgres's statements, and this is %s: reylo generate go-sql writes it for database/sql", dialect)
+		}
+	case sqlLib:
+		switch dialect {
+		case "mysql", "sqlite", "sqlserver":
+		case "postgres":
+			return fmt.Errorf("go-sql writes MySQL's, SQLite's and SQL Server's statements: reylo generate go-pgx writes Postgres's for pgx")
+		default:
+			return fmt.Errorf("no Go generator writes %s's statements yet", dialect)
+		}
+	default:
+		return fmt.Errorf("no generator %s", t)
+	}
+	return nil
+}
+
+// reorder puts flags before paths, so `reylo generate go ./... --url x` reads as the flag package expects.
+func reorder(args []string) []string {
+	var flags, rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && i+1 < len(args) && a != "-h" && a != "--help" {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return append(flags, rest...)
+}

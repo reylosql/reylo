@@ -8,7 +8,7 @@ description: How to run Reylo Migrate on Kubernetes. An image of your migrations
 Build an image of your migrations from Reylo's:
 
 ```dockerfile title="Dockerfile.migrate"
-FROM ghcr.io/reylosql/reylo:0.8.3
+FROM ghcr.io/reylosql/reylo:{{version}}
 COPY reylo/ /work/reylo/
 CMD ["migrate", "deploy"]
 ```

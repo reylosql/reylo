@@ -324,7 +324,7 @@ The same care goes into every migration it writes:
 
 - **Lossy type changes** are refused the same way, such as narrowing a `numeric` column to `bigint`.
 - **Renames** keep their rows when a column is replaced by one of a compatible type.
-- **Constraints and indexes** never block writes on Postgres. Constraints validate in a separate migration, and indexes build concurrently.
+- **Constraints and indexes** never block writes on Postgres while they read every row. Constraints validate in a separate migration, and indexes build concurrently. Some, such as exclusion constraints and deferrable keys, need `--blocking`.
 - **Locks** on a busy table time out after 500 ms and retry, so migrations don't stall app queries.
 
 The workflow is identical across Postgres, MySQL and SQLite: one schema file, the same commands, the same checks. The generated SQL differs because each database alters schemas differently. Give `posts` a slug and require non-empty titles:

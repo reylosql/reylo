@@ -1,0 +1,38 @@
+// Package dsn turns the URLs reylo reads into the data source names each Go driver takes.
+package dsn
+
+import (
+	"net/url"
+	"strings"
+)
+
+// MySQL is go-sql-driver/mysql's DSN for mysql://user:password@host:port/db, with its options.
+func MySQL(u, options string) string {
+	p, err := url.Parse(u)
+	if err != nil {
+		panic(err)
+	}
+	user := p.User.Username()
+	if pw, ok := p.User.Password(); ok {
+		user += ":" + pw
+	}
+	return user + "@tcp(" + p.Host + ")" + p.Path + "?" + options
+}
+
+// SQLServer is go-mssqldb's URL for sqlserver://user:password@host:port/db?options: the database
+// moves from the path, where go-mssqldb reads an instance's name, to its query.
+func SQLServer(u string) string {
+	p, err := url.Parse(u)
+	if err != nil {
+		panic(err)
+	}
+	q := p.Query()
+	if db := strings.TrimPrefix(p.Path, "/"); db != "" {
+		q.Set("database", db)
+	}
+	p.Path, p.RawQuery = "", q.Encode()
+	return p.String()
+}
+
+// SQLite is the path of a file: URL.
+func SQLite(u string) string { return strings.TrimPrefix(u, "file:") }

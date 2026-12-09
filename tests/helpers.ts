@@ -1,5 +1,5 @@
-// What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL` and `REYLO_TEST_CLICKHOUSE` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
-import { spawn, spawnSync } from "node:child_process";
+// What the loader's tests share: the test databases `REYLO_TEST_PG`, `REYLO_TEST_MYSQL`, `REYLO_TEST_CLICKHOUSE` and `REYLO_TEST_SQLSERVER` name and a database of a test's own on each, the drivers `lab/drivers` installs, a statement written by hand compiled by the engine's lexer, and the content mapper run over its JSON-RPC protocol, as the type check runs it.
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ export const INDEX = pathToFileURL(join(ROOT, "src", "index.ts")).href;
 export const MODULE = pathToFileURL(join(ROOT, "src", "module.ts")).href;
 export const PG = process.env.REYLO_TEST_PG;
 export const MYSQL = process.env.REYLO_TEST_MYSQL;
+export const SQLSERVER = process.env.REYLO_TEST_SQLSERVER;
 /** The HTTP interface of a throwaway ClickHouse, as `http://127.0.0.1:28123`, whose user may create databases. */
 export const CLICKHOUSE = process.env.REYLO_TEST_CLICKHOUSE;
 /** A Postgres that takes TLS and asks for a password (SCRAM), with the password in its URL, for the test of channel binding. */
@@ -26,11 +27,23 @@ export const PG_TLS = process.env.REYLO_TEST_PG_TLS;
 export const pgLive = !PG ? "REYLO_TEST_PG names no server" : !existsSync(join(DRIVERS, "postgres")) ? "lab/drivers is not installed" : false;
 /** Why a test of the live MySQL skips, or `false`. */
 export const mysqlLive = !MYSQL ? "REYLO_TEST_MYSQL names no server" : !existsSync(join(DRIVERS, "mysql2")) ? "lab/drivers is not installed" : false;
+/** Why a test of the live SQL Server skips, or `false`. */
+export const sqlserverLive = !SQLSERVER ? "REYLO_TEST_SQLSERVER names no server" : !existsSync(join(DRIVERS, "mssql")) ? "lab/drivers is not installed" : false;
 
 /** Why a test of the live ClickHouse skips, or `false`. */
 export const clickhouseLive = !CLICKHOUSE ? "REYLO_TEST_CLICKHOUSE names no server" : !existsSync(join(DRIVERS, "@clickhouse", "client")) ? "lab/drivers is not installed" : false;
 
 /** A driver as `lab/drivers` installs it: an ES module's default export, as postgres.js 4's. */
+/**
+ * Whether the test file expects REYLO_COLUMN_RETYPED warnings, which it says by setting `expected`.
+ * Elsewhere one fails the file: a module run on the schema it was built against never warns, so
+ * every type the suites run is checked for a false warning.
+ */
+export const retypedWarnings = { expected: false };
+process.on("warning", (w: Error & { code?: string }) => {
+  if (w.code === "REYLO_COLUMN_RETYPED" && !retypedWarnings.expected) throw new Error(`a module warned of a retyped column on a schema no migration changed: ${w.message}`);
+});
+
 export function driver(name: string): any {
   const pkg = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0]!;
   const m = createRequire(join(DRIVERS, pkg, "package.json"))(name);
@@ -85,7 +98,8 @@ const handWrittenKept = new Map<string, HandWritten>();
  * so that a test can define a query at once), and each is written as its database binds it, `$n`
  * on Postgres, numbered once per name by `params` (by default the names in the order they first
  * appear), one `?` per placeholder on MySQL and SQLite, and on ClickHouse as it is written,
- * `{name:Type}`, the one form a statement defined by hand takes there. `text` is the statement the database
+ * `{name:Type}`, the one form a statement defined by hand takes there, and on SQL Server, whose
+ * driver binds by name, `@p_n`, its place in the binding order. `text` is the statement the database
  * receives, `order` the name each value binds, `marks` each placeholder's place in `text`, and
  * `params` the names, which spread into `defineQuery` beside `sql`.
  */
@@ -113,7 +127,7 @@ export function handWritten(sql: string, dialect: Dialect, params?: readonly str
     text += sql.slice(last, at(p.start));
     const own = sql.slice(at(p.start), at(p.end));
     if (dialect === "clickhouse" && !own.startsWith("{")) throw new Error(`${JSON.stringify(sql)}: a ClickHouse statement defined by hand is sent as written, so its placeholder for ${p.name} is written {${p.name}:Type}`);
-    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : "?";
+    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${order.length + 1}` : "?";
     marks.push([text.length, text.length + written.length]);
     text += written;
     order.push(p.name);
@@ -188,6 +202,45 @@ export async function mysqlDatabase(prefix: string, setup?: string) {
       await db.end();
       await admin.query(`drop database if exists ${name}`);
       await admin.end();
+    },
+  };
+}
+
+/** The `mssql` configuration of the SQL Server `url` names (`sqlserver://user:password@host:port/database?encrypt=true&trustServerCertificate=true`), on `database`, with `options` beside its TLS settings. */
+export function mssqlConfig(url: string, database: string, options: Record<string, unknown> = {}) {
+  const u = new URL(url);
+  return {
+    server: u.hostname,
+    port: Number(u.port || 1433),
+    user: decodeURIComponent(u.username),
+    password: decodeURIComponent(u.password),
+    database,
+    options: { encrypt: u.searchParams.get("encrypt") !== "false", trustServerCertificate: u.searchParams.get("trustServerCertificate") === "true", ...options },
+  };
+}
+
+/** A database of a test's own on the test SQL Server, its URL, and an `mssql` pool of it with `options` (the driver's, such as `decimalAsString`), with `setup` run first, batch by batch as its `GO` lines part it. */
+export async function sqlserverDatabase(prefix: string, setup?: string, options: Record<string, unknown> = {}) {
+  const mssql = driver("mssql");
+  const admin = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, "master")).connect();
+  const name = `${prefix}_${process.pid}`;
+  const drop = `if db_id(N'${name}') is not null begin alter database [${name}] set single_user with rollback immediate; drop database [${name}]; end`;
+  await admin.request().batch(drop);
+  await admin.request().batch(`create database [${name}]`);
+  const pool = await new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, options)).connect();
+  for (const batch of (setup ?? "").split(/^\s*go\s*$/im)) if (batch.trim()) await pool.request().batch(batch);
+  const url = new URL(SQLSERVER!);
+  url.pathname = `/${name}`;
+  return {
+    url: url.href,
+    pool,
+    mssql,
+    /** Another pool of the database, with other options. */
+    connect: (other: Record<string, unknown>) => new mssql.ConnectionPool(mssqlConfig(SQLSERVER!, name, other)).connect(),
+    async drop() {
+      await pool.close();
+      await admin.request().batch(drop);
+      await admin.close();
     },
   };
 }
@@ -278,43 +331,22 @@ export async function declarations(root: string, files: Record<string, string>):
 
 /** What the content mapper answers for each file of `files` (name to content) in the project at `root`, through its own JSON-RPC process, as the type check runs it: the declaration and its diagnostics. */
 export async function transform(root: string, files: Record<string, string>): Promise<Record<string, { text: string; diagnostics: Diagnostic[] }>> {
-  const child = spawn(process.execPath, [MAPPER], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
-  const pending = new Map<number, (result: unknown) => void>();
-  let buffer = Buffer.alloc(0);
-  child.stdout.on("data", (chunk: Buffer) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (;;) {
-      const end = buffer.indexOf("\r\n\r\n");
-      if (end === -1) return;
-      const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, end).toString("ascii"))![1]);
-      if (buffer.length < end + 4 + length) return;
-      const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
-      buffer = buffer.subarray(end + 4 + length);
-      pending.get(message.id)?.(message.error ? Promise.reject(new Error(message.error.message)) : message.result);
-    }
-  });
-  let id = 0;
-  const call = (method: string, params: unknown) =>
-    new Promise<any>((resolve) => {
-      pending.set(++id, resolve);
-      const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }), "utf8");
-      child.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-      child.stdin.write(body);
-    });
+  const child = spawn(process.execPath, [MAPPER], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  child.stderr.pipe(process.stderr);
+  const server = rpc("the content mapper", child);
   try {
-    await call("initialize", { protocolVersion: 1 });
-    await call("openProject", { projectHandle: "p", configFileName: join(root, "tsconfig.json"), options: {} });
+    await server.request("initialize", { protocolVersion: 1 });
+    await server.request("openProject", { projectHandle: "p", configFileName: join(root, "tsconfig.json"), options: {} });
     const out: Record<string, { text: string; diagnostics: Diagnostic[] }> = {};
     for (const [name, content] of Object.entries(files)) {
-      const result = await call("transform", { fileName: join(root, name), content, projectHandle: "p" });
+      const result = await server.request("transform", { fileName: join(root, name), content, projectHandle: "p" });
       out[name] = { text: result.text, diagnostics: reportedDiagnostics(result) };
     }
-    await call("closeProject", { projectHandle: "p" });
+    await server.request("closeProject", { projectHandle: "p" });
     for (const [name, content] of Object.entries(files)) sameTypescript(root, name, content, out[name]!.text);
     return out;
   } finally {
-    child.stdin.end();
-    await new Promise((resolve) => child.once("exit", resolve));
+    await server.end();
   }
 }
 
@@ -333,16 +365,83 @@ function sameTypescript(root: string, name: string, content: string, module: str
   if (run.stdout !== expected) throw new Error(`reylo analyze --format typescript prints ${name} otherwise than the content mapper declares it:\n--- content mapper\n${expected}--- reylo analyze\n${run.stdout}`);
 }
 
-/** TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it. */
-export function languageServer(root: string) {
-  const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "ignore"] });
-  const pending = new Map<number, (result: any) => void>();
-  let buffer = Buffer.alloc(0);
+/**
+ * TypeScript's language server for the project at `root`, over stdio with LSP framing, as an editor talks to it, with `settings` as each section it asks for.
+ *
+ * `initialize` declares that the client registers file watchers, as an editor does, so the server registers its watchers with the client and starts none of its own. The client only records those registrations and sends no `workspace/didChangeWatchedFiles`, so a test that edits a file on disk tells the server itself. The server's own watcher, which it starts on Windows and macOS for a client that cannot watch, can leave `shutdown` unanswered on Windows, its close stuck cancelling a directory read; on Linux the server has none, so every platform runs the same.
+ */
+export function languageServer(root: string, settings: object | null = null) {
+  const child = spawn(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--lsp", "--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  // The methods the server has registered with the client: `workspace/didChangeWatchedFiles` for the files it watches.
+  const registered = new Set<string>();
+  // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add but `settings`.
+  const answer = (method: string, params: any) => {
+    if (method === "client/registerCapability") for (const registration of params.registrations) registered.add(registration.method);
+    return method === "workspace/configuration" ? params.items.map(() => settings) : null;
+  };
+  const server = rpc("the language server", child, { answer, errors: "result" });
+  const request = (method: string, params: any) => {
+    if (method !== "initialize") return server.request(method, params);
+    const capabilities = params.capabilities ?? {};
+    return server.request(method, { ...params, capabilities: { ...capabilities, workspace: { ...capabilities.workspace, didChangeWatchedFiles: { dynamicRegistration: true } } } });
+  };
+  // The child ends whatever shutdown does, and one that has already failed a request is ended without
+  // a shutdown that would only fail too, in place of the failure that says why.
+  const close = async () => {
+    try {
+      if (!server.failed()) {
+        await server.request("shutdown", undefined);
+        server.notify("exit", undefined);
+      }
+    } finally {
+      await server.end();
+    }
+  };
+  return { request, notify: server.notify, close, watchesThroughClient: () => registered.has("workspace/didChangeWatchedFiles") };
+}
+
+/**
+ * A JSON-RPC client over a child's stdio with LSP framing, which answers the child's own requests
+ * with `answer`, and gives an error the child answers as the request's failure, or with `errors` at
+ * "result" as its result, which a language server's error leaves undefined. A request the child
+ * leaves unanswered fails rather than waits: when the child exits first, and when no answer comes within `timeout` ms, either way naming the method and the last of
+ * what the child wrote on stderr, so a test that loses its server fails with the reason instead of
+ * holding the run until its job's timeout.
+ */
+export function rpc(
+  name: string,
+  child: ChildProcessWithoutNullStreams,
+  { answer = () => null, errors = "reject", timeout = 120_000 }: { answer?: (method: string, params: unknown) => unknown; errors?: "reject" | "result"; timeout?: number } = {},
+) {
+  const pending = new Map<number, { method: string; resolve: (result: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+  });
+  let failed = false;
+  const failure = (what: string) => {
+    failed = true;
+    return new Error(`${name} ${what}${stderr.trim() ? `; its stderr ended:\n${stderr.trim()}` : ""}`);
+  };
+  const settle = (id: number, outcome: (entry: { resolve: (result: any) => void; reject: (error: Error) => void }) => void) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    outcome(entry);
+  };
+  let exited = false;
+  // "close" rather than "exit", so that what the child wrote on stderr has all been read.
+  child.once("close", (code, signal) => {
+    exited = true;
+    for (const [id, { method }] of pending) settle(id, ({ reject }) => reject(failure(`exited (${signal ?? `code ${code}`}) before it answered ${method}`)));
+  });
   const write = (message: object) => {
     const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...message }), "utf8");
     child.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
     child.stdin.write(body);
   };
+  let buffer = Buffer.alloc(0);
   child.stdout.on("data", (chunk: Buffer) => {
     buffer = Buffer.concat([buffer, chunk]);
     for (;;) {
@@ -352,22 +451,27 @@ export function languageServer(root: string) {
       if (buffer.length < end + 4 + length) return;
       const message = JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString("utf8"));
       buffer = buffer.subarray(end + 4 + length);
-      // A request from the server (registerCapability, workspace/configuration) is answered as a client that has nothing to add.
-      if (message.method && message.id !== undefined) write({ id: message.id, result: message.method === "workspace/configuration" ? message.params.items.map(() => null) : null });
-      else if (message.id !== undefined) pending.get(message.id)?.(message.result);
+      if (message.method && message.id !== undefined) write({ id: message.id, result: answer(message.method, message.params) });
+      else if (message.id !== undefined) settle(message.id, ({ resolve, reject }) => (message.error && errors === "reject" ? reject(new Error(message.error.message)) : resolve(message.result)));
     }
   });
   let id = 0;
   const request = (method: string, params: unknown) =>
-    new Promise<any>((resolve) => {
-      pending.set(++id, resolve);
-      write({ id, method, params });
+    new Promise<any>((resolve, reject) => {
+      if (exited) return reject(failure(`had exited before ${method} was sent`));
+      const sent = ++id;
+      const timer = setTimeout(() => settle(sent, ({ reject }) => reject(failure(`answered no ${method} within ${timeout} ms`))), timeout);
+      pending.set(sent, { method, resolve, reject, timer });
+      write({ id: sent, method, params });
     });
   const notify = (method: string, params: unknown) => write({ method, params });
-  const close = async () => {
-    await request("shutdown", undefined);
-    notify("exit", undefined);
-    await new Promise((resolve) => child.once("exit", resolve));
+  // Ends the child: its stdin closed, and killed if it hasn't exited within ten seconds, or `timeout` where that is shorter.
+  const end = async () => {
+    child.stdin.end();
+    if (exited) return;
+    const kill = setTimeout(() => child.kill(), Math.min(timeout, 10_000));
+    await new Promise((resolve) => child.once("close", resolve));
+    clearTimeout(kill);
   };
-  return { request, notify, close };
+  return { request, notify, end, failed: () => failed };
 }

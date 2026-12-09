@@ -6,13 +6,15 @@ import { createHash } from "node:crypto";
 import { dirname, relative, sep } from "node:path";
 import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
-import { moduleTypes, queryErrorType, reyloImport, withinFile } from "./module-types.ts";
+import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
+import { queryModule, queryModuleAt } from "./query-module.ts";
 import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, PROJECT_FILE, PROJECT_FILES, resolveProject } from "./project.ts";
 import type { Codecs } from "./codecs.ts";
 import { Session } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
 import { trimmedStatement } from "./loader.ts";
+import { rowKeys, type Key } from "./intellisense.ts";
 
 type Project = {
   strictParams: boolean;
@@ -37,7 +39,8 @@ function diag(size: number, messageText: string, start: number, length: number, 
  * column, a parameter) opens the `.sql` file at its statement: TypeScript maps a definition only when
  * its whole range lies in one segment. Go-to-definition on the import's path opens the file at its
  * top, which TypeScript places itself, without the map. No hover, references or rename, which would
- * land on the whole statement or write the TypeScript into it.
+ * land on the whole statement or write the TypeScript into it: those go through the row's keys alone,
+ * which src/intellisense.ts maps onto their names.
  */
 function mapToStatement(text: string, sql: string): number[][] {
   const bytes = Buffer.from(sql, "utf8");
@@ -48,6 +51,35 @@ function mapToStatement(text: string, sql: string): number[][] {
   const ATOM = 1;
   const DEFINITION = 8, TYPE_DEFINITION = 16, IMPLEMENTATION = 32;
   return [[0, Buffer.byteLength(text), start, end - start, ATOM, DEFINITION | TYPE_DEFINITION | IMPLEMENTATION]];
+}
+
+/**
+ * The module's map with the row's keys' (src/intellisense.ts) in it: the atom that takes the module
+ * to its statement is cut around each key, since TypeScript takes no overlapping segments, and every
+ * segment is in order of where it starts in the module.
+ * An atom takes a position in the statement to one of its ends, and TypeScript reads a position at
+ * either end of a name as the name; so each piece of the atom stops a byte short of a cut, at the
+ * space before a key, and resumes where its field ends, at the space after it, and no position in
+ * the statement reads as a column it is not.
+ */
+function around(atoms: number[][], inside: number[][]): number[][] {
+  const out: number[][] = [];
+  const cuts = inside.filter((m) => atoms.some((a) => m[0]! >= a[0]! && m[0]! < a[0]! + a[1]!)).sort((a, b) => a[0]! - b[0]!);
+  for (const atom of atoms) {
+    let from = atom[0]!;
+    const piece = (to: number) => {
+      if (to > from) out.push([from, to - from, ...atom.slice(2)]);
+    };
+    const end = atom[0]! + atom[1]!;
+    for (const cut of cuts.filter((c) => c[0]! >= from && c[0]! < end)) {
+      piece(cut[0]! - 1);
+      out.push(cut);
+      from = cut[0]! + cut[1]!;
+    }
+    piece(end);
+  }
+  out.push(...inside.filter((m) => !cuts.includes(m)));
+  return out.sort((a, b) => a[0]! - b[0]!);
 }
 
 export type MapperHandlers = Record<string, (params: unknown) => unknown | Promise<unknown>>;
@@ -99,7 +131,7 @@ export function mapperHandlers(): MapperHandlers {
         diagnostics.push(diag(size, `The content mapper has no project for this file; restart the TypeScript server.`, 0, 1, DIAGNOSTIC.noProject));
         const leading = leadingComment(sql);
         const doc = docComment(leading.prose, statementAfter(sql, leading));
-        const text = `import type { Query } from "reylo";\nexport type Params = unknown;\nexport type Row = unknown;\nexport type QueryError = import("reylo").QueryError;\n${doc}declare const query: Query<unknown, unknown, "many", "postgres">;\nexport default query;\n`;
+        const text = queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError`, queryErrorOfQuery: `import("reylo").QueryError<"postgres">`, doc });
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
       }
       // The analysis first, and the dialect from the session after it: a session whose `direct_url`
@@ -121,39 +153,14 @@ export function mapperHandlers(): MapperHandlers {
       // which a hover over either shows once, with no doc comment to repeat it; the query's `raw`
       // is its text too, and its `sql` a string with the statement in its doc comment.
       const leading = leadingComment(sql, dialect);
-      const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false) => {
+      const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(sql, leading);
-        const text = [
-          reyloImport(paramsType, rowType, columns ?? ""),
-          `export type Params = ${paramsType};`,
-          `export type Row = ${rowType};`,
-          `export type QueryError = ${queryError};`,
-          `export declare const sql: ${compiled === undefined ? "string" : JSON.stringify(compiled)};`,
-          `export declare const raw: ${JSON.stringify(sql)};`,
-          `export declare const params: readonly [${names.map((n) => JSON.stringify(n)).join(", ")}];`,
-          // The literal types go in the Query type directly rather than through the aliases, so a
-          // hover shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`. The two
-          // texts go in by `typeof`, so a hover over the query names them and one over its `sql`
-          // shows the statement.
-          `${docComment(leading.prose, written, outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined)}declare const query: Query<${paramsType}, ${rowType}, ${JSON.stringify(cardinality)}, ${JSON.stringify(dialect)}, QueryError> & {`,
-          // A query with clauses (`.with`) runs other SQL, so the query's `sql` is a string, whose
-          // doc comment shows the statement this one sends.
-          `${docComment("", compiled?.trim(), "", "  ")}  readonly sql: string;`,
-          `  readonly raw: typeof raw;`,
-          // Every build step writes the file's path into the module, so an import's source is never
-          // missing. Its text is not given: the build reads the root from the file's own project,
-          // which may not be the project the type check opened.
-          `  readonly source: string;`,
-          // Each output column's name and decoder, which a driver that decodes each value once as it
-          // reads it calls: typed column by column, so it knows what each gives. A total order is the
-          // literal `true`, which a driver's signature can require of a query it compares results of
-          // by position.
-          ...(columns === undefined && !ordered ? [] : [`  readonly "~standard": { readonly query: { ${[columns === undefined ? "" : `readonly columns: ${columns}`, ordered ? "readonly ordered: true" : ""].filter(Boolean).join("; ")} } };`]),
-          `};`,
-          `export default query;`,
-          ``,
-        ].join("\n");
-        return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
+        const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
+        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
+        // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
+        // (src/intellisense.ts).
+        const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined, size);
+        return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: around(mapToStatement(text, sql), keyed) };
       };
 
       if (!outcome.ok) {
@@ -184,7 +191,7 @@ export function mapperHandlers(): MapperHandlers {
       }
       // The compiled statement, without the comment naming its file, which the run time adds where
       // it sends the statement (src/sqlcommenter.ts).
-      return emit(trimmedStatement(analysis.rewritten.sql), types.params, types.row, types.cardinality, types.names, types.queryError, types.columns, analysis.ordered === true);
+      return emit(trimmedStatement(analysis.rewritten.sql), types.params, types.row, types.cardinality, types.names, types.queryError, types.columns, analysis.ordered === true, types.keys);
     },
     async closeProject(params) {
       const handle = (params as { projectHandle: string }).projectHandle;

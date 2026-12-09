@@ -338,7 +338,7 @@ async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one:
   // @ts-expect-error The query returns no column `missing`.
   q.extend(where`${other.$missing} = ${sql`${1}`}`);
   // A client still binds the query.
-  const run = q.with(db);
+  const run = q.bindClient(db);
   const rows: Post[] = await run({ team_id: 1 });
   void [same, total, rows];
 }

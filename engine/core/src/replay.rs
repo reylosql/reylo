@@ -160,10 +160,7 @@ fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result
     let answers: &Answers<Db::Describe> = answers;
     match crate::stack::run(move || Db::round(sql, answers)) {
         Response::Analysis { mut analysis } => {
-            analysis.comment = crate::comment::prose(sql, Db::DIALECT);
-            if let Some(outer) = analysis.outer.as_mut() {
-                outer.end = crate::lex::body_end(&analysis.rewritten.sql, Db::DIALECT, analysis.sql_mode);
-            }
+            crate::api::finish(&mut analysis, sql, Db::DIALECT);
             Ok(Round::Done(Box::new(analysis)))
         }
         Response::Need { needs } => Ok(Round::Needs(needs)),

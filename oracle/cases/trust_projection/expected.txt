@@ -1,16 +1,16 @@
 aggregate_alias_columns.sql: many () -> { b: bool? }
 aggregate_column.sql: one () -> { total: int8?, c: int8, z: int8, a: numeric }
 aggregate_composite.sql: many () -> { total: int4?, b: int4? }
-aggregate_json.sql: one () -> { j: json { total: int4? } }
+aggregate_json.sql: one () -> { j: json { total: int32? } }
 aggregate_scalar_subquery.sql: one () -> { total: int4? }
 aggregate_subquery_row.sql: many () -> { total: int4 }
 aggregate_table_alias.sql: many () -> { b: int4 }
-aggregate_typed_subquery.sql: one () -> { total: int8, bare: int8, j: json { t: int8 } }
+aggregate_typed_subquery.sql: one () -> { total: int8, bare: int8, j: json { t: int64 } }
 aggregate_whole_row.sql: many () -> { total: int4?, e: bool? }
 aggregate_with_row.sql: many () -> { e: int4 }
 composite_column.sql: many () -> { l: int4?, m: text(¬NUL)?, q: int4? }
 grouped.sql: many () -> { total: int4?, e: bool? }
-row_takers.sql: many () -> { j: jsonb { id: int4, length: int4?, md5: text(¬NUL)?, abs: int4?, cardinality: int4?, now: timestamptz?, concat_ws: text(¬NUL)?, uuidv7: uuid? }, r: json { id: int4, length: int4?, md5: text(¬NUL)?, abs: int4?, cardinality: int4?, now: timestamptz?, concat_ws: text(¬NUL)?, uuidv7: uuid? }, n: int8 }
+row_takers.sql: many () -> { j: jsonb { id: int32, length: int32?, md5: string?, abs: int32?, cardinality: int32?, now: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')?, concat_ws: string?, uuidv7: string(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)? }, r: json { id: int32, length: int32?, md5: string?, abs: int32?, cardinality: int32?, now: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')?, concat_ws: string?, uuidv7: string(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)? }, n: int8 }
 scalar.sql: many () -> { l: int4, m: text(¬NUL), u: int4, a: int4, x: int4, n: int4 }
 subquery_row.sql: one () -> { l: int4? }
 whole_row.sql: many () -> { l: int4?, m: text(¬NUL)?, a: int4?, c: int4?, n: timestamptz?, w: text(¬NUL)?, u: uuid? }

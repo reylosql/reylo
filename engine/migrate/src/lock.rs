@@ -1,6 +1,6 @@
 //! `reylo.lock`, the project's lock: the migrations in the order they run, each its name and a checksum chained to the entry before, and
 //! the checksum of `schema.sql` from the last time the migrations were proven to reach it. Two
-//! branches that each add a migration both append to it, so git conflicts on it when the second one
+//! branches that each add a migration both append to it, so a merge conflicts on it when the second one
 //! merges, which is the point: before anything is deployed, one branch's migrations must move after
 //! the other's (keep main's lines, then `reylo migrate dev`). The chain makes an edit, a
 //! deletion or a reordering visible without a database: a wrong "accept both" breaks it at the
@@ -28,8 +28,14 @@ const HEADER: &str = "# On a conflict, keep main's and run reylo migrate dev\n";
 /// checked by them, and a Reylo that reads an older version refuses a newer lock rather than read
 /// its checksums by the wrong rules, which would show every migration as edited. A correction
 /// where the old rules took two texts a database runs differently for the same moves none: a lock
-/// still checked by them would keep letting the edit through.
+/// still checked by them would keep letting the edit through. The next version is 3, since 2 is
+/// taken (`READS`).
 pub const VERSION: u64 = 1;
+
+/// The newest version this reads. 0.11.0 wrote version 2, which differs from 1 only by a `schemas:`
+/// line, the schemas a project's migrations used on Postgres: its checksums are version 1's, so it is
+/// read as one, the line passed over, and written again as version 1.
+pub const READS: u64 = 2;
 
 /// The lock: its migrations in order, and schema.sql's checksum where one was proven.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,10 +63,10 @@ pub enum State {
     Missing,
     /// It is there and can't be read (its permissions, a directory, text that isn't UTF-8): why.
     Unreadable(String),
-    /// It holds git's conflict markers.
+    /// It holds a merge's conflict markers ([`conflicted`]).
     Conflicted,
     Invalid(String),
-    /// A newer Reylo wrote it: its version, above `VERSION`.
+    /// A newer Reylo wrote it: its version, above `READS`.
     Newer(u64),
     Lock(Lock),
 }
@@ -123,7 +129,15 @@ impl<'de> Deserialize<'de> for EntryFile {
     }
 }
 
-static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<<<<<<<|=======|>>>>>>>)( |$)").expect("a valid pattern"));
+/// Whether `text` holds a merge's conflict markers: a line of seven or more `<` or `>` alone or before
+/// a space, which opens and closes every conflict git and jj write. They write seven, and more where
+/// the file already holds a line that starts like a marker, as a SQL comment of dashes does in jj. A
+/// line of `=` alone isn't one, since a SQL string can hold it. The bundlers read a lock by the same
+/// rule (`CONFLICT` in src/embedded-module.ts).
+pub fn conflicted(text: &str) -> bool {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(<{7,}|>{7,})( |\r?$)").expect("a valid pattern"));
+    MARKER.is_match(text)
+}
 
 fn digest(parts: &[&str]) -> String {
     let mut h = Sha256::new();
@@ -334,15 +348,15 @@ pub fn read(path: &Path) -> State {
     }
 }
 
-/// A lock's text, as read from a file or from git.
+/// A lock's text, as read from a file.
 pub fn of_text(text: &str) -> State {
-    if MARKER.is_match(text) {
+    if conflicted(text) {
         return State::Conflicted;
     }
     match serde_yaml::from_str::<Versioned>(text).map(|v| v.version) {
         Err(e) => return State::Invalid(e.to_string()),
         Ok(Some(v)) if !VERSION_TEXT.is_match(&v) => return State::Invalid(format!("`version: {v}` isn't a lock's version")),
-        Ok(Some(v)) if v.parse::<u64>().is_ok_and(|v| v > VERSION) => return State::Newer(v.parse().unwrap_or_default()),
+        Ok(Some(v)) if v.parse::<u64>().is_ok_and(|v| v > READS) => return State::Newer(v.parse().unwrap_or_default()),
         Ok(_) => {}
     }
     match parse(text) {
@@ -402,6 +416,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn conflict_markers_of_git_and_jj() {
+        // Git's, jj's in each of its styles, and jj's lengthened past a line of dashes.
+        for text in ["<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n", "<<<<<<< conflict 1 of 1\n%%%%%%% diff from base\n+a\n+++++++ side #2\nb\n>>>>>>> conflict 1 of 1 ends\n", "--------------------\n<<<<<<<<<<<<<<<<<<<<<<<< conflict 1 of 1\n++++++++++++++++++++++++ side #1\na\n>>>>>>>>>>>>>>>>>>>>>>>> conflict 1 of 1 ends\n", "<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> main\r\n"] {
+            assert!(conflicted(text), "{text}");
+        }
+        for text in ["-- <<<<<<< not a marker\n", "select 1 <<<<<< 2\n", "<<<<<<<x\n", "--------------------\n", "insert into notes values ('Subject\n============\nBody');\n"] {
+            assert!(!conflicted(text), "{text}");
+        }
+    }
+
+    #[test]
     fn a_lock_written_up_to_0_8_2_reads_as_its_entries() {
         let objects = "schema: c7bf681b\nmigrations:\n  - name: 20261104120000_users.sql\n    checksum: c86e9de4\n  - name: 20261104140347_add_bio.sql\n    checksum: 78ad08c0\n";
         let strings = "schema: c7bf681b\nmigrations:\n  - 20261104120000_users.sql c86e9de4\n  - 20261104140347_add_bio.sql 78ad08c0\n";
@@ -451,7 +476,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_lock_a_newer_reylo_wrote_is_refused_by_its_version() {
-        assert_eq!(of_text("version: 2\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(2));
+        assert_eq!(of_text("version: 3\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(3));
         for version in ["0", "01", "+1", "0x2", "1.0", "one"] {
             let text = format!("version: {version}\nmigrations:\n");
             assert!(matches!(of_text(&text), State::Invalid(ref e) if e.contains(&format!("`version: {version}` isn't a lock's version"))), "{text}: {:?}", of_text(&text));
@@ -460,7 +485,15 @@ pub(crate) mod tests {
             assert_eq!(of_text(text), State::Lock(Lock::default()), "{text}");
         }
         assert!(matches!(of_text("version: 'null'\nmigrations:\n"), State::Invalid(e) if e.contains("`version: null` isn't a lock's version")));
-        assert_eq!(of_text("version: \"2\" # upgraded\nmigrations:\n"), State::Newer(2));
+        assert_eq!(of_text("version: \"3\" # upgraded\nmigrations:\n"), State::Newer(3));
+    }
+
+    #[test]
+    fn a_lock_0_11_wrote_with_its_schemas_is_read_and_written_as_version_1() {
+        let text = format!("{HEADER}version: 2\nschema: 0ded6b8b\nschemas: [app, 'Billing']\nmigrations:\n  - name: init.sql\n    checksum: bf6448ff\n");
+        let State::Lock(lock) = of_text(&text) else { panic!("{:?}", of_text(&text)) };
+        assert_eq!(lock, Lock { schema: Some("0ded6b8b".into()), entries: vec![Entry { name: "init.sql".into(), sum: "bf6448ff".into() }] });
+        assert_eq!(render(&lock), format!("{HEADER}version: 1\nschema: 0ded6b8b\nmigrations:\n  - name: init.sql\n    checksum: bf6448ff\n"));
     }
 
     #[test]

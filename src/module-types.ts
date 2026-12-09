@@ -29,6 +29,8 @@ export type ModuleTypes = {
   queryError: string;
   /** The Standard Query's `columns`, one entry per output column in order: `readonly [{ readonly name: "id"; decode(value: string): number }]`; undefined where the statement failed. */
   columns?: string;
+  /** Each key of `row`, by where it starts in `row` and how long it is, with its name and the output column it is: the last column of its name. None where `row` has no keys. */
+  keys?: { name: string; column: number; start: number; length: number; field: number }[] | undefined;
 };
 
 /**
@@ -39,7 +41,7 @@ export type ModuleTypes = {
  */
 export function queryErrorType(dialect: Dialect, errors: Analysis["errors"]): string {
   if (!errors) return `import("reylo").QueryError<${JSON.stringify(dialect)}>`;
-  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError" }[dialect];
+  const name = { postgres: "PostgresQueryError", mysql: "MysqlQueryError", sqlite: "SqliteQueryError", clickhouse: "ClickhouseQueryError", sqlserver: "SqlserverQueryError" }[dialect];
   const names = (field: string, list: string[]) => list.map((n) => (field === "columns" ? `readonly [${n.split(", ").map((c) => JSON.stringify(c)).join(", ")}]` : JSON.stringify(n))).join(" | ");
   // MySQL's error is keyed by its number, which the engine names by its name.
   const key = (code: string) => (dialect === "mysql" ? String(mysqlErrno(code) ?? unknownMysqlName(code)) : JSON.stringify(code));
@@ -66,19 +68,6 @@ function paramType(q: Analysis["params"][number], rendered: string): string {
 }
 
 /**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
- * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
- * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
- * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
- * a string.
- */
-export function reyloImport(...types: string[]): string {
-  const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
-}
-
-/**
  * A column's comment as the doc comment of the field that reads it, for an editor's hover: on one
  * line where the comment has one, else a block of lines after `indent` (src/doc-comment.ts), and
  * nothing where there is none.
@@ -96,9 +85,25 @@ export function fieldComment(comment: string | undefined, indent = ""): string {
  * a line starts with it.
  */
 function objectType(fields: (readonly [text: string, comment: string | undefined])[]): string {
+  return objectTypeAt(fields).text;
+}
+
+/** `objectType`, with where each field's text starts in it and where it ends, its `;` with it as TypeScript reads it. */
+function objectTypeAt(fields: (readonly [text: string, comment: string | undefined])[]): { text: string; at: number[]; end: number[] } {
   const docs = fields.map(([, comment]) => fieldComment(comment, "  "));
-  if (!docs.some(Boolean)) return `{ ${fields.map(([text]) => text).join("; ")} }`;
-  return `{\n${fields.map(([text], i) => `${docs[i] ? `  ${docs[i]}\n` : ""}  ${text};`).join("\n")}\n}`;
+  const lines = docs.some(Boolean) ? fields.map(([text], i) => [`${docs[i] ? `  ${docs[i]}\n` : ""}  `, `${text};`] as const) : fields.map(([text]) => ["", text] as const);
+  const [open, between, close] = docs.some(Boolean) ? ["{\n", "\n", "\n}"] : ["{ ", "; ", " }"];
+  const at: number[] = [];
+  const end: number[] = [];
+  let text = open;
+  lines.forEach(([before, field], i) => {
+    if (i) text += between;
+    text += before;
+    at.push(text.length);
+    text += field;
+    end.push(text.length + (between.startsWith(";") && i < lines.length - 1 ? 1 : 0));
+  });
+  return { text: text + close, at, end };
 }
 
 const utf8 = new TextEncoder();
@@ -167,10 +172,12 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   const cardinality = analysis.cardinality === "at_most_one" ? "maybeOne" : analysis.cardinality;
   if (analysis.diagnostics.some((d) => d.code === DIAGNOSTIC.refused) || (dialect === "postgres" && analysis.kind === undefined)) return { diagnostics, params: "unknown", row: "unknown", cardinality, names, queryError: queryErrorType(dialect, undefined) };
   // A family the project file's `js.codecs` gives another type is that type (src/codecs.ts).
-  const columns = lastOfEachName(analysis.columns).map((c) => {
-    const type = renderType(c.type, false, dialect, codecs);
+  const kept = lastOfEachName(analysis.columns);
+  const columns = kept.map((c) => {
+    const type = renderType(c.type, dialect, codecs);
     return [`${ident(c.name)}: ${c.nullable ? orNull(type) : type}`, c.comment] as const;
   });
+  const row = analysis.value || !columns.length ? undefined : objectTypeAt(columns);
   // A parameter is typed from its context (a column it is compared with or written to, a CAST);
   // one no context types is `unknown`.
   const typed = analysis.params.map((q) => [q.name, paramType(q, renderParamType(q.type, dialect, false, q.members, codecs)), q.comment] as const);
@@ -183,7 +190,8 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
     diagnostics,
     params: paramTypes.length ? objectType(paramTypes) : "Record<never, never>",
     // A statement whose one column has no name gives that column's values, with no key to document.
-    row: analysis.value ? (analysis.columns[0]!.nullable ? orNull(renderType(analysis.columns[0]!.type, false, dialect, codecs)) : renderType(analysis.columns[0]!.type, false, dialect, codecs)) : columns.length ? objectType(columns) : "never",
+    row: analysis.value ? (analysis.columns[0]!.nullable ? orNull(renderType(analysis.columns[0]!.type, dialect, codecs)) : renderType(analysis.columns[0]!.type, dialect, codecs)) : (row?.text ?? "never"),
+    keys: row?.at.map((start, i) => ({ name: kept[i]!.name, column: analysis.columns.indexOf(kept[i]!), start, length: ident(kept[i]!.name).length, field: row.end[i]! - start })),
     cardinality,
     names,
     queryError: queryErrorType(dialect, analysis.errors),
@@ -200,5 +208,5 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
 export function standardColumnsType(columns: Analysis["columns"], dialect: Dialect, codecs: Codecs = {}): string | undefined {
   if (dialect === "clickhouse") return undefined;
   const raw = dialect === "postgres" ? "string" : "string | number | bigint | Uint8Array";
-  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, false, dialect, codecs)} }`).join(", ")}]`;
+  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, dialect, codecs)} }`).join(", ")}]`;
 }

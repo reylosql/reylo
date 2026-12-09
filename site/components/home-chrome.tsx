@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { StarPill } from './star-pill';
 import { Wordmark } from './wordmark';
 import { VariadicMark } from './migrate-landing';
@@ -15,16 +15,16 @@ import './home-landing.css';
 const LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
   ['Playground', '/play'],
-  ['Migrate', '/#migrate'],
+  ['Migrate', '/migrate'],
   ['Blog', '/blog'],
 ];
 
-/** The bar at the top of the homepage, the blog's index and the Migrate landing: the wordmark, the links and the star pill with its note. */
-export function Nav({ stars, brand, links = LINKS }: { stars?: number; brand?: { href: string; label: string; mark: ReactNode }; links?: [label: string, href: string][] }) {
+/** The bar at the top of the homepage, the blog's index and the Migrate landing: the Reylo wordmark (always linking to `/`), the links and the star pill with its note. */
+export function Nav({ stars, links = LINKS }: { stars?: number; links?: [label: string, href: string][] }) {
   return (
     <nav className="ml-nav rh-nav">
-      <a className="ml-brand ml-wordmark" href={brand?.href ?? '/'} aria-label={brand?.label ?? 'Reylo'}>
-        {brand?.mark ?? <Wordmark />}
+      <a className="ml-brand ml-wordmark" href="/" aria-label="Reylo">
+        <Wordmark />
       </a>
       <div className="ml-links rh-links">
         {links.map(([label, href]) => (
@@ -123,28 +123,47 @@ function StarNote() {
 }
 
 
-/** The foot of the homepage and the blog's index. */
-export function Foot() {
+const FOOT_LINKS: [label: string, href: string][] = [
+  ['Docs', introUrl],
+  ['Inference', '/docs/inference'],
+  ['Playground', '/play'],
+  ['Migrate', '/migrate'],
+  ['Blog', '/blog'],
+  ['GitHub', githubUrl],
+  ['npm', 'https://www.npmjs.com/package/reylo'],
+];
+
+/** The foot of the homepage, the blog's index and the Migrate landing: Reylo wordmark and links above a quiet colophon bar. */
+export function Foot({ links = FOOT_LINKS }: { links?: [label: string, href: string][] }) {
   return (
     <footer className="ml-foot">
-      <a className="ml-variadic" href="https://variadic.sh">
-        <VariadicMark />A Variadic project
-      </a>
-      <div className="ml-foot-links">
-        <a href={introUrl}>Docs</a>
-        <a href="/docs/inference">Inference</a>
-        <a href="/play">Playground</a>
-        <a href="/#migrate">Migrate</a>
-        <a href="/blog">Blog</a>
-        <a href={githubUrl}>GitHub</a>
-        <a href="https://www.npmjs.com/package/reylo">npm</a>
+      <div className="ml-foot-top">
+        <a className="ml-foot-brand" href="/" aria-label="Reylo">
+          <Wordmark />
+        </a>
+        <div className="ml-foot-links">
+          {links.map(([label, href]) => (
+            <a key={label} href={href}>
+              {label}
+            </a>
+          ))}
+        </div>
       </div>
-      <span className="ml-license">Released under the MIT License.</span>
+      <div className="ml-foot-bottom">
+        <div className="ml-foot-legal">
+          <span className="ml-foot-copy">© 2026 Pullfrog, Inc.</span>
+          <span className="ml-foot-sep" aria-hidden="true">·</span>
+          <span className="ml-license">MIT License</span>
+        </div>
+        <a className="ml-variadic" href="https://variadic.sh">
+          <VariadicMark />A Variadic project
+        </a>
+      </div>
     </footer>
   );
 }
 
-/** Lucide's sparkles, the mark of docs-kit's "Copy agent prompt": the prompt is for a coding agent. */
+/** Lucide's sparkles, the mark of Darjeeling's "Copy agent prompt": the prompt is for a coding agent. */
 function SparklesIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

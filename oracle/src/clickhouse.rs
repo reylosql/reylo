@@ -99,7 +99,9 @@ fn script(sql: &str) -> Vec<String> {
             }
         }
     }
-    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
+    // A part of comments alone, as a shrunk case's setup with no table left, is no statement: the
+    // server refuses it as an empty query.
+    out.into_iter().filter(|s| s.lines().any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))).collect()
 }
 
 fn first_word(sql: &str) -> String {
@@ -108,10 +110,14 @@ fn first_word(sql: &str) -> String {
 
 /// A case's two databases, made anew: the one its `setup.sql` seeds, then the one that holds its
 /// tables and no row. Their names, and a client of each.
+/// The two databases a case runs in: the one `setup.sql` fills, and the one it leaves empty.
+fn databases(case: &Path) -> [String; 2] {
+    let db = crate::case_database(case);
+    [db.clone(), format!("{db}_empty")]
+}
+
 fn build(case: &Path, server: &Server) -> Result<([String; 2], Vec<Http>), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
-    let empty = format!("{db}_empty");
+    let [db, empty] = databases(case);
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
     let mut states = Vec::new();
     for (database, seeded) in [(&db, true), (&empty, false)] {
@@ -175,6 +181,48 @@ pub fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, given:
     }
     let unchecked = crate::seeded(case, lines.len(), report)?;
     Ok((lines, unchecked))
+}
+
+/// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
+/// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
+pub(crate) fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
+    // A setup the server refused leaves its databases, which no later case's names reuse.
+    let (databases, states) = match build(case, server) {
+        Ok(built) => built,
+        Err(e) => {
+            for database in databases(case) {
+                let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+            }
+            return Err(e);
+        }
+    };
+    let mut checked = crate::generate::Checked::default();
+    for (file, sql) in statements {
+        let analysis = answers::analyze(&states[0], sql, &mut AnswerCache::default()).map_err(|e| e.to_string()).and_then(|a| serde_json::to_value(&a).map_err(|e| e.to_string()));
+        checked.add(file, sql, analysis);
+    }
+    let report = check(&states, &checked.analyzed, &HashMap::new(), timeout_ms);
+    checked.absorb(report);
+    for database in &databases {
+        let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+    }
+    Ok(checked)
+}
+
+/// The first row of each query on the case's seeded database, each value as its JSON text: what a
+/// generated statement read where it failed.
+pub(crate) fn first_rows(case: &Path, server: &mut Server, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let (databases, states) = build(case, server)?;
+    let out = queries.iter().map(|q| ask(&states[0], q, &[]).map(|(_, rows)| rows.first().map(|row| row.iter().map(|v| v.to_string()).collect()))).collect();
+    for database in &databases {
+        let _ = exec(&server.admin, &format!("DROP DATABASE IF EXISTS {database}"));
+    }
+    Ok(out)
+}
+
+/// Each row of a query on the server, each value as its JSON text: the NULL sweep's catalog.
+pub(crate) fn rows(server: &Server, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    ask(&server.admin, sql, &[]).map(|(_, rows)| rows.into_iter().map(|row| row.into_iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).collect())
 }
 
 /// The name the server gives an error at the end of its message, `(UNKNOWN_IDENTIFIER)`, and
@@ -463,6 +511,7 @@ fn read_back(http: &Http, read: &str, params: &[(String, Named)], values: &[Stri
 
 fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<String, String>, timeout_ms: u64) -> Report {
     let mut problems = Vec::new();
+    let mut notes = Vec::new();
     let mut tallies: Vec<Tally> = analyzed.iter().map(|_| Tally::default()).collect();
     let fields = settings(timeout_ms);
     // The reads first, on both databases; then each write once, on the first.
@@ -495,6 +544,14 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
             // Each run with its state's place: the seeded database is the first, the empty one the second.
             // A write runs once, or with each assignment where a read-back says what each one stored.
             let read = reads.get(file);
+            // A column's type that differs from the analysis on some runs, by the state and the
+            // column, and those another run on the same state held to: a parameter ClickHouse reads
+            // as a constant decides how it folds what it computes, so an edge value can give another
+            // type. Where another value gives the analysis's type on the same rows, the type follows
+            // the parameter's value, which the analysis cannot follow for every value (a documented
+            // limit). A row count follows the values as a WHERE's filter does, and stays checked.
+            let mut differed: Vec<(usize, String, String)> = Vec::new();
+            let mut held: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
             let runs: Vec<(usize, &Http, &Vec<String>)> = if writes { all.iter().take(if read.is_some() { all.len() } else { 1 }).map(|values| (0, &states[0], values)).collect() } else { states.iter().enumerate().flat_map(|(state, http)| all.iter().map(move |values| (state, http, values))).collect() };
             for (state, http, values) in runs {
                 let mut request = fields.clone();
@@ -512,6 +569,7 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     }
                 };
                 tally.ran += 1;
+                tally.ran_empty += usize::from(state == 1);
                 if writes {
                     // A statement typed as returning nothing returns no column and no row.
                     if !returned.is_empty() || !rows.is_empty() {
@@ -537,11 +595,17 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     if column["name"].as_str() != Some(name.as_str()) && analysis["value"].as_bool() != Some(true) {
                         problems.push(format!("{file}: column {name} is typed as {} (with {})", column["name"], shown()));
                     }
+                    // ClickHouse folds a value it knows as the statement runs into what it computes,
+                    // which comes back as a type the analysis's keeps, and the run time takes it. A
+                    // column the analysis types `unknown` names no type to hold it against.
+                    let matched = column["type"]["kind"] == "unknown" || matches!((&came, types::parse(described)), (Some(came), Some(described)) if types::kept(came, &described));
                     match &came {
-                        Some(came) if came.to_string() == described => {}
-                        _ => problems.push(format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown())),
+                        _ if matched => {
+                            held.insert((state, format!("type of {name}")));
+                        }
+                        _ => differed.push((state, format!("type of {name}"), format!("{file}: column {name} came back as a {ty}, typed {described} (with {})", shown()))),
                     }
-                    named.push(came);
+                    named.push((came, matched));
                 }
                 match (cardinality, rows.len()) {
                     ("one", n) if n != 1 => problems.push(format!("{file}: returned {n} row(s), typed one (with {})", shown())),
@@ -549,11 +613,15 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     _ => {}
                 }
                 for row in &rows {
-                    for ((value, column), came) in row.iter().zip(&columns).zip(&named) {
+                    for ((value, column), (came, matched)) in row.iter().zip(&columns).zip(&named) {
                         let name = column["name"].as_str().unwrap_or("?");
                         let nullable = column["nullable"].as_bool().unwrap_or(false);
                         if value.is_null() {
-                            if !nullable {
+                            // A NULL in a column that came back as another type than the analysis's,
+                            // a `Nullable` one, is that type's difference, which the check of the
+                            // type reports: a failure, or where another value of the parameters gives
+                            // the analysis's type on the same rows, the parameter's value it follows.
+                            if !nullable && *matched {
                                 problems.push(format!("{file}: column {name} holds NULL, typed non-null (with {})", shown()));
                             }
                             continue;
@@ -567,9 +635,16 @@ fn check(states: &[Http], analyzed: &[(String, String, Value)], reads: &HashMap<
                     }
                 }
             }
+            for (state, what, problem) in differed {
+                if held.contains(&(state, what)) {
+                    notes.push(format!("{problem}: another value of its parameters gives the analysis's on the same rows, so it follows the parameter's value"));
+                } else {
+                    problems.push(problem);
+                }
+            }
         }
     }
-    report(analyzed, &tallies, timeout_ms, problems, Vec::new())
+    report(analyzed, &tallies, timeout_ms, problems, notes)
 }
 
 #[cfg(test)]
@@ -636,6 +711,7 @@ mod tests {
     #[test]
     fn a_script_s_statements_end_at_a_line_s_semicolon() {
         assert_eq!(script("CREATE TABLE t (\n  a UInt8\n) ENGINE = Memory;\nINSERT INTO t VALUES (1); \n\nSELECT ';' AS x"), ["CREATE TABLE t (\n  a UInt8\n) ENGINE = Memory", "INSERT INTO t VALUES (1)", "\nSELECT ';' AS x\n"]);
+        assert!(script("-- Drawn by reylo-oracle, then shrunk:\n-- with no table left\n").is_empty());
         assert_eq!(with_database("http://u:p@h:58123/?role=r", "d"), "http://u:p@h:58123/d?role=r");
         assert_eq!(port_of("http://u@h:8123/x"), Some(8123));
     }

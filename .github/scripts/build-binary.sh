@@ -24,10 +24,10 @@ case "$target" in
     export MACOSX_DEPLOYMENT_TARGET=11.0
     ;;
   *-linux-gnu)
-    # What the build reads beside the container's toolchain: python3, unzip and patch for the
-    # prepare step.
+    # What the build reads beside the container's toolchain: python3 and patch for the prepare
+    # step.
     if command -v dnf > /dev/null; then
-      dnf install -y -q python3 unzip patch > /dev/null
+      dnf install -y -q python3 patch > /dev/null
     fi
     ;;
   *-linux-musl)
@@ -55,7 +55,7 @@ if ! command -v rustup > /dev/null; then
     *-windows-*)
       host=x86_64-pc-windows-msvc
       [ "$(uname -m)" = aarch64 ] && host=aarch64-pc-windows-msvc
-      curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
+      curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
       "$RUNNER_TEMP/rustup-init.exe" -y --profile minimal --default-toolchain none
       ;;
     *) curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none ;;

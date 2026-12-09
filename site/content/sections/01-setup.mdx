@@ -15,13 +15,14 @@ To install Reylo, you'll need:
   - **MySQL** — 8.0.38 or later, including PlanetScale
   - **SQLite** — including Cloudflare D1 and Durable Objects, Turso and libSQL
   - **ClickHouse** — 25.11 or later, in preview
+  - **SQL Server** — 2019 or later, and Azure SQL, in preview
 
 A coding agent can set it up for you:
 
 <AgentPrompt>
 
 ```text
-Set up Reylo in this project. Reylo lets TypeScript import .sql files, with types inferred from the live database. Its docs are https://reylo.dev/docs, with a reference page for each database (https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse) — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
+Set up Reylo in this project. Reylo lets TypeScript import .sql files, with types inferred from the live database. Its docs are https://reylo.dev/docs, with a reference page for each database (https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, https://reylo.dev/docs/sqlserver) — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
 
 Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/main/examples
 
@@ -232,21 +233,34 @@ await esbuild.build({
 });
 ```
 
+If you bundle a CommonJS driver like `pg` or `mysql2` as ESM, provide `require` in a banner:
+
+```js
+// fixes: Dynamic require of "events" is not supported
+banner: {
+  js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+},
+```
+
 See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/main/examples/esbuild).
 
 </Tab>
 <Tab value="webpack" id="setup-webpack">
 
-Load `.sql` files with Reylo's loader in your webpack config:
+Add Reylo's rule to your webpack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="webpack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
+
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
 
 Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
 
@@ -255,16 +269,20 @@ See the complete working project in [`examples/webpack`](https://github.com/reyl
 </Tab>
 <Tab value="Rspack" id="setup-rspack">
 
-Load `.sql` files with Reylo's webpack loader in your Rspack config:
+Add Reylo's webpack rule to your Rspack config to load `.sql` files and bundle migrations for `migrate(client)`:
 
 ```js title="rspack.config.mjs"
+import { rule } from "reylo/webpack";
+
 export default {
   // ...
   module: {
-    rules: [{ test: /\.sql$/, use: "reylo/webpack" }],
+    rules: [rule()],
   },
 };
 ```
+
+Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory.
 
 See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack).
 
@@ -280,11 +298,11 @@ export default {
 };
 ```
 
-Run Jest with ES modules enabled:
+Run Jest with ES modules enabled and `.env` loaded:
 
 ```sh
-# Jest runs ES modules only behind this Node flag
-NODE_OPTIONS=--experimental-vm-modules npx jest
+# Jest needs --experimental-vm-modules for ESM and doesn't load .env
+node --env-file-if-exists=.env --experimental-vm-modules node_modules/jest/bin/jest.js
 ```
 
 See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/main/examples/jest).
@@ -314,6 +332,11 @@ DATABASE_URL=sqlite:./app.db
 ```sh title=".env" tab="ClickHouse" tab-group="dialect"
 # or clickhouse+https://, the URL of the HTTP interface
 DATABASE_URL=clickhouse+http://default@localhost:8123/app
+```
+
+```sh title=".env" tab="SQL Server" tab-group="dialect"
+# or mssql://
+DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=true
 ```
 
 Reylo reads `.env.local` and `.env`. To override this, list the files in `.reylo.yaml`:
@@ -357,9 +380,11 @@ echo "postgres://localhost:5432/$db"
 
 ### Editor [#editors]
 
-Hover over a query to see its types and the associated SQL statement.
+Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](/docs/cli#reylo-lint), the hover notes it without failing the type check.
 
-```sql tab="get_user.sql" dialect="postgres,mysql,sqlite" errors
+Go-to-definition on a row property jumps to that column in the `.sql` file. Find references on a SQL column shows its TypeScript reads.
+
+```sql tab="get_user.sql" dialect="postgres,mysql,sqlite,sqlserver" errors
 select id, nmae, email
 from users
 where id = :id::int
@@ -376,7 +401,7 @@ const posts = await listPosts.run(db);
 for (const post of posts) console.log(post.body);
 ```
 
-```sql tab="list_posts.sql" dialect="postgres,mysql,sqlite"
+```sql tab="list_posts.sql" dialect="postgres,mysql,sqlite,sqlserver"
 select id, title
 from posts
 order by id

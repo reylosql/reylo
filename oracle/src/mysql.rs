@@ -70,14 +70,14 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
-use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
+use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
 use reylo_engine::AnswerCache;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -170,6 +170,105 @@ pub async fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, 
     }
     let unchecked = crate::seeded(case, lines.len(), report.map_err(|e| format!("seeding: {e}"))?)?;
     Ok((lines, unchecked))
+}
+
+/// A generated case: as [`run`], but a statement the database refuses, or the engine cannot
+/// analyze, is set aside rather than failing the case ([`crate::generate::Checked`]).
+pub(crate) async fn generated(case: &Path, server: &mut Server, statements: &[(String, String)], timeout_ms: u64) -> Result<crate::generate::Checked, String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let db = crate::case_database(case);
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    // A setup the server refused leaves its database, which no later case's name reuses.
+    if let Err(e) = build(server, &db, &setup).await {
+        let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+        return Err(e);
+    }
+    let outcome = async {
+        let mut conn = session(&server.opts, Some(&db), None).await?;
+        let mut checked = crate::generate::Checked::default();
+        for (file, sql) in statements {
+            match analyze(&mut conn, sql).await {
+                Err(e) => match refused_when_run(&mut conn, sql, &e).await {
+                    Some(why) => checked.refused.push((file.clone(), why)),
+                    None => checked.add(file, sql, Err(e)),
+                },
+                analysis => checked.add(file, sql, analysis),
+            }
+        }
+        if let Err(e) = same_under_other_settings(server, &db, None, &name, &checked.analyzed, &Map::new()).await {
+            checked.problems.push(e);
+        }
+        let mut state = State { db: &db, setup: &setup, mode: None, conn, tables: Vec::new(), counters: HashMap::new() };
+        let report = check(server, &mut state, &checked.analyzed, timeout_ms).await;
+        let _ = state.conn.disconnect().await;
+        // A seeding that stopped keeps what the case found before it, and fails the case.
+        match report {
+            Ok(report) => checked.absorb(report),
+            Err(e) => checked.problems.push(format!("seeding: {e}")),
+        }
+        Ok(checked)
+    }
+    .await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    outcome
+}
+
+/// The server's error where running a statement fails as the engine's analysis of it did: a probe
+/// the engine prepared hit what the statement's own run hits (`EXTRACTVALUE` and `UPDATEXML` take
+/// an XPath that is no constant at prepare, and refuse it when they run), so the statement is the
+/// database's refusal rather than the engine's failure. Run once, in a transaction rolled back;
+/// a statement with placeholders runs as text the server refuses with an error of its own.
+async fn refused_when_run(conn: &mut Conn, sql: &str, engine_error: &str) -> Option<String> {
+    conn.query_drop("START TRANSACTION").await.ok()?;
+    let run = conn.query_drop(sql).await;
+    let _ = conn.query_drop("ROLLBACK").await;
+    match run {
+        Err(mysql_async::Error::Server(e)) if !e.message.is_empty() && engine_error.contains(&e.message) => Some(format!("{} ({})", e.message, e.code)),
+        _ => None,
+    }
+}
+
+/// The first row of each query on a database built by the case's `setup.sql` alone, each value
+/// as text (`NULL` for NULL): what a generated statement read where it failed.
+pub(crate) async fn first_rows(case: &Path, server: &mut Server, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let db = crate::case_database(case);
+    let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    build(server, &db, &setup).await?;
+    let mut conn = session(&server.opts, Some(&db), None).await?;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        let row: Result<Option<mysql_async::Row>, _> = conn.query_first(q.as_str()).await;
+        out.push(match row {
+            Ok(Some(row)) => Ok(Some(row.unwrap().into_iter().map(|v| if v == My::NULL { "NULL".to_string() } else { v.as_sql(false) }).collect())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    let _ = conn.disconnect().await;
+    let _ = server.admin.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+    Ok(out)
+}
+
+/// Whether the server prepares the statement: for the NULL sweep, which reads no catalog of
+/// MySQL's functions and tries each name with each number of arguments.
+pub(crate) async fn prepares(server: &mut Server, sql: &str) -> bool {
+    match server.admin.prep(sql).await {
+        Ok(statement) => {
+            let _ = server.admin.close(statement).await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Each row of a query on the server, each value as text: the NULL sweep's catalog.
+pub(crate) async fn rows(server: &mut Server, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let rows: Vec<mysql_async::Row> = server.admin.query(sql).await.map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|row| row.unwrap().into_iter().map(|v| match v {
+        My::Bytes(b) => String::from_utf8_lossy(&b).to_string(),
+        My::NULL => "NULL".to_string(),
+        v => v.as_sql(false),
+    }).collect()).collect())
 }
 
 /// A case's mutations, checked over its seeded states as the case's statements are: each statement
@@ -266,10 +365,12 @@ struct Column {
     length: u64,
     /// The fractional digits of a time's seconds.
     fraction: u32,
+    /// The SRID a spatial column's `SRID` attribute fixes.
+    srid: Option<u32>,
 }
 
 const COLUMNS_QUERY: &str = "select c.table_name, coalesce(t.engine, ''), c.column_name, c.data_type, c.column_type, c.extra, c.is_nullable = 'YES', \
-    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0) \
+    coalesce(c.numeric_precision, 0), coalesce(c.numeric_scale, 0), coalesce(c.character_maximum_length, 0), coalesce(c.datetime_precision, 0), c.srs_id \
     from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and t.table_type = 'BASE TABLE' order by t.create_time, c.table_name, c.ordinal_position";
 
@@ -277,9 +378,9 @@ const KEYS_QUERY: &str = "select table_name, index_name, column_name from inform
     where table_schema = database() and non_unique = 0 order by table_name, index_name, seq_in_index";
 
 async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
-    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, String, String, String, String, bool, u32, u32, u64, u32, Option<u32>)> = conn.query(COLUMNS_QUERY).await.map_err(|e| e.to_string())?;
     let mut out: Vec<Table> = Vec::new();
-    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction) in rows {
+    for (table, engine, name, data_type, column_type, extra, nullable, precision, scale, length, fraction, srid) in rows {
         let extra = extra.to_ascii_lowercase();
         let column = Column {
             name,
@@ -293,6 +394,7 @@ async fn tables(conn: &mut Conn) -> Result<Vec<Table>, String> {
             scale,
             length,
             fraction,
+            srid,
         };
         match out.last_mut() {
             Some(t) if t.name == table => t.columns.push(column),
@@ -491,10 +593,43 @@ fn pool(col: &Column, scenario: Scenario) -> Vec<String> {
                 }
             }
         }
-        "point" | "geometry" => push(&["ST_GeomFromText('POINT(1 1)')", "ST_GeomFromText('POINT(0 0)')"]),
+        // A value of each shape the column takes, under the SRID it fixes, which it refuses any other
+        // for, or under two where it fixes none: what MySQL accepts, not what a type claims.
+        spatial if spatial_shapes(spatial).is_some() => {
+            let srids = col.srid.map_or(vec![0, 4326], |srid| vec![srid]);
+            for srid in srids {
+                for shape in spatial_shapes(spatial).unwrap_or_default() {
+                    out.push(format!("ST_GeomFromText('{shape}', {srid})"));
+                }
+            }
+        }
         _ => push(&["'1'", "'a'"]),
     }
     out
+}
+
+/// The values of each shape a spatial column of `data_type` takes, as well-known text, or None for
+/// a type that is no spatial type: a GEOMCOLLECTION column takes each multi shape too, and a
+/// GEOMETRY column every shape.
+fn spatial_shapes(data_type: &str) -> Option<Vec<&'static str>> {
+    const POINTS: [&str; 2] = ["POINT(1 1)", "POINT(0 0)"];
+    const LINE: &str = "LINESTRING(0 0,1 1)";
+    const POLYGON: &str = "POLYGON((0 0,1 0,1 1,0 0))";
+    const MULTIPOINT: &str = "MULTIPOINT((1 1),(0 0))";
+    const MULTILINE: &str = "MULTILINESTRING((0 0,1 1))";
+    const MULTIPOLYGON: &str = "MULTIPOLYGON(((0 0,1 0,1 1,0 0)))";
+    const COLLECTION: &str = "GEOMETRYCOLLECTION(POINT(1 1))";
+    Some(match data_type {
+        "point" => POINTS.to_vec(),
+        "linestring" => vec![LINE],
+        "polygon" => vec![POLYGON],
+        "multipoint" => vec![MULTIPOINT],
+        "multilinestring" => vec![MULTILINE],
+        "multipolygon" => vec![MULTIPOLYGON],
+        "geomcollection" | "geometrycollection" => vec![COLLECTION, MULTIPOINT, MULTILINE, MULTIPOLYGON],
+        "geometry" => vec![POINTS[0], POINTS[1], LINE, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION],
+        _ => return None,
+    })
 }
 
 /// A value of the column's type no pool holds, for a key column to take.
@@ -624,6 +759,9 @@ enum Js {
     Number(f64),
     Text(&'static str),
     Bytes(&'static [u8]),
+    /// A geometry, as MySQL holds one and a codec sends it: its SRID in four bytes, least
+    /// significant first, then its WKB.
+    Geometry(Vec<u8>),
     /// A `Date`: year, month, day, hour.
     Date(u16, u8, u8, u8),
 }
@@ -658,9 +796,34 @@ fn admitted(ty: &Value) -> Vec<Js> {
         ],
         Some((Kind::Duration(_), _)) => vec![Text("12:00:00"), Text("00:00:00"), Text("12:00:00.000001"), Text("-838:59:59"), Text("x"), Text("01:02:04")],
         Some((Kind::Bytes(_), _)) | Some((Kind::Array(_), Some("bit"))) => vec![Bytes(b"a"), Bytes(b"A"), Bytes(b""), Bytes(b"\0"), Bytes(b"a\0"), Bytes(b"\xff"), Bytes(b"k900000")],
+        Some((Kind::Geometry(geometry), _)) => geometries(geometry),
         Some((Kind::Text(_), _)) => vec![Text("a"), Text("A"), Text("b"), Text(""), Text("a "), Text("1"), Text("01"), Text("1x"), Text("á"), Text("2026-01-01 12:00:00"), Text("$.a"), Text("k900000")],
         _ => vec![Text("{\"a\": 1}"), Text("[]"), Text("null"), Text("1"), Text("a"), Number(1.0), Number(1.5), Text("k900000")],
     }
+}
+
+/// The geometries a parameter of `geometry`'s type admits, as the GeoJSON codec sends them: of the
+/// shape the type fixes, else a point, a MultiPoint and a collection (which a GEOMCOLLECTION
+/// column, claiming no shape, takes), under the SRID it fixes or 0. The last, a point at (2 2), is
+/// one no seeded row holds.
+fn geometries(geometry: &GeometryType) -> Vec<Js> {
+    let point = |x: f64, y: f64| -> Vec<u8> { [x.to_le_bytes(), y.to_le_bytes()].concat() };
+    let wkb = |code: u8, body: Vec<u8>| -> Vec<u8> { [vec![1, code, 0, 0, 0], body].concat() };
+    let count = |n: u32| n.to_le_bytes().to_vec();
+    let line = || [count(2), point(0.0, 0.0), point(1.0, 1.0)].concat();
+    let ring = || [count(1), count(4), point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(0.0, 0.0)].concat();
+    let shapes = match geometry.subtype {
+        Some(GeometrySubtype::Point) => vec![wkb(1, point(1.0, 1.0)), wkb(1, point(2.0, 2.0))],
+        None => vec![wkb(1, point(1.0, 1.0)), wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat()), wkb(1, point(2.0, 2.0))],
+        Some(GeometrySubtype::Linestring) => vec![wkb(2, line())],
+        Some(GeometrySubtype::Polygon) => vec![wkb(3, ring())],
+        Some(GeometrySubtype::Multipoint) => vec![wkb(4, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+        Some(GeometrySubtype::Multilinestring) => vec![wkb(5, [count(1), wkb(2, line())].concat())],
+        Some(GeometrySubtype::Multipolygon) => vec![wkb(6, [count(1), wkb(3, ring())].concat())],
+        Some(GeometrySubtype::Geometrycollection) => vec![wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+    };
+    let srid = u32::try_from(geometry.srid.unwrap_or(0)).unwrap_or(0).to_le_bytes();
+    shapes.into_iter().map(|shape| Js::Geometry([srid.to_vec(), shape].concat())).collect()
 }
 
 /// One value as it is bound, as a driver that binds nothing writes it into the statement's text,
@@ -704,6 +867,10 @@ fn bound(js: &Js, hint: Option<(u8, bool)>, hinted: bool) -> Bound {
         Js::Bytes(b) => {
             let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
             Bound { value: My::Bytes(b.to_vec()), literal: format!("X'{hex}'"), shown: format!("x'{hex}'") }
+        }
+        Js::Geometry(b) => {
+            let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            Bound { value: My::Bytes(b.clone()), literal: format!("X'{hex}'"), shown: format!("a geometry x'{hex}'") }
         }
         Js::Date(y, m, d, h) => Bound { value: My::Date(*y, *m, *d, *h, 0, 0, 0), literal: format!("'{y:04}-{m:02}-{d:02} {h:02}:00:00.000'"), shown: format!("Date {y:04}-{m:02}-{d:02} {h:02}:00:00") },
     }
@@ -987,7 +1154,12 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                     // The rows are checked as they come, so a statement that returns rows without end
                     // holds none of them.
                     let mut found: Vec<String> = Vec::new();
+                    // The pairs of columns whose values differed in some row.
+                    let mut unequal: HashSet<(usize, usize)> = HashSet::new();
                     let mut each = |returned: &[Returned], row: &[My]| {
+                        for i in 0..row.len() {
+                            unequal.extend((i + 1..row.len()).filter(|&j| row[i] != row[j]).map(|j| (i, j)));
+                        }
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
                             match row.get(i) {
@@ -1038,18 +1210,28 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         _ if killed => tally.timed_out += 1,
                         Ok((returned, rows)) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, rows) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {rows} rows with ({shown})"));
                             }
                             if returned.len() != columns.len() {
                                 problems.push(format!("{file}: typed with {} column(s), returned {} with ({shown})", columns.len(), returned.len()));
                             }
-                            for (col, returned) in columns.iter().zip(&returned) {
-                                let name = col["name"].as_str().unwrap_or("?");
-                                if returned.name != name {
-                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", returned.name));
+                            let names: Vec<&str> = columns.iter().map(|col| col["name"].as_str().unwrap_or("?")).collect();
+                            for (i, (col, came)) in columns.iter().zip(&returned).enumerate() {
+                                let name = names[i];
+                                // MySQL before 26.10 names a column by the alias of a later one where
+                                // both select the same expression of a derived table or a view and the
+                                // result goes through a temporary table (its bug 120918): the later
+                                // column keeps its alias, and the two come back under one name, with
+                                // the same value in every row.
+                                let later = server.version < 261000 && names.iter().zip(&returned).enumerate().skip(i + 1).any(|(j, (n, r))| *n == came.name && r.name == *n && !unequal.contains(&(i, j)));
+                                if came.name != name && later {
+                                    notes.push(format!("{file}: column {name} came back named {} with ({shown}), the alias of a later column, which keeps it: MySQL's bug 120918, fixed in MySQL 26.10", came.name));
+                                } else if came.name != name {
+                                    problems.push(format!("{file}: column {name} came back named {} with ({shown})", came.name));
                                 }
-                                if let Some(why) = type_contradiction(&col["type"], returned.code, returned.charset) {
+                                if let Some(why) = type_contradiction(&col["type"], came.code, came.charset) {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }
                             }
@@ -1062,39 +1244,66 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             // A NULL the engine let a parameter take, which the server refuses
                             // as a NOT NULL column's or a CHECK's, is a parameter typed nullable
                             // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // each of them given values of its pool writes a row, as on Postgres
+                            // ([`crate::seed::blamed_values`]); then each that is refused alone, the
+                            // others given those values, is named.
                             if refused {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).is_some_and(|b| b.value == My::NULL) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|b| b.value != My::NULL))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<Bound> {
+                                let widest = nulls.iter().map(|&i| pools[i].iter().filter(|b| b.value != My::NULL).count()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<Bound> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        if let Some(value) = pools[i].iter().find(|b| b.value != My::NULL) {
-                                            other[i] = value.clone();
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&Bound> = pools.get(i).map(|p| p.iter().filter(|b| b.value != My::NULL).collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
                                         }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
-                                // Whether the run with these values is refused so; `None` where the timeout stopped it.
-                                let mut tries: Vec<Vec<Bound>> = Vec::new();
-                                if !nulls.is_empty() {
-                                    tries.push(filled(None));
-                                    if nulls.len() > 1 {
-                                        tries.extend(nulls.iter().map(|&i| filled(Some(i))));
-                                    }
-                                }
-                                // Each try's refusal, `Some(None)` where it was not refused so; `None` where the timeout stopped it.
+                                // The NULLs given values, each pool's in turn, blamed as on Postgres
+                                // ([`Fill`]); then each NULL alone, with the values that blamed them.
+                                // Each run sits in a savepoint of its own, so that none sees what one
+                                // before it wrote. MySQL names the column or the constraint in its
+                                // message.
+                                let before = format!("{} ({})", e.message, e.code);
+                                let mut fills: Vec<Fill> = Vec::new();
+                                // Each NULL's refusal alone: `Some(None)` where it was not refused so, `None` where the timeout stopped it.
                                 let mut answers: Vec<Option<Option<String>>> = Vec::new();
-                                for other in &tries {
-                                    // Past the first, a try is needed only where the first was not refused.
-                                    if answers.first().is_some_and(|a| a.as_ref().is_none_or(Option::is_some)) {
-                                        break;
-                                    }
+                                let mut ran: Option<usize> = None;
+                                // The next NULL to try alone, by its place in `nulls`.
+                                let mut alone = 0;
+                                let mut k = 0;
+                                // Whether the try with every parameter at a fresh value has had its
+                                // control ([`crate::seed::try_fresh`]): those values with the NULLs kept.
+                                let mut controlled = false;
+                                while !nulls.is_empty() {
+                                    // The tries with values, then, once they say which values, each NULL alone.
+                                    let control = ran.is_none() && k == widest && !controlled;
+                                    let other = if ran.is_none() {
+                                        if k > widest || (k == widest && !crate::seed::try_fresh(&fills)) {
+                                            break;
+                                        }
+                                        let mut other = filled(None, k);
+                                        if control {
+                                            for &i in &nulls {
+                                                other[i] = values[i].clone();
+                                            }
+                                        }
+                                        other
+                                    } else {
+                                        let Some(&i) = nulls.get(alone) else { break };
+                                        alone += 1;
+                                        filled(Some(i), ran.unwrap_or(0))
+                                    };
                                     let mut none = |_: &[Returned], _: &[My]| {};
-                                    let literal = literal_of(other);
+                                    let literal = literal_of(&other);
+                                    state.conn.query_drop("SAVEPOINT b").await.map_err(|e| e.to_string())?;
                                     let (again, killed) = {
                                         let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<Returned>, usize), mysql_async::Error>> + '_>> = match statement {
-                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(other), &mut none)),
+                                            Some(statement) => Box::pin(execute(&mut state.conn, statement, bind(&other), &mut none)),
                                             None => Box::pin(query(&mut state.conn, &literal, &mut none)),
                                         };
                                         match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut run).await {
@@ -1107,17 +1316,44 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                     };
                                     if killed {
                                         let _ = state.conn.query_drop("DO 0").await;
-                                        answers.push(None);
-                                    } else {
-                                        answers.push(Some(match &again {
-                                            Err(mysql_async::Error::Server(e)) if refuses_null(e.code) => Some(format!("{} ({})", e.message, e.code)),
-                                            _ => None,
-                                        }));
+                                    }
+                                    let wrote = again.is_ok() && state.conn.affected_rows() > 0;
+                                    // A savepoint a run's end of the transaction took with it is no matter here.
+                                    let _ = state.conn.query_drop("ROLLBACK TO SAVEPOINT b").await;
+                                    let refusal = match &again {
+                                        Err(mysql_async::Error::Server(f)) if !killed && refuses_null(f.code) => Some(format!("{} ({})", f.message, f.code)),
+                                        _ => None,
+                                    };
+                                    if ran.is_some() {
+                                        answers.push(if killed { None } else { Some(refusal) });
+                                        continue;
+                                    }
+                                    if control {
+                                        controlled = true;
+                                        if killed || refusal.as_deref() != Some(before.as_str()) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let fill = match &again {
+                                        _ if killed => Fill::Nothing,
+                                        Ok(_) if wrote => Fill::Wrote,
+                                        Err(_) if refusal.as_deref() == Some(before.as_str()) => Fill::Refused,
+                                        _ => Fill::Nothing,
+                                    };
+                                    fills.push(fill);
+                                    k += 1;
+                                    let decided = fill == Fill::Refused || k > widest || (k == widest && !crate::seed::try_fresh(&fills));
+                                    if decided {
+                                        ran = crate::seed::blamed_values(&fills);
+                                        if ran.is_none() || nulls.len() == 1 {
+                                            break;
+                                        }
                                     }
                                 }
-                                if answers.first() == Some(&Some(None)) {
+                                if ran.is_some() {
                                     for (k, &i) in nulls.iter().enumerate() {
-                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k + 1).cloned().flatten().flatten() };
+                                        let why = if nulls.len() == 1 { Some(format!("{} ({})", e.message, e.code)) } else { answers.get(k).cloned().flatten().flatten() };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }
@@ -1273,7 +1509,8 @@ fn type_contradiction(ty: &Value, code: u8, charset: u16) -> Option<String> {
 /// none of the labels or the literals its type lists, a number or a day outside its type's bounds, text or
 /// bytes of another length than the size says (text counted in the unit the size names, in the
 /// session's UTF-8), a BIT of n bits in other than its (n + 7) / 8 bytes, a DECIMAL of more digits
-/// than its precision or scale, or a time finer than its tick. The text protocol sends each
+/// than its precision or scale, a time finer than its tick, or a geometry of another shape or
+/// SRID than its type fixes. The text protocol sends each
 /// value as its text, and the binary one a number as itself, a DATETIME, a TIMESTAMP or a TIME as
 /// its parts and anything else as bytes.
 fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
@@ -1311,6 +1548,11 @@ fn value_contradiction(ty: &Type, value: &My) -> Option<String> {
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }), My::Date(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::Duration(DurationType { tick: Some(tick), .. }), My::Time(.., micros)) => micros_contradiction(tick, *micros),
         (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), My::Bytes(_)) => fraction_contradiction(tick, text()?),
+        // MySQL sends a geometry as its SRID in four bytes, least significant first, then its WKB.
+        (Kind::Geometry(geometry), My::Bytes(bytes)) => {
+            let srid = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+            crate::seed::geometry_contradiction(geometry, Some(srid), bytes.get(4..)?)
+        }
         _ => None,
     }
 }
@@ -1377,127 +1619,16 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
     (fraction.chars().all(|c| c.is_ascii_digit()) && fraction.len() > allowed).then(|| format!("ticking by {tick} holds {text}"))
 }
 
-/// Why a scalar inside a document contradicts its type's narrowing, if it does: a string longer
-/// than its text's size, bytes (`"base64:type15:…"`) of another length, a BIT of n bits in other
-/// than its (n + 7) / 8 bytes (`"base64:type16:…"`), a time finer than its tick,
-/// or a DECIMAL of more digits than its type's, read where the number survives a double (a
-/// precision of at most 15 digits).
-fn scalar_contradiction(ty: &Type, json: &Value) -> Option<String> {
-    match (&ty.kind, json) {
-        (Kind::Text(TextType { size: Some(size), .. }), Value::String(text)) => {
-            let (n, unit) = text_length(size, text);
-            length_contradiction(size, n, unit)
-        }
-        (Kind::Bytes(BytesType { size: Some(size), .. }), Value::String(text)) => length_contradiction(size, base64_length(text)?, "bytes"),
-        (Kind::Array(ArrayType { size: Some(Size { exact: Some(n), .. }), .. }), Value::String(text)) if ty.label.as_deref() == Some("bit") => {
-            let len = base64_length(text)?;
-            (len != n.div_ceil(8)).then(|| format!("typed a BIT of {n} bits holds {len} bytes"))
-        }
-        (Kind::Decimal(decimal @ DecimalType { precision: Some(p), .. }), Value::Number(n)) if *p <= 15 => decimal_contradiction(decimal, &n.to_string()),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), Value::String(text)) => fraction_contradiction(tick, text),
-        _ => None,
-    }
-}
 
-/// How many bytes a document's `"base64:type<code>:…"` holds.
-fn base64_length(text: &str) -> Option<u64> {
-    let encoded: String = text.strip_prefix("base64:")?.split_once(':')?.1.chars().filter(|c| !c.is_whitespace()).collect();
-    Some((encoded.len() / 4 * 3 - encoded.chars().rev().take_while(|&c| c == '=').count()) as u64)
-}
-
-/// Why a JSON document contradicts the type the engine gave it, if it does: a null where the type
-/// has none, a missing key, or a value of another JSON type than its field's.
+/// Why a JSON document contradicts the schema the engine gave it, if it does ([`schema_contradiction`]),
+/// but for the JSON null at the top of a document whose place may hold SQL's NULL, which a document
+/// writes alike.
 fn json_contradiction(ty: &Value, json: &Value, nullable: bool, path: &str) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
-    document_contradiction(&ty, json, nullable, path)
-}
-
-fn document_contradiction(ty: &Type, json: &Value, nullable: bool, path: &str) -> Option<String> {
-    let at = if path.is_empty() { "the top".to_string() } else { path.to_string() };
-    match &ty.kind {
-        // A JSON column a CHECK holds to a JSON Schema: the value is one the engine's schema
-        // admits, a JSON null included, unless the place may hold SQL's NULL, which a document
-        // writes alike.
-        Kind::Json(JsonType { schema: Some(_), .. }) => {
-            let schema = ty.schema().unwrap_or(Value::Bool(true));
-            return (!(json.is_null() && nullable) && !reylo_engine_core::schema_type::admits(&schema, json)).then(|| format!("holds {json} at {at}, which the schema {schema} does not admit"));
-        }
-        // What a statement built: its content, at the top of the document.
-        Kind::Json(JsonType { content: Some(content), .. }) => return document_contradiction(&content.ty, json, nullable || content.nullable, path),
-        // Any JSON, of whatever kind, but inside a document JSON's null is a null, which a place
-        // typed non-null does not hold; at the top it is a value.
-        Kind::Json(_) => return (json.is_null() && !nullable && !path.is_empty()).then(|| format!("has a null at {at}, typed non-null")),
-        Kind::Unknown => return None,
-        _ => {}
+    if json.is_null() && nullable {
+        return None;
     }
-    if json.is_null() {
-        return (!nullable).then(|| format!("has a null at {at}, typed non-null"));
-    }
-    let kind = match json {
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "a list",
-        _ => "an object",
-    };
-    match &ty.kind {
-        Kind::Struct(record) => {
-            let Some(object) = json.as_object() else { return Some(format!("holds {kind} at {at}, typed an object")) };
-            for f in &record.fields {
-                let Some(value) = object.get(&f.name) else { return Some(format!("has no key {path}.{}", f.name)) };
-                if let Some(why) = document_contradiction(&f.ty, value, f.nullable, &format!("{path}.{}", f.name)) {
-                    return Some(why);
-                }
-            }
-            None
-        }
-        // A BIT is written inside a document as its bytes, `"base64:type16:…"`, and a SET as its
-        // members joined by commas (the spec's facts).
-        Kind::Array(array) if ty.label.as_deref() != Some("bit") && !array.distinct => {
-            let Some(items) = json.as_array() else { return Some(format!("holds {kind} at {at}, typed a list")) };
-            items.iter().enumerate().find_map(|(i, item)| document_contradiction(&array.element.ty, item, array.element.nullable, &format!("{path}[{i}]")))
-        }
-        // What a driver finds in the parsed document: MySQL writes a number for its numbers, a
-        // string for its text, dates, times and bytes, and true or false for a truth value.
-        _ => {
-            let mut wanted = Vec::new();
-            for m in ty.members() {
-                wanted.push(match &m.kind {
-                    Kind::Boolean(_) => "a boolean",
-                    Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) => "a number",
-                    Kind::Text(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Bytes(_) => "a string",
-                    Kind::Array(a) if a.distinct => "a string",
-                    Kind::Array(_) if m.label.as_deref() == Some("bit") => "a string",
-                    _ => return None,
-                });
-            }
-            if !wanted.contains(&kind) {
-                return Some(format!("holds {kind} at {at}, typed {}", ty.short()));
-            }
-            if !ty.members().iter().any(|m| written_form(m, json)) {
-                return Some(format!("holds {json} at {at}, typed {}", ty.short()));
-            }
-            scalar_contradiction(ty, json).map(|why| format!("{why} at {at}"))
-        }
-    }
-}
-
-/// Whether a scalar inside a document is of the form MySQL writes a value of the type in there: an
-/// integer as a JSON integer, a DATE as `2026-01-01`, a DATETIME and a TIMESTAMP as `2026-01-01
-/// 12:00:00.000000`, a TIME as `-06:59:59.000000`, and any other type as the JSON type it is
-/// written as.
-fn written_form(ty: &Type, json: &Value) -> bool {
-    static FORMS: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
-    let [date, datetime, time] = FORMS.get_or_init(|| [r"^\d{4}-\d{2}-\d{2}$", r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$", r"^-?\d{2,}:\d{2}:\d{2}(\.\d+)?$"].map(|form| regex::Regex::new(form).expect("a form is a valid expression")));
-    match &ty.kind {
-        Kind::Boolean(_) => json.is_boolean(),
-        Kind::Integer(_) => json.is_i64() || json.is_u64(),
-        Kind::Float(_) | Kind::Decimal(_) => json.is_number(),
-        Kind::Date(_) => json.as_str().is_some_and(|text| date.is_match(text)),
-        Kind::DateTime(_) | Kind::Instant(_) => json.as_str().is_some_and(|text| datetime.is_match(text)),
-        Kind::Duration(_) => json.as_str().is_some_and(|text| time.is_match(text)),
-        _ => json.is_string(),
-    }
+    schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path, false)
 }
 
 #[cfg(test)]
@@ -1506,7 +1637,7 @@ mod tests {
     use serde_json::json;
 
     fn column(data_type: &str, column_type: &str) -> Column {
-        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0 }
+        Column { name: "c".into(), data_type: data_type.into(), unsigned: column_type.contains("unsigned"), labels: labels(column_type), nullable: true, generated: false, auto_increment: false, precision: 30, scale: 20, length: 10, fraction: 0, srid: None }
     }
 
     #[test]
@@ -1581,7 +1712,7 @@ mod tests {
         assert_eq!(type_contradiction(&bigint, 5, 63).as_deref(), Some("typed int8 came back as number (protocol type 5)"));
         assert_eq!(type_contradiction(&json!({ "kind": "text", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
         assert_eq!(type_contradiction(&date, 12, 63).as_deref(), Some("typed date came back as timestamp (protocol type 12)"));
-        assert_eq!(type_contradiction(&json!({ "kind": "json", "content": { "type": { "kind": "struct", "fields": [] } } }), 245, 63), None);
+        assert_eq!(type_contradiction(&json!({ "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object" } }), 245, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "json" }), 251, 63).as_deref(), Some("typed json came back as bytea (protocol type 251)"));
         // Either of two types.
         assert_eq!(type_contradiction(&either(vec![bigint.clone(), double.clone()]), 5, 63), None);
@@ -1600,6 +1731,25 @@ mod tests {
         // The NULL type carries no value, and an unknown type claims nothing.
         assert_eq!(type_contradiction(&bigint, 6, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "unknown" }), 8, 63), None);
+    }
+
+    #[test]
+    fn a_geometry_is_held_against_the_shape_and_srid_its_column_declares() {
+        let ty = |json: Value| serde_json::from_value::<Type>(json).unwrap();
+        // POINT(1 2) under SRID 4326: the SRID's four bytes, then its WKB, least significant first.
+        let mut point = 4326u32.to_le_bytes().to_vec();
+        point.extend([1, 1, 0, 0, 0]);
+        point.extend(1f64.to_le_bytes());
+        point.extend(2f64.to_le_bytes());
+        let point = My::Bytes(point);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "label": "point" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "label": "geometry" })), &point), None);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 3857, "label": "geometry" })), &point).as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "subtype": "linestring", "label": "linestring" })), &point).as_deref(), Some("typed a Linestring holds a Point"));
+        // A GEOMCOLLECTION column keeps a MultiPoint as it is, so its type claims no shape.
+        let mut multipoint = 0u32.to_le_bytes().to_vec();
+        multipoint.extend([1, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(value_contradiction(&ty(json!({ "kind": "geometry", "srid": 0, "label": "geomcollection" })), &My::Bytes(multipoint)), None);
     }
 
     #[test]
@@ -1650,65 +1800,50 @@ mod tests {
         assert_eq!(value_contradiction(&time, &My::Time(true, 34, 22, 59, 59, 0)), None);
         assert!(value_contradiction(&time, &My::Time(false, 0, 12, 0, 0, 500_000)).is_some());
         assert_eq!(value_contradiction(&time, &bytes("-838:59:59")), None);
-        // Inside a document: MySQL writes six fractional digits, and bytes in base64.
-        assert_eq!(scalar_contradiction(&datetime, &json!("2026-01-01 12:00:00.123000")), None);
-        assert!(scalar_contradiction(&datetime, &json!("2026-01-01 12:00:00.123400")).is_some());
-        assert_eq!(scalar_contradiction(&binary, &json!("base64:type254:YQAA")), None);
-        assert!(scalar_contradiction(&binary, &json!("base64:type254:YQ==")).is_some());
-        let bit8 = ty(json!({ "kind": "array", "size": { "exact": 8 }, "label": "bit", "element": { "type": { "kind": "boolean" } } }));
-        assert_eq!(scalar_contradiction(&bit8, &json!("base64:type16:QQ==")), None);
-        assert_eq!(scalar_contradiction(&bit8, &json!("base64:type16:NjU=")).as_deref(), Some("typed a BIT of 8 bits holds 2 bytes"));
-        assert!(scalar_contradiction(&varchar, &json!("abc")).is_some());
-        assert_eq!(scalar_contradiction(&decimal, &json!(99.5)), None);
-        assert!(scalar_contradiction(&decimal, &json!(99.125)).is_some());
     }
 
     #[test]
-    fn a_json_document_is_held_against_its_shape() {
-        let shape = json!({ "kind": "json", "label": "json", "content": { "type": { "kind": "struct", "fields": [
+    fn a_json_document_is_held_against_its_schema() {
+        // The type an analysis writes for a document of `content` MySQL built.
+        let written = |content: Value| serde_json::to_value(Type::json_of(reylo_engine_core::types::Slot::non_null(serde_json::from_value(content).unwrap())).with_documents_written(reylo_engine_core::dialect::Dialect::Mysql, &|_| None)).unwrap();
+        let shape = written(json!({ "kind": "struct", "fields": [
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" } },
             { "name": "ok", "type": { "kind": "boolean" }, "nullable": true },
             { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "varchar" } } } },
-        ] } } });
+        ] }));
         let check = |document: Value| json_contradiction(&shape, &document, false, "");
         assert_eq!(check(json!({ "id": 1, "ok": null, "tags": ["a"] })), None);
         assert_eq!(check(json!({ "id": null, "ok": true, "tags": [] })).as_deref(), Some("has a null at .id, typed non-null"));
-        assert_eq!(check(json!({ "id": "1", "ok": true, "tags": [] })).as_deref(), Some("holds a string at .id, typed int"));
-        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })).as_deref(), Some("holds a number at .ok, typed boolean"));
-        let either = json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] });
+        assert_eq!(check(json!({ "id": "1", "ok": true, "tags": [] })).as_deref(), Some(r#"holds "1" at .id, typed int32"#));
+        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })).as_deref(), Some("holds 1 at .ok, typed boolean?"));
+        let either = written(json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] }));
         assert_eq!(json_contradiction(&either, &json!(true), false, ".ok"), None);
         assert_eq!(json_contradiction(&either, &json!(1), false, ".ok"), None);
-        assert_eq!(json_contradiction(&either, &json!("1"), false, ".ok").as_deref(), Some("holds a string at .ok, typed boolean | bigint"));
+        assert_eq!(json_contradiction(&either, &json!("1"), false, ".ok").as_deref(), Some(r#"holds "1" at .ok, typed boolean | int64"#));
         assert_eq!(check(json!({ "id": 1, "ok": true, "tags": [null] })).as_deref(), Some("has a null at .tags[0], typed non-null"));
         assert_eq!(check(json!({ "id": 1, "ok": true })).as_deref(), Some("has no key .tags"));
-        assert_eq!(check(json!([1])).as_deref(), Some("holds a list at the top, typed an object"));
+        assert!(check(json!([1])).is_some_and(|why| why.starts_with("holds [1] at the top, typed {")));
         assert_eq!(check(Value::Null).as_deref(), Some("has a null at the top, typed non-null"));
         assert_eq!(json_contradiction(&shape, &Value::Null, true, ""), None);
-        // Any JSON inside a document is held to its place's nullability, JSON's null being a null
-        // there; at the top it is a value.
-        let any = json!({ "kind": "struct", "fields": [
-            { "name": "p", "type": { "kind": "json", "label": "json" } },
-            { "name": "q", "type": { "kind": "json", "label": "json" }, "nullable": true },
-        ] });
-        assert_eq!(json_contradiction(&any, &json!({ "p": null, "q": null }), false, "").as_deref(), Some("has a null at .p, typed non-null"));
-        assert_eq!(json_contradiction(&any, &json!({ "p": [null], "q": null }), false, ""), None);
-        assert_eq!(json_contradiction(&json!({ "kind": "json", "label": "json" }), &Value::Null, false, ""), None);
-        // An integer is a JSON integer, and a date and a time the text MySQL writes for one.
-        let int = json!({ "kind": "integer", "bits": 32, "label": "int" });
-        assert_eq!(json_contradiction(&int, &json!(1.5), false, ".n").as_deref(), Some("holds 1.5 at .n, typed int"));
-        assert_eq!(json_contradiction(&int, &json!(18446744073709551615u64), false, ".n"), None);
+        // Any JSON inside a document is any JSON value, JSON's null among them.
+        let any = written(json!({ "kind": "struct", "fields": [{ "name": "p", "type": { "kind": "json", "label": "json" } }] }));
+        assert_eq!(json_contradiction(&any, &json!({ "p": null }), false, ""), None);
+        // An integer is a JSON integer between its bounds, and a date and a time the text MySQL writes for one.
+        let leaf = |ty: Value, value: Value| json_contradiction(&written(ty), &value, false, ".n");
+        assert_eq!(leaf(json!({ "kind": "integer", "bits": 32, "label": "int" }), json!(1.5)).as_deref(), Some("holds 1.5 at .n, typed int32"));
+        assert_eq!(leaf(json!({ "kind": "integer", "bits": 64, "unsigned": true, "label": "bigint" }), json!(18446744073709551615u64)), None);
         let date = json!({ "kind": "date", "label": "date" });
         for text in ["2026-01-01", "0000-00-00", "2026-00-00"] {
-            assert_eq!(json_contradiction(&date, &json!(text), false, ".d"), None, "{text}");
+            assert_eq!(leaf(date.clone(), json!(text)), None, "{text}");
         }
-        assert!(json_contradiction(&date, &json!("2026-01-01 00:00:00.000000"), false, ".d").is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at .d, typed"#)));
+        assert!(leaf(date, json!("2026-01-01 00:00:00.000000")).is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at .n, typed"#)));
         let datetime = json!({ "kind": "datetime", "tick": "1/1000000", "label": "datetime" });
-        assert_eq!(json_contradiction(&datetime, &json!("2026-01-01 12:00:00.500000"), false, ".t"), None);
-        assert!(json_contradiction(&datetime, &json!("2026-01-01"), false, ".t").is_some());
+        assert_eq!(leaf(datetime.clone(), json!("2026-01-01 12:00:00.500000")), None);
+        assert!(leaf(datetime, json!("2026-01-01")).is_some());
         let time = json!({ "kind": "duration", "max": "PT838H59M59S", "tick": "1", "label": "time" });
         for text in ["-06:59:59.000000", "838:59:59.000000", "12:00:00"] {
-            assert_eq!(json_contradiction(&time, &json!(text), false, ".t"), None, "{text}");
+            assert_eq!(leaf(time.clone(), json!(text)), None, "{text}");
         }
-        assert!(json_contradiction(&time, &json!("12:00"), false, ".t").is_some());
+        assert!(leaf(time, json!("12:00")).is_some());
     }
 }

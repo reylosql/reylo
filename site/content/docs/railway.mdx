@@ -62,7 +62,7 @@ npx reylo migrate deploy --dry-run --url "$DATABASE_PUBLIC_URL" -- npm run build
 A Next.js standalone build, or any image without your `node_modules`, has no `reylo` command. Copy it from Reylo's image, with your `reylo` directory:
 
 ```dockerfile title="Dockerfile"
-COPY --from=ghcr.io/reylosql/reylo:0.8.3 /usr/local/bin/reylo /usr/local/bin/reylo
+COPY --from=ghcr.io/reylosql/reylo:{{version}} /usr/local/bin/reylo /usr/local/bin/reylo
 COPY reylo/ reylo/
 ```
 

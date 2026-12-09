@@ -1,12 +1,12 @@
-array_agg.sql: one () -> { ids: json int[]? }
-array_agg_distinct_items.sql: one () -> { tags: json ({ n: int, tag: varchar(≤20)? })[]? }
-array_agg_empty.sql: one () -> { ids: json int[]? }
-array_agg_grouped.sql: many () -> { user_id: int, titles: json varchar(≤20)[] }
-array_agg_guarded.sql: one () -> { ids: json int[] }
+array_agg.sql: one () -> { ids: json int32[]? }
+array_agg_distinct_items.sql: one () -> { tags: json ({ n: int32, tag: string? })[]? }
+array_agg_empty.sql: one () -> { ids: json int32[]? }
+array_agg_grouped.sql: many () -> { user_id: int, titles: json string[] }
+array_agg_guarded.sql: one () -> { ids: json int32[] }
 array_agg_guarded_bad_cast.sql: one () -> { ids: text? }
-array_agg_guarded_cast.sql: one () -> { ids: json int[] }
+array_agg_guarded_cast.sql: one () -> { ids: json int32[] }
 array_agg_guarded_filled_array.sql: one () -> { ids: json? }
-array_agg_guarded_ifnull.sql: one () -> { ids: json int[] }
+array_agg_guarded_ifnull.sql: one () -> { ids: json int32[] }
 array_agg_guarded_null.sql: one () -> { ids: json? }
 array_agg_guarded_null_document.sql: one () -> { ids: json? }
 array_agg_guarded_null_then_array.sql: one () -> { ids: json? }
@@ -14,55 +14,55 @@ array_agg_guarded_number.sql: one () -> { ids: text }
 array_agg_guarded_object.sql: one () -> { ids: json? }
 array_agg_guarded_param.sql: one (fallback: json) -> { ids: unknown? } !! reylo20: MySQL takes the parameter :fallback as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in :fallback::json.
 array_agg_guarded_string.sql: one () -> { ids: text }
-array_agg_guarded_two.sql: one () -> { ids: json int[] }
+array_agg_guarded_two.sql: one () -> { ids: json int32[] }
 array_agg_literal.sql: many () -> { l: json boolean[] }
-array_agg_nullable_items.sql: one () -> { emails: json varchar(≤40)?[]? }
-array_agg_objects.sql: one () -> { list: json ({ id: int, name: varchar(≤20) })[]? }
-array_agg_of_json_column.sql: one () -> { docs: json json?[]?, wrapped: json ({ doc: json? })[]? }
-array_agg_ordered_subquery.sql: many () -> { titles: json varchar(≤20)[] }
-array_agg_placeholder_passed.sql: one (p: decimal) -> { l: json (bigint | double | decimal | text?)[]? }
-array_agg_truth.sql: one () -> { l: json (boolean | bigint)[]? }
-array_agg_truth_buffered.sql: one () -> { l: json (boolean | bigint)[]? }
+array_agg_nullable_items.sql: one () -> { emails: json string?[]? }
+array_agg_objects.sql: one () -> { list: json ({ id: int32, name: string })[]? }
+array_agg_of_json_column.sql: one () -> { docs: json any[]?, wrapped: json ({ doc: any })[]? }
+array_agg_ordered_subquery.sql: many () -> { titles: json string[] }
+array_agg_placeholder_passed.sql: one (p: decimal) -> { l: json ((int64 | number(double) | number(decimal) | string)?)[]? }
+array_agg_truth.sql: one () -> { l: json (boolean | int64)[]? }
+array_agg_truth_buffered.sql: one () -> { l: json (boolean | int64)[]? }
 array_agg_truth_cast.sql: many () -> { l: json boolean[] }
-array_agg_truth_join.sql: many () -> { l: json (boolean | bigint)[] }
+array_agg_truth_join.sql: many () -> { l: json (boolean | int64)[] }
 array_agg_truth_object.sql: many () -> { l: json ({ t: boolean })[] }
-array_agg_truth_window.sql: many () -> { l: json (boolean | bigint)[] }
-array_agg_window.sql: many () -> { ids: json int[] }
-cast_as_json.sql: many () -> { o: json { id: int }, n: json? }
+array_agg_truth_window.sql: many () -> { l: json (boolean | int64)[] }
+array_agg_window.sql: many () -> { ids: json int32[] }
+cast_as_json.sql: many () -> { o: json { id: int32 }, n: json? }
 json_array_literal.sql: many () -> { a: json?, none: json? }
 json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, changed: json?, removed: json?, k: json?, q: varchar?, u: varchar? }
 json_objectagg.sql: one () -> { by_name: json? }
-json_table_column.sql: many () -> { a: int?, o: json { a: int? } }
-many_constructors.sql: many () -> { a: json { a: int }, b: json { b: int }, c: json { c: int }, d: json { d: int }?, e: json { e: int }?, f: json { f: int }?, g: json { g: int }?, h: json { h: int }?, i: json { i: int }?, j: json { j: int }?, k: json? }
-nested_fetch.sql: at_most_one (id: int32) -> { id: int, posts: json ({ id: int, title: varchar(≤20), tag: varchar(≤20)? })[], meta: json { email: varchar(≤40)?, flag: tinyint(1) } }
-nested_fetch_empty.sql: many () -> { id: int, posts: json ({ id: int, title: varchar(≤20) })[] }
-nested_fetch_grouped.sql: many () -> { id: int, posts: json int[]? }
-nested_fetch_having.sql: many () -> { id: int, posts: json int[]? }
-nested_fetch_limit.sql: many () -> { id: int, posts: json int[]? }
-nested_fetch_offset.sql: many () -> { id: int, posts: json int[]? }
-nested_fetch_unguarded.sql: many () -> { id: int, posts: json ({ id: int })[]? }
-nested_in_object.sql: many () -> { o: json { id: int, posts: ({ id: int })[], n: bigint, first: unknown? } }
-nested_object_first.sql: many () -> { id: int, first: json { id: int, title: varchar(≤20) }? }
-nested_two_levels.sql: many () -> { o: json { id: int, posts: ({ id: int, author: { name: varchar(≤20) }? })[] } }
-object_aggregate_field.sql: one () -> { o: json { n: bigint, max: int?, names: varchar(≤20)[]? } }
-object_alias_of_column.sql: many () -> { o: varchar(≤20), name: json { id: int } }
-object_array_value.sql: many () -> { o: json { id: int, pair: json? } }
+json_table_column.sql: many () -> { a: int?, o: json { a: int32? } }
+many_constructors.sql: many () -> { a: json { a: int32 }, b: json { b: int32 }, c: json { c: int32 }, d: json { d: int32 }?, e: json { e: int32 }?, f: json { f: int32 }?, g: json { g: int32 }?, h: json { h: int32 }?, i: json { i: int32 }?, j: json { j: int32 }?, k: json? }
+nested_fetch.sql: at_most_one (id: int32) -> { id: int, posts: json ({ id: int32, title: string, tag: string? })[], meta: json { email: string?, flag: int8 } }
+nested_fetch_empty.sql: many () -> { id: int, posts: json ({ id: int32, title: string })[] }
+nested_fetch_grouped.sql: many () -> { id: int, posts: json int32[]? }
+nested_fetch_having.sql: many () -> { id: int, posts: json int32[]? }
+nested_fetch_limit.sql: many () -> { id: int, posts: json int32[]? }
+nested_fetch_offset.sql: many () -> { id: int, posts: json int32[]? }
+nested_fetch_unguarded.sql: many () -> { id: int, posts: json ({ id: int32 })[]? }
+nested_in_object.sql: many () -> { o: json { id: int32, posts: ({ id: int32 })[], n: int64, first: any } }
+nested_object_first.sql: many () -> { id: int, first: json { id: int32, title: string }? }
+nested_two_levels.sql: many () -> { o: json { id: int32, posts: ({ id: int32, author: { name: string }? })[] } }
+object_aggregate_field.sql: one () -> { o: json { n: int64, max: int32?, names: string[]? } }
+object_alias_of_column.sql: many () -> { o: varchar(≤20), name: json { id: int32 } }
+object_array_value.sql: many () -> { o: json { id: int32, pair: any } }
 object_backticked_constructor.sql: many () -> { o: json?, l: json? }
 object_case.sql: many () -> { o: json? }
-object_cast_text.sql: many () -> { o: json { a: json?, b: json?, c: json?, d: boolean } }
-object_cast_text_column.sql: many () -> { o: json { a: json? } }
-object_coalesce_other_type.sql: many () -> { o: json { n: varchar, m: varchar } }
-object_columns.sql: many () -> { o: json { id: int, name: varchar(≤20), email: varchar(≤40)? } }
-object_correlated_leaf.sql: many () -> { id: int, o: json { post: int, author: varchar(≤20), email: varchar(≤40)? }? }
-object_duplicate_key.sql: many () -> { o: json { id: int, id: varchar(≤40)? } } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
+object_cast_text.sql: many () -> { o: json { a: any, b: any, c: any, d: boolean } }
+object_cast_text_column.sql: many () -> { o: json { a: any } }
+object_coalesce_other_type.sql: many () -> { o: json { n: string, m: string } }
+object_columns.sql: many () -> { o: json { id: int32, name: string, email: string? } }
+object_correlated_leaf.sql: many () -> { id: int, o: json { post: int32, author: string, email: string? }? }
+object_duplicate_key.sql: many () -> { o: json { id: string? } } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
 object_dynamic_key.sql: many () -> { o: json? }
-object_every_type.sql: many () -> { o: json { flag: tinyint(1), score: decimal(10,2)?, ratio: double?, born: date?, seen: datetime?, at: time?, doc: json?, raw: varbinary(≤8)?, kind: enum?, bits: bit(boolean[8])?, y: year(0..2155)?, big: bigint?, tags: set{text}? } }
-object_expressions.sql: many () -> { o: json { next: bigint, upper: varchar?, len: bigint, half: decimal?, null: unknown?, one: bigint, text: varchar, now: datetime, sum: decimal? } }
-object_from_dual.sql: one () -> { o: json { one: bigint, t: boolean, n: unknown? } }
-object_geometry.sql: one () -> { o: json { pt: geometry? } }
-object_group.sql: many () -> { o: json { id: int, n: bigint, last: int? } }
-object_group_subquery.sql: one () -> { j: json { name: varchar(≤20), posts: bigint }? }
-object_group_subquery_limit.sql: one () -> { j: json { name: varchar(≤20), posts: bigint }? }
+object_every_type.sql: many () -> { o: json { flag: int8, score: number(decimal)?, ratio: number(double)?, born: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, seen: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, doc: any, raw: string(/^base64:type[0-9]+:/)?, kind: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string? } }
+object_expressions.sql: many () -> { o: json { next: int64, upper: string?, len: int64, half: number(decimal)?, null: any, one: int64, text: string, now: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), sum: number(decimal)? } }
+object_from_dual.sql: one () -> { o: json { one: int64, t: boolean, n: any } }
+object_geometry.sql: one () -> { o: json { pt: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
+object_group.sql: many () -> { o: json { id: int32, n: int64, last: int32? } }
+object_group_subquery.sql: one () -> { j: json { name: string, posts: int64 }? }
+object_group_subquery_limit.sql: one () -> { j: json { name: string, posts: int64 }? }
 object_guarded.sql: many () -> { first: json? }
 object_guarded_same_shape.sql: many () -> { first: json? }
 object_guarded_string.sql: many () -> { first: text }
@@ -70,36 +70,36 @@ object_if.sql: many () -> { o: json? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }
 object_in_with.sql: many () -> { o: json? }
-object_key_case.sql: many () -> { o: json { ID: int, id: varchar(≤20) } }
-object_left_join.sql: many () -> { o: json { user: int, post: int?, title: varchar(≤20)? } }
-object_nested.sql: many () -> { o: json { user: { id: int, name: varchar(≤20) }, meta: { email: varchar(≤40)? } } }
-object_null_literal_field.sql: many () -> { o: json { a: unknown?, b: bigint?, c: int? } }
-object_odd_arguments.sql: many () -> { o: json { a: int, b: varchar(≤20) }, none: json {  } }
-object_placeholder.sql: at_most_one (n: int32, s: varchar, id: int32) -> { o: json { n: bigint | double | decimal?, s: varchar?, id: int } }
-object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: int32, m: int32, t: time) -> { o: json { a: bigint | double | decimal | text?, b: bigint | double | decimal | text?, c: varchar?, d: text | date | datetime | time?, e: boolean | bigint | double | decimal | text?, f: bigint | double | decimal?, g: unknown? } }
-object_right_join.sql: many () -> { o: json { user: int?, post: int } }
+object_key_case.sql: many () -> { o: json { ID: int32, id: string } }
+object_left_join.sql: many () -> { o: json { user: int32, post: int32?, title: string? } }
+object_nested.sql: many () -> { o: json { user: { id: int32, name: string }, meta: { email: string? } } }
+object_null_literal_field.sql: many () -> { o: json { a: any, b: int64?, c: int32? } }
+object_odd_arguments.sql: many () -> { o: json { a: int32, b: string }, none: json {} }
+object_placeholder.sql: at_most_one (n: int32, s: varchar, id: int32) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, id: int32 } }
+object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: int32, m: int32, t: time) -> { o: json { a: (int64 | number(double) | number(decimal) | string)?, b: (int64 | number(double) | number(decimal) | string)?, c: string?, d: (string | string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) | string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/) | string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/))?, e: (boolean | int64 | number(double) | number(decimal) | string)?, f: (int64 | number(double) | number(decimal))?, g: any } }
+object_right_join.sql: many () -> { o: json { user: int32?, post: int32 } }
 object_through_function.sql: many () -> { merged: json?, inserted: json? }
-object_truth_all_aggregated.sql: one () -> { o: json { c: boolean?, n: bigint, l: boolean, t: boolean | bigint, both: boolean? } }
-object_truth_any_value.sql: many () -> { o: json { any_value: boolean | bigint } }
-object_truth_bang.sql: many () -> { o: json { bang: boolean | bigint, bang_sum: bigint } }
-object_truth_beside_aggregate.sql: many () -> { o: json { t: boolean | bigint, m: bigint?, c: boolean?, l: boolean } }
-object_truth_beside_list.sql: many () -> { o: json { t: boolean | bigint, titles: varchar(≤20)[] } }
-object_truth_beside_outer_aggregate.sql: many () -> { o: json { e: boolean | bigint, n: unknown? } }
-object_truth_beside_subquery.sql: many () -> { o: json { t: boolean, posts: ({ id: int, first: boolean })[] } }
-object_truth_beside_window.sql: many () -> { o: json { t: boolean | bigint, w: bigint } }
-object_truth_collate.sql: many () -> { o: json { collate: boolean?, whole: varchar? } }
-object_truth_functions.sql: many () -> { o: json { isnull: boolean | bigint, regexp_like: boolean | bigint, strcmp: boolean | bigint, json_valid: boolean | bigint?, json_contains: boolean | bigint?, length: bigint, bit_count: boolean | bigint } }
-object_truth_in_nested_object.sql: many () -> { o: json { o: { t: boolean }, m: bigint? } }
-object_truth_interval.sql: many () -> { o: json { interval: boolean | bigint } }
-object_truth_member.sql: many () -> { o: json { member: boolean | bigint? } }
-object_truth_numbers.sql: many () -> { o: json { if: bigint, case: bigint, coalesce: bigint, plus: bigint, flag: tinyint(1), cast: bigint, ifnull: bigint, nullif: bigint?, least: boolean | bigint, nested: boolean, minus: bigint } }
+object_truth_all_aggregated.sql: one () -> { o: json { c: boolean?, n: int64, l: boolean, t: boolean | int64, both: boolean? } }
+object_truth_any_value.sql: many () -> { o: json { any_value: boolean | int64 } }
+object_truth_bang.sql: many () -> { o: json { bang: boolean | int64, bang_sum: int64 } }
+object_truth_beside_aggregate.sql: many () -> { o: json { t: boolean | int64, m: int64?, c: boolean?, l: boolean } }
+object_truth_beside_list.sql: many () -> { o: json { t: boolean | int64, titles: string[] } }
+object_truth_beside_outer_aggregate.sql: many () -> { o: json { e: boolean | int64, n: any } }
+object_truth_beside_subquery.sql: many () -> { o: json { t: boolean, posts: ({ id: int32, first: boolean })[] } }
+object_truth_beside_window.sql: many () -> { o: json { t: boolean | int64, w: uint64 } }
+object_truth_collate.sql: many () -> { o: json { collate: boolean?, whole: string? } }
+object_truth_functions.sql: many () -> { o: json { isnull: boolean | int64, regexp_like: boolean | int64, strcmp: boolean | int64, json_valid: (boolean | int64)?, json_contains: (boolean | int64)?, length: int64, bit_count: boolean | int64 } }
+object_truth_in_nested_object.sql: many () -> { o: json { o: { t: boolean }, m: int64? } }
+object_truth_interval.sql: many () -> { o: json { interval: boolean | int64 } }
+object_truth_member.sql: many () -> { o: json { member: (boolean | int64)? } }
+object_truth_numbers.sql: many () -> { o: json { if: int64, case: int64, coalesce: int64, plus: int64, flag: int8, cast: int64, ifnull: int64, nullif: int64?, least: boolean | int64, nested: boolean, minus: int64 } }
 object_truth_operators.sql: many () -> { o: json { regexp: boolean, not_like: boolean, not_in: boolean, not_between: boolean, is_false: boolean, is_not_true: boolean, is_unknown: boolean, exists: boolean, in_sub: boolean?, unary_plus: boolean, tuple: boolean } }
-object_truth_quantified.sql: many () -> { o: json { any: boolean | bigint?, all: boolean | bigint? } }
+object_truth_quantified.sql: many () -> { o: json { any: (boolean | int64)?, all: (boolean | int64)? } }
 object_truth_sounds.sql: many () -> { o: json? }
-object_truth_subquery.sql: many () -> { o: json { sub: unknown?, max: bigint?, lit: unknown?, cmp: unknown?, count: boolean | bigint } }
+object_truth_subquery.sql: many () -> { o: json { sub: any, max: int64?, lit: any, cmp: any, count: boolean | int64 } }
 object_truth_values.sql: many () -> { o: json { lit: boolean, cmp: boolean, eq: boolean, in: boolean, not: boolean, and: boolean, or: boolean, xor: boolean, isnull: boolean, notnull: boolean, between: boolean, like: boolean, safe: boolean, istrue: boolean, ne: boolean } }
-object_two_same_alias.sql: many () -> { o: json { id: int }, o: json { name: varchar(≤20) } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
+object_two_same_alias.sql: many () -> { o: json { id: int32 }, o: json { name: string } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
-object_window.sql: many () -> { o: json { id: int, rank: bigint, previous: boolean | int? } }
-repeated_key.sql: one () -> { v: json { a: bigint, a: unknown? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+object_window.sql: many () -> { o: json { id: int32, rank: uint64, previous: (boolean | int32)? } }
+repeated_key.sql: one () -> { v: json { a: any } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 scalar_guarded_by_object.sql: one () -> { o: text? }

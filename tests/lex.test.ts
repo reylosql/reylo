@@ -18,6 +18,11 @@ test("the engine's lexer answers alike through its long-lived child and its one-
     ["select 'C:\\', :x, \"\\\", :y -- :v\n", "sqlite", ["x", "y"]],
     ["select id /* see /* below */, :x -- */", "sqlite", ["x"]],
     ["select [a'b] as x, :p as p, [c'd?] as y, [n:m] from t where z = :z", "sqlite", ["p", "z"]],
+    ["merge t using s on t.id = s.id when matched then update set v = :v output $action, inserted.[a:b], @@rowcount, $12.50, geography::Point(:lat, 1, 4326);", "sqlserver", ["v", "lat"]],
+    ["select @a$b#c, @g.STDistance(@h) from t", "sqlserver", ["a$b#c", "g", "h"]],
+    ["declare @since datetime2 = dateadd(day, -@days, sysutcdatetime()), @t table (id int); select id from orders where placed_at > @since and user_id = @user", "sqlserver", ["days", "user"]],
+    ["declare @a int = case when @flag = 1 then 2 else 3 end, @b int = 4; select @b as b", "sqlserver", ["flag"]],
+    ["select [a]]:b] as x, N'it''s :y', e'\\' as z, :p from [t]", "sqlserver", ["p"]],
     ["SELECT {id:UInt64}, { since : DateTime64(3, 'UTC') }, {e:Enum8('}' = 1, 'it\\'s' = 2)}, c ? a :b, doc.a.:Int64, m[:k], {x}, {1:UInt8}, {id:UInt64} FROM t", "clickhouse", ["id", "since", "e"]],
     ["SELECT :id::UInt64, x::String FROM t WHERE n IN :ns::Array(UInt8) AND s = :s::String AND :bare", "clickhouse", ["id", "ns", "s"]],
     ["SELECT c ? a :b::String, c ? 'x' /* or */ :d::String, c ? (d ? 1 :e::UInt8) :f::UInt8, c ? :g::UInt8 : 0, c ? 1 : :h::UInt8, :i::UInt8 FROM t", "clickhouse", ["g", "h", "i"]],
@@ -63,6 +68,10 @@ test("a statement written by hand compiles through the engine's lexer, as a buil
     assert.deepEqual([q.params, q.order], [["id", "name"], ["id", "name", "id"]]);
     assert.deepEqual(q.marks.map(([start, end]) => q.text.slice(start, end)), ["?", "?", "?"]);
   }
+  // SQL Server binds by name: each placeholder is `@p_n`, its place in the binding order.
+  const ss = handWritten("select @id as id, '@no' as s, @name as name", "sqlserver");
+  assert.equal(ss.text, "select @p_1 as id, '@no' as s, @p_2 as name");
+  assert.deepEqual([ss.params, ss.order], [["id", "name"], ["id", "name"]]);
   // A mark is a JavaScript offset, past a character UTF-8 writes in more than one byte.
   const wide = handWritten("select 'é€😀' as s, :id as id", "mysql");
   assert.equal(wide.text.slice(...wide.marks[0]!), "?");
@@ -88,12 +97,12 @@ test("a query defined by hand is taken as written: its statement in the database
 test("with binds a client; the parameters may be left out when the statement takes none", async () => {
   const { calls, client } = capture();
   const q = defineQuery<{ id: number }, {}, "one", "postgres">({ dialect: "postgres", ...handWritten("select :id::int", "postgres"), cardinality: "one" });
-  const get = q.with(client);
+  const get = q.bindClient(client);
   assert.equal(calls.length, 0);
   await get({ id: 1 });
   const none = defineQuery<Record<never, never>, {}, "one", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "one" });
   await none.run(client);
-  await none.with(client)();
+  await none.bindClient(client)();
   // @ts-expect-error a statement that takes parameters needs them
   await q.run(client).catch(() => {});
   assert.deepEqual(calls.slice(0, 3), [{ text: "select $1::int", values: [1] }, { text: "select 1", values: [] }, { text: "select 1", values: [] }]);

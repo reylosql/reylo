@@ -1,0 +1,7 @@
+bool_conjunct.sql: at_most_one () -> { id: int4 }
+bool_is_not_false.sql: many () -> { id: int4 } key (id)
+bool_is_true.sql: at_most_one () -> { id: int4 }
+bool_not.sql: at_most_one () -> { id: int4 }
+inner_join_on.sql: at_most_one (n: text(¬NUL)) -> { id: int4 }
+not_default.sql: many () -> { id: int4 } key (id)
+outer_join_on.sql: many (n: text(¬NUL)) -> { id: int4? }

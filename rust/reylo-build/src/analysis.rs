@@ -55,9 +55,6 @@ struct Session<C, D> {
     /// The schema's fingerprint, or why the database could not be reached, and when.
     schema: Option<(Result<String, String>, Instant)>,
     answers: AnswerCache<D>,
-    /// Whether the last connection was retired at a lock timeout, so that the next stands in for it.
-    #[cfg(feature = "postgres")]
-    retired: bool,
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -104,7 +101,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str) -> MutexGuard<'static, Option<Session<C, D>>> {
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.as_ref().map_or(true, |s| s.url != url) {
-        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default(), #[cfg(feature = "postgres")] retired: false });
+        *guard = Some(Session { url: url.to_string(), conn: None, schema: None, answers: AnswerCache::default() });
     }
     guard
 }
@@ -146,15 +143,11 @@ impl Dialect {
         }
     }
 
-    /// The database the URL's scheme names.
+    /// The database the URL's scheme names, read as the type check reads it.
     fn of(url: &str) -> Result<Dialect, String> {
-        let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
-        match scheme.as_str() {
-            "postgres" | "postgresql" => Ok(Dialect::Postgres),
-            "sqlite" | "file" => Ok(Dialect::Sqlite),
-            "mysql" => Ok(Dialect::Mysql),
-            "clickhouse+http" | "clickhouse+https" => Err("the Rust crate runs its queries on sqlx, which has no ClickHouse driver: type ClickHouse's statements with the npm package `reylo`".into()),
-            other => Err(format!("cannot tell the database from the URL's scheme {other:?}: reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs")),
+        match reylo_engine::project::dialect_of(url) {
+            Some(engine) => Dialect::of_engine(engine).map_err(|why| format!("{why}: type {}'s statements with the npm package `reylo`", engine.title())),
+            None => Err(format!("cannot tell the database from the URL's scheme {:?}: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs", url.split(':').next().unwrap_or_default().to_ascii_lowercase())),
         }
     }
 }
@@ -264,23 +257,44 @@ pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     Ok((serde_json::to_string(&project.config.migrate.exclude).map_err(|e| e.to_string())?, project.file))
 }
 
+/// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
+/// place of `schema.sql`.
+pub fn declares_schema(dir: &Path) -> Result<bool, String> {
+    Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
+}
+
 fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
 
 /// Why a project whose files are in `home` (`shown` as its messages write it) can't have its
 /// migrations read: it holds the lock under its name before 0.8.0, `reylo-lock.yaml`, alone or
-/// beside `reylo.lock`, which `reylo migrate` refuses too. Read as no lock, it would run the
-/// migrations in name order.
+/// beside `reylo.lock`, which `reylo migrate` refuses too, in the same words
+/// (engine/migrate/tests/lock-refusal-cases.json). Read as no lock, it would run the migrations in
+/// name order.
 pub fn old_lock(home: &Path, shown: &str) -> Option<String> {
     if !home.join("reylo-lock.yaml").is_file() {
         return None;
     }
+    let (was, is) = (format!("{shown}/reylo-lock.yaml"), format!("{shown}/reylo.lock"));
+    let (was_word, is_word) = (shell_word(&was), shell_word(&is));
     Some(if home.join("reylo.lock").is_file() {
-        format!("Both {shown}/reylo-lock.yaml and {shown}/reylo.lock are here: {shown}/reylo.lock is the lock, and {shown}/reylo-lock.yaml its name before 0.8.0, so keep {shown}/reylo.lock and delete the other, with git rm {shown}/reylo-lock.yaml")
+        format!("Both {was} and {is} exist\n  Reylo reads {is}, and ignores {was}, the lock's name before 0.8.0.\n  Delete {was} in git:\n    git rm {was_word}\n  Delete {was} in jj:\n    rm {was_word}")
     } else {
-        format!("The lock's old name is {shown}/reylo-lock.yaml: rename it to {shown}/reylo.lock, with git mv {shown}/reylo-lock.yaml {shown}/reylo.lock")
+        format!("The lock still has its old name, {was}\n  Reylo ignores it under that name, and without a lock it would run the migrations in name order.\n  Rename it in git:\n    git mv {was_word} {is_word}\n  Rename it in jj:\n    mv {was_word} {is_word}")
     })
+}
+
+/// A path as one word of a shell command, quoted where a shell would split or read it, as `reylo
+/// migrate` writes one (`shell_word` in engine/migrate/src/commands.rs).
+fn shell_word(path: &str) -> String {
+    if path.chars().all(|c| c.is_ascii_alphanumeric() || "_.$-/".contains(c)) {
+        return path.to_string();
+    }
+    if cfg!(windows) {
+        return format!("\"{}\"", path.replace('"', "\\\""));
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 /// The files a statement's analysis depends on beside the statement, which a build script names
@@ -311,20 +325,13 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
         return Ok(entry);
     }
     for tries in 1.. {
-        let client = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
+        let client = match postgres_client(&mut session.conn, &session.url).await {
             Ok(client) => client,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
             Err(other) => return Err(other.to_string()),
         };
-        let analysis = client.analyze(None, sql, &mut session.answers).await;
-        // A lock timeout leaves the statement's other describes queued on the connection behind the same
-        // lock: the next statement opens a new one rather than wait behind them.
-        if matches!(&analysis, Err(reylo_engine::ReplayError::Host(e)) if e.kind == reylo_engine::HostErrorKind::Locked) {
-            client.retire();
-            session.conn = None;
-            session.retired = true;
-        }
-        let analysis = analysis.map_err(|e| e.to_string())?;
+        // A lock timeout retires the session (`Driven::retired`): the next statement opens another.
+        let analysis = client.analyze(None, sql, &mut session.answers).await.map_err(|e| e.to_string())?;
         let now = postgres_schema(session).await;
         if matches!(now, Ok(Err(_))) {
             // The database gone: the next statement tries it again, rather than a minute offline, with
@@ -345,8 +352,8 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
 /// reached; the outer error is the build's (a refused login, a URL's bad TLS settings, a failed query).
 #[cfg(feature = "postgres")]
 async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<String, String>, String> {
-    let schema = match postgres_client(&mut session.conn, &mut session.retired, &session.url).await {
-        Ok(client) => Ok(reylo_engine::postgres::schema(client).await.map_err(|e| format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())))?.fingerprint),
+    let schema = match postgres_client(&mut session.conn, &session.url).await {
+        Ok(client) => Ok(client.schema().await.map_err(|e| e.to_string())?.fingerprint),
         // Out of reach: the cache answers.
         Err(Failure::Unreachable(why)) => Err(why),
         Err(other) => return Err(other.to_string()),
@@ -357,13 +364,13 @@ async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::to
 
 /// The session's client, connected again where the server closed it, or where a lock timeout retired it.
 #[cfg(feature = "postgres")]
-async fn postgres_client<'c>(conn: &'c mut Option<Driven>, retired: &mut bool, url: &str) -> Result<&'c Driven, Failure> {
-    if conn.as_ref().map_or(true, |client| client.is_closed()) {
+async fn postgres_client<'c>(conn: &'c mut Option<Driven>, url: &str) -> Result<&'c Driven, Failure> {
+    if conn.as_ref().map_or(true, |client| client.is_closed() || client.retired()) {
         if let Some(refusal) = reylo_engine::postgres::transaction_pooler(url) {
             return Err(Failure::Error(refusal));
         }
-        let client = if *retired { reylo_engine::postgres::open_replacement(url).await?.0 } else { reylo_engine::postgres::open_driven(url).await?.0 };
-        *retired = false;
+        let retired = conn.as_ref().is_some_and(Driven::retired);
+        let client = if retired { reylo_engine::postgres::open_replacement(url).await?.0 } else { reylo_engine::postgres::open_driven(url).await?.0 };
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::postgres::bound_lock_wait(&client).await;
         *conn = Some(client);
@@ -525,7 +532,7 @@ impl Located {
     fn cannot_connect(&self, url: &str, why: &str) -> String {
         match Dialect::of(url) {
             Ok(Dialect::Sqlite) => format!("cannot open the database {} ({}): {why}", reylo_engine::project::sqlite_path(url, &self.root).unwrap_or_else(|_| url.to_string()), self.source),
-            _ => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
+            Ok(Dialect::Postgres | Dialect::Mysql) | Err(_) => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
         }
     }
 }
@@ -672,7 +679,7 @@ fn server(url: &str) -> String {
     let choosing: &[&str] = match Dialect::of(url) {
         Ok(Dialect::Postgres) => &["dbname", "host", "hostaddr", "options", "port", "user"],
         Ok(Dialect::Mysql) => &["socket", "socketPath"],
-        _ => &[],
+        Ok(Dialect::Sqlite) | Err(_) => &[],
     };
     let listed = |pair: &str| decoded(pair.split('=').next().unwrap_or_default());
     let chosen: Vec<&str> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).collect();
@@ -711,13 +718,7 @@ fn read_entry(file: &Path) -> Option<Value> {
 /// Whether an entry carries no error an analysis is not kept with (`reylo_engine::server_errors::kept`),
 /// as one an older build wrote may. One of a dialect this build does not name is read as it is.
 fn kept_entry(entry: &Value) -> bool {
-    let dialect = match entry["dialect"].as_str() {
-        Some("postgres") => reylo_engine::Dialect::Postgres,
-        Some("mysql") => reylo_engine::Dialect::Mysql,
-        Some("sqlite") => reylo_engine::Dialect::Sqlite,
-        Some("clickhouse") => reylo_engine::Dialect::Clickhouse,
-        _ => return true,
-    };
+    let Ok(dialect) = serde_json::from_value::<reylo_engine::Dialect>(entry["dialect"].clone()) else { return true };
     let diagnostics = entry["analysis"]["diagnostics"].as_array().map_or(&[][..], Vec::as_slice);
     diagnostics.iter().all(|d| d["server_code"].as_str().is_none_or(|code| reylo_engine::server_errors::kept(dialect, code, d["message"].as_str())))
 }
@@ -961,18 +962,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Each case of the command line's lock refusals that holds the lock under its old name, which
+    /// this prints as `reylo migrate` does.
     #[test]
-    fn the_lock_under_its_old_name_is_refused_alone_or_beside_the_lock() {
-        let home = std::env::temp_dir().join(format!("reylo-build-old-lock-{}", std::process::id()));
+    fn the_lock_under_its_old_name_is_refused_as_reylo_migrate_refuses_it() {
+        let cases = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/migrate/tests/lock-refusal-cases.json")).expect("the shared cases");
+        let cases: serde_json::Value = serde_json::from_str(&cases).expect("valid cases");
+        let dir = |c: &serde_json::Value| c["dir"].as_str().unwrap_or("reylo").to_string();
+        let old: Vec<&serde_json::Value> = cases["cases"].as_array().expect("its cases").iter().filter(|c| c["files"].get(format!("{}/reylo-lock.yaml", dir(c))).is_some()).collect();
+        assert_eq!(old.len(), 3, "the old name alone, beside the lock, and in a directory a shell splits");
+        for (k, case) in old.into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!("reylo-build-old-lock-{}-{k}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for (path, text) in case["files"].as_object().expect("its files") {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().expect("a directory")).unwrap();
+                std::fs::write(path, text.as_str().expect("a file's text")).unwrap();
+            }
+            // On Windows a command's line, four spaces in, quotes a word in double quotes, as `shell_word` does.
+            let line = |l: &str| if cfg!(windows) && l.starts_with("    ") { l.replace('\'', "\"") } else { l.to_string() };
+            let refusal: Vec<String> = case["refusal"].as_array().expect("its refusal").iter().map(|l| line(l.as_str().expect("a line"))).collect();
+            assert_eq!(old_lock(&root.join(dir(case)), &dir(case)), Some(refusal.join("\n")), "{}", case["why"]);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        let home = std::env::temp_dir().join(format!("reylo-build-no-old-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
-        std::fs::rename(home.join("reylo.lock"), home.join("reylo-lock.yaml")).unwrap();
-        assert_eq!(old_lock(&home, "reylo").as_deref(), Some("The lock's old name is reylo/reylo-lock.yaml: rename it to reylo/reylo.lock, with git mv reylo/reylo-lock.yaml reylo/reylo.lock"));
-        std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
-        assert!(old_lock(&home, "reylo").is_some_and(|e| e.starts_with("Both reylo/reylo-lock.yaml and reylo/reylo.lock are here: ") && e.ends_with("with git rm reylo/reylo-lock.yaml")));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

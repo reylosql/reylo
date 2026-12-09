@@ -1,0 +1,2 @@
+count_and_false.sql: one (p: unknown) -> { c0: boolean }
+overflowed_generated.sql: many () -> { c2: json { b: int64 } }

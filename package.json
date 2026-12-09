@@ -1,6 +1,6 @@
 {
   "name": "reylo",
-  "version": "0.9.0",
+  "version": "0.11.0",
   "private": true,
   "description": "Import SQL files as fully typed queries. A TypeScript content mapper plus a runtime loader.",
   "license": "MIT",
@@ -30,6 +30,7 @@
     "./next": "./src/next.ts",
     "./jest": "./src/jest.ts",
     "./effect": "./src/effect.ts",
+    "./generator": "./src/generator.ts",
     "./module": "./src/module.ts"
   },
   "imports": {

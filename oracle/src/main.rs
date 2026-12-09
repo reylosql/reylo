@@ -14,17 +14,24 @@
 //! number, such as `80400`): a line with a version alone skips the case on an older server, and a
 //! line `<file> <version>` skips that statement there, whose lines in the case's files are then not
 //! compared. Where a server of an older series answers a statement differently and the analysis is
-//! right for it, the case's `expected-<series>.txt` (`expected-14.txt`, `expected-8.0.txt`) stands
-//! in for its `expected.txt` on that series, as `unchecked-<series>.txt` and `errors-<series>.txt`
-//! do for the others; `--bless` writes the file a run is compared with. A MySQL case's `sql_mode`
+//! right for it, the case's `expected-<series>.txt` (`expected-14.txt`, `expected-8.0.txt`) holds
+//! that statement's line, which stands in for its line of `expected.txt` on that series, so a line
+//! blessed into `expected.txt` holds on every series that has no line of its own for the statement;
+//! `unchecked-<series>.txt` and `errors-<series>.txt` stand in whole for the others. `--bless` writes
+//! the file a run is compared with, on such a series only the lines that differ from `expected.txt`. A MySQL case's `sql_mode`
 //! file sets its sessions' `sql_mode`. A case whose `dialect` file says `clickhouse` runs in
 //! databases of its own on the ClickHouse server whose HTTP interface `--clickhouse-url` (or
 //! `ORACLE_CLICKHOUSE_URL`) names, a throwaway one too, which it refuses on ports 8123 and 8443;
 //! its `min_version` is the server's version as one number (260900 for 26.9) and its series the
 //! release (`26.9`); what its runs check is in `clickhouse.rs`.
+//! A case whose `dialect` file says `sqlserver` runs in a database of its own on the SQL Server
+//! `--sqlserver-url` (or `ORACLE_SQLSERVER_URL`) names, a throwaway one too, which it refuses on port
+//! 1433, and its `min_version` is the server's major version (16 for 2022); how its runs bind and are
+//! isolated is in `sqlserver.rs`.
 //!
 //!   cargo run -p reylo-oracle -- --url postgres://postgres@localhost:25432/postgres oracle/cases
 //!   cargo run -p reylo-oracle -- --mysql-url mysql://root@127.0.0.1:33411/mysql oracle/cases/mysql_types
+//!   cargo run -p reylo-oracle -- --sqlserver-url 'sqlserver://sa:…@127.0.0.1:14333/master?trustServerCertificate=true' oracle/cases/sqlserver_types
 //!   cargo run -p reylo-oracle -- --clickhouse-url http://127.0.0.1:28123 oracle/cases/clickhouse_types
 //!   cargo run -p reylo-oracle -- --url … --bless oracle/cases/not_null   # rewrite expected.txt
 //!   cargo run -p reylo-oracle -- --url … --analyses old.json oracle/cases  # check other answers
@@ -82,11 +89,13 @@
 
 mod clickhouse;
 mod errors;
+mod generate;
 mod libsql;
 mod mysql;
 mod overloads;
 mod replay;
 mod seed;
+mod sqlserver;
 mod validity;
 
 use reylo_engine_core::types::Type;
@@ -110,8 +119,14 @@ fn main() -> ExitCode {
 }
 
 async fn oracle() -> ExitCode {
+    // Generated statements (`generate/`), drawn and shrunk rather than read from cases.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--generate" || a == "--sweep") {
+        return generate::main(&raw).await;
+    }
     let mut url = std::env::var("ORACLE_URL").ok();
     let mut mysql_url = std::env::var("ORACLE_MYSQL_URL").ok();
+    let mut sqlserver_url = std::env::var("ORACLE_SQLSERVER_URL").ok();
     let mut clickhouse_url = std::env::var("ORACLE_CLICKHOUSE_URL").ok();
     let mut bless = false;
     let mut keep = false;
@@ -128,6 +143,7 @@ async fn oracle() -> ExitCode {
         match arg.as_str() {
             "--url" => url = args.next(),
             "--mysql-url" => mysql_url = args.next(),
+            "--sqlserver-url" => sqlserver_url = args.next(),
             "--clickhouse-url" => clickhouse_url = args.next(),
             "--bless" => bless = true,
             "--keep" => keep = true,
@@ -185,7 +201,7 @@ async fn oracle() -> ExitCode {
         return ExitCode::from(2);
     }
     if let Some(file) = mutate {
-        return mutations(&file, &cases, url.as_deref(), mysql_url.as_deref(), clickhouse_url.as_deref(), timeout_ms).await;
+        return mutations(&file, &cases, url.as_deref(), mysql_url.as_deref(), clickhouse_url.as_deref(), sqlserver_url.as_deref(), timeout_ms).await;
     }
     let mut failed = 0;
     let mut never_ran = 0;
@@ -193,6 +209,7 @@ async fn oracle() -> ExitCode {
     let mut dumped = Map::new();
     let mut admin: Option<(Client, Config, i32)> = None;
     let mut mysql_server: Option<mysql::Server> = None;
+    let mut sqlserver_server: Option<sqlserver::Server> = None;
     let mut clickhouse_server: Option<clickhouse::Server> = None;
     for case in &cases {
         let dialect = fs::read_to_string(case.join("dialect")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "postgres".into());
@@ -223,6 +240,27 @@ async fn oracle() -> ExitCode {
             let v = server.version as i32;
             on = On::new(case, format!("{}.{}", v / 10000, v / 100 % 100), v, statement_mins);
             mysql::run(case, server, keep, timeout_ms, &given, &mut dumped, on.statements(case)).await
+        } else if dialect == "sqlserver" {
+            if sqlserver_server.is_none() {
+                let Some(url) = sqlserver_url.as_deref() else {
+                    eprintln!("a SQL Server case needs --sqlserver-url (or ORACLE_SQLSERVER_URL): a throwaway server, never a shared one");
+                    return ExitCode::from(2);
+                };
+                match sqlserver::connect(url).await {
+                    Ok(server) => sqlserver_server = Some(server),
+                    Err(e) => {
+                        eprintln!("cannot connect to the SQL Server: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let server = sqlserver_server.as_mut().expect("connected above");
+            if server.version < min {
+                println!("{}: skipped (server {} < {min})", case.display(), server.version);
+                continue;
+            }
+            on = On::new(case, server.version.to_string(), server.version, statement_mins);
+            sqlserver::run(case, server, keep, timeout_ms, &given, &mut dumped, on.statements(case)).await
         } else if dialect == "clickhouse" {
             if clickhouse_server.is_none() {
                 let Some(url) = clickhouse_url.as_deref() else {
@@ -338,16 +376,25 @@ fn cases(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// A case's `min_version` file: the version a line holds alone, below which the case is skipped,
 /// and each `<file> <version>` line, below which that statement is.
 fn min_versions(case: &Path) -> (i32, Vec<(String, i32)>) {
+    let names: Vec<String> = statements(case).into_iter().map(|(file, _)| file).collect();
+    let text = fs::read_to_string(case.join("min_version")).unwrap_or_default();
+    parse_min_versions(&text, &names).unwrap_or_else(|e| panic!("{}: {e}", case.display()))
+}
+
+/// `min_version`'s text, read against the case's statements: a line that names none of them
+/// would skip nothing, on any server, so it is refused.
+fn parse_min_versions(text: &str, statements: &[String]) -> Result<(i32, Vec<(String, i32)>), String> {
     let mut min = 0;
-    let mut statements = Vec::new();
-    for line in fs::read_to_string(case.join("min_version")).unwrap_or_default().lines() {
+    let mut skipped = Vec::new();
+    for line in text.lines() {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
             [version] => min = version.parse().unwrap_or(0),
-            [file, version] => statements.push((file.to_string(), version.parse().unwrap_or(0))),
+            [file, version] if statements.iter().any(|s| s == file) => skipped.push((file.to_string(), version.parse().unwrap_or(0))),
+            [file, _] => return Err(format!("min_version names {file}, which is no statement of the case")),
             _ => {}
         }
     }
-    (min, statements)
+    Ok((min, skipped))
 }
 
 /// The server a case runs on, as the case's files see it: its series, whose own files stand in
@@ -377,10 +424,19 @@ impl On {
         self.series.as_ref().map(|series| case.join(format!("{name}-{series}.txt"))).filter(|path| path.is_file()).unwrap_or_else(|| case.join(format!("{name}.txt")))
     }
 
+    /// The case's `expected-<series>.txt` on this series, where it has one.
+    fn series_expected(&self, case: &Path) -> Option<PathBuf> {
+        self.series.as_ref().map(|series| case.join(format!("expected-{series}.txt"))).filter(|path| path.is_file())
+    }
+
     /// The text of the case's file `name` without the lines of the statements skipped here, or
-    /// None where the case has no such file.
+    /// None where the case has no such file: for `expected`, its `expected.txt` with the lines of
+    /// the series' own file in place of the same statements'.
     fn read(&self, case: &Path, name: &str) -> Option<String> {
-        let text = fs::read_to_string(self.path(case, name)).ok()?;
+        let text = match (name, self.series_expected(case)) {
+            ("expected", Some(series)) => overlay(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), &fs::read_to_string(series).ok()?),
+            _ => fs::read_to_string(self.path(case, name)).ok()?,
+        };
         if self.skipped.is_empty() {
             return Some(text);
         }
@@ -404,11 +460,40 @@ fn statements(case: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// Compare a case's lines with its `expected.txt`, or write them there under `--bless`.
+/// The statement a line of an `expected.txt` is the analysis of: its file's name.
+fn statement_of(line: &str) -> &str {
+    line.split_once(": ").map_or(line, |(file, _)| file)
+}
+
+/// `base`'s lines, each statement's replaced by its line in `over` where that has one, and each
+/// line of `over` whose statement `base` lacks before the first line whose statement sorts after
+/// it, as a run orders its statements by file name.
+fn overlay(base: &str, over: &str) -> String {
+    let over: Vec<&str> = over.lines().collect();
+    let base: Vec<&str> = base.lines().collect();
+    let mut out: Vec<&str> = base.iter().map(|line| *over.iter().find(|o| statement_of(o) == statement_of(line)).unwrap_or(line)).collect();
+    for extra in over.iter().filter(|o| !base.iter().any(|line| statement_of(line) == statement_of(o))) {
+        let at = out.iter().position(|line| statement_of(line) > statement_of(extra)).unwrap_or(out.len());
+        out.insert(at, extra);
+    }
+    out.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// The lines of `actual` that `base` does not hold as they are: what a series' own file keeps.
+fn differing(base: &str, actual: &[String]) -> String {
+    let base: Vec<&str> = base.lines().collect();
+    actual.iter().filter(|line| !base.contains(&line.as_str())).map(|line| format!("{line}\n")).collect()
+}
+
+/// Compare a case's lines with its `expected.txt`, or write them there under `--bless`: on a series
+/// with its own `expected-<series>.txt`, write there the lines that differ from `expected.txt`.
 fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
     let actual = lines.join("\n") + "\n";
     if bless {
-        fs::write(on.path(case, "expected"), &actual).expect("expected.txt is writable");
+        match on.series_expected(case) {
+            Some(series) => fs::write(series, differing(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), lines)).expect("the series' expected file is writable"),
+            None => fs::write(case.join("expected.txt"), &actual).expect("expected.txt is writable"),
+        }
         println!("{}: blessed {} statement(s)", case.display(), lines.len());
         return true;
     }
@@ -521,18 +606,23 @@ fn throwaway_config(url: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-async fn connect_admin(url: &str) -> Result<(Client, Config, i32), String> {
+pub(crate) async fn connect_admin(url: &str) -> Result<(Client, Config, i32), String> {
     let config = throwaway_config(url)?;
     let client = connect(&config).await?;
     let version: String = client.query_one("SHOW server_version_num", &[]).await.map_err(|e| e.to_string())?.get(0);
     Ok((client, config, version.parse().unwrap_or(0)))
 }
 
+/// The name of the database a case runs in, on Postgres and MySQL, from the name of its directory.
+pub(crate) fn case_database(case: &Path) -> String {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>())
+}
+
 /// A database of the case's own on the server, dropped first if a run left it, and built by its
 /// `setup.sql`: its name and a session on it.
-async fn postgres_case(case: &Path, admin: &Client, admin_config: &Config) -> Result<(String, Client), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let db = format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+pub(crate) async fn postgres_case(case: &Path, admin: &Client, admin_config: &Config) -> Result<(String, Client), String> {
+    let db = case_database(case);
     // Two messages: in one, CREATE DATABASE would run inside the batch's implicit transaction.
     admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).await.map_err(|e| format!("drop {db}: {}", pg_message(&e)))?;
     admin.batch_execute(&format!("CREATE DATABASE {db}")).await.map_err(|e| format!("create {db}: {}", pg_message(&e)))?;
@@ -577,7 +667,7 @@ const OTHER_SETTINGS: [(&str, &str); 5] = [("DateStyle", "Postgres, DMY"), ("Int
 /// descriptor is written in canonical text, never the session's. `search_path` gains a schema that
 /// does not exist, which leaves what every name resolves to as it was. Each setting goes back to
 /// what the case's own setup left it at.
-async fn same_under_other_settings(client: &Client, case: &str, analyzed: &[(String, String, Value)], given: &Map<String, Value>) -> Result<(), String> {
+pub(crate) async fn same_under_other_settings(client: &Client, case: &str, analyzed: &[(String, String, Value)], given: &Map<String, Value>) -> Result<(), String> {
     let setting = |name: &str, value: &str| format!("SELECT set_config('{name}', '{}', false)", value.replace('\'', "''"));
     let mut before = Vec::new();
     for (name, value) in OTHER_SETTINGS.iter().copied().chain([("search_path", "")]) {
@@ -606,7 +696,7 @@ async fn same_under_other_settings(client: &Client, case: &str, analyzed: &[(Str
     outcome
 }
 
-async fn analyze_postgres(client: &Client, sql: &str) -> Result<Value, String> {
+pub(crate) async fn analyze_postgres(client: &Client, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::tokio_postgres::analyze(client, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
     serde_json::to_value(&analysis).map_err(|e| e.to_string())
 }
@@ -620,24 +710,30 @@ fn pg_message(e: &tokio_postgres::Error) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// A fresh SQLite file for the case, built by its `setup.sql`: its path and a connection to it.
-fn sqlite_case(case: &Path) -> Result<(PathBuf, rusqlite::Connection), String> {
-    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let file = std::env::temp_dir().join(format!("reylo-oracle-{name}.db"));
-    let _ = fs::remove_file(&file);
+pub(crate) fn sqlite_case(case: &Path) -> Result<(PathBuf, rusqlite::Connection), String> {
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
+    sqlite_file(case, &setup, "")
+}
+
+/// A fresh SQLite file for the case, built by `setup`, its name ending in `suffix`: its path and a
+/// connection to it.
+fn sqlite_file(case: &Path, setup: &str, suffix: &str) -> Result<(PathBuf, rusqlite::Connection), String> {
+    let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let file = std::env::temp_dir().join(format!("reylo-oracle-{name}{suffix}.db"));
+    let _ = fs::remove_file(&file);
     // A libSQL case's schema is made on libSQL, whose file the engine reads as the engine's program
     // reads one, with rusqlite's SQLite, and its statements run on libSQL (`check_sqlite_case`).
     // Each connection is closed before the next is opened: two SQLite libraries in one process do
     // not see each other's locks on a file.
     if case.join("libsql").exists() {
         let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
-        seed::SqliteDb::run_batch(&lib, &setup).map_err(|e| format!("setup.sql on libSQL {}: {e}", libsql::version()))?;
+        seed::SqliteDb::run_batch(&lib, setup).map_err(|e| format!("setup.sql on libSQL {}: {e}", libsql::version()))?;
         drop(lib);
         let db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
         return Ok((file, db));
     }
     let db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
-    db.execute_batch(&setup).map_err(|e| format!("setup.sql: {e}"))?;
+    db.execute_batch(setup).map_err(|e| format!("setup.sql: {e}"))?;
     Ok((file, db))
 }
 
@@ -662,18 +758,375 @@ fn run_sqlite(case: &Path, timeout_ms: u64, given: &Map<String, Value>, dumped: 
     Ok((lines, unchecked))
 }
 
-/// The case's statements run over its seeded states, on libSQL for a libSQL case, with the
-/// engine's connection to the file closed first.
-fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
-    if case.join("libsql").exists() {
-        drop(db);
-        let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
-        return seed::check_sqlite(&lib, analyzed, timeout_ms);
+/// A generated case on Postgres: as [`run_postgres`], but a statement the database refuses, or the
+/// engine cannot analyze, is set aside rather than failing the case ([`generate::Checked`]).
+pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config: &Config, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
+    // A setup the server refused leaves its database, which no later case's name reuses.
+    let (db, client) = match postgres_case(case, admin, admin_config).await {
+        Ok(built) => built,
+        Err(e) => {
+            let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", case_database(case))).await;
+            return Err(e);
+        }
+    };
+    let outcome = async {
+        let mut checked = generate::Checked::default();
+        for (file, sql) in statements {
+            checked.add(file, sql, analyze_postgres(&client, sql).await);
+        }
+        if let Err(e) = same_under_other_settings(&client, "", &checked.analyzed, &Map::new()).await {
+            checked.problems.push(e);
+        }
+        // A seeding that stopped keeps what the case found before it, and fails the case.
+        match seed::check(&client, &checked.analyzed, timeout_ms).await {
+            Ok(report) => checked.absorb(report),
+            Err(e) => checked.problems.push(format!("seeding: {e}")),
+        }
+        Ok::<_, String>(checked)
     }
-    seed::check_sqlite(&db, analyzed, timeout_ms)
+    .await;
+    drop(client);
+    let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).await;
+    outcome
 }
 
-fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
+/// A generated case on SQLite, or libSQL: as [`run_sqlite`], with what [`generated_postgres`] sets aside.
+pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
+    let (file, mut db) = sqlite_case(case)?;
+    let mut checked = generate::Checked::default();
+    let mut uncoded: Vec<(&String, String)> = Vec::new();
+    for (name, sql) in statements {
+        let analysis = analyze_sqlite(&db, sql);
+        // SQLite's errors carry no code of the server's: one the analysis reports is SQLite's
+        // refusal where the engine the statements run on does not prepare it either, and else
+        // the engine's own.
+        if let Some(why) = analysis.as_ref().ok().and_then(generate::uncoded_error) {
+            uncoded.push((name, why));
+            continue;
+        }
+        checked.add(name, sql, analysis);
+    }
+    if !uncoded.is_empty() {
+        let sql_of = |name: &String| statements.iter().find(|(n, _)| n == name).map(|(_, s)| s.as_str()).unwrap_or("");
+        // libSQL prepares the calls of its own functions, which rusqlite's SQLite does not know.
+        // Each connection is closed before the next is opened, as [`sqlite_case`] says.
+        let prepared: Vec<bool> = if case.join("libsql").exists() {
+            drop(db);
+            let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
+            let prepared = uncoded.iter().map(|(name, _)| seed::SqliteDb::column_names(&lib, sql_of(name)).is_some()).collect();
+            drop(lib);
+            db = rusqlite::Connection::open(&file).map_err(|e| e.to_string())?;
+            prepared
+        } else {
+            uncoded.iter().map(|(name, _)| db.prepare(sql_of(name)).is_ok()).collect()
+        };
+        let engine = if case.join("libsql").exists() { "libSQL" } else { "SQLite" };
+        for ((name, why), prepared) in uncoded.into_iter().zip(prepared) {
+            if prepared {
+                checked.problems.push(format!("{name}: the engine refuses a statement {engine} prepares: {why}"));
+            } else {
+                checked.refused.push((name.clone(), why));
+            }
+        }
+    }
+    let report = check_sqlite_case(case, &file, db, &checked.analyzed, timeout_ms);
+    let _ = fs::remove_file(&file);
+    match report {
+        Ok(report) => checked.absorb(report),
+        Err(e) => checked.problems.push(format!("seeding: {e}")),
+    }
+    Ok(checked)
+}
+
+/// The first row of each query on a database built by the case's `setup.sql` alone, each value
+/// as text (`NULL` for NULL): what a generated statement read where it failed.
+pub(crate) async fn first_rows_postgres(case: &Path, admin: &Client, admin_config: &Config, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let (db, client) = postgres_case(case, admin, admin_config).await?;
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        out.push(match client.simple_query(q).await {
+            Ok(messages) => Ok(messages.iter().find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect()),
+                _ => None,
+            })),
+            Err(e) => Err(pg_message(&e)),
+        });
+    }
+    drop(client);
+    let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).await;
+    Ok(out)
+}
+
+/// As [`first_rows_postgres`], on SQLite, or on libSQL for a libSQL case.
+pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    use rusqlite::types::Value as V;
+    let (file, db) = sqlite_case(case)?;
+    let text = |v: &V| match v {
+        V::Null => "NULL".to_string(),
+        V::Integer(n) => n.to_string(),
+        V::Real(f) => format!("{f:?}"),
+        V::Text(t) => format!("'{}'", t.replace('\'', "''")),
+        V::Blob(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02X}")).collect::<String>()),
+    };
+    let first = |conn: &dyn seed::SqliteDb| -> Vec<Result<Option<Vec<String>>, String>> {
+        queries
+            .iter()
+            .map(|q| {
+                let mut row: Option<Vec<String>> = None;
+                conn.each_row(q, &[], &mut |r| {
+                    if row.is_none() {
+                        row = Some(r.iter().map(text).collect());
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(row)
+            })
+            .collect()
+    };
+    // Each connection is closed before the next is opened, as the case's own runs do.
+    let out = if case.join("libsql").exists() {
+        drop(db);
+        let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
+        first(&lib)
+    } else {
+        first(&db)
+    };
+    let _ = fs::remove_file(&file);
+    Ok(out)
+}
+
+/// The case's statements run over its seeded states, on libSQL for a libSQL case, with the
+/// engine's connection to the file closed first.
+///
+/// A problem a reference run over the same rows doesn't show is a note, not a failure: where the
+/// reference runs the statement whole and holds to the analysis, the difference is the database's
+/// own ([`upheld_by`]). libSQL is built on an older SQLite than the one the engine reads statements
+/// with, and answers some statements otherwise: where it contradicts the analysis, SQLite runs the
+/// case on the same file too ([`libsql_own`]). And a known bug of the release that ran the case is
+/// checked by the case's schema without the bug's trigger ([`KNOWN_BUGS`]).
+pub(crate) fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
+    let report = if case.join("libsql").exists() {
+        drop(db);
+        let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
+        let report = seed::check_sqlite(&lib, analyzed, timeout_ms)?;
+        drop(lib);
+        if report.problems.is_empty() {
+            report
+        } else {
+            match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) {
+                Ok(sqlite) => libsql_own(report, &sqlite, rusqlite::version()),
+                Err(_) => report,
+            }
+        }
+    } else {
+        seed::check_sqlite(&db, analyzed, timeout_ms)?
+    };
+    Ok(known_bugs(case, report, analyzed, timeout_ms))
+}
+
+/// libSQL's report of a case, each problem of a statement that SQLite `version`, on the same
+/// rows, ran whole and found no problem with made a note ([`upheld_by`]).
+fn libsql_own(libsql: seed::Report, sqlite: &seed::Report, version: &str) -> seed::Report {
+    upheld_by(libsql, sqlite, &format!("libSQL's own answer, which SQLite {version} does not give on the same rows"))
+}
+
+/// `report`, each problem of a statement `reference` ran whole and found no problem with made a
+/// note saying `why`: the reference answers every value tried, with rows the analysis holds of or
+/// an error of its own, so the difference is the run's database's. A statement the reference
+/// contradicts too, in any way, or did not run whole, as where a run timed out, keeps its problems,
+/// since nothing shows the analysis holds there.
+fn upheld_by(mut report: seed::Report, reference: &seed::Report, why: &str) -> seed::Report {
+    let statement = |problem: &str| problem.split_once(": ").map(|(statement, _)| statement.to_string());
+    let upheld = |file: &str| reference.ran_whole.iter().any(|f| f == file) && !reference.problems.iter().any(|p| statement(p).as_deref() == Some(file));
+    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| statement(p).is_some_and(|file| upheld(&file)));
+    report.problems = kept;
+    report.notes.extend(own.into_iter().map(|p| format!("{p}: {why}")));
+    report
+}
+
+/// A bug of a database engine's own releases that the generator's statements reach: what it does,
+/// its fix upstream, the newest release known to have it, the problems it shows, and a change to a
+/// schema that takes away its trigger and keeps every value and type the statements read.
+struct KnownBug {
+    what: &'static str,
+    fix: &'static str,
+    through: &'static str,
+    /// Whether a problem is of the kind the bug shows: only such a problem can be the bug's.
+    shows: fn(&str) -> bool,
+    /// What the change does, for the note.
+    changed: &'static str,
+    /// The schema without the trigger; None where it has none.
+    without: fn(&str) -> Option<String>,
+}
+
+/// The known bugs, kept here alone. A problem is the bug's where the case's statements, run again
+/// over the same rows on the schema without its trigger, hold to the analysis ([`upheld_by`]). That
+/// counts only on a release up to `through`, the SQLite release libSQL reports for libSQL, so a
+/// newer one counts the problem again: a release with the fix shows none, and one that still has
+/// the bug fails until its entry moves on.
+const KNOWN_BUGS: &[KnownBug] = &[KnownBug {
+    what: "a STRICT table's VIRTUAL generated REAL column comes back as an INTEGER where a sorter or an ephemeral table holds it",
+    fix: "https://sqlite.org/src/info/bfff7ff37ae6e01c",
+    through: "3.54.1",
+    shows: |problem| problem.contains(" typed real holds the INTEGER "),
+    changed: "its STRICT tables' VIRTUAL generated REAL columns STORED",
+    without: real_virtual_stored,
+}];
+
+/// `report`, each problem a known bug of the release that ran the case explains made a note.
+fn known_bugs(case: &Path, mut report: seed::Report, analyzed: &[(String, String, Value)], timeout_ms: u64) -> seed::Report {
+    if report.problems.is_empty() {
+        return report;
+    }
+    let on_libsql = case.join("libsql").exists();
+    let (engine, version) = if on_libsql { ("libSQL", libsql::version()) } else { ("SQLite", rusqlite::version().to_string()) };
+    let Ok(setup) = fs::read_to_string(case.join("setup.sql")) else { return report };
+    let bugs: Vec<&KnownBug> = KNOWN_BUGS.iter().filter(|bug| at_most(&version, bug.through) && report.problems.iter().any(|p| (bug.shows)(p))).collect();
+    for bug in bugs {
+        let Some(without) = (bug.without)(&setup) else { continue };
+        let Ok(reference) = sqlite_reference(case, &without, on_libsql, analyzed, timeout_ms) else { continue };
+        report = the_bugs(bug, report, &reference, &format!("{engine} {version}'s known bug, which the same rows with {} don't show: {} ({})", bug.changed, bug.what, bug.fix));
+    }
+    report
+}
+
+/// `report`, each problem of the kind `bug` shows made a note where `reference` upholds its
+/// statement ([`upheld_by`]); a problem of another kind stays one, whatever the reference shows.
+fn the_bugs(bug: &KnownBug, mut report: seed::Report, reference: &seed::Report, why: &str) -> seed::Report {
+    let (shown, others): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| (bug.shows)(p));
+    report.problems = shown;
+    let mut report = upheld_by(report, reference, why);
+    report.problems.extend(others);
+    report.problems.sort();
+    report
+}
+
+/// The case's statements over their seeded states on a schema of its own, `setup`, on the library
+/// that runs the case.
+fn sqlite_reference(case: &Path, setup: &str, on_libsql: bool, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
+    let (file, db) = sqlite_file(case, setup, "-reference")?;
+    let report = if on_libsql {
+        drop(db);
+        libsql::Connection::open(&file).map_err(|e| e.to_string()).and_then(|lib| seed::check_sqlite(&lib, analyzed, timeout_ms))
+    } else {
+        seed::check_sqlite(&db, analyzed, timeout_ms)
+    };
+    let _ = fs::remove_file(&file);
+    report
+}
+
+/// Whether a dotted release is the same as `through` or older.
+fn at_most(version: &str, through: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(version) <= parts(through)
+}
+
+/// A schema with each VIRTUAL generated REAL column of a STRICT table STORED, which holds the same
+/// REAL: a REAL carries no subtype, where a VIRTUAL TEXT column keeps its expression's JSON
+/// subtype that a STORED one loses. Read from the text of each `CREATE TABLE`, by its tokens.
+/// None where the schema has no such column.
+fn real_virtual_stored(setup: &str) -> Option<String> {
+    let tokens = sql_tokens(setup);
+    let text = |k: usize| &setup[tokens[k].0..tokens[k].1];
+    let is = |k: usize, word: &str| tokens[k].2 && text(k).eq_ignore_ascii_case(word);
+    let mut stored = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let end = (at..tokens.len()).find(|&k| text(k) == ";").unwrap_or(tokens.len());
+        let created = is(at, "create") && (at..end.min(at + 4)).any(|k| is(k, "table")) && !(at..end.min(at + 4)).any(|k| is(k, "virtual"));
+        // The column list, between the first parenthesis and the one that closes it.
+        let open = (at..end).find(|&k| text(k) == "(");
+        let close = open.and_then(|open| {
+            let mut depth = 0i32;
+            (open..end).find(|&k| {
+                depth += match text(k) { "(" => 1, ")" => -1, _ => 0 };
+                depth == 0
+            })
+        });
+        if let (true, Some(open), Some(close)) = (created, open, close) {
+            if (close + 1..end).any(|k| is(k, "strict")) {
+                let (mut depth, mut from) = (0i32, open + 1);
+                for k in open + 1..=close {
+                    let part_ends = k == close || (depth == 0 && text(k) == ",");
+                    if part_ends {
+                        // A column `name REAL … AS (…) VIRTUAL`.
+                        if from + 1 < k && is(from + 1, "real") {
+                            if let Some(v) = (from..k).rev().find(|&j| is(j, "virtual")).filter(|&v| v > from && text(v - 1) == ")") {
+                                stored.push(v);
+                            }
+                        }
+                        from = k + 1;
+                    }
+                    depth += match text(k) { "(" => 1, ")" => -1, _ => 0 };
+                }
+            }
+        }
+        at = end + 1;
+    }
+    if stored.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(setup.len());
+    let mut last = 0;
+    for k in stored {
+        out.push_str(&setup[last..tokens[k].0]);
+        out.push_str("STORED");
+        last = tokens[k].1;
+    }
+    Some(out + &setup[last..])
+}
+
+/// SQLite's tokens of a text, each its start, its end and whether it is a word (a keyword or a bare
+/// name), with whitespace and comments left out and a quoted name or a string one token.
+fn sql_tokens(sql: &str) -> Vec<(usize, usize, bool)> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            let start = i;
+            let word = c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+            match c {
+                b'\'' | b'"' | b'`' => {
+                    i += 1;
+                    while i < b.len() && !(b[i] == c && b.get(i + 1) != Some(&c)) {
+                        i += if b[i] == c { 2 } else { 1 };
+                    }
+                    i = (i + 1).min(b.len());
+                }
+                b'[' => {
+                    while i < b.len() && b[i] != b']' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(b.len());
+                }
+                _ if word => {
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80) {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+            out.push((start, i, word));
+        }
+    }
+    out
+}
+
+pub(crate) fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::rusqlite::analyze(db, sql, &mut AnswerCache::default()).map_err(|e| e.to_string())?;
     serde_json::to_value(&analysis).map_err(|e| e.to_string())
 }
@@ -736,7 +1189,7 @@ impl Mutation {
 
 /// Run each mutation of `file` whose case is among `cases`, and report whether the oracle reported
 /// its problem.
-async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url: Option<&str>, clickhouse_url: Option<&str>, timeout_ms: u64) -> ExitCode {
+async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url: Option<&str>, clickhouse_url: Option<&str>, sqlserver_url: Option<&str>, timeout_ms: u64) -> ExitCode {
     let entries = match Mutation::read(file) {
         Ok(entries) => entries,
         Err(e) => {
@@ -755,6 +1208,7 @@ async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url:
     let (mut caught, mut missed) = (0, 0);
     let mut admin: Option<(Client, Config, i32)> = None;
     let mut mysql_server: Option<mysql::Server> = None;
+    let mut sqlserver_server: Option<sqlserver::Server> = None;
     let mut clickhouse_server: Option<clickhouse::Server> = None;
     for case in cases {
         let name = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -781,6 +1235,21 @@ async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url:
                 }
             }
             mysql::mutate(case, mysql_server.as_mut().expect("connected above"), timeout_ms, &mine).await
+        } else if dialect == "sqlserver" {
+            if sqlserver_server.is_none() {
+                let Some(url) = sqlserver_url else {
+                    eprintln!("a SQL Server case needs --sqlserver-url (or ORACLE_SQLSERVER_URL): a throwaway server, never a shared one");
+                    return ExitCode::from(2);
+                };
+                match sqlserver::connect(url).await {
+                    Ok(server) => sqlserver_server = Some(server),
+                    Err(e) => {
+                        eprintln!("cannot connect to the SQL Server: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            sqlserver::mutate(case, sqlserver_server.as_mut().expect("connected above"), timeout_ms, &mine).await
         } else if dialect == "clickhouse" {
             if clickhouse_server.is_none() {
                 let Some(url) = clickhouse_url else {
@@ -946,20 +1415,91 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
             }
         }
         Kind::Array(a) => comments(&a.element.ty, &at("[]"), out),
-        Kind::Json(j) => {
-            if let Some(content) = &j.content {
-                comments(&content.ty, path, out);
-            }
-        }
+        // A document's keys carry their columns' comments as their schemas' descriptions.
+        Kind::Json(_) => schema_comments(&ty.schema().unwrap_or(Value::Bool(true)), path, out),
         Kind::Union(u) => u.members.iter().for_each(|m| comments(m, path, out)),
         _ => {}
+    }
+}
+
+/// The comments a document's schema carries on its keys, each its `description`, at the key's place.
+fn schema_comments(schema: &Value, path: &str, out: &mut Vec<String>) {
+    let at = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+    for (name, s) in schema["properties"].as_object().into_iter().flatten() {
+        if let Some(comment) = s["description"].as_str() {
+            out.push(format!("{}: '{}'", at(name), comment.replace('\'', "''").replace('\n', "\\n")));
+        }
+        schema_comments(s, &at(name), out);
+    }
+    for key in ["items", "additionalProperties"] {
+        if schema[key].is_object() {
+            schema_comments(&schema[key], &at("[]"), out);
+        }
+    }
+    for s in schema["anyOf"].as_array().into_iter().flatten() {
+        schema_comments(s, path, out);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_libsql_problem_is_libsql_s_own_only_where_sqlite_upholds_the_whole_statement() {
+        let report = |problems: &[&str], ran_whole: &[&str]| seed::Report { problems: problems.iter().map(|p| p.to_string()).collect(), ran_whole: ran_whole.iter().map(|f| f.to_string()).collect(), ..seed::Report::default() };
+        let libsql = report(&["one.sql: proven one, returned 0 rows with ()", "count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"], &[]);
+        // SQLite ran one.sql whole and found nothing; it contradicts count.sql too, with another
+        // count; and it did not run slow.sql whole, as where a run timed out.
+        let sqlite = report(&["count.sql: proven one, returned 3 rows with ()"], &["one.sql", "count.sql"]);
+        let out = libsql_own(libsql, &sqlite, "3.51.3");
+        assert_eq!(out.problems, ["count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"]);
+        assert_eq!(out.notes, ["one.sql: proven one, returned 0 rows with (): libSQL's own answer, which SQLite 3.51.3 does not give on the same rows"]);
+    }
+
+    #[test]
+    fn a_known_bug_counts_up_to_its_newest_release_and_takes_only_its_trigger_away() {
+        assert!(at_most("3.54.1", "3.54.1") && at_most("3.45.1", "3.54.1") && at_most("3.9.0", "3.54.1"));
+        assert!(!at_most("3.54.2", "3.54.1") && !at_most("3.55.0", "3.54.1") && !at_most("4.0", "3.54.1"));
+        // Only a STRICT table's REAL columns: a TEXT one keeps its JSON subtype only while VIRTUAL,
+        // and a table that isn't STRICT has no such bug.
+        let setup = "CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) virtual, j TEXT AS (json_object('a', c0)) VIRTUAL, \"c ) virtual\" REAL AS (round(c0, 1)) VIRTUAL, CHECK (c0 <> 0)) STRICT;\n-- a REAL AS (x) VIRTUAL in a comment\nCREATE TABLE t1 (c0 REAL, c1 REAL AS (c0) VIRTUAL);\nCREATE VIRTUAL TABLE f USING fts5(body);";
+        assert_eq!(real_virtual_stored(setup).as_deref(), Some("CREATE TABLE t0 (c0 REAL, c1 REAL GENERATED ALWAYS AS (c0 + 1) STORED, j TEXT AS (json_object('a', c0)) VIRTUAL, \"c ) virtual\" REAL AS (round(c0, 1)) STORED, CHECK (c0 <> 0)) STRICT;\n-- a REAL AS (x) VIRTUAL in a comment\nCREATE TABLE t1 (c0 REAL, c1 REAL AS (c0) VIRTUAL);\nCREATE VIRTUAL TABLE f USING fts5(body);"));
+        assert_eq!(real_virtual_stored("CREATE TABLE t (j TEXT AS ('{}') VIRTUAL) STRICT;"), None);
+        // A problem of another kind stays one, whatever the reference run shows.
+        let report = |problems: &[&str], ran_whole: &[&str]| seed::Report { problems: problems.iter().map(|p| p.to_string()).collect(), ran_whole: ran_whole.iter().map(|f| f.to_string()).collect(), ..seed::Report::default() };
+        let found = report(&["a.sql: column c0 typed real holds the INTEGER 0 with ()", "a.sql: column j typed json holds a text, not an object, with ()"], &[]);
+        let out = the_bugs(&KNOWN_BUGS[0], found, &report(&[], &["a.sql"]), "the bug");
+        assert_eq!(out.problems, ["a.sql: column j typed json holds a text, not an object, with ()"]);
+        assert_eq!(out.notes, ["a.sql: column c0 typed real holds the INTEGER 0 with (): the bug"]);
+    }
     use serde_json::json;
+
+    #[test]
+    fn a_series_file_holds_only_the_statements_it_answers_otherwise() {
+        let base = "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text? }\n";
+        // The series answers b.sql otherwise, and a.sql as expected.txt has it.
+        assert_eq!(overlay(base, "b.sql: many () -> { y: text }\n"), "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text }\n");
+        // A line blessed into expected.txt holds on the series where it has no line of its own.
+        assert_eq!(overlay("a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text? }\n", "b.sql: many () -> { y: text }\n"), "a.sql: one () -> { x: bigint }\nb.sql: many () -> { y: text }\n");
+        assert_eq!(overlay("", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\n");
+        // A statement the series alone has a line for, as after a bless on that series, sits where a run puts it.
+        assert_eq!(overlay("b.sql: many () -> { y: text? }\n", "a.sql: one () -> { x: int }\n"), "a.sql: one () -> { x: int }\nb.sql: many () -> { y: text? }\n");
+        let actual = ["a.sql: one () -> { x: int }".to_string(), "b.sql: many () -> { y: text }".to_string()];
+        assert_eq!(differing(base, &actual), "b.sql: many () -> { y: text }\n");
+        assert_eq!(differing(base, &actual[..1]), "");
+        assert_eq!(overlay(base, &differing(base, &actual)), actual.join("\n") + "\n");
+    }
+
+    #[test]
+    fn min_version_names_only_statements() {
+        let statements = ["a.sql".to_string(), "b.sql".to_string()];
+        assert_eq!(parse_min_versions("160000\na.sql 180000\n", &statements), Ok((160000, vec![("a.sql".to_string(), 180000)])));
+        // A file of the case that is no statement, a name without its extension, and a path to a statement all skip nothing.
+        for line in ["setup.sql 180000", "expected.txt 180000", "a 180000", "./a.sql 180000"] {
+            assert!(parse_min_versions(line, &statements).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn a_mutation_puts_its_value_at_its_pointer() {

@@ -7,6 +7,7 @@
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
 
 use reylo_engine_core::config;
+use reylo_engine_core::dialect::Dialect;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -104,21 +105,14 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     }
 }
 
-/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts).
-pub fn dialect_of(url: &str) -> Option<&'static str> {
-    let scheme = url.split_once(':')?.0.to_ascii_lowercase();
+/// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
+/// both are held to url-dialect-cases.json).
+pub fn dialect_of(url: &str) -> Option<Dialect> {
+    let scheme = url.split_once(':')?.0;
     if !scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
         return None;
     }
-    match scheme.as_str() {
-        "postgres" | "postgresql" => Some("postgres"),
-        "mysql" | "mariadb" => Some("mysql"),
-        "file" | "sqlite" => Some("sqlite"),
-        // ClickHouse is named by the URL of its HTTP interface, as an app gives it to
-        // @clickhouse/client, after `clickhouse+`: a bare http:// or https:// names no one database.
-        "clickhouse+http" | "clickhouse+https" => Some("clickhouse"),
-        _ => None,
-    }
+    Dialect::of_scheme(scheme)
 }
 
 /// `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, a relative one
@@ -437,62 +431,72 @@ impl Project {
         Ok(Some((url, sources.join(", "))))
     }
 
-    fn command_output(&self, command: &str) -> Result<String, String> {
-        let mut env: HashMap<String, String> = HashMap::new();
-        for path in self.env_files.iter().rev() {
-            env.extend(read_env_file(path));
+    /// `migrate.schema`, the schema's SQL, each `${VAR}` replaced and each `$(command)` by what it
+    /// prints, as in `direct_url`; None where the file sets none. A command's output is taken as it
+    /// is, never read for `${…}` or `$(…)` again.
+    pub fn migrate_schema(&self) -> Result<Option<String>, String> {
+        let Some(written) = &self.config.migrate.schema else { return Ok(None) };
+        let parts = url_parts(written).map_err(|open| format!("{}: \"migrate.schema\" opens $( at column {} and never closes it.", self.shown_file(), written[..open].chars().count() + 1))?;
+        // Every `${VAR}` first, so that a schema that cannot be read runs no command.
+        let mut missing = Vec::new();
+        let texts: Vec<Option<String>> = parts.iter().map(|part| match part {
+            Part::Text(t) => Some(self.substitute(t, &mut missing, &mut Vec::new())),
+            Part::Command(_) => None,
+        }).collect();
+        if !missing.is_empty() {
+            return Err(self.unset("migrate.schema", &missing));
         }
-        env.extend(self.env.clone());
-        let mut c = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/C").arg(command);
-            c
-        } else {
-            let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(command);
-            c
-        };
-        let mut child = c
-            .current_dir(&self.root)
-            .env_clear()
-            .envs(&env)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("which could not start: {e}"))?;
-        // Both streams are read as the command writes them, so that one that writes more than a
-        // pipe holds never blocks before it exits.
-        let drain = |stream: Option<Box<dyn std::io::Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut stream) = stream {
-                    let _ = std::io::Read::read_to_end(&mut stream, &mut bytes);
-                }
-                bytes
-            })
-        };
-        let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
-        let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
-        let started = std::time::Instant::now();
-        while child.try_wait().map_err(|e| format!("which could not be waited for: {e}"))?.is_none() {
-            if started.elapsed() > COMMAND_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("which did not finish within {} s", COMMAND_TIMEOUT.as_secs()));
+        let mut sql = String::new();
+        for (k, part) in parts.iter().enumerate() {
+            match part {
+                Part::Text(_) => sql.push_str(texts[k].as_deref().unwrap_or_default()),
+                Part::Command(c) => sql.push_str(&self.command_output(c).map_err(|why| format!("{}: \"migrate.schema\" runs `{c}`, {why}.", self.shown_file()))?),
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let status = child.wait().map_err(|e| format!("which could not be waited for: {e}"))?;
-        let out = std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() };
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
-            return Err(match out.status.code() {
-                Some(code) => format!("which exited with code {code}{said}"),
-                None => format!("which ended on {}{said}", signal_name(&out.status)),
-            });
+        // A schema of no SQL would have every table dropped, as a variable set empty makes one.
+        if sql.trim().is_empty() {
+            return Err(format!("{}: \"migrate.schema\" declares no SQL.", self.shown_file()));
         }
-        let value = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+        Ok(Some(sql))
+    }
+
+    /// Whether reading `migrate.schema` runs a command, which a deploy never does.
+    pub fn migrate_schema_runs(&self) -> bool {
+        self.config.migrate.schema.as_deref().is_some_and(|w| url_parts(w).map_or(true, |parts| parts.iter().any(|p| matches!(p, Part::Command(_)))))
+    }
+
+    /// The process environment merged over the project's `.env` files, the first file winning over
+    /// later ones and the process environment winning over all of them. On Windows, variable names
+    /// are compared case-insensitively so `.env` keys never collide with process keys of another case.
+    pub fn resolved_env(&self) -> HashMap<String, String> {
+        let mut env: HashMap<String, String> = HashMap::new();
+        let insert = |env: &mut HashMap<String, String>, k: String, v: String| {
+            if cfg!(windows) {
+                if let Some(existing) = env.keys().find(|ek| ek.eq_ignore_ascii_case(&k)).cloned() {
+                    env.remove(&existing);
+                }
+            }
+            env.insert(k, v);
+        };
+        for path in self.env_files.iter().rev() {
+            for (k, v) in read_env_file(path) {
+                insert(&mut env, k, v);
+            }
+        }
+        for (k, v) in &self.env {
+            insert(&mut env, k.clone(), v.clone());
+        }
+        env
+    }
+
+    fn command_output(&self, command: &str) -> Result<String, String> {
+        let env = self.resolved_env();
+        let (ended, stdout, stderr) = run_command(command, &self.root, &env)?;
+        if let Some(how) = ended {
+            let said = String::from_utf8_lossy(&stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
+            return Err(format!("which {how}{said}"));
+        }
+        let value = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();
         if value.is_empty() {
             Err("which printed nothing".into())
         } else {
@@ -501,8 +505,67 @@ impl Project {
     }
 }
 
+/// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
+/// how it failed, if it did (`exited with code 1`), and what it printed to each stream. On Windows
+/// it runs in Reylo's own shell ([`crate::shell`]), which reads it as `sh -c` does elsewhere.
+#[cfg(windows)]
+fn run_command(command: &str, cwd: &Path, env: &HashMap<String, String>) -> Result<(Option<String>, Vec<u8>, Vec<u8>), String> {
+    let ended = crate::shell::output(command, cwd, env, COMMAND_TIMEOUT)?;
+    let how = match ended.code {
+        None => return Err(format!("which did not finish within {} s", COMMAND_TIMEOUT.as_secs())),
+        Some(0) => None,
+        Some(code) => Some(format!("exited with code {code}")),
+    };
+    Ok((how, ended.stdout, ended.stderr))
+}
+
+#[cfg(not(windows))]
+fn run_command(command: &str, cwd: &Path, env: &HashMap<String, String>) -> Result<(Option<String>, Vec<u8>, Vec<u8>), String> {
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("which could not start: {e}"))?;
+    // Both streams are read as the command writes them, so that one that writes more than a
+    // pipe holds never blocks before it exits.
+    let drain = |stream: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = std::io::Read::read_to_end(&mut stream, &mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let started = std::time::Instant::now();
+    while child.try_wait().map_err(|e| format!("which could not be waited for: {e}"))?.is_none() {
+        if started.elapsed() > COMMAND_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("which did not finish within {} s", COMMAND_TIMEOUT.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let status = child.wait().map_err(|e| format!("which could not be waited for: {e}"))?;
+    let how = match status.code() {
+        _ if status.success() => None,
+        Some(code) => Some(format!("exited with code {code}")),
+        None => Some(format!("ended on {}", signal_name(&status))),
+    };
+    Ok((how, stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default()))
+}
+
 /// The signal that ended a process, named as Node names it (`SIGTERM`), or by its number where
 /// its name differs between systems.
+#[cfg(not(windows))]
 fn signal_name(status: &std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
@@ -558,7 +621,7 @@ enum Part {
     Command(String),
 }
 
-/// `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances its
+/// `direct_url` or `migrate.schema` cut into its text and its `$(command)`s. A command ends at the `)` that balances its
 /// `$(`, outside quotes, as in a shell; a `$(` left open is the offset it opens at.
 fn url_parts(written: &str) -> Result<Vec<Part>, usize> {
     let b = written.as_bytes();
@@ -775,15 +838,11 @@ mod tests {
 
     #[test]
     fn reads_the_database_from_a_url() {
-        assert_eq!(dialect_of("postgresql://u@h/db"), Some("postgres"));
-        assert_eq!(dialect_of("MySQL://root@h"), Some("mysql"));
-        assert_eq!(dialect_of("mariadb://root@h"), Some("mysql"));
-        assert_eq!(dialect_of("file:./app.db"), Some("sqlite"));
-        assert_eq!(dialect_of("clickhouse+http://h"), Some("clickhouse"));
-        assert_eq!(dialect_of("ClickHouse+HTTPS://app@h:8443/shop"), Some("clickhouse"));
-        assert_eq!(dialect_of("clickhouse://h:9000"), None);
-        assert_eq!(dialect_of("http://h"), None);
-        assert_eq!(dialect_of(":memory:"), None);
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("url-dialect-cases.json")).unwrap();
+        for case in &cases {
+            let url = case["url"].as_str().unwrap();
+            assert_eq!(dialect_of(url).map(Dialect::name), case["dialect"].as_str(), "{url}");
+        }
         assert_eq!(sqlite_path(":memory:", Path::new("/app")).unwrap(), ":memory:");
         if cfg!(unix) {
             let root = Path::new("/app");
@@ -825,6 +884,38 @@ mod tests {
         std::fs::write(dir.join(".reylo.yaml"), "direct_url: postgres://u:$(kill -TERM $$)@h/app\n").unwrap();
         let p = Project::resolve(&dir, HashMap::new()).unwrap();
         assert_eq!(p.type_check_url().unwrap_err(), ".reylo.yaml: \"direct_url\" runs `kill -TERM $$`, which ended on SIGTERM.");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_the_schema_with_each_command_replaced_by_its_output() {
+        let dir = std::env::temp_dir().join(format!("reylo-migrate-schema-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("schema")).unwrap();
+        std::fs::write(dir.join("schema/a.sql"), "create table a (id int);\n").unwrap();
+        std::fs::write(dir.join("schema/b.sql"), "create function f() returns int as $$ select 1 $$ language sql;\n").unwrap();
+        let read = |yaml: &str| {
+            std::fs::write(dir.join(".reylo.yaml"), yaml).unwrap();
+            Project::resolve(&dir, HashMap::from([("SCHEMA_X".to_string(), "x".to_string())])).unwrap()
+        };
+        // Commands run from the project's directory, their output spliced in as it is.
+        let p = read("migrate:\n  schema: $(cat schema/a.sql schema/b.sql)\n");
+        assert!(p.migrate_schema_runs());
+        assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("create table a (id int);\ncreate function f() returns int as $$ select 1 $$ language sql;"));
+        // Inline SQL, with a variable and a command in it; a dollar quote and a parameter stay as written.
+        let p = read("migrate:\n  schema: |\n    create schema ${SCHEMA_X};\n    create function g(int) returns int as $$ select $1 $$ language sql;\n    $(cat schema/a.sql)\n");
+        assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("create schema x;\ncreate function g(int) returns int as $$ select $1 $$ language sql;\ncreate table a (id int);\n"));
+        let p = read("migrate:\n  schema: create table t (id int);\n");
+        assert!(!p.migrate_schema_runs());
+        assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("create table t (id int);"));
+        // A command that fails, or prints nothing, is refused, and one after an unset variable never runs.
+        assert_eq!(read("migrate:\n  schema: $(exit 3)\n").migrate_schema().unwrap_err(), ".reylo.yaml: \"migrate.schema\" runs `exit 3`, which exited with code 3.");
+        assert_eq!(read("migrate:\n  schema: $(true)\n").migrate_schema().unwrap_err(), ".reylo.yaml: \"migrate.schema\" runs `true`, which printed nothing.");
+        let p = read("migrate:\n  schema: $(touch ran) ${UNSET_SCHEMA_X}\n");
+        assert!(p.migrate_schema().unwrap_err().contains("${UNSET_SCHEMA_X}"));
+        assert!(!dir.join("ran").exists());
+        assert_eq!(read("migrate:\n  schema: ${EMPTY_SCHEMA_X:-}\n").migrate_schema().unwrap_err(), ".reylo.yaml: \"migrate.schema\" declares no SQL.");
+        assert_eq!(read("dir: reylo\n").migrate_schema().unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

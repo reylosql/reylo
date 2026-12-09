@@ -1,0 +1,78 @@
+package sqlitecheck
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/reylosql/reylo/go/e2e/sqlitedb"
+)
+
+// Run checks the generated SQLite package on a database/sql driver.
+func Run(t *testing.T, driver string) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	db, err := sql.Open(driver, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	schema, _ := os.ReadFile("../../internal/gen/testdata/sqlite/schema.sql")
+	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
+		t.Fatal(err)
+	}
+	bio := "hi"
+	a, err := sqlitedb.InsertUserQuery{Email: "a@x", Name: "Ada", Bio: &bio, Role: "admin"}.Run(ctx, db)
+	if err != nil || a.ID == 0 || a.CreatedAt == "" {
+		t.Fatalf("insert: %v %v", a, err)
+	}
+	b, err := sqlitedb.InsertUserQuery{Email: "b@x", Name: "Bob", Role: "member"}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	score := 2.5
+	if n, err := (sqlitedb.SetScoreQuery{Score: &score, ID: a.ID}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("set score: %d %v", n, err)
+	}
+	if _, err := db.ExecContext(ctx, `update users set avatar = x'00ff', prefs = '{"k":1}' where id = ?`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `insert into posts (user_id, title, body) values (?, 'P1', 'b')`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	ga, err := sqlitedb.GetUserQuery{ID: a.ID}.Run(ctx, db)
+	if err != nil || ga == nil || *ga.Bio != "hi" || *ga.Score != 2.5 || string(ga.Avatar) != "\x00\xff" || *ga.Prefs != `{"k":1}` || ga.Active != 1 {
+		j, _ := json.Marshal(ga)
+		t.Fatalf("a: %s %v", j, err)
+	}
+	gb, err := sqlitedb.GetUserQuery{ID: b.ID}.Run(ctx, db)
+	if err != nil || gb.Bio != nil || gb.Score != nil || gb.Avatar != nil || gb.Prefs != nil {
+		j, _ := json.Marshal(gb)
+		t.Fatalf("b: %s %v", j, err)
+	}
+	list, err := sqlitedb.ListUsersQuery{}.Run(ctx, db)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list %v %v", list, err)
+	}
+	c, err := sqlitedb.CountUsersQuery{}.Run(ctx, db)
+	if err != nil || c.N != 2 {
+		t.Fatalf("count %v %v", c, err)
+	}
+	p, err := sqlitedb.UserWithPostsQuery{ID: a.ID}.Run(ctx, db)
+	if err != nil || p.Profile.Name != "Ada" || string(p.Profile.Posts) != `"[{\"id\":1,\"title\":\"P1\"}]"` {
+		j, _ := json.Marshal(p)
+		t.Fatalf("profile %s %v", j, err)
+	}
+	// A rows parameter binds as the JSON SQLite's json_each reads.
+	bulkBio := "bulk"
+	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
+	if err != nil || len(bulk) != 2 {
+		t.Fatalf("insert rows: %v %v", bulk, err)
+	}
+	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
+		t.Fatal("a duplicate email inserted")
+	}
+}

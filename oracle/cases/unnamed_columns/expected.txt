@@ -41,7 +41,7 @@ value_expression.sql: many () -> { ?column?: int4 } value
 value_field.sql: many () -> { id: int4 } value
 value_first_arm.sql: many () -> { ?column?: int4 } value
 value_insert.sql: one () -> { ?column?: int4 } value
-value_json.sql: at_most_one () -> { jsonb_build_object: jsonb { id: int4 } } value
+value_json.sql: at_most_one () -> { jsonb_build_object: jsonb { id: int32 } } value
 value_literal.sql: one () -> { ?column?: int4(1) } value
 value_merge.sql: many () -> { ?column?: int4 } value
 value_nested_arm.sql: many () -> { ?column?: int4(1 | 2) } value

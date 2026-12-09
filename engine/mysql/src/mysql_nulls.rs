@@ -68,8 +68,8 @@ fn strict_args(name: &str, count: usize) -> Option<Strict> {
 
 /// The statement with every outer join inner whose null-extended rows a strict test rejects: a
 /// LEFT JOIN whose right side holds a column the test is strict in, and a RIGHT JOIN whose left
-/// side does. The tests are the WHERE's, and the ON clause of each inner join, which rejects such
-/// rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
+/// side does; and every LEFT JOIN that never null-extends ([`paired`]). The tests are the WHERE's,
+/// and the ON clause of each inner join, which rejects such rows of the joins before it (`posts p left join users u on … join teams t on t.id = u.team_id`).
 /// Only a column qualified with the name of a FROM item counts, and only in a plain SELECT. `None`
 /// when no join changes.
 pub fn reduce(q: &Query) -> Option<Query> {
@@ -122,7 +122,7 @@ fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -
             }
             _ => Vec::new(),
         };
-        if nulled.iter().any(|n| quals.contains(n)) {
+        if nulled.iter().any(|n| quals.contains(n)) || paired(&item.joins[i]) {
             if let JoinOperator::Left(c) | JoinOperator::LeftOuter(c) | JoinOperator::Right(c) | JoinOperator::RightOuter(c) = &item.joins[i].join_operator {
                 item.joins[i].join_operator = JoinOperator::Inner(c.clone());
                 changed = true;
@@ -134,6 +134,30 @@ fn reduce_joins(item: &mut TableWithJoins, quals: &[String], scope: &[String]) -
         changed |= nested(&mut item.joins[i].relation, &quals, scope);
     }
     changed | nested(&mut item.relation, &quals, scope)
+}
+
+/// Whether a LEFT JOIN never null-extends its right side: its ON holds whatever the rows, and the
+/// right side is a derived table of exactly one row, which every row of the left side pairs with
+/// (`left join (select count(*) as n from posts) c on true`, LATERAL too). It returns what an
+/// inner join returns.
+fn paired(join: &ast::Join) -> bool {
+    match (&join.join_operator, &join.relation) {
+        (JoinOperator::Left(JoinConstraint::On(on)) | JoinOperator::LeftOuter(JoinConstraint::On(on)), TableFactor::Derived { subquery, .. }) => always_holds(on) && crate::mysql::exactly_one(subquery).is_ok(),
+        _ => false,
+    }
+}
+
+/// Whether a condition holds whatever the rows: TRUE, or a number other than 0.
+fn always_holds(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => always_holds(inner),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Boolean(b) => *b,
+            ast::Value::Number(n, _) => n.parse::<f64>().is_ok_and(|n| n != 0.0),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &[String]) -> bool {
@@ -183,7 +207,9 @@ fn names(factor: &TableFactor) -> Vec<String> {
 }
 
 /// The projection positions of a plain SELECT whose item is a bare column the WHERE is strict in:
-/// such a column is not NULL in a row that passed. Nothing where a wildcard makes the positions
+/// such a column is not NULL in a row that passed. So is an item the WHERE is strict in as written
+/// that is one value wherever the row computes it ([`one_value`]): `doc->>'$.name'` after `WHERE
+/// doc->>'$.name' IS NOT NULL`. Nothing where a wildcard makes the positions
 /// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns.
 pub fn tested(q: &Query) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
@@ -191,8 +217,9 @@ pub fn tested(q: &Query) -> Vec<usize> {
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
     }
+    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none()).collect();
     let strict = strict_in(selection);
-    if strict.is_empty() {
+    if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }
     let from_names = from_names(&select.from);
@@ -200,7 +227,7 @@ pub fn tested(q: &Query) -> Vec<usize> {
     for item in &select.from {
         merged(item, &mut using, &mut natural);
     }
-    let same = |tested: &[String], read: &[String]| -> bool {
+    let same_column = |tested: &[String], read: &[String]| -> bool {
         if tested == read {
             return tested.len() == 1 || names_one(&from_names, &tested[0]);
         }
@@ -221,11 +248,54 @@ pub fn tested(q: &Query) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, item)| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column(e).is_some_and(|read| strict.iter().any(|t| same(t, &read))),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match column(e) {
+                Some(read) => strict.iter().any(|t| same_column(t, &read)),
+                None => one_value(e) && reads_column(e) && tested_exprs.iter().any(|t| strip(t) == strip(e)),
+            },
             _ => false,
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Whether an expression is one value wherever a row computes it: it reads columns and constants
+/// through operators, CASE, a cast or a COLLATE alone. A function call claims nothing,
+/// since MySQL's catalog says of no built-in whether it is deterministic, and a user variable may
+/// be assigned between the WHERE and the select list.
+fn one_value(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(i) => !i.value.starts_with('@'),
+        Expr::CompoundIdentifier(parts) => parts.iter().all(|p| !p.value.starts_with('@')),
+        // Every placeholder reads `?` here, so two parameters would look alike.
+        Expr::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => one_value(inner),
+        Expr::BinaryOp { left, right, .. } => one_value(left) && one_value(right),
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => one_value(expr) && one_value(pattern),
+        Expr::InList { expr, list, .. } => one_value(expr) && list.iter().all(one_value),
+        Expr::Between { expr, low, high, .. } => one_value(expr) && one_value(low) && one_value(high),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_none_or(one_value) && conditions.iter().all(|c| one_value(&c.condition) && one_value(&c.result)) && else_result.as_deref().is_none_or(one_value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression [`one_value`] reads reads a column. A query that aggregates with no GROUP
+/// BY returns its one row over no rows, which the WHERE never tested, and only its aggregates may
+/// read its FROM: an expression of constants alone is no value of a row the WHERE passed.
+fn reads_column(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => reads_column(inner),
+        Expr::BinaryOp { left, right, .. } => reads_column(left) || reads_column(right),
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => reads_column(expr) || reads_column(pattern),
+        Expr::InList { expr, list, .. } => reads_column(expr) || list.iter().any(reads_column),
+        Expr::Between { expr, low, high, .. } => reads_column(expr) || reads_column(low) || reads_column(high),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_some_and(reads_column) || conditions.iter().any(|c| reads_column(&c.condition) || reads_column(&c.result)) || else_result.as_deref().is_some_and(reads_column)
+        }
+        _ => false,
+    }
 }
 
 /// The column names USING joins merge, in lower case, and whether a NATURAL join merges any.
@@ -279,28 +349,54 @@ fn column(e: &Expr) -> Option<Vec<String>> {
 /// subquery makes true for NULL); and every column the test is NULL for ([`nulls_with`]), a bare
 /// value taken as a boolean among them.
 pub fn strict_in(e: &Expr) -> Vec<Vec<String>> {
+    columns(strict_all(e))
+}
+
+/// What a predicate is strict in, as [`strict_in`] reads it: its columns, and the expressions on
+/// the way to them ([`answering`]), each of which is NULL where the predicate rejects the row.
+fn strict_all(e: &Expr) -> Vec<&Expr> {
     match e {
-        Expr::Nested(inner) => strict_in(inner),
+        Expr::Nested(inner) => strict_all(inner),
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-            let mut out = strict_in(left);
-            for c in strict_in(right) {
-                if !out.contains(&c) {
+            let mut out = strict_all(left);
+            for c in strict_all(right) {
+                if !out.iter().any(|o| same(o, c)) {
                     out.push(c);
                 }
             }
             out
         }
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
-            let right = strict_in(right);
-            strict_in(left).into_iter().filter(|c| right.contains(c)).collect()
+            let right = strict_all(right);
+            strict_all(left).into_iter().filter(|c| right.iter().any(|r| same(r, c))).collect()
         }
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => match strip(expr) {
-            Expr::IsNull(inner) => nulls_with(inner),
-            other => nulls_with(other),
+            Expr::IsNull(inner) => answering(inner),
+            other => answering(other),
         },
-        Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => nulls_with(inner),
-        Expr::InSubquery { expr, negated: false, .. } => nulls_with(expr),
-        other => nulls_with(other),
+        Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => answering(inner),
+        Expr::InSubquery { expr, negated: false, .. } => answering(expr),
+        other => answering(other),
+    }
+}
+
+/// The columns among expressions, each once.
+fn columns(exprs: Vec<&Expr>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for c in exprs.into_iter().filter_map(column) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether two expressions are one column, or one expression as written.
+fn same(a: &Expr, b: &Expr) -> bool {
+    match (column(a), column(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => strip(a) == strip(b),
+        _ => false,
     }
 }
 
@@ -319,12 +415,30 @@ fn strip(e: &Expr) -> &Expr {
 /// the forms the parser reads apart: `SUBSTRING`, `TRIM`, `POSITION`, `EXTRACT`, `CEIL` and
 /// `FLOOR`. `[NOT] IN` over a list and `[NOT] BETWEEN` are NULL for a NULL value tested, and not
 /// for a NULL in the list or a bound: `1 in (1, NULL)` is 1, and `5 between NULL and 1` is 0. AND
-/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>`, CASE and a subquery.
+/// and OR give a value for NULL (`NULL and 0` is 0), and so do `IS`, `<=>` and a subquery. A CASE
+/// is NULL for a column only where each result it can give is, a NULL or NULL for that column, a
+/// CASE with no ELSE giving NULL where no WHEN holds: `case when c is null then null else c end`
+/// is NULL for `c`, whichever WHEN holds.
 pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
-    let all = |exprs: &[&Expr]| -> Vec<Vec<String>> { exprs.iter().flat_map(|e| nulls_with(e)).collect() };
+    columns(answering(e))
+}
+
+/// The columns an expression is NULL for, as [`nulls_with`] reads them, and the expressions on the
+/// way to them, itself among them: each is NULL wherever the expression is not.
+fn answering(e: &Expr) -> Vec<&Expr> {
+    let mut out = vec![e];
+    out.extend(reaching(e));
+    out
+}
+
+/// What [`answering`] reads beneath an expression.
+fn reaching(e: &Expr) -> Vec<&Expr> {
+    fn all<'e>(exprs: &[&'e Expr]) -> Vec<&'e Expr> {
+        exprs.iter().flat_map(|e| answering(e)).collect()
+    }
     match e {
-        Expr::Nested(inner) => nulls_with(inner),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e).into_iter().collect(),
+        Expr::Nested(inner) => answering(inner),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Vec::new(),
         Expr::BinaryOp {
             left,
             op:
@@ -349,24 +463,39 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
                 | BinaryOperator::Regexp,
             right,
         } => all(&[&**left, &**right]),
-        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => nulls_with(left),
-        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => nulls_with(expr),
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow | BinaryOperator::LongArrow, .. } => answering(left),
+        Expr::UnaryOp { op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => answering(expr),
         Expr::Like { expr, pattern, any: false, .. } | Expr::RLike { expr, pattern, .. } => all(&[&**expr, &**pattern]),
-        Expr::InList { expr, .. } | Expr::Between { expr, .. } => nulls_with(expr),
+        Expr::InList { expr, .. } | Expr::Between { expr, .. } => answering(expr),
         Expr::MemberOf(m) => all(&[&*m.value, &*m.array]),
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => nulls_with(expr),
-        Expr::Interval(i) => nulls_with(&i.value),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Convert { expr, .. } | Expr::Extract { expr, .. } | Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => answering(expr),
+        Expr::Interval(i) => answering(&i.value),
         Expr::Substring { expr, substring_from, substring_for, .. } => {
-            let mut out = nulls_with(expr);
-            out.extend(substring_from.iter().chain(substring_for).flat_map(|x| nulls_with(x)));
+            let mut out = answering(expr);
+            out.extend(substring_from.iter().chain(substring_for).flat_map(|x| answering(x)));
             out
         }
         Expr::Trim { expr, trim_what, trim_characters: None, .. } => {
-            let mut out = nulls_with(expr);
-            out.extend(trim_what.iter().flat_map(|x| nulls_with(x)));
+            let mut out = answering(expr);
+            out.extend(trim_what.iter().flat_map(|x| answering(x)));
             out
         }
         Expr::Position { expr, r#in } => all(&[&**expr, &**r#in]),
+        Expr::Case { conditions, else_result, .. } => {
+            fn null(e: &Expr) -> bool {
+                match strip(e) {
+                    Expr::Value(v) => v.value == ast::Value::Null,
+                    Expr::Cast { expr, .. } => null(expr),
+                    _ => false,
+                }
+            }
+            // Each result's, but a NULL's, which is NULL for every one.
+            let results: Vec<Vec<&Expr>> = conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).filter(|r| !null(r)).map(|r| answering(r)).collect();
+            match results.split_first() {
+                Some((first, rest)) => first.iter().copied().filter(|c| rest.iter().all(|r| r.iter().any(|x| same(x, c)))).collect(),
+                None => Vec::new(),
+            }
+        }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() => {
                 let count = list.args.len();
@@ -380,7 +509,7 @@ pub(crate) fn nulls_with(e: &Expr) -> Vec<Vec<String>> {
                         Last => i + 1 == count,
                     })
                     .flat_map(|(_, a)| match a {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => nulls_with(x),
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => answering(x),
                         _ => Vec::new(),
                     })
                     .collect()
@@ -648,6 +777,17 @@ mod tests {
     }
 
     #[test]
+    fn a_left_join_on_true_of_one_row_is_inner() {
+        assert!(reduced("select c.n from users u left join (select count(*) as n from posts) c on true").is_some_and(|q| !q.contains("LEFT")));
+        assert!(reduced("select c.n from users u left join lateral (select count(*) as n from posts p where p.user_id = u.id) c on 1").is_some_and(|q| !q.contains("LEFT")));
+        // An ON that can fail, a grouped count and a LIMIT that can remove the row null-extend.
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts) c on c.n > 0"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts group by user_id) c on true"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts limit 0) c on true"), None);
+        assert_eq!(reduced("select c.n from users u left join (select count(*) as n from posts) c on 0"), None);
+    }
+
+    #[test]
     fn a_test_is_strict_where_null_makes_it_never_true() {
         assert_eq!(strict("p.published_at is not null"), ["p.published_at"]);
         assert_eq!(strict("p.id > 0 and u.id < 10"), ["p.id", "u.id"]);
@@ -666,6 +806,12 @@ mod tests {
         assert_eq!(strict("trim(leading p.pad from p.title) = 'x'"), ["p.title", "p.pad"]);
         assert_eq!(strict("timestampdiff(day, p.at, now()) > 1"), ["p.at"]);
         assert_eq!(strict("(p.n div 2 = 1) xor (p.m & 1)"), ["p.n", "p.m"]);
+        // A CASE where each result it can give is NULL for a column, a NULL included, and a
+        // missing ELSE's; not where one result gives a value for it.
+        assert_eq!(strict("case when p.n is null then null else p.n end > 0"), ["p.n"]);
+        assert_eq!(strict("case p.k when 1 then p.n + 1 when 2 then p.n * p.m end = 3"), ["p.n"]);
+        assert_eq!(strict("case when p.k then p.n end = 3"), ["p.n"]);
+        assert!(strict("case when p.n is null then 0 else p.n end > 0").is_empty());
         assert_eq!(strict("p.n member of (p.doc)"), ["p.n", "p.doc"]);
         assert_eq!(strict("date_add(p.at, interval p.n day) < now()"), ["p.at", "p.n"]);
         assert_eq!(strict("p.id in (1, p.n)"), ["p.id"]);

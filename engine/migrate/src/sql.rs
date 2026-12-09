@@ -2,7 +2,9 @@
 //! atomically, so it has to know where one statement ends and whether a statement can run inside a
 //! transaction at all. A statement ends at a `;` outside strings, quoted names, comments and dollar
 //! quotes; the body of a trigger, routine or event (`begin … end`, Postgres's `begin atomic … end`)
-//! holds `;`s of its own and ends at its closing `end`.
+//! holds `;`s of its own and ends at its closing `end`. SQL Server's batches are separated by `GO`
+//! lines, and a procedure's, function's, trigger's or view's `create` takes the rest of its batch
+//! ([`split_statements`]).
 
 use crate::Dialect;
 use regex::Regex;
@@ -194,12 +196,17 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
             continue;
         }
         // Quoted names.
-        if ch == b'"' || ch == b'`' || (ch == b'[' && rules.bracketed_names) {
-            let close = if ch == b'[' { b']' } else { ch };
+        // SQLite's `[name]` ends at its first `]`, SQL Server's where `]]` is one `]`.
+        if ch == b'[' && rules.bracketed_names {
+            i = rules.bracketed_name_end(b, i).unwrap_or(n);
+            push(TokenKind::Quoted, start, i, &mut out);
+            continue;
+        }
+        if ch == b'"' || ch == b'`' {
             let mut j = i + 1;
             while j < n {
-                if b[j] == close {
-                    if close != b']' && b.get(j + 1) == Some(&close) {
+                if b[j] == ch {
+                    if b.get(j + 1) == Some(&ch) {
                         j += 2;
                         continue;
                     }
@@ -257,13 +264,84 @@ fn opens_body(tokens: &[Token], dialect: Dialect, next: Option<&Token>) -> bool 
     match dialect {
         Dialect::Postgres => (has("FUNCTION") || has("PROCEDURE")) && upper(next) == "ATOMIC",
         Dialect::Sqlite => words.get(1).is_some_and(|w| w == "TRIGGER") || (words.get(2).is_some_and(|w| w == "TRIGGER") && words.get(1).is_some_and(|w| w == "TEMP" || w == "TEMPORARY")),
-        Dialect::Mysql => ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"].iter().any(|w| has(w)),
+        Dialect::Mysql | Dialect::Sqlserver => ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"].iter().any(|w| has(w)),
     }
+}
+
+/// The `GO` lines of a SQL Server script, as the byte ranges of their words: a line that holds
+/// `GO` alone (a count after it too, as sqlcmd takes one, from 1), outside strings and comments.
+pub fn go_lines(sql: &str) -> Vec<(usize, usize)> {
+    let tokens = tokenize(sql, Dialect::Sqlserver);
+    // A line ends at a line feed or a carriage return, as SQL Server ends a comment.
+    let line_of = |at: usize| (sql[..at].rfind(['\n', '\r']).map_or(0, |p| p + 1), sql[at..].find(['\n', '\r']).map_or(sql.len(), |p| at + p));
+    tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("go"))
+        .filter(|t| {
+            let (start, end) = line_of(t.start);
+            let before = sql[start..t.start].trim();
+            let after = sql[t.end..end].trim();
+            let after = after.split("--").next().unwrap_or_default().trim();
+            before.is_empty() && (after.is_empty() || (after.bytes().all(|c| c.is_ascii_digit()) && after.parse::<u32>().is_ok_and(|n| n > 0)))
+        })
+        .map(|t| (t.start, line_of(t.start).1))
+        .collect()
+}
+
+/// A SQL Server script's batches, as `GO` lines separate them: the text of each, blank ones left out.
+pub fn batches(sql: &str) -> Vec<String> {
+    batch_runs(sql).into_iter().map(|(batch, _)| batch).collect()
+}
+
+/// A SQL Server script's batches, each with how many times it runs: `GO 3` after a batch runs it
+/// three times, as sqlcmd does.
+pub fn batch_runs(sql: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (start, end) in go_lines(sql) {
+        let count = sql[start + 2..end].split("--").next().unwrap_or_default().trim().parse().unwrap_or(1);
+        out.push((sql[from..start].to_string(), count));
+        from = end;
+    }
+    out.push((sql[from..].to_string(), 1));
+    out.into_iter().filter(|(b, _)| !is_blank(b, Dialect::Sqlserver)).collect()
+}
+
+/// A SQL Server batch that a `create` (or `create or alter`, or `alter`) of a procedure, a function,
+/// a trigger or a view opens: its body is the rest of the batch.
+fn whole_batch(tokens: &[Token]) -> bool {
+    let words: Vec<String> = tokens.iter().take(4).map(Token::upper).collect();
+    let at = match words.as_slice() {
+        [first, or, alter, ..] if first == "CREATE" && or == "OR" && alter == "ALTER" => 3,
+        [first, ..] if first == "CREATE" || first == "ALTER" => 1,
+        _ => return false,
+    };
+    matches!(words.get(at).map(String::as_str), Some("PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "VIEW"))
 }
 
 /// The statements of `sql`, in order; blank statements (`;;`) are dropped. A statement's text starts
 /// at the executable comment its first token is written in, so that it is sent as written.
 pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<Statement> {
+    if dialect == Dialect::Sqlserver {
+        // Batch by batch, each at its place in `sql`; a module's `create` is its batch whole.
+        let mut out = Vec::new();
+        let mut from = 0;
+        let mut ends: Vec<(usize, usize)> = go_lines(sql);
+        ends.push((sql.len(), sql.len()));
+        for (start, end) in ends {
+            let batch = &sql[from..start];
+            let tokens = tokenize(batch, dialect);
+            if whole_batch(&tokens) {
+                let text = batch.trim().trim_end_matches(';').trim_end().to_string();
+                let tokens = tokens.into_iter().filter(|t| t.text != ";" || t.kind != TokenKind::Symbol).map(|t| Token { start: t.start + from, end: t.end + from, ..t }).collect();
+                out.push(Statement { text, tokens });
+            } else {
+                out.extend(split(batch, dialect, &tokens, &[]).into_iter().map(|st| Statement { tokens: st.tokens.into_iter().map(|t| Token { start: t.start + from, end: t.end + from, ..t }).collect(), ..st }));
+            }
+            from = end;
+        }
+        return out;
+    }
     let (tokens, openings) = lex(sql, dialect);
     split(sql, dialect, &tokens, &openings)
 }
@@ -285,6 +363,10 @@ fn servers(sql: &str, dialect: Dialect) -> Vec<Option<u64>> {
 /// lexed as that server lexes it, which every check of what is safe holds it to: the text sent stays
 /// the text as written.
 fn read_every_way(sql: &str, dialect: Dialect) -> Vec<Vec<Statement>> {
+    // SQL Server has one reading, batch by batch as its `GO` lines part them.
+    if dialect == Dialect::Sqlserver {
+        return vec![split_statements(sql, dialect)];
+    }
     servers(sql, dialect)
         .into_iter()
         .map(|server| {
@@ -322,24 +404,28 @@ fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usiz
         }
         current.push(t.clone());
         // A body opens at BEGIN (and inside it, at a nested BEGIN or a CASE); END closes one, but for
-        // END IF, END LOOP, END WHILE and END REPEAT, which close constructs never counted. A word
-        // after a dot is a name (`new.end`), never one of these.
+        // END IF, END LOOP, END WHILE and END REPEAT, which close constructs never counted (MySQL);
+        // in T-SQL an IF or a WHILE after END is the next statement. A word after a dot is a name
+        // (`new.end`), never one of these.
         let symbol_before = |text: &str| k > 0 && tokens[k - 1].kind == TokenKind::Symbol && tokens[k - 1].text == text;
         let w = if symbol_before(".") { String::new() } else { t.upper() };
         let after = upper(tokens.get(k + 1));
+        // SQL Server's BEGIN … END is a block anywhere, but for BEGIN TRANSACTION.
+        let tsql_block = dialect == Dialect::Sqlserver && !matches!(after.as_str(), "TRAN" | "TRANSACTION" | "DISTRIBUTED" | "DIALOG" | "CONVERSATION");
         if dialect == Dialect::Sqlite && depth > 0 {
             // A SQLite trigger's body closes at an END right after one of its statements' `;`, as
             // `sqlite3_complete` reads one: a CASE's END, or a column named `end`, closes nothing.
             if w == "END" && symbol_before(";") {
                 depth = 0;
             }
-        } else if w == "BEGIN" && (depth > 0 || opens_body(&current, dialect, tokens.get(k + 1))) {
+        } else if w == "BEGIN" && (depth > 0 || tsql_block || opens_body(&current, dialect, tokens.get(k + 1))) {
             depth += 1;
         } else if w == "CASE" && depth > 0 {
             depth += 1;
-        } else if w == "END" && depth > 0 && !matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT") {
+        } else if w == "END" && depth > 0 && !(dialect != Dialect::Sqlserver && matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT")) {
             depth -= 1;
         }
+        // T-SQL's END TRY and END CATCH close a BEGIN TRY or BEGIN CATCH, counted at its BEGIN.
     }
     flush(&mut current, from, sql.len(), &mut statements);
     statements
@@ -387,6 +473,8 @@ re!(MYSQL_DATA, r"^(INSERT|UPDATE|DELETE|REPLACE|SELECT|WITH|DO|TABLE|VALUES|CAL
 re!(MYSQL_LOCK, r"^LOCK TABLES?$");
 re!(MYSQL_UNLOCK, r"^UNLOCK TABLES?$");
 re!(MYSQL_SET_COMMITS, r"^SET (PASSWORD|DEFAULT ROLE)\b|^SET\b.*\bAUTOCOMMIT\b");
+re!(TSQL_TRANSACTION_CONTROL, r"^(BEGIN (TRAN|TRANSACTION|DISTRIBUTED)|COMMIT|ROLLBACK|SAVE (TRAN|TRANSACTION))\b");
+re!(TSQL_ALONE, r"^((CREATE|ALTER|DROP) DATABASE|BACKUP|RESTORE|RECONFIGURE|(CREATE|ALTER|DROP) FULLTEXT (INDEX|CATALOG)|ALTER DATABASE)\b");
 
 /// The scopes of a MySQL `SET` that write the server's own settings: `GLOBAL` the running server's,
 /// `PERSIST` those and its `mysqld-auto.cnf`, `PERSIST_ONLY` the file alone.
@@ -470,10 +558,20 @@ fn reorders_alone(tokens: &[Token]) -> bool {
 /// How the statement runs on the dialect: inside the file's transaction, or not.
 pub fn kind_of(statement: &Statement, dialect: Dialect) -> Kind {
     let h = head(statement, 6);
+    if dialect == Dialect::Sqlserver {
+        return if TSQL_TRANSACTION_CONTROL.is_match(&h) {
+            Kind::TransactionControl
+        } else if TSQL_ALONE.is_match(&h) {
+            Kind::Alone
+        } else {
+            Kind::Transactional
+        };
+    }
     if TRANSACTION_CONTROL.is_match(&h) {
         return Kind::TransactionControl;
     }
     match dialect {
+        Dialect::Sqlserver => unreachable!("read above"),
         Dialect::Postgres => {
             if PG_ALONE.is_match(&h) || PG_DETACH.is_match(&head(statement, statement.tokens.len())) || reorders_alone(&statement.tokens) {
                 Kind::Alone
@@ -508,6 +606,56 @@ pub fn builds_index_alone(sql: &str, dialect: Dialect) -> bool {
     dialect == Dialect::Postgres && matches!(split_statements(sql, dialect).as_slice(), [one] if PG_BUILDS_INDEX.is_match(&head(one, 6)))
 }
 
+/// Each `pragma foreign_keys` assignment of a SQLite migration, by its statement's index, and whether
+/// it may turn them on: any value but a plain off, `0`, `off`, `no` or `false`, quoted or not, its
+/// name quoted or not, as itself or `main.foreign_keys`, explained or not. The engines read more
+/// spellings as on than any list keeps up with (`2`, `0x1`, `1.0`, `full`), so every other value
+/// counts.
+fn foreign_keys_assignments(statements: &[Statement]) -> Vec<(usize, bool)> {
+    let bare = |t: &Token| t.text.trim_matches(['"', '`', '[', ']', '\'']).to_ascii_uppercase();
+    statements
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            let t: Vec<&Token> = s.tokens.iter().filter(|t| t.kind != TokenKind::Symbol).collect();
+            let word = |k: usize, w: &str| t.get(k).is_some_and(|x| x.upper() == w);
+            // The command, past an `explain`, `explain query plan` or Turso's `… format = text|json`.
+            let mut i = 0;
+            if word(i, "EXPLAIN") {
+                i += 1;
+            }
+            if i == 1 && word(1, "QUERY") && word(2, "PLAN") {
+                i = 3;
+            }
+            if word(i, "FORMAT") {
+                i += 2;
+            }
+            if !word(i, "PRAGMA") {
+                return None;
+            }
+            let at = [i + 1, i + 2].into_iter().find(|&j| t.get(j).is_some_and(|x| bare(x) == "FOREIGN_KEYS"))?;
+            let value = t.get(at + 1).map(|x| bare(x))?;
+            Some((k, !["0", "OFF", "NO", "FALSE"].contains(&value.as_str())))
+        })
+        .collect()
+}
+
+/// Whether a SQLite migration may turn foreign keys on before a statement that changes something.
+/// Turso's engine takes the pragma inside a transaction, where SQLite ignores it, so there a rebuilt
+/// table's drop, or a row's delete, after it would cascade to the rows that reference it. Turning
+/// them on after the last change, as SQLite's own recipe for a table's rebuild ends, changes nothing.
+pub fn turns_foreign_keys_on(sql: &str) -> bool {
+    let statements = split_statements(sql, Dialect::Sqlite);
+    let changes = |s: &Statement| s.tokens.first().is_some_and(|t| !matches!(t.upper().as_str(), "PRAGMA" | "SELECT" | "EXPLAIN" | "VALUES"));
+    foreign_keys_assignments(&statements).into_iter().any(|(k, on)| on && statements[k + 1..].iter().any(changes))
+}
+
+/// Whether a SQLite migration sets `pragma foreign_keys` itself, to anything.
+pub fn assigns_foreign_keys(sql: &str) -> bool {
+    !foreign_keys_assignments(&split_statements(sql, Dialect::Sqlite)).is_empty()
+}
+
+
 /// Why `sql` cannot run as one atomic migration on the dialect, or None when it can. A file runs in
 /// one transaction with its history row; so a statement that cannot run in a transaction must be
 /// its file's only statement, the file must not manage the transaction itself, and on MySQL, where
@@ -518,6 +666,12 @@ pub fn atomicity_problem(sql: &str, dialect: Dialect) -> Option<String> {
     let readings = read_every_way(sql, dialect);
     if let Some(problem) = readings.iter().find_map(|statements| atomicity_of(statements, dialect)) {
         return Some(problem);
+    }
+    // A module's `create` reads the rest of its batch as its body, so it opens a batch of its own.
+    if dialect == Dialect::Sqlserver {
+        if let Some(late) = opens_late(sql) {
+            return Some(format!("SQL Server runs a {late} only as the first statement of its batch: put a GO line before it."));
+        }
     }
     if readings.iter().any(|statements| alone(statements, dialect)) && readings.iter().any(|statements| statements.len() > 1 && !locked(statements, dialect)) {
         return Some("Its executable comments leave a statement that runs alone on some versions of MySQL and several statements on others, so give each statement a file of its own.".into());
@@ -551,6 +705,25 @@ fn atomicity_of(statements: &[Statement], dialect: Dialect) -> Option<String> {
         } else {
             format!("MySQL commits a DDL statement on its own, so its {} needs a file of its own.", head(commits[0], 3).to_lowercase())
         });
+    }
+    None
+}
+
+/// A SQL Server statement that must open its batch and doesn't, by its first words: a `create` (or
+/// `alter`) of a view, procedure, function or trigger, or a `create schema`.
+fn opens_late(sql: &str) -> Option<String> {
+    for batch in batches(sql) {
+        let statements = split(&batch, Dialect::Sqlserver, &tokenize(&batch, Dialect::Sqlserver), &[]);
+        for st in statements.iter().skip(1) {
+            let words: Vec<String> = st.tokens.iter().take(4).map(Token::upper).collect();
+            let at = if words.len() > 2 && words[0] == "CREATE" && words[1] == "OR" && words[2] == "ALTER" { 3 } else { 1 };
+            let opens = matches!(words.first().map(String::as_str), Some("CREATE" | "ALTER"))
+                && matches!(words.get(at).map(String::as_str), Some("VIEW" | "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER"))
+                || (words.first().is_some_and(|w| w == "CREATE") && words.get(1).is_some_and(|w| w == "SCHEMA"));
+            if opens {
+                return Some(head(st, at + 1).to_lowercase());
+            }
+        }
     }
     None
 }
@@ -604,6 +777,7 @@ re!(PG_GRANT_SERVER, r"\bON (DATABASE|TABLESPACE|PARAMETER)\b");
 re!(MYSQL_ACCOUNT, r"^(CREATE|ALTER|DROP|RENAME) (USER|ROLE)\b|^SET (DEFAULT ROLE|PASSWORD)\b");
 re!(MYSQL_SERVER, r"^(CREATE|ALTER|DROP) (DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|RESOURCE)\b");
 re!(MYSQL_ELSEWHERE, r"^(USE|INSTALL|UNINSTALL|FLUSH|KILL|PURGE|SHUTDOWN|RESTART|CHANGE)\b");
+re!(TSQL_SERVER, r"^(CREATE|ALTER|DROP) (LOGIN|DATABASE|ENDPOINT|CREDENTIAL|AVAILABILITY|SERVER)\b|^(USE|RECONFIGURE|SHUTDOWN|KILL|BACKUP|RESTORE)\b|^ALTER (DATABASE|SERVER|LOGIN)\b");
 
 /// Why replaying the statement in a shadow database would reach past the shadow, or None. A shadow
 /// is a scratch database on the target's own server, so a statement that changes the server itself
@@ -716,6 +890,20 @@ pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<(String
             }
             None
         }
+        Dialect::Sqlserver => {
+            if TSQL_SERVER.is_match(&h) {
+                return Some(("it changes the server, a login or a database, which a shadow shares with the target".into(), None));
+            }
+            // A three-part name, `db.schema.table`, reaches another database.
+            let t = &statement.tokens;
+            let name = |x: &Token| matches!(x.kind, TokenKind::Word | TokenKind::Quoted);
+            for k in 0..t.len().saturating_sub(4) {
+                if name(&t[k]) && t[k + 1].text == "." && name(&t[k + 2]) && t[k + 3].text == "." && name(&t[k + 4]) && (k == 0 || t[k - 1].text != ".") {
+                    return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names at two parts, schema.table", t[k].text), None));
+                }
+            }
+            None
+        }
     }
 }
 
@@ -746,6 +934,18 @@ pub fn unreplayable(sql: &str, dialect: Dialect) -> Option<Unreplayable> {
 /// The same, as one line: the statement, then why.
 pub fn shadow_problem(sql: &str, dialect: Dialect) -> Option<String> {
     unreplayable(sql, dialect).map(|u| format!("{}: {}", u.statement, u.why))
+}
+
+/// A MySQL statement as [`quoted`] shows it.
+#[cfg(feature = "cli")]
+pub(crate) fn shown(text: &str) -> String {
+    shown_in(text, Dialect::Mysql)
+}
+
+/// A statement of `dialect` as [`quoted`] shows it, every string hidden.
+#[cfg(feature = "cli")]
+pub(crate) fn shown_in(text: &str, dialect: Dialect) -> String {
+    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, dialect) })
 }
 
 /// The statement on one line, as written but for its spacing, its first 16 tokens of a long one,
@@ -831,13 +1031,282 @@ fn qualified_at(t: &[Token], at: usize) -> Option<String> {
 
 re!(DATA, r"^(INSERT|UPDATE|DELETE|MERGE|COPY|CALL|DO|SELECT|WITH|TRUNCATE|REPLACE|LOAD)\b");
 
+/// A lock-free Postgres pre-check generated by Reylo Migrate (`do $$ begin if exists (select 1
+/// from …) then raise exception … using errcode = 'check_violation' | 'not_null_violation', …;
+/// end if; end $$;`): read-only, so it does not change data, and carries the check expression or
+/// column for `deploy`'s row-failure hint when File 1 rolls back before `add constraint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckPrecheck {
+    pub schema: Option<String>,
+    pub table: String,
+    pub only: bool,
+    pub constraint: Option<String>,
+    pub column: Option<String>,
+    /// The `<expr>` inside `where not (<expr>)` for a `check` pre-check; `None` for a `not null` pre-check.
+    pub expr: Option<String>,
+    /// The `where` condition as the pre-check writes it, which selects the rows it refused.
+    pub filter: String,
+}
+
+/// Whether `expr` ends with a `--` line comment, so a closing `)` must sit on a new line.
+pub fn has_trailing_line_comment(expr: &str) -> bool {
+    let tokens = tokenize(expr, Dialect::Postgres);
+    let after = tokens.last().map_or(0, |t| t.end);
+    expr.get(after..).is_some_and(|tail| tail.contains("--"))
+}
+
+/// Unquotes a Postgres standard single-quoted or dollar-quoted string literal (refusing `E'…'` and
+/// other escape forms).
+fn unquote_pg_string(text: &str) -> Option<String> {
+    if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+        return Some(text[1..text.len() - 1].replace("''", "'"));
+    }
+    if text.starts_with('$') {
+        let end_tag = text[1..].find('$')? + 1;
+        let tag = &text[..=end_tag];
+        if text.len() >= tag.len() * 2 && text.ends_with(tag) {
+            return Some(text[tag.len()..text.len() - tag.len()].to_string());
+        }
+    }
+    None
+}
+
+/// Parses a read-only Postgres check pre-check `do` block generated by Reylo Migrate, returning
+/// `None` for any other `do` block (including anything that could write rows, lock rows, or run
+/// extra statements).
+pub fn parse_check_precheck(sql: &str) -> Option<CheckPrecheck> {
+    let mut outer = tokenize(sql, Dialect::Postgres);
+    while outer.last().is_some_and(|t| t.kind == TokenKind::Symbol && t.text == ";") {
+        outer.pop();
+    }
+    let is_plpgsql = |tok: &Token| match tok.kind {
+        TokenKind::Word => tok.upper() == "PLPGSQL",
+        TokenKind::Quoted => tok.text.trim_matches('"').eq_ignore_ascii_case("plpgsql"),
+        TokenKind::Str => unquote_pg_string(&tok.text).is_some_and(|s| s.eq_ignore_ascii_case("plpgsql")),
+        _ => false,
+    };
+    let body_tok = match outer.as_slice() {
+        [d, s] if d.kind == TokenKind::Word && d.upper() == "DO" && s.kind == TokenKind::Str => s,
+        [d, l, p, s] if d.kind == TokenKind::Word && d.upper() == "DO" && l.kind == TokenKind::Word && l.upper() == "LANGUAGE" && is_plpgsql(p) && s.kind == TokenKind::Str => s,
+        [d, s, l, p] if d.kind == TokenKind::Word && d.upper() == "DO" && s.kind == TokenKind::Str && l.kind == TokenKind::Word && l.upper() == "LANGUAGE" && is_plpgsql(p) => s,
+        _ => return None,
+    };
+    let body = unquote_pg_string(&body_tok.text)?;
+    let t = tokenize(&body, Dialect::Postgres);
+    let word = |i: usize, w: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Word && x.upper() == w);
+    let sym = |i: usize, s: &str| t.get(i).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == s);
+    let is_ident = |i: usize| t.get(i).is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
+    // Allow an optional `#variable_conflict use_column` directive emitted when a check references a
+    // column named `found` (which otherwise collides with PL/pgSQL's implicit `FOUND` variable).
+    let start = if sym(0, "#") && word(1, "VARIABLE_CONFLICT") && word(2, "USE_COLUMN") { 3 } else { 0 };
+    if !(word(start, "BEGIN") && word(start + 1, "IF") && word(start + 2, "EXISTS") && sym(start + 3, "(")) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for k in start + 3..t.len() {
+        if sym(k, "(") {
+            depth += 1;
+        } else if sym(k, ")") {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(k);
+                break;
+            }
+        }
+    }
+    let close = close?;
+    if !(word(start + 4, "SELECT") && t.get(start + 5).is_some_and(|x| x.text == "1") && word(start + 6, "FROM")) {
+        return None;
+    }
+    let mut k = start + 7;
+    let only = if word(k, "ONLY") {
+        k += 1;
+        true
+    } else {
+        false
+    };
+    if !(k < close && is_ident(k)) {
+        return None;
+    }
+    k += 1;
+    if k + 1 < close && sym(k, ".") && is_ident(k + 1) {
+        k += 2;
+    }
+    if !(k < close && word(k, "WHERE")) {
+        return None;
+    }
+    k += 1;
+    if (k..close).any(|j| sym(j, ";")) {
+        return None;
+    }
+    // Match `not (<expr>)`, `<col> is not distinct from null` or `<col> is null` (the form before
+    // it) filling the entire WHERE clause up to `close`, so no
+    // trailing `for update`, `into`, or set operation can follow, while still allowing unreserved
+    // Postgres keywords (`lock`, `copy`, `update`, ...) as column names and `timestamp with time
+    // zone` inside check expressions.
+    let expr = if word(k, "NOT") && sym(k + 1, "(") {
+        let mut d = 0i32;
+        let mut end_not = None;
+        for j in k + 1..close {
+            if sym(j, "(") {
+                d += 1;
+            } else if sym(j, ")") {
+                d -= 1;
+                if d == 0 {
+                    end_not = Some(j);
+                    break;
+                }
+            }
+        }
+        if end_not != Some(close - 1) {
+            return None;
+        }
+        // Reject subqueries (`select` and `table` are fully reserved in Postgres and forbidden in
+        // CHECK) and sequence-mutating calls (`nextval`/`setval`).
+        for j in k + 2..close - 1 {
+            if t[j].kind == TokenKind::Word && matches!(t[j].upper().as_str(), "SELECT" | "TABLE") {
+                return None;
+            }
+            if is_ident(j) && sym(j + 1, "(") {
+                let name = t[j].text.trim_matches('"').to_ascii_lowercase();
+                if matches!(name.as_str(), "nextval" | "setval") {
+                    return None;
+                }
+            }
+        }
+        let e = body[t[k + 1].end..t[close - 1].start].trim();
+        if e.is_empty() {
+            return None;
+        }
+        Some(e.to_string())
+    } else if (k + 3 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NULL")) || (k + 6 == close && is_ident(k) && word(k + 1, "IS") && word(k + 2, "NOT") && word(k + 3, "DISTINCT") && word(k + 4, "FROM") && word(k + 5, "NULL")) {
+        None
+    } else {
+        return None;
+    };
+    let filter = body[t[k].start..t[close - 1].end].to_string();
+    #[cfg(feature = "cli")]
+    {
+        use syntax::postgres::protobuf::{node::Node as N, SetOperation};
+        let select_sql = &body[t[start + 4].start..t[close - 1].end];
+        let valid = syntax::postgres::on_deep_stack(|| {
+            let Ok(parsed) = syntax::postgres::parse(select_sql, 0) else { return false };
+            let [raw] = parsed.protobuf.stmts.as_slice() else { return false };
+            let Some(N::SelectStmt(s)) = raw.stmt.as_ref().and_then(|x| x.node.as_ref()) else { return false };
+            s.with_clause.is_none()
+                && s.locking_clause.is_empty()
+                && s.into_clause.is_none()
+                && s.op == SetOperation::SetopNone as i32
+                && s.from_clause.len() == 1
+                && matches!(s.from_clause[0].node, Some(N::RangeVar(_)))
+        });
+        if !valid {
+            return None;
+        }
+    }
+    // Check `then raise exception '<msg>' using <key> = '<val>', …; end if; end [;]`.
+    let mut i = close + 1;
+    if !(word(i, "THEN") && word(i + 1, "RAISE") && word(i + 2, "EXCEPTION") && t.get(i + 3).is_some_and(|x| x.kind == TokenKind::Str && x.text.starts_with('\'')) && word(i + 4, "USING")) {
+        return None;
+    }
+    i += 5;
+    let (mut errcode, mut schema, mut table, mut constraint, mut column) = (None, None, None, None, None);
+    let mut pairs = 0usize;
+    loop {
+        if !(t.get(i).is_some_and(|x| x.kind == TokenKind::Word) && sym(i + 1, "=") && t.get(i + 2).is_some_and(|x| x.kind == TokenKind::Str && x.text.starts_with('\''))) {
+            return None;
+        }
+        let key = t[i].upper();
+        let val = unquote_pg_string(&t[i + 2].text)?;
+        match key.as_str() {
+            "ERRCODE" => errcode = Some(val),
+            "SCHEMA" => schema = Some(val),
+            "TABLE" => table = Some(val),
+            "CONSTRAINT" => constraint = Some(val),
+            "COLUMN" => column = Some(val),
+            "MESSAGE" | "DETAIL" | "HINT" => {}
+            _ => return None,
+        }
+        pairs += 1;
+        i += 3;
+        if sym(i, ",") {
+            i += 1;
+            continue;
+        }
+        if sym(i, ";") {
+            i += 1;
+            break;
+        }
+        return None;
+    }
+    if pairs == 0 {
+        return None;
+    }
+    if !(word(i, "END") && word(i + 1, "IF") && sym(i + 2, ";") && word(i + 3, "END")) {
+        return None;
+    }
+    i += 4;
+    if sym(i, ";") {
+        i += 1;
+    }
+    if i != t.len() {
+        return None;
+    }
+    let table = table.filter(|t| !t.is_empty())?;
+    match errcode.as_deref() {
+        Some("check_violation" | "23514") if expr.is_some() && constraint.as_deref().is_some_and(|c| !c.is_empty()) => {}
+        Some("not_null_violation" | "23502") if expr.is_none() && column.as_deref().is_some_and(|c| !c.is_empty()) => {}
+        _ => return None,
+    }
+    Some(CheckPrecheck { schema, table, only, constraint, column, expr, filter })
+}
+
 /// Whether the statement changes data rather than schema, however a server reads it: what no
 /// shadow can see happened.
 pub fn changes_data(statement: &Statement, dialect: Dialect) -> bool {
-    read_every_way(&statement.text, dialect).iter().flatten().any(|s| DATA.is_match(&head(s, 1)))
+    if dialect == Dialect::Sqlserver && tsql_changes_data(statement) {
+        return true;
+    }
+    read_every_way(&statement.text, dialect).iter().flatten().any(|s| {
+        if !DATA.is_match(&head(s, 1)) {
+            return false;
+        }
+        !(dialect == Dialect::Postgres && head(s, 1) == "DO" && parse_check_precheck(&s.text).is_some())
+    })
 }
 
-/// A dotted name's last part, as written, quotes and all: `"Accounts"` of `public."Accounts"`.
+/// Whether a T-SQL statement that no data statement heads changes data all the same: an `if`, a
+/// `while` or a `begin … end` with a write in it (a backfill run in batches), and an `exec` of a
+/// procedure, which may write anything, but for the system procedures Reylo's own plans call to
+/// change a schema.
+fn tsql_changes_data(statement: &Statement) -> bool {
+    const SCHEMA_PROCEDURES: [&str; 4] = ["SP_RENAME", "SP_ADDEXTENDEDPROPERTY", "SP_UPDATEEXTENDEDPROPERTY", "SP_DROPEXTENDEDPROPERTY"];
+    let words: Vec<String> = statement.tokens.iter().filter(|t| t.kind == TokenKind::Word).map(Token::upper).collect();
+    // The procedure an `exec` at `k` calls, past a `sys.` or `dbo.` and a `@result =`.
+    let runs_a_writer = |k: usize| !words.iter().skip(k + 1).take(3).any(|w| SCHEMA_PROCEDURES.contains(&w.as_str()));
+    let exec = |w: &str| matches!(w, "EXEC" | "EXECUTE");
+    match words.first().map(String::as_str) {
+        Some(w) if exec(w) => runs_a_writer(0),
+        Some("IF" | "WHILE" | "BEGIN") => words.iter().enumerate().any(|(k, w)| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE") || (exec(w) && runs_a_writer(k))),
+        _ => false,
+    }
+}
+
+/// A SQL Server plan's batch separator: a statement of its own, written as the line `GO`.
+pub const GO: &str = "GO";
+
+/// A plan's statement as a script writes it: ended with `;`, but for a `GO` line, which ends nothing.
+pub fn ended(statement: &str) -> String {
+    if statement == GO {
+        GO.to_string()
+    } else {
+        format!("{};", statement.trim_end().trim_end_matches(';'))
+    }
+}
+
+/// A dotted name's last part, as written, quotes and all: `"Accounts"` of `public."Accounts"`, and
+/// `[Accounts]` of `app.[Accounts]`.
 pub fn last_written(name: &str) -> String {
     let mut quote: Option<char> = None;
     let mut at = 0;
@@ -846,6 +1315,7 @@ pub fn last_written(name: &str) -> String {
             Some(q) if ch == q => quote = None,
             Some(_) => {}
             None if ch == '"' || ch == '`' => quote = Some(ch),
+            None if ch == '[' => quote = Some(']'),
             None if ch == '.' => at = k + 1,
             None => {}
         }
@@ -934,6 +1404,23 @@ mod tests {
         assert_eq!(texts("/* a /* nested */ ; */ select 1", Dialect::Postgres), ["select 1"]);
         assert_eq!(texts("select 'it''s'; # comment ;\nselect \"a;b\"", Dialect::Mysql), ["select 'it''s'", "select \"a;b\""]);
         assert!(is_blank("-- nothing\n/* at all */", Dialect::Sqlite));
+        // SQL Server: GO lines part batches, a module's create is its batch, and a block keeps its `;`s.
+        let tsql = "create table a (x int);\ncreate table [b;]] c] (y int);\nGO\ncreate or alter procedure p as\nbegin\n  select 1;\n  select 2;\nend\nGO 2\nif not exists (select 1 from a) begin insert into a values (1); insert into a values (2); end;\nbegin transaction;";
+        assert_eq!(texts(tsql, Dialect::Sqlserver).len(), 5);
+        assert!(texts(tsql, Dialect::Sqlserver)[2].starts_with("create or alter procedure p as") && texts(tsql, Dialect::Sqlserver)[2].ends_with("end"));
+        assert_eq!(batch_runs(tsql).iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2, 1]);
+        // `GO 0` is no GO line: the server refuses the batch that holds it.
+        assert_eq!(batches("select 1\nGO 0\nselect 2").len(), 1);
+        // END then IF is a block's end and the next statement, which the batch's later ones follow.
+        let ifs = "if 1 = 1 begin select 1; end\nif 2 = 2 begin select 2; end;\nselect 3";
+        assert_eq!(texts(ifs, Dialect::Sqlserver).len(), 2);
+        assert_eq!(atomicity_problem(&format!("create table a (x int);\n{ifs};\ncreate view v as select x from a"), Dialect::Sqlserver).unwrap(), "SQL Server runs a create view only as the first statement of its batch: put a GO line before it.");
+        assert!(atomicity_problem("create table a (x int); begin transaction; insert into a values (1); commit", Dialect::Sqlserver).unwrap().contains("It has its own begin"));
+        assert_eq!(atomicity_problem("create table a (x int);\nGO\ncreate view v as select x from a", Dialect::Sqlserver), None);
+        assert_eq!(atomicity_problem("create table a (x int); create view v as select x from a", Dialect::Sqlserver).unwrap(), "SQL Server runs a create view only as the first statement of its batch: put a GO line before it.");
+        assert!(shadow_problem("create login app with password = 'x'", Dialect::Sqlserver).is_some());
+        assert!(shadow_problem("insert into other.dbo.t select 1", Dialect::Sqlserver).is_some());
+        assert_eq!(shadow_problem("insert into dbo.t select 1", Dialect::Sqlserver), None);
         // Postgres ends a `--` comment at a carriage return as at a line feed, so a file written with
         // carriage returns alone holds its statements there; MySQL and SQLite read on to the line feed.
         let cr = "select 1; -- one\rselect 2;\nselect 3";
@@ -1149,5 +1636,84 @@ mod tests {
         assert!(shadow_problem("revoke create on tablespace fast from app", Dialect::Postgres).is_some());
         assert!(shadow_problem("grant set on parameter work_mem to app", Dialect::Postgres).is_some());
         assert_eq!(shadow_problem("grant select on all tables in schema public to app", Dialect::Postgres), None);
+    }
+
+    #[test]
+    fn a_tsql_block_or_procedure_call_that_writes_changes_data() {
+        let d = Dialect::Sqlserver;
+        let data = |sql: &str| split_statements(sql, d).iter().any(|s| changes_data(s, d));
+        // A backfill run in batches, a conditional one, and a procedure, which may write anything.
+        assert!(data("while 1 = 1 begin update top (5000) users set status = 'active' where status is null; if @@rowcount = 0 break; end"));
+        assert!(data("if exists (select 1 from users where status is null) begin update users set status = 'active' where status is null end"));
+        assert!(data("exec dbo.backfill_status"));
+        assert!(data("execute @r = dbo.backfill_status"));
+        // The system procedures Reylo's own plans call change the schema alone.
+        assert!(!data("exec sp_rename N'users.name', N'display_name', N'COLUMN'"));
+        assert!(!data("exec sys.sp_addextendedproperty @name = N'MS_Description', @value = N'x', @level0type = N'SCHEMA', @level0name = N'dbo'"));
+        assert!(!data("if object_id(N't', N'U') is null create table t (id int)"));
+        assert!(!data("alter table users add status varchar(10) null"));
+        // A `GO` line ends at a carriage return too.
+        assert_eq!(batches("create table a (id int)\rGO\rcreate table b (id int)").len(), 2);
+    }
+
+    #[test]
+    fn check_precheck_is_read_only_and_any_other_do_block_changes_data() {
+        let p = Dialect::Postgres;
+        let check = "do $$\nbegin\n  if exists (select 1 from events where not (jsonb_matches_schema('{\"enum\":[\"create\",\"update\",\"delete\"]}', payload))) then\n    raise exception 'existing rows in events violate check constraint \"events_payload\"'\n      using errcode = 'check_violation', schema = 'public', table = 'events', constraint = 'events_payload';\n  end if;\nend $$";
+        let parsed = parse_check_precheck(check).expect("parses check precheck");
+        assert_eq!(parsed.schema.as_deref(), Some("public"));
+        assert_eq!(parsed.table, "events");
+        assert_eq!(parsed.constraint.as_deref(), Some("events_payload"));
+        assert_eq!(parsed.column, None);
+        assert_eq!(parsed.expr.as_deref(), Some("jsonb_matches_schema('{\"enum\":[\"create\",\"update\",\"delete\"]}', payload)"));
+        assert!(!changes_data(&split_statements(check, p)[0], p));
+
+        let custom_tag = "do $reylo$\nbegin\n  if exists (select 1 from only billing.\"Order Items\" where not (substring(code from 1 for 2) <> '$$')) then\n    raise exception 'existing rows violate check'\n      using errcode = 'check_violation', schema = 'billing', table = 'Order Items', constraint = 'code_ok';\n  end if;\nend $reylo$";
+        let parsed_custom = parse_check_precheck(custom_tag).expect("parses custom tag and ONLY");
+        assert!(parsed_custom.only);
+        assert!(!changes_data(&split_statements(custom_tag, p)[0], p));
+
+        // `timestamp with time zone` and unreserved Postgres keywords as column names (`lock`, `copy`, `update`).
+        let tz = "do $$\nbegin\n  if exists (select 1 from events where not (created_at >= '2020-01-01'::timestamp with time zone and copy >= 0)) then\n    raise exception 'existing rows in events violate check constraint \"events_recent\"'\n      using errcode = 'check_violation', schema = 'public', table = 'events', constraint = 'events_recent';\n  end if;\nend $$";
+        assert!(parse_check_precheck(tz).is_some(), "{tz}");
+        assert!(!changes_data(&split_statements(tz, p)[0], p));
+
+        let unreserved_col = "do $$\nbegin\n  if exists (select 1 from jobs where lock is null) then\n    raise exception 'existing rows in jobs have null values in column \"lock\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'jobs', column = 'lock';\n  end if;\nend $$";
+        assert_eq!(parse_check_precheck(unreserved_col).and_then(|c| c.column).as_deref(), Some("lock"));
+        assert!(!changes_data(&split_statements(unreserved_col, p)[0], p));
+
+        // `#variable_conflict use_column` directive for columns named `found`.
+        let found_col = "do $$\n#variable_conflict use_column\nbegin\n  if exists (select 1 from items where not (found)) then\n    raise exception 'existing rows in items violate check constraint \"items_found\"'\n      using errcode = 'check_violation', schema = 'public', table = 'items', constraint = 'items_found';\n  end if;\nend $$";
+        assert_eq!(parse_check_precheck(found_col).and_then(|c| c.expr).as_deref(), Some("found"));
+        assert!(!changes_data(&split_statements(found_col, p)[0], p));
+
+        let not_null = "do $$\nbegin\n  if exists (select 1 from users where phone is null) then\n    raise exception 'existing rows in users have null values in column \"phone\"'\n      using errcode = 'not_null_violation', schema = 'public', table = 'users', column = 'phone';\n  end if;\nend $$";
+        let parsed_nn = parse_check_precheck(not_null).expect("parses not null precheck");
+        assert!(!parsed_nn.only);
+        assert_eq!(parsed_nn.column.as_deref(), Some("phone"));
+        assert_eq!(parsed_nn.expr, None);
+        assert!(!changes_data(&split_statements(not_null, p)[0], p));
+        // As written now: a null datum, which a composite with a null field isn't.
+        let datum = not_null.replace("phone is null", "phone is not distinct from null");
+        assert_eq!(parse_check_precheck(&datum).and_then(|c| c.column).as_deref(), Some("phone"));
+        // Each keeps its own condition, which a composite of null fields meets in the one and not the other.
+        assert_eq!(parse_check_precheck(not_null).map(|c| c.filter).as_deref(), Some("phone is null"));
+        assert_eq!(parse_check_precheck(&datum).map(|c| c.filter).as_deref(), Some("phone is not distinct from null"));
+        assert_eq!(parse_check_precheck(found_col).map(|c| c.filter).as_deref(), Some("not (found)"));
+        assert!(!changes_data(&split_statements(&datum, p)[0], p));
+
+        for writes in [
+            "do $$ begin update users set n = 1; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0) for update) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then delete from users; raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; update users set n = 1; end $$",
+            "do $$ begin if exists (select 1 from users where not (exists (select 1 from other))) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (exists (table users for update))) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (setval('s', 1) > 0)) then raise exception 'x' using errcode = 'check_violation', table = 'users', constraint = 'c'; end if; end $$",
+            "do $$ begin if exists (select 1 from users where not (n > 0)) then raise exception 'x' using errcode = 'unique_violation', table = 'users', constraint = 'c'; end if; end $$",
+        ] {
+            assert_eq!(parse_check_precheck(writes), None, "{writes}");
+            assert!(changes_data(&split_statements(writes, p)[0], p), "{writes}");
+        }
     }
 }

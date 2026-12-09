@@ -14,445 +14,445 @@ None.
 | pg@8 (@types/pg 8.23.1) | Pool | run on a mysql query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | Pool | run on a sqlite query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@8 (@types/pg 8.23.1) | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@8 (@types/pg 8.23.1) | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@8 (@types/pg 8.23.1) | Pool | runSync(...) is refused | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | Client | run on a postgres query | accepted | accepted | ok |
 | pg@8 (@types/pg 8.23.1) | Client | run on a mysql query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | Client | run on a sqlite query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@8 (@types/pg 8.23.1) | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@8 (@types/pg 8.23.1) | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@8 (@types/pg 8.23.1) | Client | runSync(...) is refused | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | PoolClient | run on a postgres query | accepted | accepted | ok |
 | pg@8 (@types/pg 8.23.1) | PoolClient | run on a mysql query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | PoolClient | run on a sqlite query | rejected | rejected | ok |
 | pg@8 (@types/pg 8.23.1) | PoolClient | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@8 (@types/pg 8.23.1) | PoolClient | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@8 (@types/pg 8.23.1) | PoolClient | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@8 (@types/pg 8.23.1) | PoolClient | runSync(...) is refused | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Pool | run on a postgres query | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | Pool | run on a mysql query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Pool | run on a sqlite query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@7 (@types/pg 7.14.11) | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@7 (@types/pg 7.14.11) | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | Pool | runSync(...) is refused | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Client | run on a postgres query | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | Client | run on a mysql query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Client | run on a sqlite query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@7 (@types/pg 7.14.11) | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@7 (@types/pg 7.14.11) | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | Client | runSync(...) is refused | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | PoolClient | run on a postgres query | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | PoolClient | run on a mysql query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | PoolClient | run on a sqlite query | rejected | rejected | ok |
 | pg@7 (@types/pg 7.14.11) | PoolClient | run(...) is typed as a promise | accepted | accepted | ok |
-| pg@7 (@types/pg 7.14.11) | PoolClient | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg@7 (@types/pg 7.14.11) | PoolClient | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg@7 (@types/pg 7.14.11) | PoolClient | runSync(...) is refused | rejected | rejected | ok |
 | postgres@3.4.9 | Sql | run on a postgres query | accepted | accepted | ok |
 | postgres@3.4.9 | Sql | run on a mysql query | rejected | rejected | ok |
 | postgres@3.4.9 | Sql | run on a sqlite query | rejected | rejected | ok |
 | postgres@3.4.9 | Sql | run(...) is typed as a promise | accepted | accepted | ok |
-| postgres@3.4.9 | Sql | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| postgres@3.4.9 | Sql | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | postgres@3.4.9 | Sql | runSync(...) is refused | rejected | rejected | ok |
 | postgres@3.4.9 | TransactionSql (begin, savepoint) | run on a postgres query | accepted | accepted | ok |
 | postgres@3.4.9 | TransactionSql (begin, savepoint) | run on a mysql query | rejected | rejected | ok |
 | postgres@3.4.9 | TransactionSql (begin, savepoint) | run on a sqlite query | rejected | rejected | ok |
 | postgres@3.4.9 | TransactionSql (begin, savepoint) | run(...) is typed as a promise | accepted | accepted | ok |
-| postgres@3.4.9 | TransactionSql (begin, savepoint) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| postgres@3.4.9 | TransactionSql (begin, savepoint) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | postgres@3.4.9 | TransactionSql (begin, savepoint) | runSync(...) is refused | rejected | rejected | ok |
 | postgres@3.4.9 | ReservedSql (reserve) | run on a postgres query | accepted | accepted | ok |
 | postgres@3.4.9 | ReservedSql (reserve) | run on a mysql query | rejected | rejected | ok |
 | postgres@3.4.9 | ReservedSql (reserve) | run on a sqlite query | rejected | rejected | ok |
 | postgres@3.4.9 | ReservedSql (reserve) | run(...) is typed as a promise | accepted | accepted | ok |
-| postgres@3.4.9 | ReservedSql (reserve) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| postgres@3.4.9 | ReservedSql (reserve) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | postgres@3.4.9 | ReservedSql (reserve) | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | PGlite | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.5.8 | PGlite | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | PGlite | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | PGlite | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.5.8 | PGlite | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.5.8 | PGlite | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.5.8 | PGlite | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | Transaction | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.5.8 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | Transaction | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.5.8 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.5.8 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.5.8 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.5.8 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | PGlite | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.4.6 | PGlite | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | PGlite | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | PGlite | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.4.6 | PGlite | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.4.6 | PGlite | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.4.6 | PGlite | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | Transaction | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.4.6 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | Transaction | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.4.6 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.4.6 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.4.6 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.4.6 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | PGlite | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.3.16 | PGlite | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | PGlite | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | PGlite | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.3.16 | PGlite | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.3.16 | PGlite | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.3.16 | PGlite | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | Transaction | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.3.16 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | Transaction | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.3.16 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.3.16 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.3.16 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.3.16 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | PGlite | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.2.17 | PGlite | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | PGlite | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | PGlite | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.2.17 | PGlite | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.2.17 | PGlite | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.2.17 | PGlite | runSync(...) is refused | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | Transaction | run on a postgres query | accepted | accepted | ok |
 | @electric-sql/pglite@0.2.17 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | Transaction | run on a sqlite query | rejected | rejected | ok |
 | @electric-sql/pglite@0.2.17 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @electric-sql/pglite@0.2.17 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @electric-sql/pglite@0.2.17 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @electric-sql/pglite@0.2.17 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Pool | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | Pool | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Pool | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@1.1.0 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@1.1.0 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Client | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | Client | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Client | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@1.1.0 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@1.1.0 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | PoolClient | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | PoolClient | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | PoolClient | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | PoolClient | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@1.1.0 | PoolClient | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@1.1.0 | PoolClient | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | PoolClient | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon() | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | neon() | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon() | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon() | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@1.1.0 | neon() | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@1.1.0 | neon() | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | neon() | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@1.1.0 | neon(url, { fullResults: true }) | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Pool | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | Pool | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Pool | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.10.4 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.10.4 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Client | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | Client | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Client | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.10.4 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.10.4 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | PoolClient | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | PoolClient | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | PoolClient | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | PoolClient | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.10.4 | PoolClient | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.10.4 | PoolClient | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | PoolClient | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon() | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | neon() | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon() | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon() | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.10.4 | neon() | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.10.4 | neon() | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | neon() | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.10.4 | neon(url, { fullResults: true }) | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Pool | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | Pool | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Pool | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.9.5 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.9.5 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Client | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | Client | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Client | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.9.5 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.9.5 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | PoolClient | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | PoolClient | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | PoolClient | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | PoolClient | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.9.5 | PoolClient | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.9.5 | PoolClient | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | PoolClient | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon() | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | neon() | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon() | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon() | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.9.5 | neon() | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.9.5 | neon() | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | neon() | runSync(...) is refused | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | run on a postgres query | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | run on a mysql query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | run on a sqlite query | rejected | rejected | ok |
 | @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | run(...) is typed as a promise | accepted | accepted | ok |
-| @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @neondatabase/serverless@0.9.5 | neon(url, { fullResults: true }) | runSync(...) is refused | rejected | rejected | ok |
 | pg-promise@12.7.1 | IDatabase (db) | run on a postgres query | accepted | accepted | ok |
 | pg-promise@12.7.1 | IDatabase (db) | run on a mysql query | rejected | rejected | ok |
 | pg-promise@12.7.1 | IDatabase (db) | run on a sqlite query | rejected | rejected | ok |
 | pg-promise@12.7.1 | IDatabase (db) | run(...) is typed as a promise | accepted | accepted | ok |
-| pg-promise@12.7.1 | IDatabase (db) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg-promise@12.7.1 | IDatabase (db) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg-promise@12.7.1 | IDatabase (db) | runSync(...) is refused | rejected | rejected | ok |
 | pg-promise@12.7.1 | ITask (task, tx) | run on a postgres query | accepted | accepted | ok |
 | pg-promise@12.7.1 | ITask (task, tx) | run on a mysql query | rejected | rejected | ok |
 | pg-promise@12.7.1 | ITask (task, tx) | run on a sqlite query | rejected | rejected | ok |
 | pg-promise@12.7.1 | ITask (task, tx) | run(...) is typed as a promise | accepted | accepted | ok |
-| pg-promise@12.7.1 | ITask (task, tx) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| pg-promise@12.7.1 | ITask (task, tx) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | pg-promise@12.7.1 | ITask (task, tx) | runSync(...) is refused | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePool | run on a postgres query | accepted | accepted | ok |
 | slonik@49.12.0 | DatabasePool | run on a mysql query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePool | run on a sqlite query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePool | run(...) is typed as a promise | accepted | accepted | ok |
-| slonik@49.12.0 | DatabasePool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| slonik@49.12.0 | DatabasePool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | slonik@49.12.0 | DatabasePool | runSync(...) is refused | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePoolConnection (connect) | run on a postgres query | accepted | accepted | ok |
 | slonik@49.12.0 | DatabasePoolConnection (connect) | run on a mysql query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePoolConnection (connect) | run on a sqlite query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabasePoolConnection (connect) | run(...) is typed as a promise | accepted | accepted | ok |
-| slonik@49.12.0 | DatabasePoolConnection (connect) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| slonik@49.12.0 | DatabasePoolConnection (connect) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | slonik@49.12.0 | DatabasePoolConnection (connect) | runSync(...) is refused | rejected | rejected | ok |
 | slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | run on a postgres query | accepted | accepted | ok |
 | slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | run on a mysql query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | run on a sqlite query | rejected | rejected | ok |
 | slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | run(...) is typed as a promise | accepted | accepted | ok |
-| slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | slonik@49.12.0 | DatabaseTransactionConnection (transaction, savepoint) | runSync(...) is refused | rejected | rejected | ok |
 | Bun.sql@1.3.14 (bun-types) | SQL | run on a postgres query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SQL | run on a mysql query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SQL | run on a sqlite query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SQL | run(...) is typed as a promise | accepted | accepted | ok |
-| Bun.sql@1.3.14 (bun-types) | SQL | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| Bun.sql@1.3.14 (bun-types) | SQL | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SQL | runSync(...) is refused | rejected | rejected | ok |
 | Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | run on a postgres query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | run on a mysql query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | run on a sqlite query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | run(...) is typed as a promise | accepted | accepted | ok |
-| Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | TransactionSQL (begin) | runSync(...) is refused | rejected | rejected | ok |
 | Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | run on a postgres query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | run on a mysql query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | run on a sqlite query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | run(...) is typed as a promise | accepted | accepted | ok |
-| Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | SavepointSQL (savepoint) | runSync(...) is refused | rejected | rejected | ok |
 | Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | run on a postgres query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | run on a mysql query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | run on a sqlite query | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | run(...) is typed as a promise | accepted | accepted | ok |
-| Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | Bun.sql@1.3.14 (bun-types) | ReservedSQL (reserve) | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | promise Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | promise Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | promise Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | promise Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | promise Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | promise Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | promise Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | promise Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | promise PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | promise PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | promise PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | promise PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | promise PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | promise PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | callback Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | callback Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | callback Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | callback Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | callback Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | callback Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | callback Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | callback Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.24.5 | callback PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.24.5 | callback PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.24.5 | callback PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.24.5 | callback PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.24.5 | callback PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.24.5 | callback PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | promise Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | promise Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | promise Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | promise Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | promise Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | promise Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | promise Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | promise Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | promise PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | promise PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | promise PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | promise PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | promise PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | promise PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | callback Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | callback Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | callback Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | callback Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | callback Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | callback Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | callback Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | callback Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@3.15.3 | callback PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@3.15.3 | callback PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@3.15.3 | callback PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@3.15.3 | callback PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@3.15.3 | callback PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@3.15.3 | callback PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | promise Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | promise Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | promise Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | promise Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | promise Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | promise Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | promise Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | promise Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | promise PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | promise PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | promise PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | promise PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | promise PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | promise PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Pool | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Pool | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | callback Pool | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | callback Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | callback Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | callback Pool | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Connection | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Connection | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | callback Connection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | callback Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | callback Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | callback Connection | runSync(...) is refused | rejected | rejected | ok |
 | mysql2@2.3.3 | callback PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mysql2@2.3.3 | callback PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mysql2@2.3.3 | callback PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mysql2@2.3.3 | callback PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mysql2@2.3.3 | callback PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mysql2@2.3.3 | callback PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | Pool | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | Pool | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | Pool | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | Connection | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | Connection | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | Connection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | Connection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Pool (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Pool (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | callback Pool (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Pool (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | callback Pool (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | callback Pool (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | callback Pool (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Connection (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Connection (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | callback Connection (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback Connection (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | callback Connection (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | callback Connection (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | callback Connection (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.5.4 | callback PoolConnection (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | Pool | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | Pool | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | Pool | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | Connection | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | Connection | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | Connection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | Connection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Pool (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Pool (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | callback Pool (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Pool (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | callback Pool (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | callback Pool (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | callback Pool (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Connection (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Connection (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | callback Connection (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback Connection (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | callback Connection (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | callback Connection (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | callback Connection (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | run on a postgres query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | run on a mysql query | accepted | accepted | ok |
 | mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | run on a sqlite query | rejected | rejected | ok |
 | mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@3.4.5 | callback PoolConnection (mariadb/callback) | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@2.5.6 | Pool | run on a postgres query | rejected | rejected | ok |
 | mariadb@2.5.6 | Pool | run on a mysql query | accepted | accepted | ok |
 | mariadb@2.5.6 | Pool | run on a sqlite query | rejected | rejected | ok |
 | mariadb@2.5.6 | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@2.5.6 | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@2.5.6 | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@2.5.6 | Pool | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@2.5.6 | Connection | run on a postgres query | rejected | rejected | ok |
 | mariadb@2.5.6 | Connection | run on a mysql query | accepted | accepted | ok |
 | mariadb@2.5.6 | Connection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@2.5.6 | Connection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@2.5.6 | Connection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@2.5.6 | Connection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@2.5.6 | Connection | runSync(...) is refused | rejected | rejected | ok |
 | mariadb@2.5.6 | PoolConnection | run on a postgres query | rejected | rejected | ok |
 | mariadb@2.5.6 | PoolConnection | run on a mysql query | accepted | accepted | ok |
 | mariadb@2.5.6 | PoolConnection | run on a sqlite query | rejected | rejected | ok |
 | mariadb@2.5.6 | PoolConnection | run(...) is typed as a promise | accepted | accepted | ok |
-| mariadb@2.5.6 | PoolConnection | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| mariadb@2.5.6 | PoolConnection | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | mariadb@2.5.6 | PoolConnection | runSync(...) is refused | rejected | rejected | ok |
 | @planetscale/database@2.0.0 | Connection (connect()) | run on a postgres query | rejected | rejected | ok |
 | @planetscale/database@2.0.0 | Connection (connect()) | run on a mysql query | rejected | rejected | ok |
@@ -467,31 +467,31 @@ None.
 | @planetscale/database@1.20.2 | Connection (connect()) | run on a mysql query | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Connection (connect()) | run on a sqlite query | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Connection (connect()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @planetscale/database@1.20.2 | Connection (connect()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @planetscale/database@1.20.2 | Connection (connect()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Connection (connect()) | runSync(...) is refused | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Client | run on a postgres query | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Client | run on a mysql query | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Client | run on a sqlite query | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @planetscale/database@1.20.2 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @planetscale/database@1.20.2 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Transaction | run on a postgres query | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Transaction | run on a mysql query | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Transaction | run on a sqlite query | rejected | rejected | ok |
 | @planetscale/database@1.20.2 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @planetscale/database@1.20.2 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @planetscale/database@1.20.2 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @planetscale/database@1.20.2 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | run on a postgres query | rejected | rejected | ok |
 | better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | run on a mysql query | rejected | rejected | ok |
 | better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | run on a sqlite query | accepted | accepted | ok |
 | better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | run(...) is typed as a promise | accepted | accepted | ok |
-| better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | better-sqlite3 (@types/better-sqlite3 9.6.0) | Database | runSync(...) is typed as the row | accepted | accepted | ok |
 | node:sqlite (@types/node 26.6.1) | DatabaseSync | run on a postgres query | rejected | rejected | ok |
 | node:sqlite (@types/node 26.6.1) | DatabaseSync | run on a mysql query | rejected | rejected | ok |
 | node:sqlite (@types/node 26.6.1) | DatabaseSync | run on a sqlite query | accepted | accepted | ok |
 | node:sqlite (@types/node 26.6.1) | DatabaseSync | run(...) is typed as a promise | accepted | accepted | ok |
-| node:sqlite (@types/node 26.6.1) | DatabaseSync | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| node:sqlite (@types/node 26.6.1) | DatabaseSync | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | node:sqlite (@types/node 26.6.1) | DatabaseSync | runSync(...) is typed as the row | accepted | accepted | ok |
 | node:sqlite (@types/node 26.6.1) | SQLTagStore (createTagStore()) | run on a postgres query | rejected | rejected | ok |
 | node:sqlite (@types/node 26.6.1) | SQLTagStore (createTagStore()) | run on a mysql query | rejected | rejected | ok |
@@ -500,287 +500,287 @@ None.
 | bun:sqlite (bun-types 1.3.14) | Database | run on a mysql query | rejected | rejected | ok |
 | bun:sqlite (bun-types 1.3.14) | Database | run on a sqlite query | accepted | accepted | ok |
 | bun:sqlite (bun-types 1.3.14) | Database | run(...) is typed as a promise | accepted | accepted | ok |
-| bun:sqlite (bun-types 1.3.14) | Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| bun:sqlite (bun-types 1.3.14) | Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | bun:sqlite (bun-types 1.3.14) | Database | runSync(...) is typed as the row | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (node-postgres) | drizzle(pool) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (postgres-js) | drizzle(sql) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | PgTransaction (db.transaction, tx.transaction) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | run on a mysql query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (mysql2) | drizzle(pool) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | run on a mysql query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | MySqlTransaction (db.transaction, tx.transaction) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (better-sqlite3) | drizzle(database) | runSync(...) is typed as the row | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over better-sqlite3) | runSync(...) is typed as the row | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (libsql) | drizzle(client) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (libsql) | drizzle(client) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (libsql) | drizzle(client) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (libsql) | drizzle(client) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (libsql) | drizzle(client) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (libsql) | drizzle(client) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (libsql) | drizzle(client) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 | SQLiteTransaction (db.transaction, over libSQL) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (neon-serverless) | drizzle(pool) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (neon-http) | drizzle(neon()) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (pglite) | drizzle(pglite) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | run on a mysql query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sql) | drizzle(sql) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | run on a mysql query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (planetscale-serverless) | drizzle(client) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (d1) | drizzle(d1) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (d1) | drizzle(d1) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (d1) | drizzle(d1) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (d1) | drizzle(d1) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (d1) | drizzle(d1) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (d1) | drizzle(d1) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (d1) | drizzle(d1) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (bun-sqlite) | drizzle(database) | runSync(...) is typed as the row | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | run on a postgres query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | run on a sqlite query | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@0.45.4 (durable-sqlite) | drizzle(ctx.storage) | runSync(...) is typed as the row | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Pool | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/client) | Connection (connect(), pool.acquire(), a transaction) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | drizzle({ client: pool }) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres) | PostgresTransaction (db.transaction, tx.transaction) | runSync(...) is refused | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | run on a postgres query | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | run on a mysql query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | run on a sqlite query | rejected | rejected | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | run(...) is typed as a promise | accepted | accepted | ok |
-| drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | drizzle-orm@1.0.0-rc.6 (postgres/aurora) | PostgresAuroraTransaction (db.transaction) | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Client | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Client | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Client | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.17.4 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.17.4 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.17.4 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.17.4 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Transaction | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.17.4 | Transaction | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.17.4 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.17.4 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.17.4 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.17.4 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Client | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Client | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Client | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.18.0 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.18.0 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.18.0 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.18.0 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Transaction | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.18.0 | Transaction | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.18.0 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.18.0 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.18.0 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.18.0 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Client | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Client | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Client | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.15.15 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.15.15 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.15.15 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.15.15 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Transaction | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.15.15 | Transaction | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.15.15 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.15.15 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.15.15 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.15.15 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Client | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Client | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Client | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.14.0 | Client | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.14.0 | Client | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.14.0 | Client | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.14.0 | Client | runSync(...) is refused | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Transaction | run on a postgres query | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Transaction | run on a mysql query | rejected | rejected | ok |
 | @libsql/client@0.14.0 | Transaction | run on a sqlite query | accepted | accepted | ok |
 | @libsql/client@0.14.0 | Transaction | run(...) is typed as a promise | accepted | accepted | ok |
-| @libsql/client@0.14.0 | Transaction | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @libsql/client@0.14.0 | Transaction | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @libsql/client@0.14.0 | Transaction | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Database (connect()) | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Database (connect()) | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Database (connect()) | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | Database (connect()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.8.3 | Database (connect()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.8.3 | Database (connect()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | Database (connect()) | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | Transaction (transactionAsync()) | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | compat Database | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | compat Database | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.8.3 | compat Database | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | compat Database | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.8.3 | compat Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.8.3 | compat Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.8.3 | compat Database | runSync(...) is typed as the row | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | Database (connect()) | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | Database (connect()) | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | Database (connect()) | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | Database (connect()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.7.2 | Database (connect()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.7.2 | Database (connect()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | Database (connect()) | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | Transaction (transactionAsync()) | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | compat Database | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | compat Database | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.7.2 | compat Database | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | compat Database | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.7.2 | compat Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.7.2 | compat Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.7.2 | compat Database | runSync(...) is typed as the row | accepted | accepted | ok |
 | @tursodatabase/database@0.6.1 | Database (connect()) | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.6.1 | Database (connect()) | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.6.1 | Database (connect()) | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.6.1 | Database (connect()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.6.1 | Database (connect()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.6.1 | Database (connect()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.6.1 | Database (connect()) | runSync(...) is refused | rejected | rejected | ok |
 | @tursodatabase/database@0.6.1 | compat Database | run on a postgres query | rejected | rejected | ok |
 | @tursodatabase/database@0.6.1 | compat Database | run on a mysql query | rejected | rejected | ok |
 | @tursodatabase/database@0.6.1 | compat Database | run on a sqlite query | accepted | accepted | ok |
 | @tursodatabase/database@0.6.1 | compat Database | run(...) is typed as a promise | accepted | accepted | ok |
-| @tursodatabase/database@0.6.1 | compat Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @tursodatabase/database@0.6.1 | compat Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @tursodatabase/database@0.6.1 | compat Database | runSync(...) is typed as the row | accepted | accepted | ok |
 | sqlite3@5.1.7 | Database | run on a postgres query | rejected | rejected | ok |
 | sqlite3@5.1.7 | Database | run on a mysql query | rejected | rejected | ok |
 | sqlite3@5.1.7 | Database | run on a sqlite query | accepted | accepted | ok |
 | sqlite3@5.1.7 | Database | run(...) is typed as a promise | accepted | accepted | ok |
-| sqlite3@5.1.7 | Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| sqlite3@5.1.7 | Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | sqlite3@5.1.7 | Database | runSync(...) is refused | rejected | rejected | ok |
 | sqlite3@6.0.1 | Database | run on a postgres query | rejected | rejected | ok |
 | sqlite3@6.0.1 | Database | run on a mysql query | rejected | rejected | ok |
 | sqlite3@6.0.1 | Database | run on a sqlite query | accepted | accepted | ok |
 | sqlite3@6.0.1 | Database | run(...) is typed as a promise | accepted | accepted | ok |
-| sqlite3@6.0.1 | Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| sqlite3@6.0.1 | Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | sqlite3@6.0.1 | Database | runSync(...) is refused | rejected | rejected | ok |
 | sqlite@5.1.1 | Database (open()) | run on a postgres query | rejected | rejected | ok |
 | sqlite@5.1.1 | Database (open()) | run on a mysql query | rejected | rejected | ok |
 | sqlite@5.1.1 | Database (open()) | run on a sqlite query | accepted | accepted | ok |
 | sqlite@5.1.1 | Database (open()) | run(...) is typed as a promise | accepted | accepted | ok |
-| sqlite@5.1.1 | Database (open()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| sqlite@5.1.1 | Database (open()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | sqlite@5.1.1 | Database (open()) | runSync(...) is refused | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | run on a postgres query | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | run on a mysql query | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | run on a sqlite query | accepted | accepted | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | run(...) is typed as a promise | accepted | accepted | ok |
-| D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1Database | runSync(...) is refused | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | run on a postgres query | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | run on a mysql query | rejected | rejected | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | run on a sqlite query | accepted | accepted | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | run(...) is typed as a promise | accepted | accepted | ok |
-| D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | D1 (@cloudflare/workers-types 5.20260929.1) | D1DatabaseSession (withSession()) | runSync(...) is refused | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | run on a postgres query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | run on a mysql query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | run on a sqlite query | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | run(...) is typed as a promise | accepted | accepted | ok |
-| @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.DB | runSync(...) is typed as the row | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | run on a postgres query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | run on a mysql query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | run on a sqlite query | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | run(...) is typed as a promise | accepted | accepted | ok |
-| @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | oo1.OpfsDb | runSync(...) is typed as the row | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | run on a postgres query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | run on a mysql query | rejected | rejected | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | run on a sqlite query | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | run(...) is typed as a promise | accepted | accepted | ok |
-| @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | @sqlite.org/sqlite-wasm@3.54.1-build1 | OpfsSAHPoolDb (installOpfsSAHPoolVfs()) | runSync(...) is typed as the row | accepted | accepted | ok |
 | sql.js (@types/sql.js 1.4.11) | Database | run on a postgres query | rejected | rejected | ok |
 | sql.js (@types/sql.js 1.4.11) | Database | run on a mysql query | rejected | rejected | ok |
 | sql.js (@types/sql.js 1.4.11) | Database | run on a sqlite query | accepted | accepted | ok |
 | sql.js (@types/sql.js 1.4.11) | Database | run(...) is typed as a promise | accepted | accepted | ok |
-| sql.js (@types/sql.js 1.4.11) | Database | with(...)(...) is typed as a promise | accepted | accepted | ok |
+| sql.js (@types/sql.js 1.4.11) | Database | bindClient(...)(...) is typed as a promise | accepted | accepted | ok |
 | sql.js (@types/sql.js 1.4.11) | Database | runSync(...) is typed as the row | accepted | accepted | ok |

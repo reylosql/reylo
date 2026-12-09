@@ -40,10 +40,8 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                     conn.close(statement).await.map_err(|e| failed(e, |m| m))?;
                     serde_json::from_value(json!({ "columns": columns, "params": params })).map(Ok).map_err(|e| HostError::new(Kind::Host, e.to_string()))
                 }
-                // Another session's metadata lock on a table the statement names, waited for until
-                // `lock_wait_timeout` (ER_LOCK_WAIT_TIMEOUT): not the statement's answer, so nothing is
-                // kept as its error, and the next analysis asks again.
-                Err(::mysql_async::Error::Server(e)) if e.code == LOCK_WAIT_TIMEOUT => Err(HostError::new(Kind::Locked, LOCKED).code(e.code.to_string())),
+                // Another session's metadata lock on a table the statement names ([`lock`]).
+                Err(e) if lock(&e).is_some() => Err(lock(&e).expect("matched")),
                 // A prepare interrupted (ER_QUERY_INTERRUPTED), as by `KILL QUERY` while it waited on
                 // such a lock: a prepare runs nothing, so the interruption says nothing of the
                 // statement either, and nothing is kept as its error.
@@ -74,19 +72,31 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
     }
 }
 
-/// The message of a lock timeout: a prepare or a catalog query waited until `lock_wait_timeout` for
-/// another session's metadata lock on a table the statement names.
+/// The message of a lock timeout: a round waited until `lock_wait_timeout` for another session's
+/// metadata lock on a table the statement names.
 const LOCKED: &str = "A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_wait_timeout. Run it again once the lock is released: SHOW PROCESSLIST lists the session that holds it";
 
-/// A call that failed with `e` other than as a describe's answer, by what failed: the server's
-/// error, `worded` as the caller says it, with its number, a lock waited for as a lock, and anything
-/// else, as the connection, lost.
-fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) -> HostError {
-    match &e {
-        ::mysql_async::Error::Server(s) if s.code == LOCK_WAIT_TIMEOUT => HostError::new(Kind::Locked, LOCKED).code(s.code.to_string()),
+/// What an error is where it is another session's metadata lock on a table the statement names,
+/// waited for until `lock_wait_timeout` (ER_LOCK_WAIT_TIMEOUT): not an answer to what was asked,
+/// whichever round met it, so nothing is kept as the statement's error, and the next analysis asks
+/// again. Every round over a connection (each prepare and catalog query of an analysis, the plan read
+/// for its note, the schema's fingerprint, a host's own query) reads an error here first, so that
+/// each meets a lock the same way.
+pub fn lock(e: &::mysql_async::Error) -> Option<HostError> {
+    match e {
+        ::mysql_async::Error::Server(s) if s.code == LOCK_WAIT_TIMEOUT => Some(HostError::new(Kind::Locked, LOCKED).code(s.code.to_string())),
+        _ => None,
+    }
+}
+
+/// A call that failed with `e` other than as a describe's answer, by what failed: a lock waited for
+/// as a lock ([`lock`]), the server's error, `worded` as the caller says it, with its number, and
+/// anything else, as the connection, lost.
+pub fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) -> HostError {
+    lock(&e).unwrap_or_else(|| match &e {
         ::mysql_async::Error::Server(s) => HostError::new(Kind::Catalog, worded(message(&e))).code(s.code.to_string()),
         _ => HostError::new(Kind::Lost, worded(message(&e))),
-    }
+    })
 }
 
 /// A catalog query with its values written into the text: each `?` in turn, a string as every

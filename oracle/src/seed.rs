@@ -45,7 +45,7 @@
 //! A statement with no run that succeeded is in the report's `unchecked`, with its first error:
 //! nothing about it was checked.
 
-use reylo_engine_core::types::{ArrayType, DecimalType, DurationType, FloatType, JsonType, Kind, Size, TextType, Type};
+use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, TextType, Type};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -53,13 +53,24 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
 
 /// What the seeding of one case found.
+#[derive(Default)]
 pub struct Report {
     /// The values and row counts that contradict the analyses.
     pub problems: Vec<String>,
     pub notes: Vec<String>,
     /// The statements with no run that succeeded, each with why: nothing about them was checked.
     pub unchecked: Vec<(String, String)>,
+    /// The statements whose every run on a seeded state failed, each with its first error: only
+    /// the empty state, which reads no row, checked them.
+    pub empty_only: Vec<(String, String)>,
+    /// The statements every run of which ended, with rows or with an error of the database's own,
+    /// none stopped by the timeout, and that returned rows on a seeded state: each value tried, on
+    /// every state, has the database's answer.
+    pub ran_whole: Vec<String>,
 }
+
+/// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
+const SQLITE_REAL_EDGE: f64 = 1e19;
 
 /// A seeded state: the edge state holds every pool whole, the plain state leaves out the values of
 /// extreme magnitude, and the empty state holds no row in any table.
@@ -105,6 +116,8 @@ const SEEDING_TIMEOUT_MS: u64 = 5000;
 #[derive(Default)]
 pub(crate) struct Tally {
     pub(crate) ran: usize,
+    /// Of the runs that succeeded, those on the empty state, which read no row.
+    pub(crate) ran_empty: usize,
     pub(crate) timed_out: usize,
     pub(crate) failed: usize,
     /// The error of the first run that failed.
@@ -124,12 +137,20 @@ impl Tally {
 /// error, and a run the timeout stopped is named wherever other runs went on.
 pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], timeout_ms: u64, mut problems: Vec<String>, mut notes: Vec<String>) -> Report {
     let mut unchecked = Vec::new();
+    let mut empty_only = Vec::new();
+    let mut ran_whole = Vec::new();
     for ((file, _, _), tally) in statements.iter().zip(tallies) {
+        if tally.refused.is_none() && tally.timed_out == 0 && tally.ran > tally.ran_empty {
+            ran_whole.push(file.clone());
+        }
         let runs = tally.ran + tally.timed_out + tally.failed;
+        let why = || tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"));
         if let Some(why) = &tally.refused {
             unchecked.push((file.clone(), why.clone()));
         } else if tally.ran == 0 {
-            unchecked.push((file.clone(), tally.first_error.clone().unwrap_or_else(|| format!("every run timed out ({timeout_ms} ms)"))));
+            unchecked.push((file.clone(), why()));
+        } else if tally.ran == tally.ran_empty {
+            empty_only.push((file.clone(), why()));
         }
         if tally.timed_out > 0 && (tally.ran > 0 || tally.failed > 0) {
             notes.push(format!("{file}: {} of {runs} run(s) timed out ({timeout_ms} ms) and count for nothing; {} ran", tally.timed_out, tally.ran));
@@ -137,7 +158,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { problems, notes, unchecked }
+    Report { problems, notes, unchecked, empty_only, ran_whole }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -586,6 +607,39 @@ fn first_values<T: Clone + PartialEq>(pools: &[Vec<T>], null: &T) -> Vec<T> {
     pools.iter().map(|p| p.iter().find(|v| *v != null).cloned().unwrap_or_else(|| null.clone())).collect()
 }
 
+/// How a run went with values in place of the NULLs a database refused, for blaming them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Fill {
+    /// It wrote a row: the NULLs were what was refused.
+    Wrote,
+    /// It wrote no row, or failed otherwise, or the timeout stopped it: it says nothing. A key the
+    /// other values repeat refuses a run whatever the NULLs, and on a row of a write of many that
+    /// may come before the one refused, so it says nothing either; and so does a refusal at
+    /// another column or constraint, which the database may check before the one refused before,
+    /// as a value of a row written before it.
+    Nothing,
+    /// It was refused at the same column or constraint all the same: the NULLs were not what was
+    /// refused, as where they only chose which rows to write.
+    Refused,
+}
+
+/// Which try's values blame the NULLs: none once one is refused as before, else the first that
+/// wrote a row.
+pub(crate) fn blamed_values(fills: &[Fill]) -> Option<usize> {
+    if fills.contains(&Fill::Refused) {
+        return None;
+    }
+    fills.iter().position(|f| *f == Fill::Wrote)
+}
+
+/// Whether the tries say nothing yet: then one more, every parameter given its pool's last value,
+/// a value no seeded row holds, so that a write on a key the kept values repeat writes at all. It
+/// changes the other parameters too, so it counts only where those values with the NULLs kept are
+/// refused as before: otherwise the other values, not the NULLs, made the difference.
+pub(crate) fn try_fresh(fills: &[Fill]) -> bool {
+    fills.iter().all(|f| *f == Fill::Nothing)
+}
+
 /// Whether the rows a run over the simple protocol returned are rows a driver gets. Every driver
 /// sends a statement with parameters over the extended protocol, where the server returns the rows
 /// of the result its describe gives, and none where that result has no columns: a write an
@@ -720,31 +774,73 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             }
                             // A NULL the engine let a parameter take, which the database refuses
                             // with a NOT NULL or a CHECK violation, is a parameter typed nullable
-                            // that may not be null. The NULLs are to blame where the same run with
-                            // each of them given a value of its pool is not refused so; then each
-                            // that is refused alone, the others given values, is named.
+                            // that may not be null. The NULLs are given each value of their pools
+                            // in turn ([`Fill`]): they are to blame where none of those runs is
+                            // refused as before and one writes a row ([`blamed_values`]), and where
+                            // all say nothing, by the run with every parameter at a value no row
+                            // holds, where those values with the NULLs kept are refused as before
+                            // ([`try_fresh`]). Then each NULL that is refused alone, the others given
+                            // those values, is named.
                             if refuses_null(&e) {
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i).map(String::as_str) == Some("NULL") && params[i]["nullable"].as_bool().unwrap_or(false) && bound.pools.get(i).is_some_and(|pool| pool.iter().any(|v| v != "NULL"))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<String> {
+                                let given = |i: usize| -> Vec<&String> { bound.pools[i].iter().filter(|v| *v != "NULL").collect() };
+                                let widest = nulls.iter().map(|&i| given(i).len()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<String> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = bound.pools[i].iter().find(|v| *v != "NULL").cloned().unwrap_or_default();
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&String> = bound.pools.get(i).map(|p| p.iter().filter(|v| *v != "NULL").collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
+                                        }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
+                                // The refusal as the database names it, which a try refused as before names too.
+                                let refusal_of = |e: &tokio_postgres::Error| e.as_db_error().map(|d| (d.code().clone(), d.table().map(String::from), d.column().map(String::from), d.constraint().map(String::from)));
+                                let before = refusal_of(&e);
                                 let mut blamed: Vec<(usize, String)> = Vec::new();
-                                if !nulls.is_empty() {
+                                let mut fills = Vec::new();
+                                for k in 0..=widest {
+                                    if nulls.is_empty() || k == widest && !try_fresh(&fills) {
+                                        break;
+                                    }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        let outcome = client.simple_query(&text_of(&control)).await;
+                                        client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                                        if !matches!(&outcome, Err(f) if refuses_null(f) && refusal_of(f) == before) {
+                                            break;
+                                        }
+                                    }
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    let outcome = client.simple_query(&text_of(&filled(None))).await;
+                                    let outcome = client.simple_query(&text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    if !outcome.as_ref().is_err_and(refuses_null) {
+                                    let fill = match outcome {
+                                        Ok(messages) if messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::CommandComplete(n) if *n > 0)) => Fill::Wrote,
+                                        Err(f) if refuses_null(&f) && refusal_of(&f) == before => Fill::Refused,
+                                        _ => Fill::Nothing,
+                                    };
+                                    fills.push(fill);
+                                    if fill == Fill::Refused {
+                                        break;
+                                    }
+                                }
+                                if let Some(k) = blamed_values(&fills) {
+                                    {
                                         for &i in &nulls {
                                             if nulls.len() == 1 {
                                                 blamed.push((i, message(&e)));
                                                 continue;
                                             }
                                             client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                            let outcome = client.simple_query(&text_of(&filled(Some(i)))).await;
+                                            let outcome = client.simple_query(&text_of(&filled(Some(i), k))).await;
                                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                             if let Err(alone) = &outcome {
                                                 if refuses_null(alone) {
@@ -775,6 +871,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                     tally.ran += 1;
+                    tally.ran_empty += usize::from(scenario == Scenario::Empty);
                     let rows: Vec<&tokio_postgres::SimpleQueryRow> = if reaches_a_driver(bound.described) {
                         messages.iter().filter_map(|m| match m {
                             tokio_postgres::SimpleQueryMessage::Row(r) => Some(r),
@@ -878,7 +975,7 @@ fn ties(rows: &[&tokio_postgres::SimpleQueryRow], at: &[usize]) -> Option<String
 /// read column by column while they tie. Text and the other kinds sort by rules the server keeps,
 /// so a pair that differs in one is taken as sorted, as is a pair of numbers with no decimal text,
 /// such as `NaN`.
-fn out_of_order<'r>(analysis: &Value, columns: &[Value], rows: impl Iterator<Item = Vec<Option<&'r str>>>) -> Option<String> {
+pub(crate) fn out_of_order<'r>(analysis: &Value, columns: &[Value], rows: impl Iterator<Item = Vec<Option<&'r str>>>) -> Option<String> {
     let order = analysis["order"].as_array().filter(|o| !o.is_empty())?;
     let keys: Vec<(usize, &str, bool, bool, bool)> = order
         .iter()
@@ -917,7 +1014,7 @@ fn out_of_order<'r>(analysis: &Value, columns: &[Value], rows: impl Iterator<Ite
 /// Why the rows of one run contradict the analysis's result key, if they do: two rows agree on
 /// every column of the key, a NULL counting as equal to another NULL. Each row is its columns'
 /// text, in order, `None` for NULL.
-fn key_repeats<'r>(analysis: &Value, columns: &[Value], rows: impl Iterator<Item = Vec<Option<&'r str>>>) -> Option<String> {
+pub(crate) fn key_repeats<'r>(analysis: &Value, columns: &[Value], rows: impl Iterator<Item = Vec<Option<&'r str>>>) -> Option<String> {
     let rows: Vec<Vec<Option<&str>>> = rows.collect();
     analysis["unique"].as_array()?.iter().find_map(|key| one_key_repeats(key.as_array()?, columns, rows.iter().cloned()))
 }
@@ -945,10 +1042,18 @@ fn one_key_repeats<'r>(key: &[Value], columns: &[Value], rows: impl Iterator<Ite
 /// kept to, a text longer or shorter than its size, a NaN or an infinity in a float or a decimal
 /// typed without one, a decimal of more digits than its precision and scale, a time, timestamp or
 /// interval finer than its tick or with a part its type leaves out, a bit string or a vector of
-/// another length, a NULL element in an array typed without one, its elements separated by
+/// another length, a geometry of another shape, SRID or coordinates than its type fixes
+/// ([`geometry_contradiction`]), a NULL element in an array typed without one, its elements separated by
 /// `delimiter`, or a null where JSON a statement built typed a value. A JSON `null` at the top is
 /// the column's null to the run time, so it contradicts a column typed non-null.
 pub(crate) fn contradiction(ty: &Value, text: &str, nullable: bool, delimiter: char) -> Option<String> {
+    contradiction_written(ty, text, nullable, delimiter, true)
+}
+
+/// [`contradiction`], for a database whose JSON holds no array deeper than the statement built it
+/// (`deeper_arrays` false), as SQL Server's `for json` does, where Postgres writes a Postgres
+/// array with as many levels as its value has ([`schema_contradiction`]).
+pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, delimiter: char, deeper_arrays: bool) -> Option<String> {
     let whole: Type = serde_json::from_value(ty.clone()).ok()?;
     // An enum's values, from an enum type, a CHECK list or a literal: the value is one of them,
     // and of the type they are of.
@@ -998,19 +1103,73 @@ pub(crate) fn contradiction(ty: &Value, text: &str, nullable: bool, delimiter: c
                 .or_else(|| (!innermost.element.nullable && array_has_null(text, delimiter)).then(|| "typed with non-null elements holds a NULL element".to_string()))
                 .or_else(|| array.distinct.then(|| repeated(&array_elements(text, delimiter)?)).flatten())
         }
-        Kind::Json(JsonType { content: Some(content), .. }) => {
+        // A JSON value, which its schema describes: what a statement built as its database writes
+        // it, or what a CHECK admits.
+        // A JSON value, which its schema describes: what a statement built as its database writes
+        // it, or what a CHECK admits. The JSON null at the top is the column's null to the run time.
+        Kind::Json(_) => {
             let json: Value = serde_json::from_str(text).ok()?;
-            if json.is_null() {
-                return (!nullable).then(|| "holds the JSON null, typed non-null".to_string());
+            if json.is_null() && nullable {
+                return None;
             }
-            json_contradiction(&content.ty, &json, "")
+            schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), &json, "", deeper_arrays)
         }
-        Kind::Json(JsonType { schema: Some(_), .. }) => {
-            let json: Value = serde_json::from_str(text).ok()?;
-            json_contradiction(&ty, &json, "")
-        }
+        // PostGIS prints a geometry or a geography as the hex of its extended WKB.
+        Kind::Geometry(geometry) => geometry_contradiction(geometry, None, &unhex(text)?),
         _ => None,
     }
+}
+
+/// The bytes a text of hex digits spells, two digits a byte.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    (digits.len() % 2 == 0).then_some(())?;
+    digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
+}
+
+/// Why a geometry contradicts the shape, the SRID and the coordinates its type fixes, if it does,
+/// as its well-known binary says them: `wkb` from its byte order on, and `srid` the one a database
+/// writes apart from it, as MySQL writes four bytes before it. PostGIS's extended WKB marks Z, M
+/// and an SRID in its type's high bits, the SRID following the type and 0 where it is absent, and
+/// ISO's WKB adds 1000, 2000 or 3000 to the type for Z, M or both.
+pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>, wkb: &[u8]) -> Option<String> {
+    let little = *wkb.first()? == 1;
+    let word = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = wkb.get(at..at + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    };
+    let code = word(1)?;
+    let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
+    let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
+    let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
+    // A shape the format names, or None for one it does not, as PostGIS's curves and surfaces,
+    // which only a type that claims no shape holds.
+    let shape = match base {
+        1 => Some(GeometrySubtype::Point),
+        2 => Some(GeometrySubtype::Linestring),
+        3 => Some(GeometrySubtype::Polygon),
+        4 => Some(GeometrySubtype::Multipoint),
+        5 => Some(GeometrySubtype::Multilinestring),
+        6 => Some(GeometrySubtype::Multipolygon),
+        7 => Some(GeometrySubtype::Geometrycollection),
+        _ => None,
+    };
+    if let Some(subtype) = geometry.subtype.filter(|subtype| shape != Some(*subtype)) {
+        return Some(match shape {
+            Some(shape) => format!("typed a {subtype:?} holds a {shape:?}"),
+            None => format!("typed a {subtype:?} holds a geometry of WKB type {base}"),
+        });
+    }
+    if geometry.srid.is_some_and(|typed| typed != i64::from(srid)) {
+        return Some(format!("typed with SRID {} holds a geometry of SRID {srid}", geometry.srid?));
+    }
+    let coordinates = match (z, m) {
+        (false, false) => Coordinates::Xy,
+        (true, false) => Coordinates::Xyz,
+        (false, true) => Coordinates::Xym,
+        (true, true) => Coordinates::Xyzm,
+    };
+    geometry.coordinates.filter(|typed| *typed != coordinates).map(|typed| format!("typed {typed:?} holds a geometry of {coordinates:?} coordinates"))
 }
 
 /// Why a value is none of the values an enum lists, if it is not, as a value of the enum's type
@@ -1238,17 +1397,6 @@ fn postgres_array(ty: &Type) -> bool {
     ty.label.as_deref().is_none_or(|n| n.rsplit('.').next().unwrap_or(n).starts_with('_'))
 }
 
-/// Whether `.run()` holds an array inside a document to one level (src/render.ts, `jsonNumbers`):
-/// a Postgres array type's (`_int4`), whose elements are never JSON arrays themselves.
-fn flat_in_json(ty: &Type) -> bool {
-    let Kind::Array(array) = &ty.kind else { return false };
-    let named = ty.label.as_deref().is_some_and(|n| n.rsplit('.').next().unwrap_or(n).starts_with('_'));
-    named
-        && matches!(
-            array.element.ty.kind,
-            Kind::Boolean(_) | Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Text(_) | Kind::Bytes(_) | Kind::Uuid(_) | Kind::Enum(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) | Kind::Struct(_) | Kind::Map(_)
-        )
-}
 
 /// Why a Postgres array's text nests shallower than its type, if it does: a type fixes one
 /// dimension per level of arrays it nests. A column's array is typed flat, as the project file
@@ -1342,141 +1490,133 @@ fn array_has_null(text: &str, delimiter: char) -> bool {
     found
 }
 
-/// The fields as JSON parses an object that names one twice: the last of each name. An analysis
-/// that types such an object carries the naming rules' error, and the values are still checked.
-fn last_of_each_name(fields: &[reylo_engine_core::types::Field]) -> impl Iterator<Item = &reylo_engine_core::types::Field> {
-    fields.iter().enumerate().filter(move |(k, f)| !fields[k + 1..].iter().any(|g| g.name == f.name)).map(|(_, f)| f)
-}
-
-fn json_contradiction(ty: &Type, json: &Value, path: &str) -> Option<String> {
+/// Why a JSON value contradicts the schema that describes it, if it does: the first place, from
+/// `path`, that holds a value the schema admits none of, by the keywords that assert (its bounds,
+/// patterns and an integer's width format among them; any other format is a note). Where `deeper_arrays`, an array whose items hold
+/// no array may hold more levels, which `.run()` refuses (src/render.ts, `jsonNumbers`): Postgres
+/// writes a Postgres array with as many levels as its value has, which its type doesn't hold it to.
+pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, deeper_arrays: bool) -> Option<String> {
     let at = if path.is_empty() { "the top" } else { path };
-    match &ty.kind {
-        // A JSON column a CHECK holds to a JSON Schema: the value is one the engine's schema
-        // admits, a JSON null included.
-        Kind::Json(JsonType { schema: Some(_), .. }) => {
-            let schema = ty.schema().unwrap_or(Value::Bool(true));
-            (!reylo_engine_core::schema_type::admits(&schema, json)).then(|| format!("holds {json} at {at}, which the schema {schema} does not admit"))
+    let refused = || Some(format!("holds {json} at {at}, typed {}", reylo_engine_core::schema::short(schema)));
+    let m = match schema {
+        Value::Bool(false) => return refused(),
+        Value::Object(m) => m,
+        _ => return None,
+    };
+    if json.is_null() && !reylo_engine_core::schema_type::admits(schema, json) {
+        return Some(format!("has a null at {at}, typed non-null"));
+    }
+    if let Some(Value::Array(members)) = m.get("anyOf") {
+        // One member but null: its own reason, at its own place.
+        let some: Vec<&Value> = members.iter().filter(|s| **s != serde_json::json!({"type": "null"})).collect();
+        if let [only] = some.as_slice() {
+            return if json.is_null() { None } else { schema_contradiction(only, json, path, deeper_arrays) };
         }
-        // An enum's value inside a document: of its type, and one of its values, a number as
-        // its kind compares and a truth value as its text.
-        Kind::Enum(e) => {
-            if let Some(why) = json_contradiction(&e.ty, json, path) {
-                return Some(why);
-            }
-            let shown = match json {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            literal_contradiction(ty, &shown).map(|why| format!("{why} at {at}"))
-        }
-        // A row value inside a document is an object of its fields, each key there.
-        Kind::Struct(record) if !written_as_text(ty) => {
-            let Some(obj) = json.as_object() else { return Some(format!("holds {json} at {at}, typed an object")) };
-            for f in last_of_each_name(&record.fields) {
-                let Some(v) = obj.get(&f.name) else { return Some(format!("has no key {path}.{}", f.name)) };
-                // A null where the field's own schema admits one is the column's value.
-                if v.is_null() && !f.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, v)) {
-                    if !f.nullable {
-                        return Some(format!("has a null at {path}.{}, typed non-null", f.name));
-                    }
-                    continue;
+        return members.iter().all(|s| schema_contradiction(s, json, path, deeper_arrays).is_some()).then(refused).flatten();
+    }
+    if m.contains_key("enum") || m.contains_key("not") {
+        return (!reylo_engine_core::schema_type::admits(schema, json)).then(refused).flatten();
+    }
+    let kinds: Vec<&str> = match m.get("type") {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    let number = |key: &str| m.get(key).and_then(Value::as_number);
+    // An integer's width as its format names it, `int8` to `uint64`, beside its bounds.
+    let width = |n: &serde_json::Number| match m.get("format").and_then(Value::as_str) {
+        Some("int8") => n.as_i64().is_some_and(|v| i8::try_from(v).is_ok()),
+        Some("uint8") => n.as_u64().is_some_and(|v| u8::try_from(v).is_ok()),
+        Some("int16") => n.as_i64().is_some_and(|v| i16::try_from(v).is_ok()),
+        Some("uint16") => n.as_u64().is_some_and(|v| u16::try_from(v).is_ok()),
+        Some("int32") => n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+        Some("uint32") => n.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+        Some("int64") => n.is_i64(),
+        Some("uint64") => n.is_u64(),
+        _ => true,
+    };
+    let within = |n: &serde_json::Number| number("minimum").is_none_or(|min| !below(n, min)) && number("maximum").is_none_or(|max| !below(max, n));
+    let reasons: Vec<Option<String>> = kinds
+        .iter()
+        .map(|kind| match (*kind, json) {
+            ("null", Value::Null) | ("boolean", Value::Bool(_)) => None,
+            ("string", Value::String(text)) => match m.get("pattern").and_then(Value::as_str) {
+                Some(pattern) if !matches_pattern(pattern, text) => refused(),
+                _ => None,
+            },
+            ("number", Value::Number(n)) if within(n) => None,
+            // A number written with a fraction or an exponent is no integer a database writes.
+            ("integer", Value::Number(n)) if within(n) && width(n) && (n.is_i64() || n.is_u64()) => None,
+            ("array", Value::Array(items)) => {
+                let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                let rest = m.get("items").unwrap_or(&Value::Bool(true));
+                if deeper_arrays && prefix.is_empty() && !admits_array(rest) && items.iter().any(Value::is_array) {
+                    return None;
                 }
-                if let Some(why) = json_contradiction(&f.ty, v, &format!("{path}.{}", f.name)) {
-                    return Some(why);
+                let count = items.len() as u64;
+                if m.get("minItems").and_then(Value::as_u64).is_some_and(|min| count < min) || m.get("maxItems").and_then(Value::as_u64).is_some_and(|max| count > max) {
+                    return Some(format!("holds {count} items at {at}, typed {}", reylo_engine_core::schema::short(schema)));
                 }
+                items.iter().enumerate().find_map(|(i, item)| schema_contradiction(prefix.get(i).unwrap_or(rest), item, &format!("{path}[{i}]"), deeper_arrays))
             }
-            None
-        }
-        // An array inside a document is a JSON array of its elements, each of the element type.
-        Kind::Array(array) if !written_as_text(ty) => {
-            let Some(items) = json.as_array() else { return Some(format!("holds {json} at {at}, typed an array")) };
-            // A Postgres array is written there with as many levels as its value has, which `.run()`
-            // refuses past the one its type has (src/values.ts, `numbersInJson`), as it refuses a
-            // column's, so a deeper one says nothing.
-            if flat_in_json(ty) && items.iter().any(Value::is_array) {
-                return None;
-            }
-            // `distinct` states the database's own DISTINCT, which compares the values before a
-            // document writes them: two it kept apart may be written alike (a SQL NULL and JSON's
-            // null, two rows whose fields share a name, a type's own cast to JSON), so the
-            // elements as JSON holds them are not held to it.
-            for (i, item) in items.iter().enumerate() {
-                if item.is_null() && !array.element.ty.schema().is_some_and(|s| reylo_engine_core::schema_type::admits(&s, item)) {
-                    if !array.element.nullable {
-                        return Some(format!("has a null element at {path}[{i}], typed non-null"));
-                    }
-                    continue;
+            ("object", Value::Object(fields)) => {
+                let properties = m.get("properties").and_then(Value::as_object);
+                let rest = m.get("additionalProperties").unwrap_or(&Value::Bool(true));
+                if let Some(missing) = m.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|k| !fields.contains_key(*k)) {
+                    return Some(format!("has no key {path}.{missing}"));
                 }
-                if let Some(why) = json_contradiction(&array.element.ty, item, &format!("{path}[{i}]")) {
-                    return Some(why);
-                }
+                fields.iter().find_map(|(k, v)| match properties.and_then(|p| p.get(k)) {
+                    Some(s) => schema_contradiction(s, v, &format!("{path}.{k}"), deeper_arrays),
+                    None if *rest == Value::Bool(false) => Some(format!("has the key {k:?} at {at}, which its type lacks")),
+                    None => schema_contradiction(rest, v, &format!("{path}.{k}"), deeper_arrays),
+                })
             }
-            None
-        }
-        _ => (!json_admits(ty, json)).then(|| format!("holds {json} at {at}, typed as {}", ty.short())),
+            _ => refused(),
+        })
+        .collect();
+    if reasons.iter().any(Option::is_none) {
+        None
+    } else {
+        reasons.into_iter().flatten().next()
     }
 }
 
-/// Whether Postgres writes a value of the type inside a document as its text, though the format
-/// structures it: a bit string, pgvector's vectors, the geometric types and the network types
-/// (the spec's facts on what Postgres writes inside its own JSON).
-fn written_as_text(ty: &Type) -> bool {
-    let name = ty.label.as_deref().map(|n| n.rsplit('.').next().unwrap_or(n)).unwrap_or("");
-    matches!(name, "bit" | "varbit" | "vector" | "halfvec" | "sparsevec" | "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" | "inet" | "cidr")
+/// Whether `a` is below `b`, two JSON numbers compared exactly where both are integers.
+fn below(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    let whole = |n: &serde_json::Number| n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+    match (whole(a), whole(b)) {
+        (Some(a), Some(b)) => a < b,
+        _ => a.as_f64().unwrap_or(f64::NAN) < b.as_f64().unwrap_or(f64::NAN),
+    }
 }
 
-/// Whether a JSON value inside a document is of the form Postgres writes a value of the type in
-/// there (the spec's facts): a boolean, an integer for the integers but `oid`, a number for the
-/// floats and `numeric` (or the text of a non-finite one the type holds), an object for a row whose
-/// columns were not read, for an hstore and as GeoJSON for a geometry, a date, a time, a timestamp
-/// and a UUID as their text ([`written_form`]), and text for every other type the format names (a
-/// structured one written as its text among them). JSON, and a type the engine does not know,
-/// admit any value.
-fn json_admits(ty: &Type, json: &Value) -> bool {
-    let name = ty.label.as_deref().map(|n| n.rsplit('.').next().unwrap_or(n)).unwrap_or("");
-    match &ty.kind {
-        _ if written_as_text(ty) => json.is_string(),
-        Kind::Boolean(_) => json.is_boolean(),
-        Kind::Integer(_) if name == "oid" => json.is_string(),
-        // A number written with a fraction or an exponent is no integer's.
-        Kind::Integer(_) => json.is_i64() || json.is_u64(),
-        Kind::Float(FloatType { nan, infinity, .. }) | Kind::Decimal(DecimalType { nan, infinity, .. }) => {
-            json.is_number() || (*nan && json.as_str() == Some("NaN")) || (*infinity && matches!(json.as_str(), Some("Infinity" | "-Infinity")))
+/// Whether a JSON Schema admits an array at its top, which an array of its items may then hold.
+fn admits_array(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(b) => *b,
+        Value::Object(m) => {
+            if let Some(Value::Array(members)) = m.get("anyOf") {
+                return members.iter().any(admits_array);
+            }
+            if let Some(Value::Array(values)) = m.get("enum") {
+                return values.iter().any(Value::is_array);
+            }
+            match m.get("type") {
+                Some(Value::String(t)) => t == "array",
+                Some(Value::Array(ts)) => ts.iter().any(|t| t == "array"),
+                _ => true,
+            }
         }
-        Kind::Uuid(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) => json.as_str().is_some_and(|text| written_form(&ty.kind, text)),
-        Kind::Text(_) | Kind::Duration(_) | Kind::Bytes(_) | Kind::Range(_) | Kind::Multirange(_) | Kind::Xml(_) => json.is_string(),
-        Kind::Map(_) if name == "hstore" => json.as_object().is_some_and(|map| map.values().all(|v| v.is_string() || v.is_null())),
-        Kind::Geometry(_) if name == "geometry" => json.get("type").is_some_and(Value::is_string),
-        Kind::Geometry(_) => json.is_string(),
-        Kind::Opaque if name == "record" => json.is_object(),
-        Kind::Union(u) => u.members.iter().any(|m| json_admits(m, json)),
         _ => true,
     }
 }
 
-/// Whether a text is a value of a date, time, timestamp or UUID kind as Postgres writes one inside
-/// a document: a date or a timestamp in XSD's style (`JsonEncodeDateTime`), with a year of four
-/// digits or more, ` BC` after one before the year 1, the fraction of a second where it is not
-/// zero, a UTC offset in hours and minutes and its seconds where they are not zero (its hours in
-/// three digits from 100, as far as the 169 a POSIX zone's summer reaches: `+168:59`), and an
-/// infinity where the type holds one; a time as its type's own text, whose offset is in hours,
-/// with its minutes and its seconds where they are not zero (`12:00:00+00`, `12:00:00-04:56:02`);
-/// and a UUID in lowercase.
-fn written_form(kind: &Kind, text: &str) -> bool {
-    static FORMS: std::sync::OnceLock<[regex::Regex; 6]> = std::sync::OnceLock::new();
-    let [date, time, time_offset, timestamp, timestamp_offset, uuid] = FORMS.get_or_init(|| {
-        let (date, time, offset, text_offset) = (r"\d{4,}-\d{2}-\d{2}", r"\d{2}:\d{2}:\d{2}(\.\d+)?", r"[+-]\d{2,3}:\d{2}(:\d{2})?", r"[+-]\d{2}(:\d{2}(:\d{2})?)?");
-        [format!("^{date}( BC)?$"), format!("^{time}$"), format!("^{time}{text_offset}$"), format!("^{date}T{time}( BC)?$"), format!("^{date}T{time}{offset}( BC)?$"), "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$".to_string()].map(|form| regex::Regex::new(&form).expect("a form is a valid expression"))
-    });
-    let infinite = matches!(text, "infinity" | "-infinity");
-    match kind {
-        Kind::Date(d) => if infinite { d.infinity } else { date.is_match(text) },
-        Kind::Time(t) => (if t.offset { time_offset } else { time }).is_match(text),
-        Kind::DateTime(d) => if infinite { d.infinity } else { timestamp.is_match(text) },
-        Kind::Instant(i) => if infinite { i.infinity } else { timestamp_offset.is_match(text) },
-        Kind::Uuid(_) => uuid.is_match(text),
-        _ => true,
-    }
+/// Whether a text matches a schema's `pattern`, an ECMAScript expression, which matches anywhere
+/// unless anchored; one the regex crate can't read holds every text.
+fn matches_pattern(pattern: &str, text: &str) -> bool {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<regex::Regex>>>> = std::sync::LazyLock::new(Default::default);
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.entry(pattern.to_string()).or_insert_with(|| regex::Regex::new(pattern).ok()).as_ref().is_none_or(|re| re.is_match(text))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1592,12 +1732,22 @@ impl SqliteDb for rusqlite::Connection {
         self.is_autocommit()
     }
 
+    // rusqlite's own progress handler takes the connection as `&mut`, and a run holds it shared,
+    // so the deadline is SQLite's handler itself, reading the thread's deadline as libSQL's does.
     fn set_deadline(&self, at: Option<Instant>) {
-        let _ = match at {
-            Some(at) => self.progress_handler(1000, Some(move || Instant::now() >= at)),
-            None => self.progress_handler(0, None::<fn() -> bool>),
-        };
+        DEADLINE.with(|deadline| deadline.set(at));
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.handle(), if at.is_some() { 1000 } else { 0 }, at.map(|_| past_deadline as unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int), std::ptr::null_mut()) };
     }
+}
+
+thread_local! {
+    /// When the run on this thread's SQLite connection is interrupted ([`SqliteDb::set_deadline`]).
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// SQLite's progress handler: nonzero, which interrupts the run, once the thread's deadline passed.
+unsafe extern "C" fn past_deadline(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+    DEADLINE.with(|deadline| deadline.get().is_some_and(|at| Instant::now() >= at)) as std::ffi::c_int
 }
 
 /// The rows of a statement that takes no parameters, or its error as text.
@@ -1691,8 +1841,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
     for (file, sql, analysis) in statements {
         if let Some(named) = db.column_names(analysis["rewritten"]["sql"].as_str().unwrap_or(sql)) {
             let declared: Vec<&str> = analysis["columns"].as_array().into_iter().flatten().map(|c| c["name"].as_str().unwrap_or("?")).collect();
-            // A statement the analysis refused declares none.
-            if !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
+            // A statement the analysis refused is no module's, whatever columns it lists.
+            let refused = analysis["diagnostics"].as_array().is_some_and(|d| !d.is_empty());
+            if !refused && !declared.is_empty() && named.iter().map(String::as_str).ne(declared.iter().copied()) {
                 problems.push(format!("{file}: columns are declared {declared:?} and run as {named:?}"));
             }
         }
@@ -1823,6 +1974,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     match outcome {
                         Ok(()) => {
                             tally.ran += 1;
+                            tally.ran_empty += usize::from(scenario == Scenario::Empty);
                             if beyond(cardinality, returned) {
                                 problems.push(format!("{file}: proven {cardinality}, returned {returned} rows with ({shown})"));
                             }
@@ -1846,37 +1998,85 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                             // A NULL the engine let a parameter take, which SQLite refuses with a
                             // NOT NULL or a CHECK constraint, is a parameter typed nullable that
-                            // may not be null. The NULLs are to blame where the same run with each
-                            // of them given a value of its pool is not refused so; then each that
-                            // is refused alone, the others given values, is named.
+                            // may not be null. The NULLs are blamed by the runs with values in
+                            // their place, as on Postgres ([`Fill`]); then each that is refused
+                            // alone, the others given those values, is named.
                             if sqlite_refuses_null(&e) {
                                 use rusqlite::types::Value::Null;
                                 let nulls: Vec<usize> = (0..params.len()).filter(|&i| values.get(i) == Some(&Null) && params[i]["nullable"].as_bool().unwrap_or(false) && pools.get(i).is_some_and(|pool| pool.iter().any(|v| *v != Null))).collect();
-                                let filled = |keep: Option<usize>| -> Vec<rusqlite::types::Value> {
+                                let widest = nulls.iter().map(|&i| pools[i].iter().filter(|v| **v != Null).count()).max().unwrap_or(0);
+                                // Every NULL but `keep`'s given the k-th value of its pool; past the
+                                // widest pool, every parameter its pool's last value.
+                                let filled = |keep: Option<usize>, k: usize| -> Vec<rusqlite::types::Value> {
                                     let mut other = values.clone();
-                                    for &i in nulls.iter().filter(|&&i| Some(i) != keep) {
-                                        other[i] = pools[i].iter().find(|v| **v != Null).cloned().unwrap_or(Null);
+                                    for i in 0..other.len() {
+                                        let pool: Vec<&rusqlite::types::Value> = pools.get(i).map(|p| p.iter().filter(|v| **v != Null).collect()).unwrap_or_default();
+                                        if Some(i) == keep || pool.is_empty() || (k < widest && !nulls.contains(&i)) {
+                                            continue;
+                                        }
+                                        other[i] = if k < widest { pool[k % pool.len()].clone() } else { pool[pool.len() - 1].clone() };
                                     }
                                     other
                                 };
-                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<Option<String>, String> {
+                                // How a try went ([`Fill`]), and its refusal of a NULL: SQLite names
+                                // the column or the constraint in the message.
+                                let before = e.to_string();
+                                // A try the timeout stopped says nothing, and leaves the statement
+                                // not run whole ([`Report::ran_whole`]).
+                                let stopped = std::cell::Cell::new(false);
+                                let mut probe = |values: Vec<rusqlite::types::Value>| -> Result<(Fill, Option<String>), String> {
                                     db.run_batch("SAVEPOINT q").map_err(|e| e.to_string())?;
                                     let (_, outcome) = run_sqlite_statement(db, &text, &bind(&values), timeout_ms, |_| {});
+                                    // Read before the rollback, which writes no row.
+                                    let wrote = outcome.is_ok() && sqlite_rows(db, "SELECT changes()").ok().and_then(|rows| rows.first().and_then(|r| r.first()).cloned()).is_some_and(|n| matches!(n, rusqlite::types::Value::Integer(n) if n > 0));
                                     if db.in_autocommit() {
                                         begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
                                         again += 1;
                                     } else {
                                         db.run_batch("ROLLBACK TO q; RELEASE q").map_err(|e| e.to_string())?;
                                     }
-                                    Ok(outcome.err().filter(sqlite_refuses_null).map(|e| e.to_string()))
+                                    Ok(match outcome {
+                                        Err(f) if interrupted(&f) => {
+                                            stopped.set(true);
+                                            (Fill::Nothing, None)
+                                        }
+                                        Ok(()) if wrote => (Fill::Wrote, None),
+                                        Err(f) if sqlite_refuses_null(&f) && f.to_string() == before => (Fill::Refused, Some(f.to_string())),
+                                        Err(f) if sqlite_refuses_null(&f) => (Fill::Nothing, Some(f.to_string())),
+                                        _ => (Fill::Nothing, None),
+                                    })
                                 };
-                                if !nulls.is_empty() && probe(filled(None))?.is_none() {
+                                let mut fills = Vec::new();
+                                for k in 0..=widest {
+                                    if nulls.is_empty() || k == widest && !try_fresh(&fills) {
+                                        break;
+                                    }
+                                    if k == widest {
+                                        let mut control = filled(None, k);
+                                        for &i in &nulls {
+                                            control[i] = values[i].clone();
+                                        }
+                                        if probe(control)?.0 != Fill::Refused {
+                                            break;
+                                        }
+                                    }
+                                    let (fill, _) = probe(filled(None, k))?;
+                                    fills.push(fill);
+                                    if fill == Fill::Refused {
+                                        break;
+                                    }
+                                }
+                                let ran = blamed_values(&fills);
+                                if let Some(k) = ran {
                                     for &i in &nulls {
-                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i)))? };
+                                        let why = if nulls.len() == 1 { Some(e.to_string()) } else { probe(filled(Some(i), k))?.1 };
                                         if let Some(why) = why {
                                             problems.push(format!("{file}: parameter {} typed nullable, and the database refuses its NULL: {why} with ({shown})", params[i]["name"].as_str().unwrap_or("?")));
                                         }
                                     }
+                                }
+                                if stopped.get() {
+                                    tally.timed_out += 1;
                                 }
                             }
                         }
@@ -1908,7 +2108,7 @@ fn admits_bytes(ty: &Value) -> bool {
 /// Whether a SQLite column's type is JSON a constructor built (an object, a list, or the JSON
 /// Schema of a tuple or of an object of any keys), which the run time parses.
 fn is_built(ty: &Value) -> bool {
-    ty["kind"] == "json" && (ty.get("content").is_some() || ty.get("schema").is_some())
+    ty["kind"] == "json" && ty.get("schema").is_some()
 }
 
 /// The declared type a SQLite parameter's pool is laid out by: the affinity's name the engine's
@@ -1929,84 +2129,19 @@ fn sqlite_declared(ty: &Value) -> String {
 }
 
 /// Why a SQLite value typed as built JSON contradicts its type, if it does: it is no text, the
-/// text is no JSON, or the JSON is not of the type, down to each value ([`built_value`]). SQLite
+/// text is no JSON, or the JSON is not of its schema, down to each value ([`schema_contradiction`]). SQLite
 /// writes an infinity as `9.0e+999`, which serde_json refuses as out of range and JSON.parse
 /// reads as one.
 fn built_contradiction(ty: &Value, value: &rusqlite::types::Value) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
     let rusqlite::types::Value::Text(text) = value else { return Some(format!("typed as built JSON holds {value:?}, which is no text")) };
     let parsed = serde_json::from_str::<Value>(text).or_else(|_| serde_json::from_str::<Value>(&text.replace("9.0e+999", "1.0e308")));
-    let content = match &ty.kind {
-        Kind::Json(JsonType { content: Some(content), .. }) => content.ty.clone(),
-        _ => ty,
-    };
     match parsed {
-        Ok(json) => built_value(&content, &json, ""),
+        Ok(json) => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), &json, "", false),
         Err(e) => Some(format!("typed as built JSON holds {text:?}, which is no JSON ({e})")),
     }
 }
 
-/// Why a value inside a document SQLite built contradicts its type: an INTEGER (a 64-bit column's
-/// too) is a JSON integer, a REAL a number, a TEXT a string, a NUMERIC a number or a string; an
-/// object has exactly its keys, each null only where it may be; a list's items likewise; a JSON
-/// Schema admits the value. A value of no known type admits null; a JSON value inside the document
-/// may be null only where it is nullable, as any other.
-fn built_value(ty: &Type, json: &Value, path: &str) -> Option<String> {
-    let at = if path.is_empty() { "the top".to_string() } else { path.to_string() };
-    let admits_null = |t: &Type| t.is_unknown();
-    match &ty.kind {
-        Kind::Integer(_) | Kind::Float(_) | Kind::Text(_) | Kind::Union(_) => {
-            let fits = ty.members().iter().any(|m| match &m.kind {
-                Kind::Integer(_) => json.is_i64() || json.is_u64(),
-                Kind::Float(_) => json.is_number(),
-                Kind::Text(_) => json.is_string(),
-                _ => false,
-            });
-            (!fits).then(|| format!("holds {json} at {at}, typed {}", ty.short()))
-        }
-        Kind::Struct(record) => {
-            let Some(obj) = json.as_object() else { return Some(format!("holds {json} at {at}, typed an object")) };
-            if let Some(extra) = obj.keys().find(|k| !record.fields.iter().any(|f| &f.name == *k)) {
-                return Some(format!("has the key {extra:?} at {at}, which its type lacks"));
-            }
-            for f in last_of_each_name(&record.fields) {
-                let Some(v) = obj.get(&f.name) else { return Some(format!("lacks the key {:?} at {at}", f.name)) };
-                if v.is_null() {
-                    if !f.nullable && !admits_null(&f.ty) {
-                        return Some(format!("has a null at {path}.{}, typed non-null", f.name));
-                    }
-                    continue;
-                }
-                if let Some(why) = built_value(&f.ty, v, &format!("{path}.{}", f.name)) {
-                    return Some(why);
-                }
-            }
-            None
-        }
-        // MySQL writes a SET inside a document as its members joined by commas.
-        Kind::Array(array) if array.distinct => (!json.is_string()).then(|| format!("holds {json} at {at}, typed a SET, which MySQL writes as its text")),
-        Kind::Array(array) => {
-            let Some(items) = json.as_array() else { return Some(format!("holds {json} at {at}, typed a list")) };
-            for (i, item) in items.iter().enumerate() {
-                if item.is_null() {
-                    if !array.element.nullable && !admits_null(&array.element.ty) {
-                        return Some(format!("has a null item at {path}[{i}], typed non-null"));
-                    }
-                    continue;
-                }
-                if let Some(why) = built_value(&array.element.ty, item, &format!("{path}[{i}]")) {
-                    return Some(why);
-                }
-            }
-            None
-        }
-        Kind::Json(JsonType { schema: Some(_), .. }) => {
-            let schema = ty.schema().unwrap_or(Value::Bool(true));
-            (!reylo_engine_core::schema_type::admits(&schema, json)).then(|| format!("holds {json} at {at}, which the schema {schema} does not admit"))
-        }
-        _ => None,
-    }
-}
 
 /// Run one statement under the timeout, each row handed to `each` as it comes: the rows it
 /// returned, and its error if it failed.
@@ -2067,8 +2202,11 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<r
         out.extend([Blob(vec![0]), Blob(Vec::new())]);
     } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
         out.extend([Real(1.5), Real(0.0), Real(-0.0)]);
+        // Past every integer, where a conversion to one saturates, and no further: SQLite answers
+        // NULL for a NaN (a documented limit), which arithmetic makes of an infinity (`inf - inf`,
+        // `inf * 0`), and a product of as many of these as a statement may multiply stays finite.
         if edges {
-            out.push(Real(1e308));
+            out.push(Real(SQLITE_REAL_EDGE));
         }
     } else if t.is_empty() {
         out.extend([Integer(1), Text("a".into())]);
@@ -2158,7 +2296,7 @@ fn empty_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], timeout_ms
 fn seed_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], scenario: Scenario, timeout_ms: u64, refused: &mut HashSet<(usize, usize)>) -> Result<Option<String>, String> {
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let mut out = Vec::new();
-    let mut fresh = 0i64;
+    let mut fresh = 0usize;
     for (t, table) in tables.iter().enumerate() {
         if table.rows != Rows::Inserted {
             continue;
@@ -2200,7 +2338,9 @@ fn seed_sqlite<D: SqliteDb + ?Sized>(db: &D, tables: &[SqliteTable], scenario: S
                         for column in failed {
                             if let Some(i) = columns.iter().position(|(n, _)| *n == column) {
                                 fresh += 1;
-                                row[i] = if columns[i].1.to_ascii_lowercase().contains("int") { rusqlite::types::Value::Integer(1000 + fresh) } else { rusqlite::types::Value::Text(format!("k{fresh}")) };
+                                // A value of the column's own type: a REAL key given text would hold
+                                // what its type does not promise, outside a STRICT table.
+                                row[i] = sqlite_fresh(&columns[i].1, 1000 + fresh);
                                 changed = true;
                             }
                         }
@@ -2240,6 +2380,24 @@ mod tests {
     use rusqlite::types::Value::{Integer, Real};
     use serde_json::json;
 
+    #[test]
+    fn a_postgis_geometry_is_held_against_the_shape_srid_and_coordinates_its_typmod_fixes() {
+        // SRID=4326;POINT(1 2) as PostGIS prints it: the hex of its extended WKB.
+        let point = "0101000020E6100000000000000000F03F0000000000000040";
+        let typed = json!({ "kind": "geometry", "srid": 4326, "subtype": "point", "coordinates": "xy", "label": "public.geometry" });
+        assert_eq!(contradiction(&typed, point, false, ','), None);
+        let other = json!({ "kind": "geometry", "srid": 3857, "label": "public.geometry" });
+        assert_eq!(contradiction(&other, point, false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 4326"));
+        let solid = json!({ "kind": "geometry", "coordinates": "xyz", "label": "public.geometry" });
+        assert_eq!(contradiction(&solid, point, false, ',').as_deref(), Some("typed Xyz holds a geometry of Xy coordinates"));
+        // POINT(1 2) with no SRID, which PostGIS writes without the flag: SRID 0.
+        assert_eq!(contradiction(&other, "0101000000000000000000F03F0000000000000040", false, ',').as_deref(), Some("typed with SRID 3857 holds a geometry of SRID 0"));
+        // An empty CIRCULARSTRING, a curve: a geometry that claims no shape holds it, and a point's does not.
+        let curve = "010800000000000000";
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "label": "public.geometry" }), curve, false, ','), None);
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a geometry of WKB type 8"));
+    }
+
     fn column(category: &str, base: &str) -> Column {
         Column { name: "c".into(), ty: base.into(), category: category.into(), kind: "b".into(), base: base.into(), is_array: false, delimiter: ",".into(), labels: Vec::new(), generated: false }
     }
@@ -2271,37 +2429,42 @@ mod tests {
         assert!(admits_bytes(&json!({"kind": "union", "members": [utf8, {"kind": "bytes"}], "label": "TEXT"})));
     }
 
+    /// The type an analysis writes for a document of `content` that `dialect` built.
+    fn written(content: Value, dialect: reylo_engine_core::dialect::Dialect) -> Value {
+        let content: Type = serde_json::from_value(content).unwrap();
+        serde_json::to_value(Type::json_of(reylo_engine_core::types::Slot::non_null(content)).with_documents_written(dialect, &|_| None)).unwrap()
+    }
+
     #[test]
-    fn built_json_is_held_to_its_type_down_to_each_value() {
+    fn built_json_is_held_to_its_schema_down_to_each_value() {
         let text = |s: &str| rusqlite::types::Value::Text(s.into());
         let utf8 = json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true});
-        let ty = json!({"kind": "json", "content": {"type": {"kind": "struct", "fields": [
+        let ty = written(json!({"kind": "struct", "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}},
             {"name": "r", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true}, "nullable": true},
             {"name": "doc", "type": {"kind": "unknown"}},
             {"name": "tags", "type": {"kind": "array", "element": {"type": utf8}}},
             {"name": "pair", "type": {"kind": "json", "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false, "minItems": 2}}},
-        ]}}});
+        ]}), reylo_engine_core::dialect::Dialect::Sqlite);
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":9.0e+999,"doc":null,"tags":["a"],"pair":[1,"a"]}"#)), None);
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":null,"doc":{"a":1},"tags":[],"pair":[1,"a"]}"#)), None);
         for (bad, why) in [
             (r#"{"id":1.5,"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds 1.5 at .id, typed int64"),
             (r#"{"id":"1","r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds \"1\" at .id, typed int64"),
-            (r#"{"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "lacks the key \"id\" at the top"),
+            (r#"{"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "has no key .id"),
             (r#"{"id":1,"r":1,"doc":1,"tags":[],"pair":[1,"a"],"x":1}"#, "has the key \"x\" at the top, which its type lacks"),
             (r#"{"id":null,"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "has a null at .id, typed non-null"),
-            (r#"{"id":1,"r":1,"doc":1,"tags":[null],"pair":[1,"a"]}"#, "has a null item at .tags[0], typed non-null"),
-            (r#"{"id":1,"r":1,"doc":1,"tags":"[]","pair":[1,"a"]}"#, "holds \"[]\" at .tags, typed a list"),
-            (r#"[1]"#, "holds [1] at the top, typed an object"),
+            (r#"{"id":1,"r":1,"doc":1,"tags":[null],"pair":[1,"a"]}"#, "has a null at .tags[0], typed non-null"),
+            (r#"{"id":1,"r":1,"doc":1,"tags":"[]","pair":[1,"a"]}"#, "holds \"[]\" at .tags, typed string[]"),
+            (r#"{"id":1,"r":1,"doc":1,"tags":[],"pair":[1,2]}"#, "holds 2 at .pair[1], typed string"),
         ] {
             assert_eq!(built_contradiction(&ty, &text(bad)).as_deref(), Some(why), "{bad}");
         }
-        assert!(built_contradiction(&ty, &text(r#"{"id":1,"r":1,"doc":1,"tags":[],"pair":[1,2]}"#)).is_some_and(|why| why.contains("does not admit")));
+        assert!(built_contradiction(&ty, &text("[1]")).is_some_and(|why| why.starts_with("holds [1] at the top, typed {")));
         assert!(built_contradiction(&ty, &text("not json")).is_some_and(|why| why.contains("which is no JSON")));
         assert_eq!(built_contradiction(&ty, &Integer(1)).as_deref(), Some("typed as built JSON holds Integer(1), which is no text"));
         // A JSON value inside the document may be JSON's null only where it is nullable.
-        let leaf = |nullable: bool| json!({"kind": "json", "content": {"type": {"kind": "struct", "fields": [{"name": "k", "type": {"kind": "json"}, "nullable": nullable}]}}});
-        assert_eq!(built_contradiction(&leaf(false), &text(r#"{"k":null}"#)).as_deref(), Some("has a null at .k, typed non-null"));
+        let leaf = |nullable: bool| written(json!({"kind": "struct", "fields": [{"name": "k", "type": {"kind": "json"}, "nullable": nullable}]}), reylo_engine_core::dialect::Dialect::Sqlite);
         assert_eq!(built_contradiction(&leaf(true), &text(r#"{"k":null}"#)), None);
     }
 
@@ -2329,37 +2492,42 @@ mod tests {
     }
 
     #[test]
-    fn a_postgres_document_is_of_the_kind_its_type_says() {
+    fn a_postgres_document_is_of_the_kind_its_schema_says() {
+        let postgres = reylo_engine_core::dialect::Dialect::Postgres;
         let int8 = json!({"kind": "integer", "bits": 64, "label": "int8"});
         let list = json!({"kind": "array", "element": {"type": int8}});
-        let document = |content: &Value| json!({"kind": "json", "label": "jsonb", "content": {"type": content}});
         let object = json!({"kind": "struct", "fields": [{"name": "ids", "type": list.clone()}]});
-        assert_eq!(contradiction(&document(&list), "[1, 2]", false, ','), None);
-        assert_eq!(contradiction(&document(&object), r#"{"ids": []}"#, false, ','), None);
-        // `coalesce(jsonb_agg(…), '{}')` over no rows is `{}`, which no list type admits.
-        assert_eq!(contradiction(&document(&list), "{}", false, ',').as_deref(), Some("holds {} at the top, typed an array"));
-        assert_eq!(contradiction(&document(&object), "[]", false, ',').as_deref(), Some("holds [] at the top, typed an object"));
-        assert_eq!(contradiction(&document(&object), r#"{"ids": {}}"#, false, ',').as_deref(), Some("holds {} at .ids, typed an array"));
+        assert_eq!(contradiction(&written(list.clone(), postgres), "[1, 2]", false, ','), None);
+        assert_eq!(contradiction(&written(object.clone(), postgres), r#"{"ids": []}"#, false, ','), None);
+        // `coalesce(jsonb_agg(…), '{}')` over no rows is `{}`, which no list admits.
+        assert_eq!(contradiction(&written(list.clone(), postgres), "{}", false, ',').as_deref(), Some("holds {} at the top, typed int64[]"));
+        assert_eq!(contradiction(&written(object.clone(), postgres), r#"{"ids": {}}"#, false, ',').as_deref(), Some("holds {} at .ids, typed int64[]"));
         // The JSON null at the top is the column's null to the run time: wrong only where the column is non-null.
-        assert_eq!(contradiction(&document(&object), "null", false, ',').as_deref(), Some("holds the JSON null, typed non-null"));
-        assert_eq!(contradiction(&document(&object), "null", true, ','), None);
-        // Every key is there, and a leaf is the form Postgres writes its type in.
-        assert_eq!(contradiction(&document(&object), "{}", false, ',').as_deref(), Some("has no key .ids"));
-        assert_eq!(contradiction(&document(&list), r#"["1"]"#, false, ',').as_deref(), Some(r#"holds "1" at [0], typed as int8"#));
-        let bits: Type = serde_json::from_value(json!({"kind": "array", "label": "bit", "element": {"type": {"kind": "boolean"}}})).unwrap();
-        assert_eq!(json_contradiction(&bits, &json!("101"), ".b"), None);
-        assert!(json_contradiction(&bits, &json!([true]), ".b").is_some());
+        assert_eq!(contradiction(&written(object.clone(), postgres), "null", false, ',').as_deref(), Some("has a null at the top, typed non-null"));
+        assert_eq!(contradiction(&written(object.clone(), postgres), "null", true, ','), None);
+        // Every key is there, and a leaf is of the form Postgres writes its type in.
+        assert_eq!(contradiction(&written(object, postgres), "{}", false, ',').as_deref(), Some("has no key .ids"));
+        assert_eq!(contradiction(&written(list.clone(), postgres), r#"["1"]"#, false, ',').as_deref(), Some(r#"holds "1" at [0], typed int64"#));
+        // A Postgres array is written with as many levels as its value has, which `.run()` refuses past its type's one.
+        let ints = json!({"kind": "array", "label": "_int4", "element": {"type": {"kind": "integer", "bits": 32, "label": "int4"}}});
+        assert_eq!(contradiction(&written(ints.clone(), postgres), "[[1, 2], [3, 4]]", false, ','), None);
+        assert!(contradiction_written(&written(ints, reylo_engine_core::dialect::Dialect::Sqlserver), "[[1, 2]]", false, ',', false).is_some());
+        // A bit string is its text.
+        let bits = json!({"kind": "array", "label": "bit", "element": {"type": {"kind": "boolean"}}});
+        assert_eq!(contradiction(&written(bits.clone(), postgres), r#""101""#, false, ','), None);
+        assert!(contradiction(&written(bits, postgres), "[true]", false, ',').is_some());
     }
 
     #[test]
-    fn a_leaf_inside_a_document_is_of_the_form_postgres_writes_its_type_in() {
-        let ty = |v: Value| serde_json::from_value::<Type>(v).unwrap();
-        let int4 = ty(json!({"kind": "integer", "bits": 32, "label": "int4"}));
-        assert!(json_admits(&int4, &json!(1)) && json_admits(&int4, &json!(-2147483648)));
-        for bad in [json!(1.5), json!(1.0), json!("1")] {
-            assert!(!json_admits(&int4, &bad), "{bad}");
+    fn a_leaf_inside_a_document_is_of_the_form_its_database_writes_its_type_in() {
+        let postgres = reylo_engine_core::dialect::Dialect::Postgres;
+        let holds = |ty: &Value, value: Value, dialect| schema_contradiction(&serde_json::from_value::<Type>(written(ty.clone(), dialect)).unwrap().schema().unwrap(), &value, "", false).is_none();
+        let int4 = json!({"kind": "integer", "bits": 32, "label": "int4"});
+        assert!(holds(&int4, json!(1), postgres) && holds(&int4, json!(-2147483648), postgres));
+        for bad in [json!(1.5), json!(1.0), json!("1"), json!(2147483648i64)] {
+            assert!(!holds(&int4, bad.clone(), postgres), "{bad}");
         }
-        assert!(json_admits(&ty(json!({"kind": "integer", "bits": 32, "label": "oid"})), &json!("1")));
+        assert!(holds(&json!({"kind": "integer", "bits": 32, "label": "oid"}), json!("1"), postgres));
         let cases: [(Value, &[&str], &[&str]); 7] = [
             (json!({"kind": "date", "infinity": true, "label": "date"}), &["2026-01-01", "0044-03-15 BC", "294276-12-31", "infinity", "-infinity"], &["2026-01-01T00:00:00", "2020-01-01T00:00:00-08:00", "26-01-01", "1/1/2026"]),
             (json!({"kind": "date", "label": "date"}), &["2026-01-01"], &["infinity"]),
@@ -2369,16 +2537,33 @@ mod tests {
             (json!({"kind": "time", "tick": "1/1000000", "offset": true, "label": "timetz"}), &["12:00:00+00", "12:00:00-08", "12:00:00.25+05:30", "12:00:00+05:30:15", "12:00:00-04:56:02"], &["12:00:00"]),
             (json!({"kind": "uuid", "label": "uuid"}), &["3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d"], &["3F2B5C1E-8D4A-4B6F-9C2D-1E0F5A6B7C8D", "{3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d}", "a"]),
         ];
+        // SQL Server's `for json` writes a uniqueidentifier in upper case.
+        let uuid = json!({"kind": "uuid", "label": "uniqueidentifier"});
+        assert!(holds(&uuid, json!("3F2B5C1E-8D4A-4B6F-9C2D-1E0F5A6B7C8D"), reylo_engine_core::dialect::Dialect::Sqlserver));
+        assert!(!holds(&uuid, json!("3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d"), reylo_engine_core::dialect::Dialect::Sqlserver));
         for (t, good, bad) in cases {
-            let t = ty(t);
             for text in good {
-                assert!(json_admits(&t, &json!(text)), "{} admits {text}", t.short());
+                assert!(holds(&t, json!(text), postgres), "{t} admits {text}");
             }
             for text in bad {
-                assert!(!json_admits(&t, &json!(text)), "{} refuses {text}", t.short());
+                assert!(!holds(&t, json!(text), postgres), "{t} refuses {text}");
             }
-            assert!(!json_admits(&t, &json!(1)), "{} refuses a number", t.short());
+            assert!(!holds(&t, json!(1), postgres), "{t} refuses a number");
         }
+    }
+
+    #[test]
+    fn a_key_refilled_after_a_unique_conflict_keeps_its_column_s_type() {
+        // 0.0 and -0.0 are one key, so the edge state refills one of them.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("create table t (k real primary key, n int, s text unique)").unwrap();
+        let tables = sqlite_tables(&db).unwrap();
+        begin_seeded(&db, &tables, Scenario::Edges, 5000, &mut HashSet::new()).unwrap();
+        let kinds = |column: &str| -> Vec<String> { db.prepare(&format!("select distinct typeof({column}) from t")).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        assert!(kinds("k").iter().all(|k| k == "real" || k == "null"), "{:?}", kinds("k"));
+        assert!(kinds("s").iter().all(|k| k == "text" || k == "null"), "{:?}", kinds("s"));
+        // The refilled key is a REAL no pool holds.
+        assert!(db.query_row("select count(*) from t where k > 1000 and k < 1e10", [], |r| r.get::<_, i64>(0)).unwrap() >= 1);
     }
 
     #[test]
@@ -2392,8 +2577,10 @@ mod tests {
         }
         assert!(sqlite_pool("INTEGER", Scenario::Edges, false).contains(&Integer(i64::MAX)));
         assert!(!sqlite_pool("INTEGER", Scenario::Plain, false).contains(&Integer(i64::MAX)));
-        assert!(sqlite_pool("REAL", Scenario::Edges, false).contains(&Real(1e308)));
-        assert!(!sqlite_pool("REAL", Scenario::Plain, false).contains(&Real(1e308)));
+        assert!(sqlite_pool("REAL", Scenario::Edges, false).contains(&Real(SQLITE_REAL_EDGE)));
+        assert!(!sqlite_pool("REAL", Scenario::Plain, false).contains(&Real(SQLITE_REAL_EDGE)));
+        // Sixteen of them multiply to a finite number, and the first past every integer.
+        assert!(SQLITE_REAL_EDGE.powi(16).is_finite() && SQLITE_REAL_EDGE > i64::MAX as f64);
     }
 
     #[test]
@@ -2531,6 +2718,14 @@ mod tests {
         assert_eq!(report.problems, ["a", "b"]);
         // A run the timeout stopped is named beside the runs that went on, and is never a run.
         assert_eq!(report.notes, ["failed.sql: 1 of 3 run(s) timed out (250 ms) and count for nothing; 0 ran", "mixed.sql: 2 of 3 run(s) timed out (250 ms) and count for nothing; 1 ran"]);
+        assert!(report.empty_only.is_empty());
+        // A statement whose only runs that succeeded read empty tables is named apart, by the
+        // first error of a run on a seeded one.
+        let mut empty = Tally { ran: 1, ran_empty: 1, ..Tally::default() };
+        empty.fail("division by zero".into());
+        let report = super::report(&statements[..1], &[empty], 250, Vec::new(), Vec::new());
+        assert!(report.unchecked.is_empty());
+        assert_eq!(report.empty_only, [("ran.sql".to_string(), "division by zero".to_string())]);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+SELECT 'abc' AS c0, CAST(NULL AS Nullable(Date)) = CASE WHEN 1 = {p1:Int64} THEN CASE WHEN (0 IS NOT NULL OR CAST(NULL AS Nullable(String)) IS NOT NULL) THEN {p2:Date} END END AS c1, toDateTime('2024-01-02 03:04:05') AS c2, CASE WHEN {p3:Date} >= toDate('2024-01-02') THEN CAST({p4:Int64} AS Decimal(18, 4)) WHEN true THEN toDecimal64('1.5', 4) END AS c3 FROM t0_756 AS a1

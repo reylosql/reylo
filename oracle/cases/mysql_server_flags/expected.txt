@@ -1,6 +1,6 @@
-aggregates.sql: one () -> { a: bigint, b: bigint, c: bigint, d: decimal?, e: decimal?, f: int | bigint?, g: varchar?, h: date?, i: text?, j: bigint, k: bigint, l: bigint, m: double?, o: double?, p: json int[]?, q: json?, r: decimal?, s: bigint | int?, u: int | bigint?, v: bigint, w: decimal, x: boolean, z: datetime?, aa: decimal?, ab: double?, ac: json?, ad: char?, ae: char?, af: bit(boolean[8])?, ag: tinyint?, ah: year?, ai: time?, aj: double?, ak: double? }
-aggregates_grouped.sql: many () -> { n: int, a: bigint, b: decimal, c: varchar, d: int | bigint?, e: text?, f: varchar, g: bigint, h: decimal, i: bigint, j: date, k: json tinyint[] }
-aggregates_no_rows.sql: one () -> { a: bigint, b: decimal?, c: int | bigint?, d: bigint, e: bigint, f: bigint, g: bigint, h: decimal?, i: double?, j: text?, k: json int[]?, l: decimal?, m: int | bigint?, o: int | bigint?, p: boolean }
+aggregates.sql: one () -> { a: bigint, b: bigint, c: bigint, d: decimal?, e: decimal?, f: int | bigint?, g: varchar?, h: date?, i: text?, j: bigint, k: bigint, l: bigint, m: double?, o: double?, p: json int32[]?, q: json?, r: decimal?, s: bigint | int?, u: int | bigint?, v: bigint, w: decimal, x: boolean, z: datetime?, aa: decimal?, ab: double?, ac: json?, ad: char?, ae: char?, af: bit(boolean[8])?, ag: tinyint?, ah: year?, ai: time?, aj: double?, ak: double? }
+aggregates_grouped.sql: many () -> { n: int, a: bigint, b: decimal, c: varchar, d: int | bigint?, e: text?, f: varchar, g: bigint, h: decimal, i: bigint, j: date, k: json int8[] }
+aggregates_no_rows.sql: one () -> { a: bigint, b: decimal?, c: int | bigint?, d: bigint, e: bigint, f: bigint, g: bigint, h: decimal?, i: double?, j: text?, k: json int32[]?, l: decimal?, m: int | bigint?, o: int | bigint?, p: boolean }
 aggregates_rollup.sql: many () -> { n: int | bigint?, small: tinyint?, a: bigint, b: decimal?, c: bigint?, d: varchar? }
 bit_and_enum.sql: many () -> { a: bit(boolean[8]), b: bigint | int, c: varchar?, d: enum('a' | 'b'), e: double, f: set{text('x' | 'y')}, g: double, h: tinyint(1), i: boolean, j: year(0..2155), k: bigint | int, l: boolean, m: bigint | int, o: bigint, p: varchar?, q: varchar?, r: varchar?, s: varchar?, u: varchar?, v: bigint, w: bigint, x: bigint }
 casts.sql: many () -> { a: varchar?, b: bigint, c: bigint, d: decimal, e: double, f: bigint, g: bigint, h: decimal, i: double, j: date?, k: datetime?, l: time?, m: date?, o: varchar?, p: bigint, q: datetime?, r: json?, s: bigint, u: bigint, v: decimal, w: varbinary?, x: year?, z: varchar?, aa: text?, ab: bigint, ac: bigint, ad: bigint, ae: float, af: decimal, ag: float, ah: varchar? }
@@ -29,11 +29,11 @@ integer_arithmetic.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint,
 integer_near_overflow.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint | int }
 integer_overflow.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: bigint, f: bigint, g: bigint, h: bigint | int }
 intersect.sql: many () -> { a: int | bigint }
-json_values.sql: many () -> { a: json, b: json?, c: text?, d: json?, e: varchar?, f: bigint?, g: bigint?, h: json { n: int }, i: json?, j: varchar?, k: bigint?, l: json?, m: bigint?, o: json?, p: text?, q: text?, r: bigint?, s: bigint | int, u: json?, v: varchar?, w: bigint?, x: bigint | int, z: json?, aa: boolean?, ab: json?, ac: json?, ad: json?, ae: bigint? }
+json_values.sql: many () -> { a: json, b: json?, c: text?, d: json?, e: varchar?, f: bigint?, g: bigint?, h: json { n: int32 }, i: json?, j: varchar?, k: bigint?, l: json?, m: bigint?, o: json?, p: text?, q: text?, r: bigint?, s: bigint | int, u: json?, v: varchar?, w: bigint?, x: bigint | int, z: json?, aa: boolean?, ab: json?, ac: json?, ad: json?, ae: bigint? }
 left_join.sql: many () -> { id: int, name: varchar(≤20), other_id: int?, label: varchar(≤20)?, maybe_label: varchar(≤20)?, shown: varchar, missing: boolean, next: bigint?, loud: varchar?, len: bigint?, zero: bigint }
 left_join_chain.sql: many () -> { id: int, label: varchar(≤20)?, second: varchar(≤20)? }
 left_join_derived.sql: many () -> { id: int, c: bigint?, m: varchar? }
-left_join_lateral.sql: many () -> { id: int, c: bigint?, m: varchar? }
+left_join_lateral.sql: many () -> { id: int, c: bigint, m: varchar? }
 left_join_then_inner.sql: many () -> { id: int, label: varchar(≤20), second: varchar(≤20) }
 left_join_using.sql: many () -> { id: int, name: varchar(≤20), label: varchar(≤20)? }
 left_join_where_not_null.sql: many () -> { id: int, other_id: int, label: varchar(≤20) }
@@ -61,6 +61,6 @@ view_columns.sql: many () -> { id: int | bigint, n: int | bigint, more: bigint |
 view_columns_ordered.sql: many () -> { id: int | bigint, n: int | bigint, more: bigint | int, m: bigint, small: tinyint, q: bigint | int?, big: bigint }
 view_expression_alone.sql: many () -> { more: bigint | int, q: bigint | int? }
 where_narrows.sql: many () -> { maybe_name: varchar(≤20), maybe_n: int }
-window_functions.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: decimal, f: int | bigint?, g: varchar?, h: varchar?, i: int | bigint?, j: int | bigint?, k: bigint, l: double, m: double, o: int | bigint, p: bigint, q: varchar, r: decimal, s: bigint, u: decimal?, v: int | bigint?, w: bigint, x: json int[] }
+window_functions.sql: many () -> { a: bigint, b: bigint, c: bigint, d: bigint, e: decimal, f: int | bigint?, g: varchar?, h: varchar?, i: int | bigint?, j: int | bigint?, k: bigint, l: double, m: double, o: int | bigint, p: bigint, q: varchar, r: decimal, s: bigint, u: decimal?, v: int | bigint?, w: bigint, x: json int32[] }
 with_query.sql: many () -> { name: varchar(≤20), maybe_name: varchar(≤20)?, next: bigint }
 zero_dates.sql: many () -> { a: date, b: date?, c: year?, d: bigint | int?, e: bigint, f: bigint, g: varchar?, i: varchar?, j: varchar?, k: date?, l: varchar, m: date, o: boolean, p: boolean, q: bigint | int, r: varchar, s: datetime, u: date?, v: datetime?, w: datetime, x: date, z: boolean, aa: bigint | int?, ab: bigint | int?, ac: bigint | int?, ad: bigint | int?, ae: varchar?, af: date?, ag: date?, ah: date?, ai: date?, aj: bigint | int?, ak: bigint? }

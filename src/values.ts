@@ -31,7 +31,7 @@ import { bareName, holdsWholeArrays, isMysqlSet, type EngineType } from "./engin
 import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
-export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse";
+export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
 /** A scalar value's representation. */
 export type ScalarKind = "bool" | "int" | "float" | "int8" | "decimal" | "money" | "text" | "date" | "timestamp" | "timestamptz" | "interval" | "json" | "bytes" | "vector" | "hstore" | Geometric | "enum" | "set" | "geometry" | "unknown";
@@ -54,16 +54,14 @@ export type Kind = string;
 export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: string])[];
 
 /**
- * What the run time reads inside a document a statement builds (src/render.ts, `jsonNumbers`):
- * where it holds a float or a decimal that may be NaN or an infinity, which Postgres writes there
- * as text, `true` for such a value; where it holds an integer wider than a double holds exactly,
- * `"integer"`, or `"unsigned"` for an unsigned one; for an array, `items` for its elements (`false` where they need nothing), the first
- * of them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
- * where it is a Postgres array held to one level; and `keys` for an object's fields, `others` for
- * every key they don't name.
+ * What the run time reads inside a JSON value (src/render.ts, `jsonNumbers`): where it holds an
+ * integer wider than a double holds exactly, `"integer"`, or `"unsigned"` for one never below
+ * zero; for an array, `items` for its elements (`false` where they need nothing), the first of
+ * them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
+ * where it is held to one level; and `keys` for an object's fields, `others` for every key they
+ * don't name.
  */
 export type JsonNumbers =
-  | true
   | "integer"
   | "unsigned"
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
@@ -97,13 +95,12 @@ const SIGNED_64 = 2 ** 63;
 const UNSIGNED_64 = 2 ** 64;
 
 /**
- * A parsed JSON value with the text Postgres writes for each non-finite float or decimal at
- * `at`, `"NaN"`, `"Infinity"` or `"-Infinity"`, as that number, in place: JSON has no number for
- * one, and a float outside a document is one already. A Postgres array there is written with as
- * many levels as its value has, which Postgres doesn't hold to the one its type has, so one of
- * more is refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past
- * 2^53 - 1 where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column
- * of the integer is an exact BigInt, and a number refuses such a value rather than round it.
+ * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
+ * levels as its value has, which Postgres doesn't hold to the one its type has, so one of more is
+ * refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past 2^53 - 1
+ * where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column of the
+ * integer is an exact BigInt, and a number refuses such a value rather than round it. The value is
+ * the JSON the database wrote, which the run time leaves as it is.
  */
 export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown {
   try {
@@ -116,7 +113,6 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown
 }
 
 function read(v: unknown, at: JsonNumbers, column: string): unknown {
-  if (at === true) return v === "NaN" ? NaN : v === "Infinity" ? Infinity : v === "-Infinity" ? -Infinity : v;
   if (at === "integer" || at === "unsigned") {
     if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Rounded(v);
     return v;
@@ -402,15 +398,27 @@ const GEOMETRIC: ReadonlySet<string> = new Set<Geometric>(["point", "line", "lse
 /** The geometric type a descriptor is, by its whole name: a created type of the same name is named with its schema. */
 const geometric = (t: EngineType): Geometric | undefined => ("label" in t && t.label !== undefined && GEOMETRIC.has(t.label) ? (t.label as Geometric) : undefined);
 
-/** A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third where it is not a comma. */
+/**
+ * A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third
+ * where it is not a comma, after the type's name, its label, where it has one (`"public.users"`).
+ */
 export const isRowKind = (kind: Kind): boolean => kind.startsWith("(");
-const rowFieldsCache = new Map<Kind, Columns>();
+const rowFieldsCache = new Map<Kind, { label: string | undefined; fields: Columns }>();
+const parsedRow = (kind: Kind) => {
+  let row = rowFieldsCache.get(kind);
+  if (row === undefined) {
+    const entries = JSON.parse(`[${kind.slice(1, -1)}]`) as (string | Columns[number])[];
+    rowFieldsCache.set(kind, (row = typeof entries[0] === "string" ? { label: entries[0], fields: entries.slice(1) as Columns } : { label: undefined, fields: entries as Columns }));
+  }
+  return row;
+};
 /** The fields a row value's kind lists, in order. */
-export function rowFields(kind: Kind): Columns {
-  let fields = rowFieldsCache.get(kind);
-  if (fields === undefined) rowFieldsCache.set(kind, (fields = JSON.parse(`[${kind.slice(1, -1)}]`) as Columns));
-  return fields;
-}
+export const rowFields = (kind: Kind): Columns => parsedRow(kind).fields;
+/** The name of a row value's type, as its kind carries it: `public.users`, or `record` for a row the statement builds. */
+export const rowLabel = (kind: Kind): string | undefined => parsedRow(kind).label;
+/** A row value's kind of `fields`, under `label`. */
+export const rowKind = (label: string | undefined, fields: readonly (readonly [string, Kind, (string | undefined)?])[]): Kind =>
+  `(${[...(label === undefined ? [] : [JSON.stringify(label)]), ...fields.map(([name, kind, delim]) => JSON.stringify(delim === undefined ? [name, kind] : [name, kind, delim]))].join(",")})`;
 
 /** What separates the elements of an array of `element` in Postgres's text: its type's `typdelim`, `;` for a box and `:` for PostGIS's types. */
 export function delimiterOf(element: EngineType): string | undefined {
@@ -497,11 +505,12 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       // its type is.
       const shape = geometric(t);
       if (shape !== undefined) return shape;
-      return `(${t.fields.map((f) => {
+      // Its type's name, by which the run time reads the order of its fields in the live database (src/decode.ts, `liveRowKind`).
+      return rowKind("label" in t ? t.label : undefined, t.fields.map((f) => {
         const kind = columnKind(f.type, dialect);
         const delim = f.type.kind === "array" && kind.endsWith("[]") ? delimiterOf(f.type.element.type) : undefined;
-        return JSON.stringify(delim === undefined ? [f.name, kind] : [f.name, kind, delim]);
-      }).join(",")})`;
+        return [f.name, kind, delim] as const;
+      }));
     }
     case "text":
       return "text";
@@ -1534,6 +1543,8 @@ export type PostgresTypes = {
   readonly hstoreText: (v: object, fail: (message: string) => never) => string;
   /** The check that a session writes a `money` in the C locale's form, before a statement with a `money` parameter, `name`, runs. */
   readonly checkMoney: (c: AnyClient, query: QueryModule<"postgres">, name: string) => Promise<void>;
+  /** Each declared row value's kind with the fields of each named row type it holds in their live order, by one catalog query per client (src/decode.ts, `liveRowKind`); `oids`, the type each one's result gave it, where known. */
+  readonly liveRowKinds: (key: object, kinds: readonly Kind[], load: (sql: string) => Promise<(string | null)[][]>, oids?: readonly (number | undefined)[]) => Promise<Kind[]>;
 };
 
 let installed: PostgresTypes | undefined;

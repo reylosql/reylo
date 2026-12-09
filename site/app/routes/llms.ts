@@ -1,27 +1,28 @@
 import { posts } from '@/lib/blog';
 import { apiMarkdown, REYLO_API } from '@/lib/live/api-docs';
-import { markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
+import { allPageItems, markdownPath, pageGroups, siteUrl } from '@/lib/layout.shared';
 import { markdownOf } from '@/lib/markdown';
 
 // Every page as Markdown, for a coding agent or a language model (https://llmstxt.org): a concise
 // page index at the top (so an agent can fetch a single page's .md file directly), followed by the
-// full Markdown of every page in sidebar order, plus unlisted guides (Prisma, Type Defs) and the
+// full Markdown of every page in sidebar order, plus unlisted guides (Prisma, Drizzle) and the
 // playground's API (/play/api.md). Written to build/client/llms.txt at build time.
 
 /** Map a sidebar href back to its content/docs slug ('' for index.mdx). */
 function slugOf(href: string): string {
   if (href === '/docs') return '';
+  if (href.startsWith('/docs/reylo/')) return `reylo-${href.slice('/docs/reylo/'.length)}`;
   if (href.startsWith('/docs/migrate/')) return `migrate-${href.slice('/docs/migrate/'.length)}`;
   return href.replace(/^\/docs\//, '');
 }
 
 const EXTRA_GUIDES: readonly { title: string; slug: string }[] = [
   { title: 'Migrating from Prisma', slug: 'prisma' },
-  { title: 'Reylo Type Defs', slug: 'typedefs' },
+  { title: 'Migrating from Drizzle', slug: 'drizzle' },
 ];
 
 const PAGES: readonly string[] = [
-  ...pageGroups.flatMap((group) => group.items.map((item) => slugOf(item.href))),
+  ...allPageItems().map((item) => slugOf(item.href)),
   ...EXTRA_GUIDES.map((g) => g.slug),
 ];
 
@@ -40,7 +41,7 @@ export async function loader() {
   const indexLines: string[] = [
     '# Reylo',
     '',
-    '> Reylo is a type inference engine for SQL and a SQL-first schema migration tool for Postgres, MySQL, SQLite and ClickHouse. Each page below is also available individually as Markdown (send `Accept: text/markdown` to any page URL, or fetch its `.md` URL directly).',
+    '> Reylo is a type inference engine for SQL and a SQL-first schema migration tool for Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview). Each page below is also available individually as Markdown (send `Accept: text/markdown` to any page URL, or fetch its `.md` URL directly).',
     '',
   ];
   for (const group of pageGroups) {
@@ -49,6 +50,11 @@ export async function loader() {
       const slug = slugOf(item.href);
       const summary = summaryOf(bySlug.get(slug) ?? '');
       indexLines.push(`- [${item.title}](${siteUrl}${markdownPath(slug)})${summary ? `: ${summary}` : ''}`);
+      for (const child of item.items ?? []) {
+        const childSlug = slugOf(child.href);
+        const childSummary = summaryOf(bySlug.get(childSlug) ?? '');
+        indexLines.push(`  - [${child.title}](${siteUrl}${markdownPath(childSlug)})${childSummary ? `: ${childSummary}` : ''}`);
+      }
     }
     indexLines.push('');
   }

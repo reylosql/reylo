@@ -26,8 +26,11 @@
 
 mod analyze;
 mod compact_json;
+mod generators;
+mod lint;
 mod lsp;
 mod matched;
+mod scans;
 mod typescript;
 mod yaml;
 
@@ -42,18 +45,24 @@ use std::path::Path;
 const USAGE: &str = "Usage: reylo <command> [flags]
 
 Commands:
-  analyze <paths>          Print what Reylo infers for each statement
-    --sql <statement>      Read this statement, in place of files
-    --url <url>            The database, in place of the project's
-    --format <format>      json, the default, yaml or typescript
+  analyze <paths>          Print the types Reylo infers for each statement
+    --sql <statement>      Analyze this statement instead of files
+    --url <url>            Use this database instead of the project's
+    --format <format>      json (the default), yaml or typescript
     --format rust          Print each statement's Rust module for sqlx
-  generate <generator>     Write every .sql file's module into one file
-    --out <file>           The file to write
-  migrate <command>        Write, check and run your migrations
+  lint <paths>             Check statements for errors and missing indexes
+    --watch                Check again on each save
+    --url <url>            Use this database instead of the project's
+  generate [generator]     Run generators from .reylo.yaml, a command after --,
+                           or a built-in generator
+    -- <command>           Run this command as a generator without .reylo.yaml
+    --out <file>           The file to write (built-in generators)
+    --url <url>            Use this database instead of the project's
+  migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
-    --url <url>            The database, in place of the project's
+    --url <url>            Use this database instead of the project's
   play                     Serve the playground on this machine
     --port <n>             The port, 4983 by default
     --no-open              Leave the browser closed
@@ -62,69 +71,92 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
-const GENERATE_USAGE: &str = "Usage: reylo generate <generator> [<file.sql | directory | 'glob'> ...] --out <file>
+pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.sql | directory | 'glob'> ...]
+                      [--url <url>]
+       reylo generate [<file.sql | directory | 'glob'> ...] [--url <url>]
+                      -- <command> [<args>...]
+       reylo generate <typescript | rust-sqlx>
+                      [<file.sql | directory | 'glob'> ...] --out <file>
 
-Writes every .sql file's module into one file, typed by the project's database, as reylo analyze
-reads it.
+Runs generators configured under `generators:` in .reylo.yaml, a command passed
+after `--`, or a built-in generator.
 
 Generators:
-  typescript                Each query as an export, with .run() and its types, for the
-                            project's reylo dependency; run by the reylo package's command
-  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query] writes them, for
-                            the crate's reylo dependency
+  typescript                Each query as an export, with .run() and its types;
+                            runs from the reylo npm package, which the file
+                            imports
+  rust-sqlx                 Query, Row and .run() on sqlx, as #[reylo::query]
+                            writes them, for the crate's reylo dependency
 
-Each module is named after its file, whatever directory it is in: get_user.sql is getUser in
-TypeScript and get_user in Rust, and two files with one name fail. A directory is searched for
-.sql files, and a glob in quotes is expanded by Reylo. typescript reads the paths it is given;
-rust-sqlx with none reads every .sql file under the crate's src/, from the nearest Cargo.toml, or
-at a workspace's root under each member's. A Rust module checks as the crate compiles that its .sql
-file reads as it did, so a query edited since fails to compile until it is written again. Exits
-with 1 when any statement fails, writing nothing.";
+Third-party generators (configured in .reylo.yaml, or passed after `--`):
+  generators:
+    zod: [\"node\", \"scripts/gen-zod.ts\", \"--out\", \"src/zod.ts\"]
+  reylo generate 'queries/*.sql' -- node scripts/gen-zod.ts
+
+With no generator name, `reylo generate` runs every generator declared under
+`generators:`. Pass `-- <command> [<args>...]` to run one command directly with
+no .reylo.yaml required (using DATABASE_URL or --url). Passing paths or globs
+scopes the `queries` array to matching .sql files and sets `scoped: true`. Each
+generator receives a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin
+carrying the database `schema` and analyzed `queries`, writes its own files,
+and replies with one JSON-RPC response line on stdout. Exits with 1 when any
+statement or generator fails.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]…
 
-Runs SQL on the database as written, outside any migration's history: inline text, and the files
---file names (-f), in the order given. A statement that returns rows prints them as a table, the
-first 50 and how many more. The database is the type check's connection; --url names another.";
+Runs SQL as written, inline and from each --file (-f), in order, without
+recording it in the migrations' history. A statement that returns rows prints
+the first 50 as a table, and how many more. It runs on the project's database;
+--url names another.";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
 Commands:
-  init                     Start from this database
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
-  new <name>               Write the next migration, from schema.sql or this database
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --blocking             Accept a statement that blocks writes while it reads every row
-  dev                      Apply pending migrations, rewinding if needed (may drop data), and write the lockfile
+  init                     Start migrations from this database
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
+  new <name>               Write the next migration, from schema.sql or this
+                           database
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --blocking             Allow a statement that blocks writes while it reads
+                           every row
+    --no-strict-checks     Skip the pre-check before split Postgres check
+                           constraints
+  dev                      Apply pending migrations, rewinding if needed (may
+                           drop data), and write the lock
   deploy                   Run what the lock lists, with no shadow database
-    --dry-run              Try it on a shadow database, running nothing here
-      -- <command>         Then run the command, such as your build, typed against that shadow
+    --dry-run              Try it on a shadow database, without running it here
+      -- <command>         Then run the command, such as your build, typed
+                           against that shadow
   status                   Check that this database and the files are in step
   lock                     Write the lock from this database's history
+  release                  Free this database from an interrupted run (Aurora
+                           DSQL, Turso Cloud)
   history push             Record the migrations this database's schema has
   history pull             Write the migrations this database ran into files
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
 const DB_USAGE: &str = "Usage: reylo db <command> [flags]
 
 Commands:
-  push                     Synchronize this database with schema.sql (may be destructive)
-    --drop <names>         Accept what it drops: tables, columns and partitions
-    --rename <old>=<new>   Say a table or column was renamed
-    --force                Accept everything it drops
+  push                     Sync this database with schema.sql (may drop data)
+    --drop <names>         Allow dropping these tables, columns or partitions
+    --rename <old>=<new>   Mark a table or column as renamed
+    --force                Allow every drop
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   introspect               Print this database's schema as SQL
-    --schema <name>        A schema to read; repeat for more (Postgres; all by default)
+    --schema <name>        A schema to read; repeat for more (Postgres; all by
+                           default)
 
 Flags:
-  --url <url>              The database, in place of direct_url
+  --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help";
 
@@ -138,7 +170,7 @@ fn usage(group: &str) -> &'static str {
 }
 
 /// Every command of those groups, as it's typed.
-const COMMANDS: [&str; 12] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
+const COMMANDS: [&str; 13] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate release", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
 
 /// Names another tool gives these commands, and the one each is here.
 const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate", "migrate new"), ("pull", "db introspect")];
@@ -147,7 +179,7 @@ const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate"
 /// takes dim. Piped, it is the text alone.
 fn painted_usage(group: &str) -> String {
     use reylo_migrate::commands::paint;
-    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( <\S+)?(\s{2}.*)$").unwrap();
+    let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z -]*?)( [<\[]\S+)?(\s{2}.*)$").unwrap();
     let lines = usage(group).lines().map(|line| {
         if let Some(rest) = line.strip_prefix("Usage: ") {
             return format!("{} {rest}", paint("bold", "Usage:"));
@@ -236,7 +268,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// The project's settings for these commands, `--url` over the file; each needs a database.
-fn settings(args: &Args) -> Result<Options, String> {
+/// `schema` is how the command reads the project's schema ([`SchemaRead`]).
+fn settings(args: &Args, schema: SchemaRead) -> Result<Options, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = Project::resolve(&cwd, environment())?;
     let url = match args.values.get("url") {
@@ -251,17 +284,67 @@ fn settings(args: &Args) -> Result<Options, String> {
     let shadow_url = project.config.shadow_url.as_deref().map(|u| project.expand("shadow_url", u)).transpose()?;
     // The project's own files, in the directory `dir` names (`reylo`).
     let home = project.root.join(project.config.dir.as_deref().unwrap_or("reylo"));
+    let schema_sql = home.join("schema.sql");
     Ok(Options {
         url,
         shadow_url,
         dir: home.join("migrations"),
-        schema: home.join("schema.sql"),
+        declared: declared(&project, &cwd, &schema_sql, schema)?,
+        schema: schema_sql,
         lock: home.join(reylo_migrate::lock::LOCK),
         cache: home.join(".cache"),
         root: project.root.clone(),
         embedded: None,
         exclude: project.config.migrate.exclude.clone(),
+        strict_checks: project.config.migrate.strict_checks.unwrap_or(true),
     })
+}
+
+/// How a command reads the project's schema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaRead {
+    /// It holds the migrations to the schema, so it reads it, running its commands.
+    Always,
+    /// A deploy: it holds the schema to the lock where reading it runs no command, and never runs one.
+    WithoutCommands,
+    /// It doesn't read the schema at all.
+    Never,
+}
+
+/// The schema the project file's `migrate.schema` declares, refused beside a `schema.sql`, so that a
+/// project's schema has one source. Each read resolves the project file again, as it then reads,
+/// which `db push --watch` makes once for each run.
+fn declared(project: &Project, cwd: &Path, schema_sql: &Path, mode: SchemaRead) -> Result<Option<std::sync::Arc<reylo_migrate::Declared>>, String> {
+    if project.config.migrate.schema.is_none() {
+        return Ok(None);
+    }
+    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
+    let shown = |p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let both = format!("{} sets migrate.schema, and {} is here too: the schema is declared in one place, so delete {1}, or take migrate.schema out of {0}", shown(&file), shown(schema_sql));
+    if schema_sql.exists() {
+        return Err(both);
+    }
+    let runs = project.migrate_schema_runs();
+    if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
+        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::unread(file, runs))));
+    }
+    // A deploy reads the schema of plain SQL the file it parsed declares, never the file as it
+    // reads later, which could run a command.
+    if mode == SchemaRead::WithoutCommands {
+        let read = project.migrate_schema().and_then(|t| t.ok_or_else(|| "The project file no longer sets migrate.schema".to_string()));
+        return Ok(Some(std::sync::Arc::new(reylo_migrate::Declared::new(file, false, move || read.clone()))));
+    }
+    let (cwd, read_cwd, schema_sql) = (cwd.to_path_buf(), cwd.to_path_buf(), schema_sql.to_path_buf());
+    let declared = reylo_migrate::Declared::new(file, runs, move || {
+        // A schema.sql that appeared since the command started is refused as at its start.
+        if schema_sql.exists() {
+            return Err(both.clone());
+        }
+        let project = Project::resolve(&read_cwd, environment())?;
+        project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
+    })
+    .probed(move || Project::resolve(&cwd, environment()).is_ok_and(|p| p.migrate_schema_runs()));
+    Ok(Some(std::sync::Arc::new(declared)))
 }
 
 /// The process environment, a variable that isn't UTF-8 read lossily, as `reylo analyze` reads it.
@@ -350,7 +433,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     let takes: &[&str] = match command {
         "db push" => &["watch", "force"],
         "migrate deploy" => &["dry-run"],
-        "migrate new" => &["blocking"],
+        "migrate new" => &["blocking", "strict-checks", "no-strict-checks"],
         _ => &[],
     };
     let short = args[..words].join(" ");
@@ -373,6 +456,9 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     }
     if json && has("watch") {
         return Ok(usage_error(group, args, "reylo db push --watch runs until it's stopped, so it can't print one JSON object", ""));
+    }
+    if has("strict-checks") && has("no-strict-checks") {
+        return Ok(usage_error(group, args, "reylo migrate new takes --strict-checks or --no-strict-checks, not both", ""));
     }
     if !matches!(command, "migrate new" | "db push") && !parsed.drops.is_empty() {
         return refused("--drop");
@@ -438,7 +524,15 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
 /// to print.
 fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_migrate::commands::Log<'_>, sql: &mut Option<String>) -> Result<i32, String> {
     let has = |s: &str| parsed.switches.iter().any(|x| x == s);
-    let opts = settings(parsed)?;
+    // The commands that hold the migrations to the schema read it; a deploy runs none of
+    // `migrate.schema`'s commands where it runs, and the rest don't read it.
+    let schema = match command {
+        "migrate new" | "migrate dev" | "migrate status" | "migrate lock" | "migrate history push" | "db push" => SchemaRead::Always,
+        "migrate deploy" if has("dry-run") => SchemaRead::Always,
+        "migrate deploy" => SchemaRead::WithoutCommands,
+        _ => SchemaRead::Never,
+    };
+    let opts = settings(parsed, schema)?;
     // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
         if let Some(refusal) = reylo_migrate::db::transaction_pooler(url, key) {
@@ -450,25 +544,39 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")));
     }
     // These start from the database; the rest need a project to work on.
-    if !matches!(command, "migrate init" | "migrate history pull" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
+    if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
         let home = opts.schema.parent().unwrap_or(&opts.root);
         return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()));
+    }
+    // A declared schema is read before any database is opened, and a schema that can't be read is
+    // the command's refusal.
+    // `--watch` reads it afresh for each run.
+    if let (Some(declared), false) = (&opts.declared, has("watch")) {
+        declared.read()?;
     }
     // The development commands change a database in ways no deploy wants.
     let in_ci = ci(std::env::var_os("CI").as_deref());
     let mut log = log;
     let rt = runtime();
-    let result = rt.block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), async {
+    let result = rt.block_on(in_scope(&parsed, &opts, matches!(command, "migrate dev" | "migrate new" | "db push" | "db reset" | "db wipe"), async {
         match command {
             "migrate init" => reylo_migrate::init(&opts, &parsed.schemas, &mut log).await,
             "migrate new" => {
-                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking") };
+                let strict_checks = if has("no-strict-checks") {
+                    Some(false)
+                } else if has("strict-checks") {
+                    Some(true)
+                } else {
+                    None
+                };
+                let choices = reylo_migrate::Choices { drop: parsed.drops.clone(), rename: parsed.renames.clone(), blocking: has("blocking"), strict_checks };
                 reylo_migrate::create(&opts, parsed.rest.first().map(String::as_str).unwrap_or_default(), &choices, &mut log).await
             }
             "migrate history push" => reylo_migrate::history_push(&opts, &mut log).await,
             "migrate history pull" => reylo_migrate::history_pull(&opts, &mut log).await,
             "migrate status" => reylo_migrate::status(&opts, &mut log).await,
             "migrate lock" => reylo_migrate::lock_from_history(&opts, &mut log).await,
+            "migrate release" => reylo_migrate::release_database(&opts, &mut log).await,
             "migrate dev" => reylo_migrate::dev(&opts, in_ci, &mut log).await,
             "migrate deploy" if has("dry-run") => reylo_migrate::dry_run_then(&opts, then, &mut log).await,
             "migrate deploy" => reylo_migrate::deploy(&opts, &mut log).await,
@@ -501,20 +609,21 @@ fn ci(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0"))
 }
 
-/// `reylo generate <generator> [paths] [--out <file>]`.
+/// `reylo generate [generator] [paths...] [--url <url>] [--out <file>] [-- <command> ...]`.
 fn generate_command(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
         println!("{GENERATE_USAGE}");
-        return if args.is_empty() { 2 } else { 0 };
+        return 0;
     }
-    let generator = args[0].as_str();
-    if generator == "typescript" {
-        eprintln!("reylo generate: the typescript generator runs in the project's reylo package: npx reylo generate typescript");
+    if args.iter().any(|a| a == "--") {
+        return generators::run(args);
+    }
+    if let Some("typescript") = args.first().map(String::as_str) {
+        eprintln!("reylo generate: the typescript generator runs from the reylo npm package: npx reylo generate typescript");
         return 2;
     }
-    if generator != "rust-sqlx" {
-        eprintln!("reylo generate: no generator {generator}: there are typescript and rust-sqlx (reylo generate --help)");
-        return 2;
+    if args.first().map(String::as_str) != Some("rust-sqlx") {
+        return generators::run(args);
     }
     if !args[1..].iter().any(|a| a == "--out" || a == "-o" || a.starts_with("--out=")) {
         eprintln!("reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)");
@@ -574,9 +683,9 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
-        return Err("run takes SQL, --file and --url".into());
+        return Err("takes only SQL, --file and --url".into());
     }
-    let opts = settings(&parsed)?;
+    let opts = settings(&parsed, SchemaRead::Never)?;
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;
@@ -587,7 +696,19 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     let mut log = print;
-    runtime().block_on(reylo_migrate::exclude::scope(opts.exclude.clone(), reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+    runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message)
+}
+
+/// Runs a command in its project's scope: what `migrate.exclude` leaves out of every read, and, where
+/// `--url` named the database, that name for each command it suggests that runs there: every one
+/// after a development command (`development`), whose database is the development database.
+async fn in_scope<F: std::future::Future>(args: &Args, opts: &Options, development: bool, f: F) -> F::Output {
+    let f = reylo_migrate::exclude::scope(opts.exclude.clone(), f);
+    match (args.values.contains_key("url"), development) {
+        (true, true) => reylo_migrate::named_url(reylo_migrate::NamedUrl::Development, f).await,
+        (true, false) => reylo_migrate::named_url(reylo_migrate::NamedUrl::Other, f).await,
+        (false, _) => f.await,
+    }
 }
 
 fn engine_command(args: &[String]) -> i32 {
@@ -596,9 +717,10 @@ fn engine_command(args: &[String]) -> i32 {
         Some("postgres") => reylo_engine::serve(reylo_engine::postgres::Postgres::default(), call),
         Some("mysql") => reylo_engine::serve(reylo_engine::mysql::Mysql::default(), call),
         Some("sqlite") => reylo_engine::serve(reylo_engine::sqlite::Sqlite::default(), call),
+        Some("sqlserver") => reylo_engine::serve(reylo_engine::sqlserver::Sqlserver::default(), call),
         Some("clickhouse") => reylo_engine::serve(reylo_engine::clickhouse::Clickhouse::default(), call),
         other => {
-            eprintln!("reylo engine: name a database: postgres, mysql, sqlite or clickhouse{}", other.map(|o| format!(" (not {o})")).unwrap_or_default());
+            eprintln!("reylo engine: name a database: postgres, mysql, sqlite, clickhouse or sqlserver{}", other.map(|o| format!(" (not {o})")).unwrap_or_default());
             return 2;
         }
     }
@@ -627,10 +749,15 @@ pub fn main() {
             0
         }
         Some("analyze") => analyze::run(&args[1..]),
+        Some("lint") => lint::run(&args[1..]),
         Some("lsp") => lsp::run(&args[1..]),
         Some("engine") => engine_command(&args[1..]),
+        // The shell a project file's `$(command)` runs in on Windows, for the type check's TypeScript
+        // side: plumbing, as `engine` and `lsp` are.
+        #[cfg(windows)]
+        Some("shell") if args.get(1).is_some_and(|a| a == "-c") && args.len() == 3 => reylo_engine::shell::run(&args[2]),
         Some("play") => {
-            eprintln!("reylo play runs from reylo's npm package, which renders the playground's TypeScript: npx reylo play");
+            eprintln!("reylo play: the playground runs from the reylo npm package: npx reylo play");
             2
         }
         Some("generate") => generate_command(&args[1..]),
@@ -652,7 +779,16 @@ pub fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, USAGE};
+
+    #[test]
+    fn every_help_fits_80_columns() {
+        for help in [USAGE, GENERATE_USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE] {
+            for line in help.lines() {
+                assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
+            }
+        }
+    }
 
     #[test]
     fn a_drop_list_splits_at_commas_outside_quoted_names() {

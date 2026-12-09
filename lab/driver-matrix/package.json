@@ -48,6 +48,7 @@
     "pglite-03": "npm:@electric-sql/pglite@0.3.16",
     "pglite-04": "npm:@electric-sql/pglite@0.4.6",
     "pglite-05": "npm:@electric-sql/pglite@0.5.8",
+    "pglite-06": "npm:@electric-sql/pglite@0.6.3",
     "planetscale-1": "npm:@planetscale/database@1.20.2",
     "planetscale-2": "npm:@planetscale/database@2.0.0",
     "postgres": "3.4.9",

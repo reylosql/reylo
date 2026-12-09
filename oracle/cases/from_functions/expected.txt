@@ -3,7 +3,7 @@ alias_column.sql: one () -> { at: timestamptz }
 beside_key.sql: at_most_one (id: int8) -> { email: text(¬NUL), t: timestamptz }
 column_list.sql: one () -> { a: int4?, b: text(¬NUL)? }
 current_date.sql: one () -> { current_date: date }
-distinct.sql: many () -> { v: int8? } key (v)
+distinct.sql: many () -> { v: int8 } key (v)
 full_join.sql: many () -> { a: timestamptz?, b: timestamptz? }
 lateral.sql: at_most_one (id: int8) -> { id: int8, l: text(¬NUL)? }
 lateral_many.sql: many () -> { id: int8, l: text(¬NUL)? } key (id)

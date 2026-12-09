@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { clickhouseErrors, defineQuery } from "../src/index.ts";
-import { canonical, parseType, typeName } from "../src/clickhouse-types.ts";
+import { canonical, kept, parseType, typeName } from "../src/clickhouse-types.ts";
 import { internals } from "../src/decode-clickhouse.ts";
 import { CLICKHOUSE, DRIVERS, INDEX, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
 
@@ -48,7 +48,7 @@ function types(text: string): { params: string; row: string } {
 }
 
 /** How many rows a declaration says the statement returns: its query's cardinality. */
-const returns = (text: string): string => /^declare const query: Query<[\s\S]*?, "(one|maybeOne|many|none)", "clickhouse", QueryError>/m.exec(text)?.[1] ?? "";
+const returns = (text: string): string => /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many|none)", "clickhouse", QueryError>/m.exec(text)?.[1] ?? "";
 
 /** Each diagnostic of a file, as its message and the text it marks. */
 const marked = (sql: string, diagnostics: { messageText: string; start: number; length: number }[]) => diagnostics.map((d) => [d.messageText, sql.slice(d.start, d.start + d.length)]);
@@ -203,6 +203,122 @@ test("a ClickHouse type's name reads into its parts and writes back on one line"
   assert.notEqual(canonical("Tuple(a.2 UInt8)"), canonical("Tuple(`a.1` UInt8)"));
   assert.equal(parseType("Array(String"), undefined);
   assert.equal(parseType("UInt64 extra"), undefined);
+});
+
+test("a ClickHouse column keeps the values of the types the engine's relation says it keeps, and no others", () => {
+  // The engine's tests hold its copy of the relation to the same table (engine/clickhouse/src/types.rs).
+  type Group = { why: string; pairs: [string, string[]][] };
+  const table = JSON.parse(readFileSync(join(ROOT, "engine/clickhouse/kept.json"), "utf8")) as { kept: Group[]; changed: Group[] };
+  for (const [list, expected] of [["kept", true], ["changed", false]] as const) {
+    for (const group of table[list]) {
+      for (const [from, columns] of group.pairs) for (const to of columns) assert.equal(kept(parseType(from)!, parseType(to)!), expected, `${from} into ${to}`);
+    }
+  }
+});
+
+test("a ClickHouse result that comes back as a type the type check's keeps gives each value as the type check's", () => {
+  // RowBinaryWithNamesAndTypes: the columns' count, names and types, then each row's values.
+  const out: number[] = [];
+  const varint = (n: number) => {
+    for (; n >= 0x80; n = Math.floor(n / 128)) out.push((n & 0x7f) | 0x80);
+    out.push(n);
+  };
+  const text = (t: string) => {
+    const b = new TextEncoder().encode(t);
+    varint(b.length);
+    out.push(...b);
+  };
+  const le = (n: bigint, bytes: number) => {
+    for (let i = 0; i < bytes; i++) out.push(Number((n >> BigInt(8 * i)) & 0xffn));
+  };
+  const columns: [name: string, came: string, described: string][] = [
+    ["narrower", "UInt8", "Int64"],
+    ["elements", "Array(UInt8)", "Array(Nullable(Int32))"],
+    ["empty", "Nullable(Nothing)", "Nullable(Decimal(18, 2))"],
+    ["flag", "Bool", "Nullable(Bool)"],
+    ["flag_number", "Bool", "UInt64"],
+    ["at", "DateTime", "Nullable(DateTime64(3))"],
+    ["finer", "DateTime64(3)", "DateTime64(6)"],
+    ["whole", "UInt32", "Decimal(18, 4)"],
+    ["pair", "Tuple(UInt8, String)", "Tuple(a UInt16, b String)"],
+    ["named", "Tuple(a UInt32, b String)", "Tuple(UInt64, String)"],
+    ["pairs", "Map(String, UInt8)", "Map(LowCardinality(String), Nullable(Int64))"],
+  ];
+  varint(columns.length);
+  for (const [name] of columns) text(name);
+  for (const [, came] of columns) text(came);
+  out.push(7);
+  varint(2), out.push(1, 2);
+  out.push(1);
+  out.push(1);
+  out.push(0);
+  le(1704164645n, 4);
+  le(1704164645123n, 8);
+  le(7n, 4);
+  out.push(1), text("x");
+  le(5n, 4), text("y");
+  varint(1), text("k"), out.push(3);
+  const query = { columns: columns.map(([name, , described]) => [name, "", described] as const), source: "query.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
+  assert.deepEqual(internals.rowsOf(Uint8Array.from(out), query), [
+    {
+      narrower: 7n,
+      elements: [1, 2],
+      empty: null,
+      flag: true,
+      flag_number: 0n,
+      at: "2024-01-02T03:04:05.000Z",
+      finer: "2024-01-02T03:04:05.123000Z",
+      whole: "7",
+      pair: { a: 1, b: "x" },
+      named: [5n, "y"],
+      pairs: [{ key: "k", value: 3n }],
+    },
+  ]);
+  // A type the type check's does not keep is refused, as it was before: a NULL where it read none.
+  const refused = { columns: [["x", "", "String"]], source: "query.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
+  out.length = 0;
+  varint(1), text("x"), text("Nullable(String)"), out.push(1);
+  assert.throws(() => internals.rowsOf(Uint8Array.from(out), refused), /query\.sql returned the column "x" as Nullable\(String\) where the type check read String/);
+});
+
+test("ClickHouse: each value of a type a column keeps comes back as the column's own type gives it", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  // Every pair engine/clickhouse/kept.json lists as kept: random values of the type a result came
+  // back as, beside the same values converted to the column's type by the server, each read as
+  // the column's type. Strings are empty, so that they are text; a type the server generates no
+  // random value of has its default value.
+  type Group = { why: string; pairs: [string, string[]][] };
+  const table = JSON.parse(readFileSync(join(ROOT, "engine/clickhouse/kept.json"), "utf8")) as { kept: Group[] };
+  const client = driver("@clickhouse/client").createClient({ url: CLICKHOUSE!, log: { level: 127 }, clickhouse_settings: { allow_suspicious_low_cardinality_types: 1, allow_experimental_variant_type: 1 } });
+  const bytes = async (query: string) => {
+    const { stream } = await client.exec({ query: `${query} FORMAT RowBinaryWithNamesAndTypes` });
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of stream as AsyncIterable<Uint8Array>) chunks.push(chunk);
+    return Uint8Array.from(Buffer.concat(chunks));
+  };
+  const quoted = (type: string) => `'${type.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+  const unwritten: string[] = [];
+  try {
+    for (const group of table.kept) {
+      for (const [from, columns] of group.pairs) {
+        // A type the run time reads no value of is no column's type.
+        for (const to of columns.filter((to) => !/Dynamic|JSON/.test(to))) {
+          const query = { columns: [["v", "", to], ["w", "", to]], source: "kept.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
+          const read = async (values: string) => internals.rowsOf(await bytes(`SELECT v, CAST(v, ${quoted(to)}) AS w FROM ${values}`), query) as { v: unknown; w: unknown }[];
+          const rows = await read(`generateRandom(${quoted(`v ${from}`)}, 1, 0, 2) LIMIT 8`).catch(() => read(`(SELECT defaultValueOfTypeName(${quoted(from)}) AS v)`)).catch(() => undefined);
+          if (rows === undefined) {
+            unwritten.push(`${from} into ${to}`);
+            continue;
+          }
+          assert.ok(rows.length > 0, `${from} into ${to}`);
+          for (const { v, w } of rows) assert.deepEqual(v, w, `${from} into ${to}`);
+        }
+      }
+    }
+  } finally {
+    await client.close();
+  }
+  // The server converts no value to a Variant whose member is a LowCardinality.
+  assert.deepEqual(unwritten, ["UInt64 into Variant(LowCardinality(UInt64), String)"]);
 });
 
 test("ClickHouse: every type comes back as its one representation, on the Node client and the web client", { skip: clickhouseLive, timeout: 120_000 }, async () => {
@@ -407,11 +523,11 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.deepEqual(types(out["labelled.sql"]!), { params: "{ suffix: string; plan: string; since: string }", row: "{ label: string; on_plan: number }" });
     assert.deepEqual(types(out["since.sql"]!), { params: "{ since: string }", row: "{ id: bigint }" });
     assert.deepEqual(types(out["by_day.sql"]!), { params: "{ zone: string }", row: "{ day: string; n: bigint }" });
-    assert.match(out["more.sql"]!, /^declare const query: Query<\{ more: number \}, bigint, "one", "clickhouse", QueryError>/m);
+    assert.match(out["more.sql"]!, /^declare const more: Query<\{ more: number \}, bigint, "one", "clickhouse", QueryError>/m);
     assert.deepEqual(types(out["either.sql"]!), { params: "Record<never, never>", row: "{ v: string }" });
     assert.equal(types(out["variant.sql"]!).row, "{ list: string | number[] | null; named: bigint | { n: number; s: string | null } | null; pair: bigint | [number, string] | null; pairs: string | { key: string; value: number }[] | null; listed: (string | number[] | null)[]; small: bigint | number | null }");
     // One column with no name of its own is the statement's value.
-    assert.match(out["total.sql"]!, /^declare const query: Query<Record<never, never>, string, "one", "clickhouse", QueryError>/m);
+    assert.match(out["total.sql"]!, /^declare const total: Query<Record<never, never>, string, "one", "clickhouse", QueryError>/m);
 
     const user = await built(root, "user", files["user.sql"]);
     assert.deepEqual(await user.run(db.client, { id: 1 }), { id: 1n, name: "ada", email: null, age: 36, balance: "1.5", created: "2026-01-02T03:04:05.678Z", role: "admin", tags: ["a", "b"], meta: [{ key: "logins", value: 3 }], spot: { x: 1.5, y: 2.5 }, plan: "pro" });
@@ -502,6 +618,23 @@ test("ClickHouse: a result whose types are not the ones the type check read is r
     // A column whose type changed after the build is refused the same way.
     await db.client.command({ query: "ALTER TABLE orders MODIFY COLUMN total Decimal(18, 4)" });
     await assert.rejects(joined.run(db.client, {}), /returned the column "total" as Decimal\(18, 4\) where the type check read Decimal\(18, 2\)/);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("ClickHouse: a column a scalar subquery gives is typed nullable, and comes back with or without the Nullable", { skip: clickhouseLive, timeout: 120_000 }, async () => {
+  const db = await clickhouseDatabase("reylo_clickhouse_scalar", SCHEMA);
+  try {
+    const root = project(db.url);
+    // The server runs the subquery as it describes the statement, and types its answer String over a row and Nullable(String) over none.
+    const sql = "SELECT (SELECT name FROM users ORDER BY id LIMIT 1) AS first, (SELECT max(id) FROM orders) + 1 AS next";
+    const out = await declarations(root, { "first.sql": sql });
+    assert.equal(types(out["first.sql"]!).row, "{ first: string | null; next: bigint | null }");
+    const first = await built(root, "first", sql);
+    assert.deepEqual(await first.run(db.client, {}), [{ first: "ada", next: 11n }]);
+    await db.client.command({ query: "TRUNCATE TABLE users" });
+    assert.deepEqual(await first.run(db.client, {}), [{ first: null, next: 11n }]);
   } finally {
     await db.drop();
   }

@@ -1,0 +1,12 @@
+aggregate_join.sql: many () -> { rx: int8, q: int8 }
+count_beside.sql: one () -> { n: int8 }
+cte_pair.sql: one () -> { x: int4, q: int4 }
+derived_pair.sql: one () -> { x: int4 }
+expression.sql: one () -> { z: int4 }
+null_column.sql: one () -> { x: int4? }
+outer.sql: one () -> { y: int4? }
+star_in_recursive.sql: many () -> { n: int4?, m: int4?, i: int4 }
+star_over_join.sql: many () -> { agent_id: int4, since: timestamptz, agent_id: int4, n: int8 } !! reylo14: Columns 1 and 3 are both named "agent_id", and a row keeps only the last of them. Give one of them another name with `as`.
+star_over_lateral.sql: many () -> { id: int4, v: int4?, lv: int4?, three: int4? } key (id)
+star_over_outer_join.sql: many () -> { agent_id: int4, one: int4? }
+star_over_two.sql: one () -> { rx: int8, top: int8 }

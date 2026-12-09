@@ -38,7 +38,7 @@ async function built(root: string, name: string, raw: string) {
 
 /** The declaration's lines that carry the two texts, their doc comments left out. */
 function texts(declaration: string): string[] {
-  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || line.startsWith("declare const query:")).map((line) => line.replace(/^declare const query: Query<.*> & /, "declare const query: Query<…> & "));
+  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || /^declare const [\w$]+: /.test(line)).map((line) => line.replace(/^(declare const [\w$]+): Query<.*> & /, "$1: Query<…> & "));
 }
 
 const GET_USER = "select id, name, email from users where id = :id\n";
@@ -99,7 +99,7 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const query: Query<…> & {`,
+      `declare const getUser: Query<…> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
@@ -107,14 +107,14 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     // The query's doc comment is the statement as written; `raw` carries none, so a hover over it
     // shows its text once, as its type. `sql` is a string, which a query with clauses writes again,
     // and its doc comment the statement this one sends.
-    assert.ok(declared["get_user.sql"]!.includes("/**\n * ```sql\n * select id, name, email from users where id = :id\n * ```\n */\ndeclare const query:"), declared["get_user.sql"]!);
+    assert.ok(declared["get_user.sql"]!.includes("/**\n * ```sql\n * select id, name, email from users where id = :id\n * ```\n */\ndeclare const getUser:"), declared["get_user.sql"]!);
     assert.ok(declared["get_user.sql"]!.includes("  /**\n   * ```sql\n   * select id, name, email from users where id = ?\n   * ```\n   */\n  readonly sql: string;"), declared["get_user.sql"]!);
     assert.equal(declared["get_user.sql"]!.split("/**").length, 3, declared["get_user.sql"]!);
     // The parameters are one object type, with no tuple beside it.
     const lines = declared["get_user.sql"]!.split("\n");
     assert.ok(lines.includes("export type Params = { id: number };"), declared["get_user.sql"]!);
     assert.ok(!lines.some((line) => line.startsWith("export type Values")), declared["get_user.sql"]!);
-    assert.match(lines.find((line) => line.startsWith("declare const query:"))!, /^declare const query: Query<\{ id: number \}, \{ id: number; name: string; email: string \| null \}, "maybeOne", "sqlite", QueryError> & /);
+    assert.match(lines.find((line) => line.startsWith("declare const getUser:"))!, /^declare const getUser: Query<\{ id: number \}, \{ id: number; name: string; email: string \| null \}, "maybeOne", "sqlite", QueryError> & /);
     assert.deepEqual(texts(declared["doc.sql"]!).slice(0, 2), [`export declare const sql: ${JSON.stringify(json.default.sql)};`, `export declare const raw: ${JSON.stringify(doc)};`]);
   } finally {
     db.close();
@@ -174,7 +174,7 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = $1";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const query: Query<…> & {`,
+      `declare const getUser: Query<…> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
@@ -185,8 +185,9 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
     const listed = "select name from users order by id\n";
     const unordered = "select name from users order by name\n";
     const lines = await declarations(root, { "listed.sql": listed, "unordered.sql": unordered });
-    assert.match(lines["listed.sql"]!, /^  readonly "~standard": { readonly query: { .*readonly ordered: true } };$/m);
-    assert.ok(!lines["unordered.sql"]!.includes("ordered"), lines["unordered.sql"]!);
+    assert.match(lines["listed.sql"]!, /^export interface StandardQuery { readonly query: { .*readonly ordered: true } }$/m);
+    assert.match(lines["listed.sql"]!, /^  readonly "~standard": StandardQuery;$/m);
+    assert.ok(!lines["unordered.sql"]!.includes("readonly ordered"), lines["unordered.sql"]!);
     await closeSessions();
     assert.equal((await built(root, "listed", listed)).default["~standard"].query.ordered, true);
     assert.equal("ordered" in (await built(root, "unordered", unordered)).default["~standard"].query, false);
@@ -216,6 +217,22 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
     assert.deepEqual(plain(await own.sql`select name, role from accounts order by id`), [{ name: "it's", role: "user" }, { name: "$1", role: "user" }, { name: "x", role: "admin" }]);
   } finally {
     await slonik.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: the hover says where a statement reads every row of a table that an index could narrow, and fails nothing", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_scan_note", "create table calls (id int8 primary key, workspace_id int8 not null, status text not null); create index on calls (workspace_id)");
+  const root = project(new URL(own.url).href, "postgres");
+  try {
+    const declared = await declarations(root, {
+      "by_status.sql": "select id from calls where status = :status\n",
+      "by_workspace.sql": "select id from calls where workspace_id = :workspace\n",
+    });
+    assert.ok(declared["by_status.sql"]!.includes("Postgres reads every row of calls: no index serves its filter status = :status."), declared["by_status.sql"]!);
+    assert.ok(!declared["by_workspace.sql"]!.includes("reads every row"), declared["by_workspace.sql"]!);
+  } finally {
     await closeSessions();
     await own.drop();
   }
@@ -277,7 +294,7 @@ test("Postgres: a statement that runs only the server's own code declares its Qu
     ].join("\n"));
     assert.equal(queryError("insert_audited.sql"), `import("reylo").QueryError<"postgres">`);
     assert.equal(queryError("list_users.sql"), `import("reylo").PostgresQueryError<{}>`);
-    assert.match(declared["insert_user.sql"]!, /^declare const query: Query<.*, "none", "postgres", QueryError> & \{$/m);
+    assert.match(declared["insert_user.sql"]!, /^declare const insertUser: Query<.*, "none", "postgres", QueryError> & \{$/m);
   } finally {
     await closeSessions();
     await own.drop();
@@ -308,7 +325,7 @@ test("MySQL: `sql` has `?` placeholders and writes a typed JSON parameter's cast
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const query: Query<…> & {`,
+      `declare const getUser: Query<…> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,

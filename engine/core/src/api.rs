@@ -323,6 +323,52 @@ pub struct Analysis {
     /// Never on the wire, where the capabilities say it.
     #[serde(skip)]
     pub does: Option<crate::errors::Does>,
+    /// By output column, where the statement writes its name ([`crate::reading::places`]), for an
+    /// editor; none where the reading finds no name that is the column's.
+    #[serde(skip_serializing_if = "no_places")]
+    pub places: Vec<Option<Place>>,
+}
+
+impl Analysis {
+    /// Each document the statement builds, in its columns and parameters, as JSON Schema of what
+    /// `dialect`'s database writes there ([`Type::with_documents_written`]): what the format
+    /// carries, where the engine's own reading of it is not. An analysis that leaves this engine
+    /// to be read by another, as Postgres's extension sends its own, is written first.
+    pub fn write_documents(&mut self, dialect: Dialect) {
+        // A domain inside a document is written as its base type, whose name the writers' rules key on.
+        let domains = &self.domains;
+        let bases = |name: &str| domains.get(name).cloned();
+        let written = |ty: &mut Type| *ty = std::mem::replace(ty, Type::unknown()).with_documents_written(dialect, &bases);
+        self.columns.iter_mut().for_each(|c| written(&mut c.ty));
+        self.params.iter_mut().for_each(|p| written(&mut p.ty));
+    }
+}
+
+/// What every analysis of `sql` carries beside what its database's engine read: the prose of the
+/// comment above the statement, where the statement writes each column's name, and each JSON
+/// document the statement builds as the JSON Schema of what the database writes there.
+pub(crate) fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
+    analysis.comment = crate::comment::prose(sql, dialect);
+    analysis.write_documents(dialect);
+    if let Some(outer) = analysis.outer.as_mut() {
+        outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
+    }
+    #[cfg(feature = "reading")]
+    {
+        let names: Vec<&str> = analysis.columns.iter().map(|c| c.name.as_str()).collect();
+        analysis.places = crate::reading::places(sql, dialect, &names, analysis.sql_mode.as_ref());
+    }
+}
+
+fn no_places(places: &[Option<Place>]) -> bool {
+    places.iter().all(Option::is_none)
+}
+
+/// Where the statement writes an output column's name, as UTF-8 byte offsets of it: its alias, or
+/// the column it reads as it is (`u.email`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Place {
+    pub at: (usize, usize),
 }
 
 fn reads_no_body(tables: &Option<crate::fresh::Tables>) -> bool {
@@ -420,10 +466,7 @@ fn call_here<D: Database>(request: &str) -> String {
                 D::unbundle(&mut answers);
                 match D::round(&sql, &answers) {
                     Response::Analysis { mut analysis } => {
-                        analysis.comment = crate::comment::prose(&sql, D::DIALECT);
-                        if let Some(outer) = analysis.outer.as_mut() {
-                            outer.end = crate::lex::body_end(&analysis.rewritten.sql, D::DIALECT, analysis.sql_mode);
-                        }
+                        finish(&mut analysis, &sql, D::DIALECT);
                         Response::Analysis { analysis }
                     }
                     other => other,

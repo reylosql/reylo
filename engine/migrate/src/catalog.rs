@@ -9,64 +9,17 @@
 use crate::db::{literal, Db, Row};
 use crate::sql::{tokenize, Token, TokenKind};
 use crate::{Dialect, Error};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const HISTORY_TABLE: &str = "__reylo_migrations";
-
-/// The history tables other migration tools keep, each left out as Reylo's own is: no catalog, diff,
-/// dump or wipe reads them. A project that moves to Reylo Migrate starts from its own schema, and a
-/// database that still holds its old tool's table, which that tool may go on reading until the move
-/// is done, matches the files. Each is known by a name no table of an application's takes, in any
-/// case, since a tool may write it in capitals (Liquibase's `DATABASECHANGELOG`) and MySQL keeps a
-/// name's case where its files do; a generic one (TypeORM's `migrations`) is not listed.
-pub const OTHER_HISTORY_TABLES: &[&str] = &[
-    // Prisma Migrate.
-    "_prisma_migrations",
-    // Drizzle Kit, on Postgres in a schema of its own, `drizzle`.
-    "__drizzle_migrations",
-    // Knex.
-    "knex_migrations",
-    "knex_migrations_lock",
-    // Kysely.
-    "kysely_migration",
-    "kysely_migration_lock",
-    // node-pg-migrate.
-    "pgmigrations",
-    // Sequelize.
-    "SequelizeMeta",
-    // MikroORM.
-    "mikro_orm_migrations",
-    // Rails, Ecto, golang-migrate and dbmate; `ar_internal_metadata` is Rails' own.
-    "schema_migrations",
-    "ar_internal_metadata",
-    // Flyway.
-    "flyway_schema_history",
-    // Liquibase.
-    "databasechangelog",
-    "databasechangeloglock",
-    // goose.
-    "goose_db_version",
-    // SQLx.
-    "_sqlx_migrations",
-    // Diesel.
-    "__diesel_schema_migrations",
-    // Alembic.
-    "alembic_version",
-    // Django.
-    "django_migrations",
-    // Entity Framework Core.
-    "__EFMigrationsHistory",
-    // Atlas, on Postgres in a schema of its own of the same name.
-    "atlas_schema_revisions",
-];
+pub use reylo_engine_core::history::{HISTORY_TABLE, OTHER_HISTORY_TABLES, RUN_TABLE};
 
 /// Every history table's name in lowercase as a SQL list: Reylo's own and other tools'.
 fn history_names() -> String {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
+    reylo_engine_core::history::tables().map(|t| format!("'{}'", t.to_ascii_lowercase())).collect::<Vec<_>>().join(", ")
 }
 
-/// A condition on a column of table names that holds for every name but a history table's,
-/// [`HISTORY_TABLE`] or one of [`OTHER_HISTORY_TABLES`], in any case. It reads alike in every
+/// A condition on a column of table names that holds for every name but a migration tool's
+/// ([`reylo_engine_core::history::tables`]), in any case. It reads alike in every
 /// dialect.
 pub(crate) fn not_history(column: &str) -> String {
     format!("lower({column}) not in ({})", history_names())
@@ -86,20 +39,24 @@ pub(crate) async fn mysql_tool_tables(db: &mut Db) -> Result<Vec<String>, Error>
     if db.dialect() != Dialect::Mysql {
         return Ok(Vec::new());
     }
+    in_flights(db, &[], &[], MYSQL_LEAST_PACKET, mysql_tool_tables_in).await
+}
+
+/// [`mysql_tool_tables`], over a catalog's reads.
+fn mysql_tool_tables_in(reads: &mut Reads) -> Result<Vec<String>, Error> {
     static VITESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(?:_vt_(?:hld|prg|evc|drp|vrp)_[0-9a-f]{32}_[0-9]{14}_|(?i:_vt_(?:hold|purge|evac|drop))_[0-9a-f]{32}_[0-9]{14}|_[0-9a-f]{8}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{12}_[0-9]{14}_(?:gho|ghc|del|new|vrepl))$").expect("a valid pattern")
     });
-    let checkpoints: BTreeSet<String> = db
-        .rows("select table_name as n from information_schema.columns where table_schema = database() and ordinal_position = 1 and column_name = 'gh_ost_chk_id'")
-        .await?
+    let checkpoints: BTreeSet<String> = reads
+        .rows("select table_name as n from information_schema.columns where table_schema = database() and ordinal_position = 1 and column_name = 'gh_ost_chk_id'")?
         .iter()
         .map(|r| r.text("n").to_string())
         .collect();
-    let tables = db.rows("select table_name as n, table_comment as c from information_schema.tables where table_schema = database()").await?;
+    let tables = reads.rows("select table_name as n, table_comment as c from information_schema.tables where table_schema = database()")?;
     let exclude = crate::exclude::current();
     // The project's list names a table as the server compares its names: in any case where it folds
     // them (`lower_case_table_names` 1 or 2), else in its own.
-    let fold = exclude.tables.is_empty() || db.rows("select @@lower_case_table_names as l").await.ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
+    let fold = exclude.tables.is_empty() || reads.rows("select @@lower_case_table_names as l").ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
     Ok(tables
         .iter()
         .filter(|r| {
@@ -170,7 +127,7 @@ pub(crate) fn mysql_project_event() -> String {
 
 /// Whether `name` is a history table's, Reylo's own or another tool's, in any case.
 pub(crate) fn is_history(name: &str) -> bool {
-    [HISTORY_TABLE].iter().chain(OTHER_HISTORY_TABLES).any(|t| t.eq_ignore_ascii_case(name))
+    reylo_engine_core::history::is_history(name)
 }
 
 /// The tables a tool other than a migration tool makes in a Postgres database it works on, in any
@@ -242,7 +199,7 @@ fn pg_tool_table(c: &str) -> String {
 }
 
 /// The schemas another tool keeps for itself in a Postgres database, as a condition on the schema's
-/// name, `n.nspname`, which [`PG_USER_NS`] leaves out with all they hold: Hasura's `hdb_catalog` (and
+/// name, `n.nspname`, which [`user_ns`] leaves out with all they hold: Hasura's `hdb_catalog` (and
 /// `hdb_views`, which Hasura 1 kept), Neon's `neon_migration` and the `neon` schema of its extension,
 /// Bucardo's `bucardo`, a Slony cluster's `_<cluster>`, and Zero's: its app's schema, each shard's
 /// `<app>_<n>`, and the shard's `/cdc` and `/cvr`. Each but Hasura's is told by what it holds, since
@@ -259,14 +216,15 @@ macro_rules! pg_tool_schema {
           or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'replicas')
           or exists (select 1 from pg_namespace tz where tsch.nspname in (tz.nspname || '/cdc', tz.nspname || '/cvr')
             and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'shardConfig') and exists (select 1 from pg_class tc where tc.relnamespace = tz.oid and tc.relname = 'replicas'))
-          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))
-          or n.nspname like any (string_to_array(coalesce(current_setting('reylo.exclude_schemas', true), ''), E'\\n')))"
+          or exists (select 1 from pg_class tc where tc.relnamespace = tsch.oid and tc.relname = 'permissions') and exists (select 1 from pg_proc tp where tp.pronamespace = tsch.oid and tp.proname = 'set_permissions_hash'))"
     };
 }
 
 /// Whether the schema named by `nspname`, an expression, is another tool's ([`pg_tool_schema`]).
 pub(crate) fn pg_tool_schema(nspname: &str) -> String {
-    pg_tool_schema!().replace("n.nspname", nspname)
+    // The text leaves its parenthesis open, for the project's own schemas to come after.
+    let tools = pg_tool_schema!().replace("n.nspname", nspname);
+    format!("{tools} or {})", crate::exclude::pg_named("schemas", nspname))
 }
 
 /// Whether the `pg_class` row `c`, in the schema `n` (its `pg_namespace` row), is a relation every
@@ -376,16 +334,18 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
 
 /// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
 /// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
-/// them, and the migrations make it again, which it refuses while it stands.
+/// them, and the migrations make it again, which it refuses while it stands. Reylo's own history is
+/// none of them: a reset drops it with its schema, and the migrations make it again.
 #[cfg(feature = "cli")]
 pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(Vec::new());
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
-            "select format('%I', n.nspname) as name from pg_namespace n where {PG_USER_NS} and n.nspname <> 'public' and {} and {} and {}
-              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
+            "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')))
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
             not_extension("pg_namespace", "n"),
@@ -587,6 +547,7 @@ pub async fn catalog(db: &mut Db) -> Result<Vec<String>, Error> {
         Dialect::Postgres => postgres(db).await?,
         Dialect::Mysql => mysql(db).await?,
         Dialect::Sqlite => sqlite(db).await?,
+        Dialect::Sqlserver => sqlserver(db).await?,
     };
     Ok(lines.into_iter().collect::<BTreeSet<_>>().into_iter().collect())
 }
@@ -609,6 +570,16 @@ fn children(lines: &[String]) -> Vec<(String, String)> {
             tables.contains(parent).then(|| (name.to_string(), parent.to_string()))
         })
         .collect()
+}
+
+/// Whether the line is one of the tables `names` names: the table, its columns, and what is on it.
+pub fn of_any(line: &str, names: &BTreeSet<String>) -> bool {
+    names.iter().any(|name| of_table(line, name))
+}
+
+/// The names of the child tables the lines hold, as [`children`] finds them.
+pub fn child_tables(lines: &[String]) -> BTreeSet<String> {
+    children(lines).into_iter().map(|(name, _)| name).collect()
 }
 
 /// The qualified name `text` opens with, as `format('%I.%I')` writes it: quoted parts keep their
@@ -647,7 +618,13 @@ fn of_table(line: &str, name: &str) -> bool {
     let first = name_at(rest);
     let column = first.strip_prefix(name).is_some_and(|tail| tail.starts_with('.'));
     match kind {
-        "table" | "constraint" | "policy" | "replica" | "owner" => first == name,
+        // A foreign key's copy for each partition of the table it references is that partition's,
+        // which it comes and goes with: `constraint <table> <key> for <partition> …`.
+        "constraint" => first == name || after_word(rest, " for ").is_some_and(|on| name_at(on) == name),
+        // A MySQL partition's own options, and its subpartitions': `partition options
+        // <table>.<partition> …` and `subpartition options <table>.<partition>.<subpartition> …`.
+        "partition" | "subpartition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).strip_prefix(name).is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))),
+        "table" | "policy" | "replica" | "owner" => first == name,
         "column" => column,
         "grant" | "comment" => first == name || column,
         "index" | "trigger" => after_word(rest, " ON ").is_some_and(|on| name_at(on.strip_prefix("ONLY ").unwrap_or(on)) == name),
@@ -725,13 +702,20 @@ pub fn without_missing_children(reference: &[String], live: &[String]) -> Vec<St
     reference.iter().filter(|l| !gone.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
-/// Whether the live database has what `reference` lists: comments, and children made or dropped at
-/// run time, aside.
-pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+/// A live database's catalog and `reference`, what files make, each as the other is compared with:
+/// with what is data aside on both sides, the children one has and the other lacks (made or
+/// dropped at run time), and comments. Every comparison of a live database with what its files make
+/// reads it through this, so that each command holds a database to one rule.
+pub fn comparable(live: &[String], reference: &[String]) -> (Vec<String>, Vec<String>) {
     let (live, reference) = grants_comparable(live, reference);
-    let live = &live[..];
-    let reference = without_missing_children(&reference, live);
-    without_comments(&without_extra_children(live, &reference)) == without_comments(&reference)
+    let reference = without_missing_children(&reference, &live);
+    (without_comments(&without_extra_children(&live, &reference)), without_comments(&reference))
+}
+
+/// Whether the live database has what `reference` lists, as [`comparable`] reads them.
+pub fn same_schema(live: &[String], reference: &[String]) -> bool {
+    let (live, reference) = comparable(live, reference);
+    live == reference
 }
 
 /// The line of a MySQL catalog read by an account that may not read the privilege tables.
@@ -767,20 +751,23 @@ fn json(text: &str) -> String {
 
 /// The schemas of a Postgres database that no platform owns and no history table keeps, by name.
 pub async fn user_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let rows = db.rows(&format!("select n.nspname as name from pg_namespace n where {ns} and {} and {} order by 1", not_platform_schema("n"), pg_not_history_schema("n"))).await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
-pub(crate) const PG_USER_NS: &str = concat!(
-    r"n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%' and not ",
-    pg_tool_schema!()
-);
+/// The condition for a schema `n` that is no system's and no other tool's, by name.
+pub(crate) fn user_ns() -> String {
+    pg_user_ns("n.nspname")
+}
 
-/// [`PG_USER_NS`] of the schema `nspname` names, an expression: a temporary schema's objects are its
+/// [`user_ns`] of the schema `nspname` names, an expression: a temporary schema's objects are its
 /// session's, and gone when it ends, so no fingerprint a run stores may hold them.
 pub(crate) fn pg_user_ns(nspname: &str) -> String {
-    PG_USER_NS.replace("n.nspname", nspname)
+    format!(
+        r"({nspname} not in ('pg_catalog', 'information_schema') and {nspname} not like 'pg\_toast%' and {nspname} not like 'pg\_temp%' and not {})",
+        pg_tool_schema(nspname)
+    )
 }
 
 /// Whether the statistics object `x` (a `pg_statistic_ext` row) is on a table every read keeps: on no
@@ -968,6 +955,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
+    let user_ns = user_ns();
     let rows = db
         .rows(&format!(
             "select pg_get_userbyid(c.relowner)::text as owner,
@@ -975,7 +963,7 @@ pub(crate) async fn out_of_reach_relations(db: &mut Db) -> Result<Vec<(String, S
               case when n.nspname = 'public' then quote_ident(c.relname) else format('%I.%I', n.nspname, c.relname) end as name,
               format('%I.%I', n.nspname, c.relname) as qualified
             from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {PG_USER_NS} and {} and {} and {} and {}
+            where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and {user_ns} and {} and {} and {} and {}
               and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i'))
             order by 1, n.nspname <> 'public', 3",
             pg_not_history("c"),
@@ -1050,21 +1038,23 @@ pub(crate) fn extension_member_privileges() -> String {
     format!(
         "select ext, type, identity, format('%s', json_build_array(have, made)) as privileges from (
         select format('%I', x.extname) as ext, o.type, o.identity, {} as have, {} as made
-        from (
-          select 'pg_proc'::regclass as cls, p.oid, p.proacl as acl, p.proowner as owner, 'f'::\"char\" as kind from pg_proc p
-          union all select 'pg_class'::regclass, c.oid, c.relacl, c.relowner, case when c.relkind = 'S' then 's' else 'r' end::\"char\" from pg_class c where c.relkind in ('r', 'v', 'm', 'S', 'f', 'p')
-          union all select 'pg_namespace'::regclass, n.oid, n.nspacl, n.nspowner, 'n' from pg_namespace n
-          union all select 'pg_type'::regclass, t.oid, t.typacl, t.typowner, 'T' from pg_type t
-          union all select 'pg_foreign_data_wrapper'::regclass, w.oid, w.fdwacl, w.fdwowner, 'F' from pg_foreign_data_wrapper w
-          union all select 'pg_foreign_server'::regclass, v.oid, v.srvacl, v.srvowner, 'S' from pg_foreign_server v
-          union all select 'pg_language'::regclass, l.oid, l.lanacl, l.lanowner, 'l' from pg_language l
-        ) m
-        join pg_depend d on d.classid = m.cls and d.objid = m.oid and d.objsubid = 0 and d.deptype = 'e' and d.refclassid = 'pg_extension'::regclass
+        -- From each member to its catalog's row by oid: a join of every catalog to the members
+        -- reads all of pg_class once for each of them.
+        from pg_depend d
         join pg_extension x on x.oid = d.refobjid
         join pg_namespace xn on xn.oid = x.extnamespace
+        cross join lateral (
+          select 'pg_proc'::regclass as cls, p.oid, p.proacl as acl, p.proowner as owner, 'f'::\"char\" as kind from pg_proc p where d.classid = 'pg_proc'::regclass and p.oid = d.objid
+          union all select 'pg_class'::regclass, c.oid, c.relacl, c.relowner, case when c.relkind = 'S' then 's' else 'r' end::\"char\" from pg_class c where d.classid = 'pg_class'::regclass and c.oid = d.objid and c.relkind in ('r', 'v', 'm', 'S', 'f', 'p')
+          union all select 'pg_namespace'::regclass, n.oid, n.nspacl, n.nspowner, 'n' from pg_namespace n where d.classid = 'pg_namespace'::regclass and n.oid = d.objid
+          union all select 'pg_type'::regclass, t.oid, t.typacl, t.typowner, 'T' from pg_type t where d.classid = 'pg_type'::regclass and t.oid = d.objid
+          union all select 'pg_foreign_data_wrapper'::regclass, w.oid, w.fdwacl, w.fdwowner, 'F' from pg_foreign_data_wrapper w where d.classid = 'pg_foreign_data_wrapper'::regclass and w.oid = d.objid
+          union all select 'pg_foreign_server'::regclass, v.oid, v.srvacl, v.srvowner, 'S' from pg_foreign_server v where d.classid = 'pg_foreign_server'::regclass and v.oid = d.objid
+          union all select 'pg_language'::regclass, l.oid, l.lanacl, l.lanowner, 'l' from pg_language l where d.classid = 'pg_language'::regclass and l.oid = d.objid
+        ) m
         left join pg_init_privs i on i.classoid = m.cls and i.objoid = m.oid and i.objsubid = 0
         , lateral pg_identify_object(m.cls, m.oid, 0) o
-        where m.acl is distinct from i.initprivs and {}
+        where d.objsubid = 0 and d.deptype = 'e' and d.refclassid = 'pg_extension'::regclass and m.acl is distinct from i.initprivs and {}
         ) p where have::text is distinct from made::text
         order by type, identity",
         explode("m.acl"),
@@ -1121,26 +1111,26 @@ const PINNED: [(&str, &str); 7] = [
 /// Whether the cast `alias` (a `pg_cast` row) is one a user made: its oid is past Postgres's pinned
 /// ones. Aurora DSQL numbers its built-in casts from 20000 and refuses `create cast`, so none is
 /// there (and it compares oids as signed numbers, so no bound above 2^31 tells them apart).
-pub(crate) async fn user_cast(db: &mut Db, alias: &str) -> String {
-    if db.is_dsql() { "false".to_string() } else { format!("{alias}.oid >= 16384") }
+pub(crate) fn user_cast(dsql: bool, alias: &str) -> String {
+    if dsql { "false".to_string() } else { format!("{alias}.oid >= 16384") }
 }
 
 /// The table access method `a` (a `pg_am` row) names where it is no default: none for Postgres's
 /// heap, and on Aurora DSQL none for its `btree_table`, which every table there is.
-pub(crate) async fn table_access_method(db: &mut Db) -> &'static str {
-    if db.is_dsql() { "nullif(nullif(a.amname, 'heap'), 'btree_table')" } else { "nullif(a.amname, 'heap')" }
+pub(crate) fn table_access_method(dsql: bool) -> &'static str {
+    if dsql { "nullif(nullif(a.amname, 'heap'), 'btree_table')" } else { "nullif(a.amname, 'heap')" }
 }
 
 /// Whether the column `a` (a `pg_attribute` row) has a compression of its own: on Aurora DSQL, lz4
 /// is every text column's.
-pub(crate) async fn compressed(db: &mut Db) -> &'static str {
-    if db.is_dsql() { "a.attcompression not in ('', 'l')" } else { "a.attcompression <> ''" }
+pub(crate) fn compressed(dsql: bool) -> &'static str {
+    if dsql { "a.attcompression not in ('', 'l')" } else { "a.attcompression <> ''" }
 }
 
 /// The constraint `co` (a `pg_constraint` row) as `pg_get_constraintdef` writes it, but on Aurora
 /// DSQL without the INCLUDE of a primary key, whose index there holds every column of its table.
-pub(crate) async fn constraint_def(db: &mut Db) -> &'static str {
-    if db.is_dsql() {
+pub(crate) fn constraint_def(dsql: bool) -> &'static str {
+    if dsql {
         r"case when co.contype = 'p' then regexp_replace(pg_get_constraintdef(co.oid, false), ' INCLUDE \(.*\)$', '') else pg_get_constraintdef(co.oid, false) end"
     } else {
         "pg_get_constraintdef(co.oid, false)"
@@ -1150,8 +1140,8 @@ pub(crate) async fn constraint_def(db: &mut Db) -> &'static str {
 /// The index `i` (a `pg_index` row) as `pg_get_indexdef` writes it, but on Aurora DSQL as Postgres's
 /// B-tree, which its `btree_index` is to a reader, and without the INCLUDE of a primary key's index,
 /// which holds every column of its table there.
-pub(crate) async fn index_def(db: &mut Db) -> &'static str {
-    if db.is_dsql() {
+pub(crate) fn index_def(dsql: bool) -> &'static str {
+    if dsql {
         r"replace(case when i.indisprimary then regexp_replace(pg_get_indexdef(i.indexrelid), ' INCLUDE \(.*\)$', '') else pg_get_indexdef(i.indexrelid) end, ' USING btree_index (', ' USING btree (')"
     } else {
         "pg_get_indexdef(i.indexrelid)"
@@ -1162,20 +1152,84 @@ pub(crate) async fn index_def(db: &mut Db) -> &'static str {
 const DSQL_FIXED: [&str; 3] = ["bytea_output", "quote_all_identifiers", "standard_conforming_strings"];
 
 async fn postgres(db: &mut Db) -> Result<Vec<String>, Error> {
-    // Each put back as it was, since the session goes on to run migrations.
-    let mut was = Vec::new();
     let dsql = db.is_dsql();
-    for (name, value) in PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))) {
-        let before = db.rows(&format!("select current_setting({}) as v", literal(name))).await?.first().map(|r| r.text("v").to_string()).unwrap_or_default();
-        db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(value))).await?;
-        was.push((name, before));
-    }
-    let result = postgres_lines(db).await;
-    for (name, before) in was {
-        db.exec(&format!("select set_config({}, {}, false)", literal(name), literal(&before))).await?;
-    }
+    let pinned: Vec<(&str, &str)> = PINNED.into_iter().filter(|(name, _)| !(dsql && DSQL_FIXED.contains(name))).collect();
+    let current = pinned.iter().enumerate().map(|(i, (name, _))| format!("current_setting({}) as s{i}", literal(name))).collect::<Vec<_>>().join(", ");
+    let now = db.rows(&format!("select current_setting('server_version_num') as version, {current}")).await?.into_iter().next();
+    let version: i64 = now.as_ref().and_then(|r| r.get("version")?.parse().ok()).unwrap_or(0);
+    // Each put back as it was, since the session goes on to run migrations.
+    let set = |values: &mut dyn Iterator<Item = (&str, String)>| format!("select {}", values.map(|(name, value)| format!("set_config({}, {}, false)", literal(name), literal(&value))).collect::<Vec<_>>().join(", "));
+    let pin = set(&mut pinned.iter().map(|(name, value)| (*name, value.to_string())));
+    let restore = set(&mut pinned.iter().enumerate().map(|(i, (name, _))| (*name, now.as_ref().and_then(|r| r.get(&format!("s{i}"))).unwrap_or_default().to_string())));
+    let lines = in_flights(db, &[pin], &[restore], usize::MAX, |reads| postgres_lines(reads, version, dsql)).await?;
     // A comment's line holds its text as JSON, which is no SQL.
-    result.map(|lines| lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
+    Ok(lines.iter().map(|l| if l.starts_with("comment ") { l.clone() } else { pg_reread(l) }).collect())
+}
+
+/// The answers to a catalog's reads. The code that reads a catalog asks for each statement here, and
+/// one no flight has answered yet is noted and reads as no rows, until [`in_flights`] sends it.
+#[derive(Default)]
+pub(crate) struct Reads {
+    answers: HashMap<String, Result<Vec<Row>, Error>>,
+    asked: Vec<String>,
+    last: Vec<String>,
+}
+
+impl Reads {
+    pub(crate) fn rows(&mut self, sql: impl Into<String>) -> Result<Vec<Row>, Error> {
+        self.ask(sql.into(), false)
+    }
+
+    /// A read the server may refuse, as one of MySQL's privilege tables is to an account that may
+    /// not read it: it goes last in its flight, after the session is put back, so that its refusal
+    /// stops no other read.
+    pub(crate) fn rows_last(&mut self, sql: impl Into<String>) -> Result<Vec<Row>, Error> {
+        self.ask(sql.into(), true)
+    }
+
+    fn ask(&mut self, sql: String, last: bool) -> Result<Vec<Row>, Error> {
+        match self.answers.get(&sql) {
+            Some(answer) => answer.clone(),
+            None => {
+                let asked = if last { &mut self.last } else { &mut self.asked };
+                if !asked.contains(&sql) {
+                    asked.push(sql);
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+/// How many flights a catalog's reads may take: each read whose statement depends on another's
+/// answer takes one more, as a table's own statement waits on the list of tables.
+const FLIGHTS: usize = 8;
+
+/// `read` over the answers to its reads, which go to the server together: every read a pass asks that
+/// no flight answered goes in the next flight, one wait on the network for them all (on MySQL, as
+/// many queries as `budget`, the server's largest packet, takes), between `pin` and `restore`, which
+/// set the session for them and put it back. Its result is the first pass's that asks nothing new,
+/// which every pass of the same answers is.
+pub(crate) async fn in_flights<T>(db: &mut Db, pin: &[String], restore: &[String], budget: usize, mut read: impl FnMut(&mut Reads) -> Result<T, Error>) -> Result<T, Error> {
+    let mut reads = Reads::default();
+    for _ in 0..FLIGHTS {
+        // A pass that fails on a read not answered yet may only have read no rows for it.
+        let result = read(&mut reads);
+        if reads.asked.is_empty() && reads.last.is_empty() {
+            return result;
+        }
+        let (asked, last) = (std::mem::take(&mut reads.asked), std::mem::take(&mut reads.last));
+        let flight: Vec<String> = pin.iter().chain(&asked).chain(restore).chain(&last).cloned().collect();
+        let mut answers = db.rows_each(&flight, budget).await?;
+        let lasts = answers.split_off(pin.len() + asked.len() + restore.len());
+        let restored = answers.split_off(pin.len() + asked.len());
+        let answered = answers.split_off(pin.len());
+        for answer in answers.into_iter().chain(restored) {
+            answer?;
+        }
+        reads.answers.extend(asked.into_iter().zip(answered).chain(last.into_iter().zip(lasts)));
+    }
+    Err(Error::new("couldn't finish reading the schema".into()))
 }
 
 /// Postgres's rendering of an expression as Postgres renders it once it reads that rendering back.
@@ -1365,24 +1419,22 @@ fn flattened_at(text: &str, t: &[Token], close: &[Option<usize>], k: usize) -> O
     Some(format!("{}{}{}", &text[..t[k + 1].start], &text[t[k + 2].start..t[inner - 1].end], &text[t[inner].end..]))
 }
 
-async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
+fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let (kept_s, kept_sx, kept_x) = (on_a_kept_table("s"), on_a_kept_table("sx"), on_a_kept_table("x"));
-    let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     // Another tool's publications, and the tables of another tool's a publication of the project's lists.
     let (published, tool_publication, tool_publication_pb) = (pg_published("c", "n"), pg_tool_publication("p"), pg_tool_publication("pb"));
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select n.nspname as name, {} as acl, {} as owner_lacks, obj_description(n.oid, 'pg_namespace') as comment from pg_namespace n where {ns} and {} and {} and {}",
             acl("n.nspacl", "n.nspowner", 'n'),
             owner_lacks("n.nspacl", "n.nspowner", 'n'),
             not_extension("pg_namespace", "n"),
             not_platform_schema("n"),
             pg_not_history_schema("n")
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         lines.push(format!("schema {name}"));
@@ -1402,20 +1454,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // `pg_catalog` (Azure's `pgaadauth`) the platform's; one the project made is compared wherever it
     // is, `pg_catalog` included, where a trusted extension may be put by a role that is no superuser,
     // and one in a schema of the project's is compared whoever owns it.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select x.extname as name, n.nspname as schema from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}",
             project_extension("x", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("extension {} schema={}", r.text("name"), r.text("schema")));
     }
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
-    let table_am = table_access_method(db).await;
-    for r in db
-        .rows(&format!(
+    let table_am = table_access_method(dsql);
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, c.relkind as kind, c.relpersistence as persistence,
               c.relrowsecurity as rls, c.relforcerowsecurity as force,
               (select string_agg(o, ', ' order by o) from (select unnest(c.reloptions) as o union all select 'toast.' || unnest(tc.reloptions) from pg_class tc where tc.oid = c.reltoastrelid) x) as options,
@@ -1439,8 +1490,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         let kind = match r.text("kind") {
             "r" | "p" => "table",
@@ -1503,8 +1553,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
 
     // A composite type's attributes in their order, which every use of the type is positional in
     // (`row(1, 2)::pair`), where a table's columns are compared as a set.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, string_agg(format('%I', a.attname), ', ' order by a.attnum) as attrs
             from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid
             where c.relkind = 'c' and a.attnum > 0 and not a.attisdropped and {ns} and {} and {}
@@ -1512,15 +1562,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             group by 1",
             not_extension("pg_class", "c"),
             project_relation("c", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("attributes {} ({})", r.text("rel"), r.text("attrs")));
     }
 
-    let compressed = compressed(db).await;
-    for r in db
-        .rows(&format!(
+    let compressed = compressed(dsql);
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, a.attname as name, format_type(a.atttypid, a.atttypmod) as type, a.attnotnull as notnull,
               pg_get_expr(d.adbin, d.adrelid) as def, a.attidentity as identity, {} as identity_options, a.attgenerated as generated,
               case when a.attcollation <> t.typcollation then (select format('%I.%I', cn.nspname, co.collname) from pg_collation co join pg_namespace cn on cn.oid = co.collnamespace where co.oid = a.attcollation) end as collation,
@@ -1538,12 +1587,11 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
             where a.attnum > 0 and not a.attisdropped and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c') and {ns} and {} and {} and {}
               and not exists (select 1 from pg_depend e where e.classid = 'pg_type'::regclass and e.objid = c.reltype and e.deptype = 'e')",
-            identity_options("a"),
+            identity_options("a", false),
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         let column = format!("{}.{}", r.text("rel"), r.text("name"));
         let mut parts = vec![format!("column {column} {}", r.text("type"))];
@@ -1587,9 +1635,9 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     // Constraints (not the not-null ones Postgres 18 records, which the columns carry).
-    let constraint_def = constraint_def(db).await;
-    for r in db
-        .rows(&format!(
+    let constraint_def = constraint_def(dsql);
+    for r in reads
+        .rows(format!(
             "select case when c.oid is not null then format('%I.%I', n.nspname, c.relname) else format('%I.%I', tn.nspname, t.typname) end as rel,
               -- A foreign key's copy for each partition of the table it references is named in the
               -- order the partitions were made: it is read as its key's, for that partition.
@@ -1607,17 +1655,16 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             pg_not_history("c"),
             format!("(case when c.oid is not null then {} else {} end)", project_relation("c", "n"), not_platform("t.typowner")),
             not_extension("pg_constraint", "co")
-        ))
-        .await?
+        ))?
     {
         // The server's rendering says DEFERRABLE, INITIALLY DEFERRED and NOT VALID itself.
         lines.push(format!("constraint {} {} {}", r.text("rel"), r.text("name"), r.text("def")));
     }
 
-    let index_def = index_def(db).await;
-    for r in db
-        .rows(&format!(
-            "select {index_def} as def, i.indisvalid as valid, i.indisready as ready, i.indisclustered as clustered,
+    let index_def = index_def(dsql);
+    for r in reads
+        .rows(format!(
+            "select {index_def} as def, i.indisvalid or t.relkind = 'p' as valid, i.indisready as ready, i.indisclustered as clustered,
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid
@@ -1626,9 +1673,11 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("t", "n"),
             pg_not_history("t")
-        ))
-        .await?
+        ))?
     {
+        // A partitioned table's index is valid once every partition has an index attached to it, so
+        // its validity is a fact about which partitions there are, which is data: it is read from
+        // each partition's own index, attached or not, and never from the partitioned table's.
         // A partition's index attached to its table's, as every partition's must be for that one to be valid.
         let attached = r.get("parent").map(|p| format!(" attached to {p}")).unwrap_or_default();
         // How closely the planner samples an expression column of it, where set.
@@ -1636,21 +1685,20 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         lines.push(format!("index {}{}{}{attached}{}{statistics}", r.text("def"), if r.flag("valid") { "" } else { " (invalid)" }, if r.flag("ready") { "" } else { " (not ready)" }, if r.flag("clustered") { " (clustered)" } else { "" }));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, pg_get_viewdef(c.oid, false) as def
             from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and {ns} and {} and {} and {}",
             pg_not_history("c"),
             not_extension("pg_class", "c"),
             project_relation("c", "n")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("view {} as {}", r.text("name"), one_line(r.text("def"))));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as name, format_type(s.seqtypid, null) as type, s.seqstart as start, s.seqincrement as inc,
               s.seqmin as min, s.seqmax as max, s.seqcache as cache, s.seqcycle as cycle, c.relpersistence = 'u' as unlogged,
               (select format('%I.%I.%I', tn.nspname, t.relname, a.attname) from pg_depend d join pg_class t on t.oid = d.refobjid join pg_namespace tn on tn.oid = t.relnamespace
@@ -1661,8 +1709,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_class", "c"),
             project_relation("c", "n"),
             pg_not_history("c")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!(
             "sequence {} as {} start {} increment {} min {} max {} cache {}{}{}{}",
@@ -1679,8 +1726,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         ));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, t.typname) as name, t.typtype as kind,
               (select string_agg(format('%s', to_json(e.enumlabel::text)), ', ' order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid) as labels,
               case when t.typtype = 'd' then format_type(t.typbasetype, t.typtypmod) end as base, t.typnotnull as notnull, t.typdefault as def,
@@ -1696,8 +1743,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             where t.typtype in ('e', 'd', 'r') and {ns} and {} and {}",
             not_extension("pg_type", "t"),
             not_platform("t.typowner")
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         match r.text("kind") {
@@ -1713,20 +1759,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         }
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select pg_get_functiondef(p.oid) as def from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where p.prokind in ('f', 'p', 'w') and {ns} and {} and {}",
             not_extension("pg_proc", "p"),
             not_platform("p.proowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("function {}", r.text("def").trim()));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
             where not tg.tgisinternal and {ns} and {} and {} and {} and not {}",
@@ -1734,15 +1779,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("f.proowner"),
             pg_not_history("c"),
             pg_tool_trigger("tg")
-        ))
-        .await?
+        ))?
     {
         let enabled = r.text("enabled");
         lines.push(format!("trigger {}{}", r.text("def"), if enabled == "O" { String::new() } else { format!(" enabled={enabled}") }));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('%I.%I', n.nspname, c.relname) as rel, p.polname as name, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'PUBLIC' else pg_get_userbyid(r) end, ',' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
@@ -1750,8 +1794,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             pg_not_history("c"),
             // One on an extension's table is the extension's, as pg_dump has it (pg_cron's on `cron.job`).
             not_extension("pg_class", "c")
-        ))
-        .await?
+        ))?
     {
         lines.push(format!(
             "policy {} {} {} for {} to {}{}{}",
@@ -1765,8 +1808,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         ));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('aggregate %s (%s) kind=%s', p.oid::regprocedure, ({}), a.aggkind) as line
             from pg_aggregate a join pg_proc p on p.oid = a.aggfnoid join pg_namespace n on n.oid = p.pronamespace
             where {ns} and {} and {}
@@ -1781,16 +1824,15 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_extension("pg_rewrite", "r"),
             pg_not_history("c"),
             format!("({} or {})", not_platform("s.stxowner"), not_platform_schema("n"))
-        ))
-        .await?
+        ))?
     {
         let line = r.text("line");
         lines.push(line.strip_prefix("statistics ").map(|d| format!("statistics {}", statistics_def(d))).unwrap_or_else(|| line.to_string()));
     }
 
     // Privileges on sequences, functions and types, and comments on what is not a relation.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select coalesce((select 'sequence of identity ' || format('%I.%I.%I', tn.nspname, tc.relname, ta.attname) from pg_depend d join pg_class tc on tc.oid = d.refobjid join pg_namespace tn on tn.oid = tc.relnamespace
                 join pg_attribute ta on ta.attrelid = tc.oid and ta.attnum = d.refobjsubid where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.deptype = 'i'),
                 'sequence ' || format('%I.%I', n.nspname, c.relname)) as name, {} as acl, obj_description(c.oid, 'pg_class') as comment, {} as owner_lacks
@@ -1852,8 +1894,7 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             acl("sv.srvacl", "sv.srvowner", 'S'),
             not_platform("sv.srvowner"),
             project_extension("x", "n"),
-        ))
-        .await?
+        ))?
     {
         let name = r.text("name");
         if let Some(acl) = r.get("acl") {
@@ -1868,8 +1909,8 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     // Publications, with what each publishes; base types, with the functions that make them.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('publication %I%s%s%s operations=%s%s', p.pubname, case when p.puballtables then ' all tables' else '' end, {},
               coalesce(' tables=' || (select string_agg(format('%I.%I', n.nspname, c.relname){}{}, ', ' order by format('%I.%I', n.nspname, c.relname))
                 from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid and {published}), ''),
@@ -1904,16 +1945,15 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("t.typowner"),
             not_extension("pg_type", "t"),
             not_platform("t.typowner"),
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Collations: what decides how text sorts and compares, which the server's library version
     // aside, so that an upgrade of it is no drift.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('collation %I.%I provider=%s deterministic=%s', n.nspname, c.collname, c.collprovider, c.collisdeterministic)
               || coalesce(' collate=' || nullif(c.collcollate, ''), '') || coalesce(' ctype=' || nullif(c.collctype, ''), '')
               || coalesce(' locale=' || coalesce(to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale'), '')
@@ -1921,15 +1961,14 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             from pg_collation c join pg_namespace n on n.oid = c.collnamespace where {ns} and {} and {}",
             not_extension("pg_collation", "c"),
             not_platform("c.collowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Foreign-data wrappers, with their functions and options; event triggers, with what fires them.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('foreign data wrapper %I handler=%s validator=%s', w.fdwname, w.fdwhandler::regproc, w.fdwvalidator::regproc)
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(w.fdwoptions) o) || ')', '') as line
             from pg_foreign_data_wrapper w where {} and {}
@@ -1940,21 +1979,19 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             not_platform("w.fdwowner"),
             not_extension("pg_event_trigger", "et"),
             not_platform("et.evtowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
 
     // Foreign servers, with their wrapper and options.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select format('server %I wrapper=%I', s.srvname, w.fdwname) || coalesce(' type=' || s.srvtype, '') || coalesce(' version=' || s.srvversion, '')
               || coalesce(' options (' || (select string_agg(o, ', ' order by o) from unnest(s.srvoptions) o) || ')', '') as line
             from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw where {}",
             not_platform("s.srvowner")
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
@@ -1979,11 +2016,10 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             )
         })
         .collect();
-    let user_casts = user_cast(db, "x").await;
+    let user_casts = user_cast(dsql, "x");
     kinds.push(format!("select 'pg_cast'::regclass, x.oid from pg_cast x where {user_casts} and {}", not_extension("pg_cast", "x")));
-    for r in db
-        .rows(&format!("select 'object ' || o.type || ' ' || o.identity || ' (definition not compared)' as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o", kinds.join(" union all ")))
-        .await?
+    for r in reads
+        .rows(format!("select 'object ' || o.type || ' ' || o.identity || ' (definition not compared)' as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o", kinds.join(" union all ")))?
     {
         lines.push(r.text("line").to_string());
     }
@@ -1998,20 +2034,20 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     let owner = format!(
         "case when k.classid = 'pg_namespace'::regclass and o.identity = 'public' and k.owner = {runner} and k.owner = (select datdba from pg_database where datname = current_database()) then coalesce(to_regrole('pg_database_owner')::oid, k.owner) else k.owner end"
     );
-    for r in db.rows(&format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects())).await? {
+    for r in reads.rows(format!("select format('owner %s is %I (%s)', o.identity, pg_get_userbyid({owner}), o.type) as line from ({}) k, lateral pg_identify_object(k.classid, k.objid, 0) o where {owner} <> {runner}", owned_objects()))? {
         lines.push(r.text("line").to_string());
     }
 
     // Default privileges, a line per grant, as the statements that make them.
-    for statement in crate::db::default_privileges(db).await? {
+    for statement in crate::db::default_privileges_of(reads.rows(crate::db::default_privileges_read())?) {
         if let Some(rest) = statement.strip_prefix("alter ") {
             lines.push(rest.to_string());
         }
     }
     // A statistics object's own target, a foreign table column's options for its wrapper, and
     // what a migration made depend on an extension, which goes with it.
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select 'statistics target ' || format('%I.%I', n.nspname, x.stxname) || ' ' || x.stxstattarget as line from pg_statistic_ext x join pg_namespace n on n.oid = x.stxnamespace where coalesce(x.stxstattarget::int, -1) <> -1 and {ns} and {kept_x}
             union all select 'wrapper options ' || format('%I.%I.%I', n.nspname, c.relname, a.attname) || ' ' || array_to_string(a.attfdwoptions, ',') from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
               where c.relkind = 'f' and a.attnum > 0 and a.attfdwoptions is not null and {ns}
@@ -2020,13 +2056,12 @@ async fn postgres_lines(db: &mut Db) -> Result<Vec<String>, Error> {
             union all select 'identity sequence ' || format('%I.%I.%I', n.nspname, tc.relname, a.attname) || ' ' || case sc.relpersistence when 'u' then 'unlogged' else 'logged' end
             from pg_depend sd join pg_class sc on sc.oid = sd.objid join pg_class tc on tc.oid = sd.refobjid join pg_namespace n on n.oid = tc.relnamespace join pg_attribute a on a.attrelid = tc.oid and a.attnum = sd.refobjsubid
               where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.deptype = 'i' and sc.relkind = 'S' and sc.relpersistence <> tc.relpersistence and {ns}"
-        ))
-        .await?
+        ))?
     {
         lines.push(r.text("line").to_string());
     }
     // Privileges granted or revoked on what an extension made, since it made it.
-    for r in db.rows(&extension_member_privileges()).await? {
+    for r in reads.rows(extension_member_privileges())? {
         lines.push(format!("{EXTENSION_GRANT}{} {} {}", privilege_target(r.text("type")), r.text("identity"), r.text("privileges")));
     }
     Ok(lines)
@@ -2057,14 +2092,17 @@ pub(crate) fn statistics_def(def: &str) -> String {
     format!("{head} ON {} FROM {tail}", items.join(", "))
 }
 
-pub(crate) fn identity_options(att: &str) -> String {
+/// An identity column's sequence options, each one that differs from its default: SQL that gives
+/// them as one string for the column `att`. Where `cache_always`, the cache is written even at its
+/// default of 1, since Aurora DSQL makes an identity only with an explicit cache.
+pub(crate) fn identity_options(att: &str, cache_always: bool) -> String {
     format!(
         "(select nullif(concat_ws(' ',
             case when s.seqstart <> case when s.seqincrement > 0 then s.seqmin else s.seqmax end then 'start with ' || s.seqstart end,
             case when s.seqincrement <> 1 then 'increment by ' || s.seqincrement end,
             case when s.seqmin <> case when s.seqincrement > 0 then 1 else case s.seqtypid when 'int2'::regtype then -32768 when 'int4'::regtype then -2147483648 else -9223372036854775808 end end then 'minvalue ' || s.seqmin end,
             case when s.seqmax <> case when s.seqincrement < 0 then -1 else case s.seqtypid when 'int2'::regtype then 32767 when 'int4'::regtype then 2147483647 else 9223372036854775807 end end then 'maxvalue ' || s.seqmax end,
-            case when s.seqcache <> 1 then 'cache ' || s.seqcache end,
+            case when s.seqcache <> 1 or {cache_always} then 'cache ' || s.seqcache end,
             case when s.seqcycle then 'cycle' end), '')
           from pg_depend d join pg_sequence s on s.seqrelid = d.objid
           where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = {att}.attrelid and d.refobjsubid = {att}.attnum and d.deptype = 'i')"
@@ -2114,8 +2152,8 @@ pub async fn unmodeled(db: &mut Db, writes: bool) -> Result<Vec<String>, Error> 
     if db.dialect() != Dialect::Postgres {
         return Ok(vec![]);
     }
-    let ns = PG_USER_NS;
-    let user_casts = user_cast(db, "x").await;
+    let ns = user_ns();
+    let user_casts = user_cast(db.is_dsql(), "x");
     let made_with = |table: &str| format!("not exists (select 1 from pg_depend dep where dep.classid = '{table}'::regclass and dep.objid = x.oid and dep.deptype = 'i')");
     let in_ns = |table: &str, nsp: &str, owner: &str| format!("select '{table}'::regclass as classid, x.oid as objid from {table} x join pg_namespace n on n.oid = x.{nsp} where {ns} and {} and {}", not_extension(table, "x"), not_platform(&format!("x.{owner}")));
     let by_name = [
@@ -2192,7 +2230,7 @@ pub(crate) fn runner() -> String {
 /// relation's own row type), schemas, collations, publications and foreign servers; none an
 /// extension or a platform owns, and no history table's or another tool's.
 pub(crate) fn owned_objects() -> String {
-    let ns = PG_USER_NS;
+    let ns = user_ns();
     let kept_x = on_a_kept_table("x");
     [
         // A sequence a column owns (`serial`) has its table's owner, and moves with it; a partition
@@ -2218,44 +2256,47 @@ pub(crate) fn owned_objects() -> String {
 async fn mysql(db: &mut Db) -> Result<Vec<String>, Error> {
     // SHOW CREATE TABLE and SHOW CREATE VIEW quote names by the session's settings, in double quotes
     // under ANSI_QUOTES and not at all where sql_quote_show_create is off, so the schema is read
-    // without the one and with the other, and the session's own are put back on every path.
-    let session = db.rows("select @@session.sql_mode as mode, @@session.sql_quote_show_create as quote").await?;
+    // without the one and with the other, and the session's own are put back on every path. They are
+    // read with the server's largest packet, which bounds a query of many reads, and the tables left
+    // out, which every read after names, in one wait on the network.
+    let (session, tools) = in_flights(db, &[], &[], MYSQL_LEAST_PACKET, |reads| {
+        let session = reads.rows("select @@session.sql_mode as mode, @@session.sql_quote_show_create as quote, @@max_allowed_packet as packet")?;
+        Ok((session, mysql_tool_tables_in(reads)?))
+    })
+    .await?;
     let (mode, quote) = session.first().map(|r| (r.text("mode").to_string(), r.flag("quote"))).unwrap_or_default();
+    let packet = session.first().and_then(|r| r.text("packet").parse::<usize>().ok()).unwrap_or(MYSQL_LEAST_PACKET);
     let plain: Vec<&str> = mode.split(',').filter(|m| !m.is_empty() && !matches!(*m, "ANSI_QUOTES" | "ANSI")).collect();
     let unquoted = plain.len() != mode.split(',').filter(|m| !m.is_empty()).count();
-    let mut set = Ok(());
+    let (mut pin, mut restore) = (Vec::new(), Vec::new());
     if unquoted {
-        set = db.exec(&format!("set session sql_mode = {}", literal(&plain.join(",")))).await;
+        pin.push(format!("set session sql_mode = {}", literal(&plain.join(","))));
+        restore.push(format!("set session sql_mode = {}", literal(&mode)));
     }
-    if set.is_ok() && !quote {
-        set = db.exec("set session sql_quote_show_create = 1").await;
+    if !quote {
+        pin.push("set session sql_quote_show_create = 1".to_string());
+        restore.push("set session sql_quote_show_create = 0".to_string());
     }
-    let read = match set {
-        Ok(()) => mysql_lines(db).await,
-        Err(e) => Err(e),
-    };
-    let mode = if unquoted { db.exec(&format!("set session sql_mode = {}", literal(&mode))).await } else { Ok(()) };
-    let quote = if quote { Ok(()) } else { db.exec("set session sql_quote_show_create = 0").await };
-    let lines = read?;
-    mode?;
-    quote?;
-    Ok(lines)
+    // Half the packet, for the protocol's own bytes around the text.
+    in_flights(db, &pin, &restore, (packet / 2).max(MYSQL_LEAST_PACKET), |reads| mysql_lines(reads, &tools)).await
 }
 
+/// The smallest packet a MySQL server may be set to take, and so the most a query of several reads
+/// holds before the server's own limit is read.
+const MYSQL_LEAST_PACKET: usize = 1024;
+
 /// The catalog lines of a MySQL schema, read in a session whose quoting [`mysql`] has set.
-async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
-    let name = db.rows("select database() as name").await?.first().map(|r| r.text("name").to_string()).unwrap_or_default();
+fn mysql_lines(reads: &mut Reads, tools: &[String]) -> Result<Vec<String>, Error> {
+    let name = reads.rows("select database() as name")?.first().map(|r| r.text("name").to_string()).unwrap_or_default();
     let strip = |s: &str| s.replace(&format!("`{name}`."), "").replace(&format!("{name}."), "");
-    let tools = mysql_tool_tables(db).await?;
-    let kept = mysql_project("table_name", &tools);
+    let kept = mysql_project("table_name", tools);
     let mut lines = Vec::new();
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select table_name as name, table_type as type, engine as engine, table_collation as collation, create_options as options, table_comment as comment
             from information_schema.tables where table_schema = database() and {kept}"
-        ))
-        .await?
+        ))?
     {
         if r.text("type") == "VIEW" {
             lines.push(format!("view {}", r.text("name")));
@@ -2271,13 +2312,12 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         }
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select table_name as t, column_name as c, column_type as type, is_nullable as nullable, column_default as def, extra as extra,
               character_set_name as charset, collation_name as collation, generation_expression as gen, column_comment as comment, srs_id as srs
             from information_schema.columns where table_schema = database() and {kept}"
-        ))
-        .await?
+        ))?
     {
         let mut parts = vec![format!("column {}.{} {}", r.text("t"), r.text("c"), r.text("type")), if r.text("nullable") == "YES" { "null".into() } else { "not null".into() }];
         if let Some(def) = r.get("def") {
@@ -2302,13 +2342,12 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     let mut indexes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select table_name as t, index_name as i, non_unique as nonunique, seq_in_index as seq, column_name as col, sub_part as sub,
               collation as coll, expression as expr, index_type as type, is_visible as visible, index_comment as comment
             from information_schema.statistics where table_schema = database() and {kept} order by table_name, index_name, seq_in_index"
-        ))
-        .await?
+        ))?
     {
         let key = format!(
             "index {}.{} {}{}{}",
@@ -2331,16 +2370,15 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     }
 
     let mut fks: BTreeMap<String, (Vec<String>, Vec<String>, String, String, String)> = BTreeMap::new();
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select k.table_name as t, k.constraint_name as n, k.column_name as col, k.referenced_table_name as ref, k.referenced_column_name as refcol,
               rc.update_rule as upd, rc.delete_rule as del
             from information_schema.key_column_usage k join information_schema.referential_constraints rc
               on rc.constraint_schema = k.constraint_schema and rc.constraint_name = k.constraint_name and rc.table_name = k.table_name
             where k.table_schema = database() and k.referenced_table_name is not null and {} order by k.table_name, k.constraint_name, k.ordinal_position",
             mysql_project("k.table_name", &tools)
-        ))
-        .await?
+        ))?
     {
         let fk = fks.entry(format!("{} {}", r.text("t"), r.text("n"))).or_insert_with(|| (vec![], vec![], r.text("ref").into(), r.text("upd").into(), r.text("del").into()));
         fk.0.push(r.text("col").into());
@@ -2350,15 +2388,14 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         lines.push(format!("foreign key {key} ({}) references {table} ({}) on update {update} on delete {delete}", cols.join(", "), refs.join(", ")));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select tc.table_name as t, tc.constraint_name as n, cc.check_clause as clause, tc.enforced as enforced
             from information_schema.table_constraints tc join information_schema.check_constraints cc
               on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
             where tc.table_schema = database() and tc.constraint_type = 'CHECK' and {}",
             mysql_project("tc.table_name", &tools)
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("check {} {} {}{}", r.text("t"), r.text("n"), strip(r.text("clause")), if r.text("enforced") == "NO" { " not enforced" } else { "" }));
     }
@@ -2370,19 +2407,18 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // A view's body is read as its own statement writes it, which MySQL writes alike however the
     // view was written: `view_definition` keeps a comma join as `from a join b`, where the same view
     // made from its statement reads `from (a join b)`.
-    lines.extend(mysql_views(db, &strip).await?);
+    lines.extend(mysql_views(reads, tools, &strip)?);
 
     // Each routine's parameters are read in a query of their own and joined here, not in a
     // subquery correlated with the routines: Vitess, which PlanetScale's MySQL runs behind, plans
     // that subquery apart from its outer query and refuses it ("query arguments missing for
     // r_routine_schema").
     let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in db
+    for p in reads
         .rows(
             "select specific_name as routine, parameter_mode as pmode, parameter_name as pname, dtd_identifier as ptype, character_set_name as pcharset
             from information_schema.parameters where specific_schema = database() and ordinal_position > 0 order by specific_name, ordinal_position",
-        )
-        .await?
+        )?
     {
         // As `concat_ws(' ', …)` joins them: a null part is left out. A string's character set is
         // no part of its type there.
@@ -2390,14 +2426,13 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         let text = [p.get("pmode"), p.get("pname"), p.get("ptype"), charset.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
         params.entry(p.text("routine").to_string()).or_default().push(text);
     }
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select routine_name as n, specific_name as routine, routine_type as type, dtd_identifier as ret, character_set_name as charset, routine_definition as def, is_deterministic as det,
               sql_data_access as access, security_type as sec, routine_comment as comment
             from information_schema.routines where routine_schema = database() and {}",
             mysql_project_routine()
-        ))
-        .await?
+        ))?
     {
         if !r.text("comment").is_empty() {
             lines.push(format!("comment {} {} {}", r.text("type").to_lowercase(), r.text("n"), json(r.text("comment"))));
@@ -2415,13 +2450,12 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
         ));
     }
 
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select trigger_name as n, event_manipulation as ev, event_object_table as t, action_statement as body, action_timing as timing, action_order as ord
             from information_schema.triggers where trigger_schema = database() and {}",
             mysql_project_trigger(&tools)
-        ))
-        .await?
+        ))?
     {
         lines.push(format!("trigger {} {} {} on {} order={} {}", r.text("n"), r.text("timing"), r.text("ev"), r.text("t"), r.text("ord"), strip(r.text("body"))));
     }
@@ -2430,12 +2464,11 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // databases share. A one-time event is left out: once it fires, the server drops it, or
     // disables it, as it was told to, and its time, resolved as it is made, differs between two
     // replays of one `at current_timestamp + interval 1 day`.
-    for r in db
+    for r in reads
         .rows(
-            &format!("select event_name as n, event_type as type, interval_value as every, interval_field as unit, ends as ends, on_completion as completion, status as status, event_definition as body, event_comment as comment
+            format!("select event_name as n, event_type as type, interval_value as every, interval_field as unit, ends as ends, on_completion as completion, status as status, event_definition as body, event_comment as comment
             from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", mysql_project_event()),
-        )
-        .await?
+        )?
     {
         let every = r.get("every").map(|v| format!(" every {v} {}", r.text("unit"))).unwrap_or_default();
         let ends = r.get("ends").map(|e| format!(" ends {e}")).unwrap_or_default();
@@ -2449,14 +2482,13 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // Postgres partition, is data where it was made at run time (a month's partition a job adds).
     let mut schemes: BTreeMap<String, String> = BTreeMap::new();
     let mut parts: BTreeMap<(String, String), (String, Vec<String>)> = BTreeMap::new();
-    for r in db
-        .rows(&format!(
+    for r in reads
+        .rows(format!(
             "select table_name as t, partition_name as p, subpartition_name as sp, partition_method as method, partition_expression as expr,
               subpartition_method as submethod, subpartition_expression as subexpr, partition_description as bound
             from information_schema.partitions where table_schema = database() and partition_name is not null and {kept}
             order by table_name, partition_ordinal_position, subpartition_ordinal_position"
-        ))
-        .await?
+        ))?
     {
         let t = r.text("t").to_string();
         let sub = r.get("submethod").map(|m| format!(" subpartition by {m} ({})", fold_names(&strip(r.text("subexpr"))))).unwrap_or_default();
@@ -2477,19 +2509,18 @@ async fn mysql_lines(db: &mut Db) -> Result<Vec<String>, Error> {
     // out (a table's autoextend size and engine attributes; an index's comment, block size, parser
     // and engine attributes; a column's storage, format and engine attributes; a partitioning's key
     // algorithm, and each partition's comment and row limits).
-    let tables: Vec<String> = db
-        .rows(&format!("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' and {kept}"))
-        .await?
+    let tables: Vec<String> = reads
+        .rows(format!("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' and {kept}"))?
         .iter()
         .map(|r| r.text("t").to_string())
         .collect();
     for t in tables {
-        let text = db.rows(&format!("show create table `{}`", t.replace('`', "``"))).await?.first().map(|r| r.text("Create Table").to_string()).unwrap_or_default();
+        let text = reads.rows(format!("show create table `{}`", t.replace('`', "``")))?.first().map(|r| r.text("Create Table").to_string()).unwrap_or_default();
         lines.extend(statement_options(&t, &text));
     }
     // Each privilege on a table, a view, a column or a routine, as `grant <its name> …` lines read;
     // where the account may not read them, a line that says so.
-    let grants = mysql_grants(db).await?;
+    let grants = mysql_grants_in(reads, tools)?;
     if grants.is_none() {
         lines.push(GRANTS_UNREAD.to_string());
     }
@@ -2540,23 +2571,30 @@ impl MysqlGrant {
 /// tables. A table's grant option is a privilege of its own, which a grant on one of its columns
 /// may give.
 pub(crate) async fn mysql_grants(db: &mut Db) -> Result<Option<Vec<MysqlGrant>>, Error> {
-    let queries = [
-        "select user as u, host as h, 'table' as k, table_name as n, null as c, table_priv as p from mysql.tables_priv where db = database()",
-        "select user as u, host as h, 'table' as k, table_name as n, column_name as c, column_priv as p from mysql.columns_priv where db = database()",
-        "select user as u, host as h, lower(routine_type) as k, routine_name as n, null as c, proc_priv as p from mysql.procs_priv where db = database()",
-    ];
-    let mut rows = Vec::new();
-    for q in queries {
-        match db.rows(q).await {
-            Ok(r) => rows.extend(r),
-            Err(_) => return Ok(None),
-        }
-    }
-    let me = db.rows("select current_user() as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
+    in_flights(db, &[], &[], MYSQL_LEAST_PACKET, |reads| {
+        let tools = mysql_tool_tables_in(reads)?;
+        mysql_grants_in(reads, &tools)
+    })
+    .await
+}
+
+/// [`mysql_grants`], over a catalog's reads.
+fn mysql_grants_in(reads: &mut Reads, tools: &[String]) -> Result<Option<Vec<MysqlGrant>>, Error> {
+    // One read of the three tables: where the account may read none of them, or only some, they go
+    // unread alike. Each text is cast to one character set, since the tables' collations differ (a
+    // routine's name compares without case, a table's with it), which a union refuses: utf8mb4,
+    // which holds every name, where the session's own (`character_set_connection`) may not.
+    let Ok(rows) = reads.rows_last(
+        "select cast(user as char character set utf8mb4) as u, cast(host as char character set utf8mb4) as h, 'table' as k, cast(table_name as char character set utf8mb4) as n, null as c, cast(table_priv as char character set utf8mb4) as p from mysql.tables_priv where db = database()
+        union all select cast(user as char character set utf8mb4), cast(host as char character set utf8mb4), 'table', cast(table_name as char character set utf8mb4), cast(column_name as char character set utf8mb4), cast(column_priv as char character set utf8mb4) from mysql.columns_priv where db = database()
+        union all select cast(user as char character set utf8mb4), cast(host as char character set utf8mb4), cast(lower(routine_type) as char character set utf8mb4), cast(routine_name as char character set utf8mb4), null, cast(proc_priv as char character set utf8mb4) from mysql.procs_priv where db = database()",
+    ) else {
+        return Ok(None);
+    };
+    let me = reads.rows("select current_user() as u")?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let (my_user, my_host) = me.rsplit_once('@').unwrap_or((me.as_str(), ""));
     // A left-out table's privileges, and a left-out routine's, go with it.
-    let tools = mysql_tool_tables(db).await?;
-    let fold = tools.is_empty() || db.rows("select @@lower_case_table_names as l").await.ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
+    let fold = tools.is_empty() || reads.rows("select @@lower_case_table_names as l").ok().and_then(|rows| rows.first().map(|r| r.text("l") != "0")).unwrap_or(true);
     let exclude = crate::exclude::current();
     let mut out = Vec::new();
     for r in &rows {
@@ -2601,6 +2639,8 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
     let found = |re: &regex::Regex, line: &str| -> Vec<String> { re.captures_iter(line).map(|c| c[1].to_string()).collect() };
     let mut out = Vec::new();
     let mut body = true;
+    // The partition the subpartitions that follow belong to, whose options go with it.
+    let mut outer = String::new();
     for line in text.lines().skip(1) {
         let line = line.trim().trim_end_matches(',');
         if line.starts_with(')') {
@@ -2629,9 +2669,15 @@ fn statement_options(table: &str, text: &str) -> Vec<String> {
                 out.push(format!("partitioning options {table} {} {}", &c[1], &c[2]));
             }
             if let Some(c) = PARTITION.captures(line) {
+                let name = c[2].replace('`', "");
                 let limits = found(&LIMITS, line);
-                if !limits.is_empty() {
-                    out.push(format!("{} options {table}.{} {}", c[1].to_lowercase(), &c[2], limits.join(" ")));
+                if c[1].eq_ignore_ascii_case("PARTITION") {
+                    outer = name.clone();
+                    if !limits.is_empty() {
+                        out.push(format!("partition options {table}.{name} {}", limits.join(" ")));
+                    }
+                } else if !limits.is_empty() {
+                    out.push(format!("subpartition options {table}.{outer}.{name} {}", limits.join(" ")));
                 }
             }
         }
@@ -2780,6 +2826,31 @@ async fn sqlite(db: &mut Db) -> Result<Vec<String>, Error> {
     Ok(lines)
 }
 
+// ---------------------------------------------------------------------------------------------
+// SQL Server. The lines are the diff engine's objects, each its id and its definition: the reader
+// already writes every definition from the catalog views, with the names SQL Server chose for
+// constraints left out, so two databases made from one file read the same.
+
+#[cfg(not(feature = "cli"))]
+async fn sqlserver(_: &mut Db) -> Result<Vec<String>, Error> {
+    // An app's connection is never SQL Server's, since sqlx has no driver for it.
+    Err(Error::new("SQL Server's schema is read by the reylo command".into()))
+}
+
+#[cfg(feature = "cli")]
+async fn sqlserver(db: &mut Db) -> Result<Vec<String>, Error> {
+    let schema = crate::diff::sqlserver::read(db).await?;
+    Ok(schema
+        .objects
+        .values()
+        .map(|o| match o.def.as_str() {
+            "" => o.id.clone(),
+            def if def.contains('\n') => format!("{} {}", o.id, json(def)),
+            def => format!("{} {def}", o.id),
+        })
+        .collect())
+}
+
 /// Postgres's SQL on one line: the whitespace between two tokens read as one space, and each token
 /// (a string, a quoted name, a dollar-quoted body) kept as written, so that `'a  b'` and `'a b'`
 /// still differ.
@@ -2823,13 +2894,12 @@ fn fold_names(expression: &str) -> String {
 /// Each view of a MySQL database as a catalog line: its body as `SHOW CREATE VIEW` writes it, past
 /// its name and its column list, with `strip` taking the database's own name out, and what
 /// `information_schema.views` says of its check option and security.
-async fn mysql_views(db: &mut Db, strip: &(dyn Fn(&str) -> String + Sync)) -> Result<Vec<String>, Error> {
+fn mysql_views(reads: &mut Reads, tools: &[String], strip: &(dyn Fn(&str) -> String + Sync)) -> Result<Vec<String>, Error> {
     // A view's algorithm is in its own statement alone.
     static ALGORITHM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^CREATE ALGORITHM=(\w+)").expect("a valid pattern"));
     let mut lines = Vec::new();
-    let tools = mysql_tool_tables(db).await?;
-    for r in db.rows(&format!("select table_name as n, view_definition as def, check_option as opt, security_type as sec from information_schema.views where table_schema = database() and {}", mysql_project("table_name", &tools))).await? {
-        let text = db.rows(&format!("show create view `{}`", r.text("n").replace('`', "``"))).await?.first().map(|v| v.text("Create View").to_string()).unwrap_or_default();
+    for r in reads.rows(format!("select table_name as n, view_definition as def, check_option as opt, security_type as sec from information_schema.views where table_schema = database() and {}", mysql_project("table_name", &tools)))? {
+        let text = reads.rows(format!("show create view `{}`", r.text("n").replace('`', "``")))?.first().map(|v| v.text("Create View").to_string()).unwrap_or_default();
         let algorithm = ALGORITHM.captures(&text).map(|c| c[1].to_string()).unwrap_or_default();
         let body = view_body(&text).unwrap_or_else(|| r.text("def").to_string());
         lines.push(format!("view {} as {} check={} security={} algorithm={algorithm}", r.text("n"), strip(&body), r.text("opt"), r.text("sec")));
@@ -2862,6 +2932,227 @@ mod tests {
         assert_eq!(fold_names("concat('it\\'s `X`', `Y`)"), "concat('it\\'s `X`', `y`)");
     }
     use super::*;
+
+    /// A Postgres catalog waits on the network twice whatever the schema holds, where a read at a
+    /// time waits once for each of its dozens of reads: through a proxy that reads the protocol's
+    /// messages and passes each answer on late, a round trip is a query the client sends while it
+    /// waits on no answer, on the server
+    /// `REYLO_TEST_PG` names, and skipped without it. The session's settings are as they were after
+    /// it, and the lines are a direct connection's.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_postgres_catalog_takes_two_round_trips() {
+        use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+        let name = format!("reylo_catalog_trips_{}", std::process::id());
+        let mut admin = Db::Postgres(crate::db::open_postgres(&url).await.unwrap(), false);
+        admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+        admin.exec(&format!("create database {name}")).await.unwrap();
+        let (head, _) = url.split_once('?').map_or(url.as_str(), |(u, _)| u).rsplit_once('/').unwrap();
+        let mut db = Db::Postgres(crate::db::open_postgres(&format!("{head}/{name}")).await.unwrap(), false);
+        db.exec("create type mood as enum ('ok', 'meh'); create table t (id int primary key, m mood not null default 'ok', note text check (note <> '')); create index on t (note); create view v as select id from t; create sequence s").await.unwrap();
+        let expected = catalog(&mut db).await.unwrap();
+        db.close().await;
+        // Each side's messages, a type byte and a length that counts itself, read off the bytes as
+        // they pass: the client's first, its startup, has no type byte.
+        fn messages(pending: &mut Vec<u8>, bytes: &[u8], typed: &mut bool) -> Vec<u8> {
+            pending.extend_from_slice(bytes);
+            let mut kinds = Vec::new();
+            loop {
+                let at = usize::from(*typed);
+                let Some(length) = pending.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize) else { break };
+                if pending.len() < at + length {
+                    break;
+                }
+                if *typed {
+                    kinds.push(pending[0]);
+                }
+                pending.drain(..at + length);
+                *typed = true;
+            }
+            kinds
+        }
+        let authority = head.split_once("//").unwrap().1;
+        let (credentials, upstream) = authority.rsplit_once('@').map(|(c, h)| (format!("{c}@"), h.to_string())).unwrap_or((String::new(), authority.to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // How many answers the client waits on, and how many queries it sent while it waited on
+        // none: the first is the server's at startup, its first ReadyForQuery.
+        let (waiting, trips) = (Arc::new(AtomicIsize::new(1)), Arc::new(AtomicUsize::new(0)));
+        let (w, t) = (waiting.clone(), trips.clone());
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let ((mut client_in, mut client_out), (mut server_in, mut server_out)) = (client.into_split(), server.into_split());
+            // The server's answers are read as they come, so that it never waits on the proxy, and
+            // each is passed on 20 ms later, as one from across the internet is: a client that
+            // sends its reads at once has sent them all before the first comes back.
+            let (late, mut due) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = server_in.read(&mut buf).await {
+                    if late.send((tokio::time::Instant::now() + std::time::Duration::from_millis(20), buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+            let w2 = w.clone();
+            tokio::spawn(async move {
+                let (mut pending, mut typed) = (Vec::new(), true);
+                while let Some((at, bytes)) = due.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    for kind in messages(&mut pending, &bytes, &mut typed) {
+                        if kind == b'Z' {
+                            w2.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    if client_out.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (mut buf, mut pending, mut typed) = (vec![0; 1 << 16], Vec::new(), false);
+            while let Ok(n @ 1..) = client_in.read(&mut buf).await {
+                for kind in messages(&mut pending, &buf[..n], &mut typed) {
+                    if matches!(kind, b'Q' | b'S') && w.fetch_add(1, Ordering::SeqCst) <= 0 {
+                        t.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                if server_out.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut db = Db::Postgres(crate::db::open_postgres(&format!("postgres://{credentials}127.0.0.1:{port}/{name}?sslmode=disable")).await.unwrap(), false);
+        db.exec("set datestyle = 'SQL, DMY'; set search_path = pg_catalog").await.unwrap();
+        let before = trips.load(Ordering::SeqCst);
+        let lines = catalog(&mut db).await.unwrap();
+        let taken = trips.load(Ordering::SeqCst) - before;
+        let settings = db.rows("select current_setting('DateStyle') as d, current_setting('search_path') as p").await.unwrap();
+        db.close().await;
+        admin.exec(&format!("drop database {name} with (force)")).await.unwrap();
+        admin.close().await;
+        assert_eq!(lines, expected);
+        assert_eq!(taken, 2, "the catalog's reads took {taken} round trips");
+        assert_eq!((settings[0].text("d"), settings[0].text("p")), ("SQL, DMY", "pg_catalog"));
+    }
+
+    /// A MySQL catalog waits on the network three times whatever the schema holds: once for the
+    /// session's settings and the tables left out, once for its reads, and once for each table's and
+    /// view's own statement, which wait on the list of them; with a table left out (a gh-ost
+    /// changelog), read by an account that may not read the privilege tables. Through a proxy that
+    /// counts the client's queries, each a round trip, on the server `REYLO_TEST_MYSQL` names, and
+    /// skipped without it. The session's quoting is as it was after it, and the lines are a direct
+    /// connection's.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mysql_catalog_takes_three_round_trips() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let url = url.split_once('?').map_or(url.as_str(), |(u, _)| u).trim_end_matches('/').to_string();
+        let server = url.split_once("//").unwrap().1.split('/').next().unwrap().to_string();
+        let upstream = server.rsplit_once('@').map_or(server.clone(), |(_, h)| h.to_string());
+        let name = format!("reylo_catalog_trips_{}", std::process::id());
+        let base = if url.matches('/').count() > 2 { url.rsplit_once('/').unwrap().0.to_string() } else { url.clone() };
+        let mut admin = Db::Mysql(crate::db::open_mysql(&format!("{base}/mysql")).await.unwrap());
+        admin.exec(&format!("drop database if exists {name}")).await.unwrap();
+        admin.exec(&format!("create database {name}")).await.unwrap();
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("{base}/{name}")).await.unwrap());
+        db.exec("create table t (id int primary key, note varchar(20) check (note <> ''), key (note)) comment 'kept'; create table u (id int primary key, t_id int references t (id)); create view v as select id from t; create table _t_ghc (id int primary key) comment 'gh-ost changelog'").await.unwrap();
+        db.close().await;
+        // An account of the schema alone, which the privilege tables refuse.
+        let user = format!("reylo_trips_{}", std::process::id());
+        admin.exec(&format!("drop user if exists '{user}'@'%'")).await.unwrap();
+        admin.exec(&format!("create user '{user}'@'%' identified by 'trips'")).await.unwrap();
+        admin.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}:trips@{upstream}/{name}")).await.unwrap());
+        let expected = catalog(&mut db).await.unwrap();
+        db.close().await;
+        // The proxy: every byte passes as it is, and each command packet the client starts (a
+        // 3-byte length, sequence 0, then the command's byte: 3, a query) counts.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let q = queries.clone();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let ((mut client_in, mut client_out), (mut server_in, mut server_out)) = (client.into_split(), server.into_split());
+            tokio::spawn(async move {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = server_in.read(&mut buf).await {
+                    if client_out.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (mut buf, mut pending) = (vec![0; 1 << 16], Vec::<u8>::new());
+            while let Ok(n @ 1..) = client_in.read(&mut buf).await {
+                pending.extend_from_slice(&buf[..n]);
+                while pending.len() >= 4 {
+                    let length = usize::from(pending[0]) | usize::from(pending[1]) << 8 | usize::from(pending[2]) << 16;
+                    if pending.len() < 4 + length {
+                        break;
+                    }
+                    if pending[3] == 0 && length > 0 && pending[4] == 3 {
+                        q.fetch_add(1, Ordering::SeqCst);
+                    }
+                    pending.drain(..4 + length);
+                }
+                if server_out.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}:trips@127.0.0.1:{port}/{name}")).await.unwrap());
+        db.exec("set session sql_mode = 'ANSI_QUOTES,STRICT_TRANS_TABLES'").await.unwrap();
+        db.exec("set session sql_quote_show_create = 0").await.unwrap();
+        let before = queries.load(Ordering::SeqCst);
+        let lines = catalog(&mut db).await.unwrap();
+        let taken = queries.load(Ordering::SeqCst) - before;
+        let settings = db.rows("select @@session.sql_mode as m, @@session.sql_quote_show_create as q").await.unwrap();
+        db.close().await;
+        admin.exec(&format!("drop database {name}")).await.unwrap();
+        admin.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
+        admin.close().await;
+        assert_eq!(lines, expected);
+        assert!(lines.iter().any(|l| l == GRANTS_UNREAD) && !lines.iter().any(|l| l.contains("_t_ghc")), "{lines:?}");
+        assert_eq!(taken, 3, "the catalog's reads took {taken} round trips");
+        assert_eq!((settings[0].text("m"), settings[0].text("q")), ("ANSI_QUOTES,STRICT_TRANS_TABLES", "0"));
+    }
+
+    /// Statements sent together on MySQL answer each as it would alone: a statement that answers no
+    /// rows, a setting, and one that fails, whose error is its own and after which the rest still
+    /// run; on the server `REYLO_TEST_MYSQL` names, and skipped without it.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn statements_sent_together_on_mysql_answer_each_alone() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let url = url.split_once('?').map_or(url.as_str(), |(u, _)| u).trim_end_matches('/').to_string();
+        let base = if url.matches('/').count() > 2 { url.rsplit_once('/').unwrap().0.to_string() } else { url.clone() };
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("{base}/mysql")).await.unwrap());
+        let sqls: Vec<String> = ["select 1 as a", "set @reylo_together = 2", "select 1 as a from dual where false", "select no_such_column from dual", "select @reylo_together as b -- after a failure", "select 3 as c"].map(String::from).to_vec();
+        let answers = db.rows_each(&sqls, usize::MAX).await.unwrap();
+        db.close().await;
+        let shown: Vec<Result<Vec<Option<String>>, bool>> = answers.into_iter().map(|a| a.map(|rows| rows.iter().map(|r| r.first().map(String::from)).collect()).map_err(|e| e.message.contains("no_such_column"))).collect();
+        assert_eq!(shown, vec![Ok(vec![Some("1".into())]), Ok(vec![]), Ok(vec![]), Err(true), Ok(vec![Some("2".into())]), Ok(vec![Some("3".into())])]);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn statements_go_together_within_the_servers_packet() {
+        let sqls: Vec<String> = ["select 1", "select 22", "select 333"].map(String::from).to_vec();
+        // Each takes its text and the three bytes of the separator's lines.
+        assert_eq!(crate::db::together(&sqls, 11), 1);
+        assert_eq!(crate::db::together(&sqls, 23), 2);
+        assert_eq!(crate::db::together(&sqls, 1 << 20), 3);
+        // One larger than the packet still goes, alone, as it did before statements went together.
+        assert_eq!(crate::db::together(&sqls, 1), 1);
+    }
 
     #[test]
     fn a_mysql_views_body_is_read_past_its_name_and_its_column_list() {

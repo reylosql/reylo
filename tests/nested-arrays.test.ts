@@ -1,7 +1,8 @@
 // `allow_nested_arrays: true` in the project file: a Postgres array column typed at any depth.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { moduleTypes, reyloImport } from "../src/module-types.ts";
+import { moduleTypes } from "../src/module-types.ts";
+import { reyloImport } from "../src/query-module.ts";
 import { playResult } from "../src/play-result.ts";
 import type { Analysis } from "../src/engine.ts";
 
@@ -39,7 +40,8 @@ test("an array of a type the format structures as an array, such as bit or lseg,
     { name: "flags", nullable: false, type: arrayOf("_bit", bit) },
     { name: "segments", nullable: false, type: arrayOf("_lseg", lseg) },
     { name: "embeddings", nullable: false, type: arrayOf("public._vector", vector) },
-    { name: "doc", nullable: false, type: { kind: "json", label: "jsonb", content: { type: { kind: "struct", fields: [{ name: "flags", type: arrayOf("_bit", bit) }] } } } },
+    // A document holding a bit array, as Postgres writes it there: an array of each bit string's text.
+    { name: "doc", nullable: false, type: { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { flags: { type: "array", items: { type: ["string", "null"] } } }, required: ["flags"], additionalProperties: false } } },
     // `array[flags, flags]`: a level the statement builds over the column's array.
     { name: "stacked", nullable: false, type: { kind: "array", label: "_bit", element: { type: arrayOf("_bit", bit) } } },
   ];
@@ -58,7 +60,9 @@ test("reylo play types an array column as the type check does under allow_nested
 });
 
 test("an array column inside JSON a statement builds is typed at any depth under allow_nested_arrays", () => {
-  const built = { ...analysis, columns: [{ name: "doc", nullable: false, type: { kind: "json", label: "jsonb", content: { type: { kind: "struct", fields: [{ name: "cells", type: analysis.columns[0]!.type }] } } } }] } as unknown as Analysis;
+  // A document holding an int4 array column, as Postgres writes it there.
+  const cells = { type: "array", items: { anyOf: [{ type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 }, { type: "null" }] } };
+  const built = { ...analysis, columns: [{ name: "doc", nullable: false, type: { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { cells }, required: ["cells"], additionalProperties: false } } }] } as unknown as Analysis;
   assert.match(moduleTypes("", built, "postgres", undefined, true).row, /cells: \(number \| null\)\[\]/);
   const nested = moduleTypes("", built, "postgres", undefined, true, ".reylo.yaml", {}, true);
   assert.match(nested.row, /cells: NestedArray<number \| null>/);

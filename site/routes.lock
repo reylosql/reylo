@@ -1,5 +1,7 @@
 /
 /blog
+/blog/reylo-0-10-0
+/blog/reylo-0-11-0
 /blog/reylo-0-8-0
 /blog/reylo-0-8-1
 /blog/reylo-0-8-2
@@ -23,6 +25,7 @@
 /docs/configuration
 /docs/d1
 /docs/deployment
+/docs/drizzle
 /docs/durable-objects
 /docs/faq
 /docs/fly
@@ -32,6 +35,10 @@
 /docs/migrate
 /docs/migrate/cli
 /docs/migrate/compare
+/docs/migrate/dialects
+/docs/migrate/mysql
+/docs/migrate/postgres
+/docs/migrate/sqlite
 /docs/migrate/usage
 /docs/mysql
 /docs/neon
@@ -41,13 +48,16 @@
 /docs/prisma
 /docs/railway
 /docs/render
+/docs/reylo/cli
 /docs/rust
 /docs/sqlite
+/docs/sqlserver
 /docs/supabase
 /docs/turso
 /docs/typedefs
 /docs/typescript
 /docs/vercel
+/drizzle
 /duckdb
 /durable-objects
 /faq

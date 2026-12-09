@@ -1,4 +1,4 @@
--- loses data: t.s becomes a generated column, which replaces its values with the expression's
+-- loses data: t.s changes to a generated column, which replaces its values with the expression's
 alter table t
   drop column g,
   drop column s,

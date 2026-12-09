@@ -7,7 +7,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { exportName, generate, sqlFiles } from "../src/generate.ts";
+import { gather, generate, GENERATE_TYPESCRIPT_USAGE } from "../src/generate.ts";
+import { PLAY_USAGE } from "../src/play.ts";
+import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const CLI = join(ROOT, "src", "cli.ts");
@@ -62,23 +64,39 @@ test("an export is named after its file in camelCase", () => {
   assert.equal(exportName("__"), undefined);
 });
 
-test("the files a path names: a file, a directory searched, or a glob", () => {
-  const root = project({ "src/a.sql": "", "src/users/get.sql": "", "src/posts/list.SQL": "", "src/users/notes.md": "", "src/target/skip.sql": "", "src/.hidden/skip.sql": "", "src/.server/kept.sql": "", "other/x.sql": "" });
-  const names = (found: string[] | string) => (typeof found === "string" ? found : found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")));
-  assert.deepEqual(names(sqlFiles("src", root)), ["src/.server/kept.sql", "src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  // A glob's wildcard matches no hidden directory, as a shell's does.
-  assert.deepEqual(names(sqlFiles("src/**/*.sql", root)), ["src/a.sql", "src/posts/list.SQL", "src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("src/u*", root)), ["src/users/get.sql"]);
-  assert.deepEqual(names(sqlFiles("other/x.sql", root)), ["other/x.sql"]);
-  assert.equal(sqlFiles("nowhere", root), "nowhere does not exist");
-  // A glob the Rust generator would refuse is refused, rather than matching nothing.
-  assert.equal(sqlFiles("src/[bad", root), "src/[bad is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[!]", root), "src/[!] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/[a/*.sql]", root), "src/[a/*.sql] is not a glob Reylo reads: invalid range pattern");
-  assert.equal(sqlFiles("src/***/*.sql", root), "src/***/*.sql is not a glob Reylo reads: wildcards are either regular `*` or recursive `**`");
-  assert.equal(sqlFiles("src/a**.sql", root), "src/a**.sql is not a glob Reylo reads: recursive wildcards must form a single path component");
-  assert.deepEqual(names(sqlFiles("src/[a]*.sql", root)), ["src/a.sql"]);
-  assert.deepEqual(names(sqlFiles("**/x.sql", root)), ["other/x.sql"]);
+test("a .sql file's module declares its query under the name its export takes, else as query", () => {
+  assert.equal(queryName("/app/queries/list_todos.sql"), "listTodos");
+  assert.equal(queryName("C:\\app\\get-user.sql"), "getUser");
+  assert.equal(queryName("list users.v2.sql"), "listUsersV2");
+  // No name, a reserved word, or a value the module declares beside the query.
+  for (const file of ["1_init.sql", "é.sql", "_.sql", "delete.sql", "default.sql", "sql.sql", "raw.sql", "params.sql"]) assert.equal(queryName(file), "query", file);
+});
+
+test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", () => {
+  type Table = { tree: string[]; links: Record<string, string>; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
+  const table: Table = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
+  // A `[` in the directory the paths are read from is a character, never a glob's.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-file-cases-[x]-")));
+  for (const file of table.tree) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), "select 1");
+  }
+  const git = (at: string, ...args: string[]) => assert.equal(spawnSync("git", ["-C", at, ...args]).status, 0, `git ${args.join(" ")}`);
+  // Each repository with no excludes but its own, whatever the machine's git configuration says.
+  for (const repository of ["", ...table.repositories]) {
+    git(join(root, repository), "init", "-q");
+    git(join(root, repository), "config", "core.excludesFile", join(root, "no-excludes"));
+  }
+  // A junction on Windows, which needs no privilege and reads as a link.
+  for (const [link, target] of Object.entries(table.links)) symlinkSync(target, join(root, link), process.platform === "win32" ? "junction" : "dir");
+  for (const [at, text] of Object.entries(table.gitignore)) writeFileSync(join(root, at, ".gitignore"), text);
+  for (const file of table.tracked) git(root, "add", "-f", file);
+  for (const submodule of table.submodules) git(root, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${submodule}`);
+  for (const { case: name, paths, ...want } of table.cases) {
+    const found = gather(paths, root);
+    const got = Array.isArray(found) ? { files: found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")) } : { error: found.errors };
+    assert.deepEqual(got, want, name);
+  }
 });
 
 test("reylo generate typescript writes one module that type-checks with no content mapper and runs with no build step", async () => {
@@ -111,12 +129,38 @@ test("reylo generate typescript writes one module that type-checks with no conte
   // The statement's leading comment documents its export, as it does an import's.
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = reylo\.defineSqliteQuery\(\{\n  sql: /);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
+  // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
+  assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
+  assert.match(text, /\n  interface StandardQuery \{ readonly query: \{ readonly columns: readonly \[\{ readonly name: "id"; decode\(value: [^)]*\): number \}/);
   assert.equal(typecheck(root), "");
   const run = spawnSync(process.execPath, [join(root, "src", "main.ts")], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql" });
   // A second run writes nothing.
   assert.deepEqual(reylo(root, ["generate", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+});
+
+test("reylo generate typescript writes the drivers the package it is written into declares, or js.drivers names", () => {
+  const sql = { "src/delete_session.sql": "delete from sessions where id = :id\n" };
+  const schema = "create table sessions (id text primary key not null, expires_at integer not null)";
+  const drivers = (root: string) => {
+    const r = reylo(root, ["generate", "typescript", "src", "--out", "src/queries.ts"]);
+    assert.equal(r.status, 0, r.err);
+    return /\n  drivers: \[([^\]]*)\],\n/.exec(readFileSync(join(root, "src", "queries.ts"), "utf8"))?.[1];
+  };
+  // A Worker that declares no SQLite driver but Cloudflare's: those with no package stay, and no other.
+  const worker = project(sql, { sqlite: schema });
+  writeFileSync(join(worker, "package.json"), JSON.stringify({ type: "module", devDependencies: { wrangler: "*" } }));
+  assert.equal(drivers(worker), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.d1Driver");
+  // js.drivers names them outright.
+  writeFileSync(join(worker, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
+  assert.equal(drivers(worker), "reylo.d1Driver");
+  // A package that declares nothing passes every driver, as a bundle of it would.
+  const bare = project(sql, { sqlite: schema });
+  assert.equal(drivers(bare)?.split(", ").length, 12);
+  // A package.json that names a driver narrows it as a bundle's does.
+  writeFileSync(join(bare, "package.json"), JSON.stringify({ type: "module", dependencies: { "@libsql/client": "*" } }));
+  assert.equal(drivers(bare), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.libsqlDriver, reylo.d1Driver");
 });
 
 test("reylo generate typescript writes nothing where a name is taken twice or reserved, a statement fails, or the file is not its own", async () => {
@@ -198,4 +242,8 @@ test("Postgres: a codec's library is found where the module imports it, not only
     await closeSessions();
     await drop();
   }
+});
+
+test("the help reylo generate typescript and reylo play print fits 80 columns, as the native commands' does", () => {
+  for (const help of [GENERATE_TYPESCRIPT_USAGE, PLAY_USAGE]) for (const line of help.split("\n")) assert.ok([...line].length <= 80, `${JSON.stringify(line)} is wider than 80 columns`);
 });

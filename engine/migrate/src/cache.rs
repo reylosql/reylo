@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 21;
+const READER: u32 = 24;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -234,7 +234,7 @@ impl Cache {
         let target = match d {
             Dialect::Sqlite if crate::libsql::is_url(url) => crate::libsql::identity(url),
             Dialect::Sqlite => crate::db::sqlite_path(url, root),
-            _ => crate::redact(url),
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => crate::redact(url),
         };
         // MySQL has no copy of a database to start from.
         let copies = matches!(d, Dialect::Postgres | Dialect::Sqlite) && !texts.iter().any(|t| SESSION_STATE.iter().any(|r| r.is_match(t)));
@@ -301,7 +301,7 @@ impl Cache {
                 (0..keys.len()).filter(|&i| have.contains(&names[i])).collect()
             }
             (Dialect::Sqlite, _) => (0..keys.len()).filter(|&i| self.sqlite_file(&keys[i]).exists()).collect(),
-            _ => vec![],
+            (Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver, _) => vec![],
         };
         found.reverse();
         Ok(found)
@@ -348,7 +348,7 @@ impl Cache {
                 touch(&file);
                 Some(Shadow { db: Db::Sqlite(to), name: ":memory:".into() })
             }
-            Dialect::Mysql => None,
+            Dialect::Mysql | Dialect::Sqlserver => None,
         }
     }
 
@@ -380,7 +380,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Ok(shadow)
             }
-            Dialect::Mysql => Ok(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Ok(shadow),
         }
     }
 
@@ -417,7 +417,7 @@ impl Cache {
                 self.save_sqlite(&shadow, key);
                 Some(shadow)
             }
-            Dialect::Mysql => Some(shadow),
+            Dialect::Mysql | Dialect::Sqlserver => Some(shadow),
         }
     }
 
@@ -461,21 +461,20 @@ impl Cache {
 async fn server_state(server: &mut Server) -> Result<String, Error> {
     match server {
         Server::Postgres { admin, create, settings, privileges, copy_privileges, extensions, leave, environment, environment_role, owned, schema_grants, copy_schema_grants, platform_privileges, platform_schema_grants, publication, began_extensions, .. } => {
-            // The server and its settings as a session sees them, the roles a grant may name, the
-            // extensions a migration may create, and template1, which a new shadow is a copy of: a
-            // change to it moves its counters of rows written.
+            // The server and its settings as a session sees them, the roles a grant may name, and the
+            // extensions a migration may create. A new shadow is a copy of template0, which nothing
+            // changes, with what `create` says.
             let rows = pg_rows(
                 admin,
                 "select version() as version, current_user as role,
                   (select string_agg(name || '=' || setting, E'\\n' order by name) from pg_settings) as settings,
                   (select string_agg(concat_ws(':', rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls), E'\\n' order by rolname) from pg_roles) as roles,
                   (select string_agg(format('%s>%s:%s', roleid::regrole, member::regrole, admin_option), E'\\n' order by roleid::regrole::text, member::regrole::text) from pg_auth_members) as members,
-                  (select string_agg(name || ' ' || coalesce(default_version, ''), E'\\n' order by name) from pg_available_extensions) as extensions,
-                  (select concat_ws(':', tup_inserted, tup_updated, tup_deleted, stats_reset) from pg_stat_database where datname = 'template1') as template",
+                  (select string_agg(name || ' ' || coalesce(default_version, ''), E'\\n' order by name) from pg_available_extensions) as extensions",
             )
             .await?;
             let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
-            let mut out = ["version", "role", "settings", "roles", "members", "extensions", "template"].map(|k| r.text(k).to_string()).join("\n\x1f");
+            let mut out = ["version", "role", "settings", "roles", "members", "extensions"].map(|k| r.text(k).to_string()).join("\n\x1f");
             out.push_str(&format!("\n\x1fcreate {create}\n\x1fsettings {}\n\x1fprivileges {copy_privileges} {}", settings.join("\n"), privileges.join("\n")));
             let copied: Vec<String> = extensions.iter().filter(|(e, _)| !leave.contains(&e.to_lowercase())).map(|(e, s)| format!("{e} {s}")).collect();
             out.push_str(&format!("\n\x1fextensions {}\n\x1fschema grants {copy_schema_grants} {}\n\x1fenvironment {} {}", copied.join("\n"), schema_grants.join("\n"), environment_role.as_deref().unwrap_or_default(), environment.join("\n")));
@@ -493,6 +492,10 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let globals: Vec<String> = globals.into_iter().filter(|(k, _)| !k.starts_with("gtid_")).map(|(k, v)| format!("{k}={v}")).collect();
             let users: Vec<String> = users.into_iter().map(|(u, h)| format!("{u}@{h}")).collect();
             Ok(format!("{v}\n\x1f{u}\n\x1f{who}\n\x1f{}\n\x1f{}\n\x1f{defaults:?}", globals.join("\n"), users.join("\n")))
+        }
+        Server::Sqlserver { admin, collation, level, .. } => {
+            let rows = crate::db::sqlserver_state(admin).await?;
+            Ok(format!("{rows}\n\x1f{collation:?}\n\x1f{level:?}"))
         }
         Server::Sqlite { libsql: true, .. } => {
             let mut db = crate::libsql_local::Local::memory()?;
@@ -554,6 +557,13 @@ pub(crate) async fn snapshot(db: &mut Db) -> Result<String, Error> {
             };
             out.push(format!("{users} {} {}", r.text("who"), r.text("db")));
             Ok(out.join("\n"))
+        }
+        Dialect::Sqlserver => {
+            // The session's SET options, its user and database, and the temporary tables it holds.
+            let rows = db
+                .rows("select concat_ws(' ', @@options, user_name(), db_name(), @@lock_timeout, @@textsize, (select count(*) from tempdb.sys.objects where name like N'#%' and object_id = object_id(N'tempdb..' + name))) as s")
+                .await?;
+            Ok(rows.first().map(|r| r.text("s").to_string()).unwrap_or_default())
         }
         Dialect::Sqlite => {
             // `foreign_keys` is set by every migration's run itself, before it and after it.
@@ -879,7 +889,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "57b59338036d";
+    const READER_CODE: &str = "8aceb964a817";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

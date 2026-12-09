@@ -1,0 +1,9 @@
+chained.sql: at_most_one (id: uuid) -> { id: uuid }
+chained_cross.sql: many (id: uuid) -> { id: uuid }
+chained_join.sql: at_most_one (id: uuid) -> { id: uuid }
+chained_limit_two.sql: many () -> { id: uuid } key (id)
+column_list_duplicate_names.sql: many () -> { id: int8 } key (id)
+column_list_duplicate_names_row.sql: many () -> { id: int8 } key (id)
+insert_chained.sql: at_most_one (id: uuid) -> { id: uuid }
+recursive.sql: many (id: uuid) -> { id: uuid }
+update_from_cte.sql: at_most_one (id: int8) -> { old_tier: int4, new_tier: int4 }

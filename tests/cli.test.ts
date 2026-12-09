@@ -113,7 +113,7 @@ test("the migration commands and reylo run are the binary's, with their output a
     assert.equal(out.exit, 2);
     assert.match(out.error, /^reylo (migrate|db)/);
   }
-  for (const [args, said] of [[["db", "reset", "--force"], /reset doesn't take --force/], [["db", "wipe", "--drop", "users"], /wipe doesn't take --drop/], [["migrate", "dev", "--drop", "users.a"], /dev doesn't take --drop/], [["migrate", "deploy", "--schema", "x"], /deploy doesn't take --schema/], [["migrate", "deploy", "-f", "x.sql"], /deploy doesn't take --file/], [["migrate", "deploy", "dev"], /deploy doesn't take dev/], [["migrate", "new", "a", "b"], /new doesn't take b/], [["run", "--bogus", "select 1"], /run doesn't take --bogus/], [["migrate", "dev", "--dir", "db"], /dev doesn't take --dir/], [["migrate", "status", "--offline"], /status doesn't take --offline/], [["migrate", "dev", "--dry-run"], /dev doesn't take --dry-run/], [["migrate", "history", "push", "--watch"], /history push doesn't take --watch/]] as const) {
+  for (const [args, said] of [[["db", "reset", "--force"], /reset doesn't take --force/], [["db", "wipe", "--drop", "users"], /wipe doesn't take --drop/], [["migrate", "dev", "--drop", "users.a"], /dev doesn't take --drop/], [["migrate", "deploy", "--schema", "x"], /deploy doesn't take --schema/], [["migrate", "deploy", "-f", "x.sql"], /deploy doesn't take --file/], [["migrate", "deploy", "dev"], /deploy doesn't take dev/], [["migrate", "new", "a", "b"], /new doesn't take b/], [["migrate", "new", "a", "--strict-checks", "--no-strict-checks"], /not both/], [["migrate", "deploy", "--no-strict-checks"], /deploy doesn't take --no-strict-checks/], [["run", "--bogus", "select 1"], /run doesn't take --bogus/], [["migrate", "dev", "--dir", "db"], /dev doesn't take --dir/], [["migrate", "status", "--offline"], /status doesn't take --offline/], [["migrate", "dev", "--dry-run"], /dev doesn't take --dry-run/], [["migrate", "history", "push", "--watch"], /history push doesn't take --watch/]] as const) {
     const r = reylo(root, [...args]);
     assert.equal(r.status, 2, args.join(" "));
     assert.match(r.err, said);
@@ -129,7 +129,7 @@ test("reylo migrate init starts a project, and needs nothing in the project file
   assert.match(refused.err, /no reylo\/ directory here: start one with reylo migrate init, or set dir in \.reylo\.yaml/);
   const init = reylo(root, ["migrate", "init"]);
   assert.equal(init.status, 0, init.err + init.out);
-  assert.match(init.out, /^✓ Started reylo\/ from \S+\n  reylo\/\n  ├── schema\.sql +this database's schema\n  ├── migrations\/\n  │   └── init\.sql +the same, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n$/);
+  assert.match(init.out, /^✓ Initialized reylo\/ from \S+\n  reylo\/\n  ├── schema\.sql +this database's schema\n  ├── migrations\/\n  │   └── init\.sql +same schema, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n$/);
   assert.equal(existsSync(join(root, ".reylo.yaml")), false);
   // With no more than that, every command runs on it.
   for (const args of [["migrate", "status"], ["migrate", "deploy", "--dry-run"], ["migrate", "deploy"], ["migrate", "history", "push"], ["migrate", "history", "pull"], ["db", "introspect"]]) {
@@ -149,7 +149,79 @@ test("reylo migrate init starts a project, and needs nothing in the project file
   rmSync(join(root, ".reylo.yaml"));
   const again = reylo(root, ["migrate", "init"]);
   assert.equal(again.status, 1);
-  assert.match(again.out, /^✗ This project has started already \(reylo\/schema\.sql exists\)\n/);
+  assert.match(again.out, /^✗ This project is already initialized \(reylo\/schema\.sql exists\)\n/);
+});
+
+test("a schema migrate.schema declares takes schema.sql's place, its commands run by every command but a deploy", () => {
+  const root = project();
+  mkdirSync(join(root, "schema"));
+  writeFileSync(join(root, "schema", "tables.sql"), "create table users (id integer primary key, name text not null);\n");
+  writeFileSync(join(root, "schema", "generated.sql"), "");
+  // The command leaves a mark, so that a deploy is seen to run none.
+  // Each command reads the same on Windows, whose $(…) runs in Reylo's own shell.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(echo ran > ran && cat schema/tables.sql schema/generated.sql)\n");
+  const ran = join(root, "ran");
+  const init = reylo(root, ["migrate", "init"]);
+  assert.equal(init.status, 0, init.err + init.out);
+  assert.match(init.out, /^✓ Initialized reylo\/ from \S+\n  reylo\/\n  ├── migrations\/\n  │   └── init\.sql +same schema, recorded as run here\n  └── reylo\.lock +the order the migrations run in\n/);
+  assert.match(init.out, /The schema migrate\.schema names isn't checked against init\.sql yet/);
+  assert.ok(!existsSync(join(root, "reylo", "schema.sql")), "init writes no schema.sql beside the declared one");
+  assert.ok(!existsSync(ran), "init doesn't read the schema");
+  // A change the command's output makes is the next migration's.
+  writeFileSync(join(root, "schema", "generated.sql"), "create table posts (id integer primary key, title text not null);\n");
+  const created = reylo(root, ["migrate", "new", "add_posts"]);
+  assert.equal(created.status, 0, created.err + created.out);
+  const [file] = readdirSync(join(root, "reylo", "migrations")).filter((f) => f.endsWith("_add_posts.sql"));
+  assert.match(readFileSync(join(root, "reylo", "migrations", file!), "utf8"), /create table posts/i);
+  const dev = reylo(root, ["migrate", "dev"]);
+  assert.equal(dev.status, 0, dev.err + dev.out);
+  const status = reylo(root, ["migrate", "status"]);
+  assert.equal(status.status, 0, status.err + status.out);
+  assert.match(status.out, /The migrations match migrate\.schema/);
+  // A schema ahead of its migrations is the dry run's to refuse; a deploy runs no command, and runs.
+  writeFileSync(join(root, "schema", "generated.sql"), "create table posts (id integer primary key, title text not null, body text);\n");
+  rmSync(ran);
+  const deploy = reylo(root, ["migrate", "deploy"]);
+  assert.equal(deploy.status, 0, deploy.err + deploy.out);
+  assert.ok(!existsSync(ran), "a deploy runs no command of migrate.schema's");
+  const dry = reylo(root, ["migrate", "deploy", "--dry-run"]);
+  assert.equal(dry.status, 1, dry.err + dry.out);
+  assert.match(dry.out, /The schema is ahead of the migrations/);
+  assert.ok(existsSync(ran));
+  // The schema has one source: a schema.sql beside the key is refused by every command.
+  writeFileSync(join(root, "reylo", "schema.sql"), "");
+  const both = reylo(root, ["migrate", "status"]);
+  assert.notEqual(both.status, 0);
+  assert.match(both.err + both.out, /\.reylo\.yaml sets migrate\.schema, and reylo\/schema\.sql is here too/);
+  rmSync(join(root, "reylo", "schema.sql"));
+  // A command that fails, or prints nothing, is said so, by the key that runs it.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/missing.sql)\n");
+  const failed = reylo(root, ["migrate", "new", "x"]);
+  assert.equal(failed.status, 1);
+  assert.match(failed.err + failed.out, /"migrate\.schema" runs `cat schema\/missing\.sql`, which exited with code 1/);
+  writeFileSync(join(root, "schema", "empty.sql"), "");
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/empty.sql)\n");
+  const empty = reylo(root, ["migrate", "new", "x"]);
+  assert.match(empty.err + empty.out, /which printed nothing/);
+  // A schema of no SQL, as a variable set empty makes, is refused rather than read as dropping every table.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: ${SCHEMA_SQL:-}\n");
+  const blank = reylo(root, ["migrate", "new", "x"]);
+  assert.equal(blank.status, 1);
+  assert.match(blank.err + blank.out, /"migrate\.schema" declares no SQL/);
+});
+
+test("a deploy holds a migrate.schema of plain SQL to the lock, as it holds schema.sql", () => {
+  const root = project();
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: create table users (id integer primary key, name text not null);\n");
+  for (const args of [["migrate", "init"], ["migrate", "dev"]]) {
+    const r = reylo(root, args);
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.err}${r.out}`);
+  }
+  // A table added to the schema with no migration is refused, as an edit to schema.sql is.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: |\n    create table users (id integer primary key, name text not null);\n    create table posts (id integer primary key);\n");
+  const deploy = reylo(root, ["migrate", "deploy"]);
+  assert.equal(deploy.status, 1, deploy.err + deploy.out);
+  assert.match(deploy.out, /The schema changed since the lock was written/);
 });
 
 /** Every command that reads or writes the lock. */
@@ -172,7 +244,7 @@ test("every command that reads or writes the lock refuses it under its old name,
   for (const args of LOCK_COMMANDS) {
     const r = reylo(root, args);
     assert.equal(r.status, 1, `${args.join(" ")}: ${r.err}${r.out}`);
-    assert.match(r.out, /^✗ The lock's old name is reylo\/reylo-lock\.yaml: it is reylo\/reylo\.lock now\n[\s\S]*\n  Rename it:\n    git mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n\nNothing was changed\.\n$/, args.join(" "));
+    assert.match(r.out, /^✗ The lock still has its old name, reylo\/reylo-lock\.yaml\n[\s\S]*\n  Rename it in git:\n    git mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n  Rename it in jj:\n    mv reylo\/reylo-lock\.yaml reylo\/reylo\.lock\n\nNothing was changed\.\n$/, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
   const json = JSON.parse(reylo(root, ["migrate", "deploy", "--json"]).out) as { ok: boolean; problems: { code: string; fixes: { commands: string[] }[] }[] };
@@ -191,7 +263,7 @@ test("every command that reads or writes the lock refuses a project that holds i
   for (const args of LOCK_COMMANDS) {
     const r = reylo(root, args);
     assert.equal(r.status, 1, `${args.join(" ")}: ${r.err}${r.out}`);
-    assert.match(r.out, /^✗ Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock are here\n[\s\S]*\n    git rm reylo\/reylo-lock\.yaml\n\nNothing was changed\.\n$/, args.join(" "));
+    assert.match(r.out, /^✗ Both reylo\/reylo-lock\.yaml and reylo\/reylo\.lock exist\n[\s\S]*\n    git rm reylo\/reylo-lock\.yaml\n  Delete reylo\/reylo-lock\.yaml in jj:\n    rm reylo\/reylo-lock\.yaml\n\nNothing was changed\.\n$/, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
   assert.equal((JSON.parse(reylo(root, ["migrate", "status", "--json"]).out) as { problems: { code: string }[] }).problems[0]!.code, "lock-old-name");
@@ -215,12 +287,12 @@ test("reylo migrate init starts no project in the home directory, and passes ove
 test("reylo generate names its generators, and needs the file to write", () => {
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.out, /^Usage: reylo generate <generator> .* --out <file>\n/);
+  assert.match(bare.out, /^Usage: reylo generate \[<name>\] [^]*?\[--url <url>\]\n {7}reylo generate [^]*?-- <command> \[<args>\.\.\.\]\n {7}reylo generate <typescript \| rust-sqlx>[^]*? --out <file>\n/);
   assert.match(bare.out, /\n  typescript {2,}/);
   assert.match(bare.out, /\n  rust-sqlx {2,}/);
   const unknown = reylo(project(), ["generate", "kotlin"]);
   assert.equal(unknown.status, 2);
-  assert.equal(unknown.err, "reylo generate: no generator kotlin: there are typescript and rust-sqlx (reylo generate --help)\n");
+  assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript or rust-sqlx (reylo generate --help)\n");
   const out = reylo(project(), ["generate", "rust-sqlx", "."]);
   assert.equal(out.status, 2);
   assert.equal(out.err, "reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)\n");
@@ -239,7 +311,7 @@ test("reylo play is the playground's server, in JavaScript", () => {
 test("the reylo command names a binary it cannot find", () => {
   const missing = reylo(project(), ["--version"], { env: { REYLO_ENGINE_PATH: join(tmpdir(), "no-such-reylo") } });
   assert.equal(missing.status, 1);
-  assert.match(missing.err, /^reylo: REYLO_ENGINE_PATH names .*no-such-reylo, which does not exist/);
+  assert.match(missing.err, /^reylo: REYLO_ENGINE_PATH names .*no-such-reylo, which doesn't exist/);
 });
 
 test("a signal that stops the reylo command stops the binary, and the command reports it as a shell does", { skip: process.platform === "win32" && "Windows has no signals to pass on" }, async () => {

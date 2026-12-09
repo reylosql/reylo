@@ -5,10 +5,12 @@
 //! One type reads two ways, by where the value stands. A value the caller decodes itself (a
 //! result column, a parameter) takes the caller's representation: `int8` as a digit string
 //! unless [`SchemaOptions::int8_as_number`], `numeric` as a string, `bytea` as base64. A value
-//! the database already serialized into a JSON document ([`SchemaOptions::in_json`], and every
-//! field of an `Object` or item of a `List`) takes the database's: `int8` and `numeric` as JSON
-//! numbers, `bytea` as its own `\x…` hex.
+//! the database already serialized into a JSON document ([`SchemaOptions::in_json`]) is the JSON
+//! that database's writer wrote ([`written`]): on Postgres `int8` and `numeric` as JSON numbers
+//! and `bytea` as its own `\x…` hex, on MySQL a `DATETIME` with a space and binary data as
+//! `base64:type15:…`.
 
+use crate::dialect::Dialect;
 use crate::types::{Field, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
 use serde_json::{json, Map, Value};
 
@@ -18,8 +20,9 @@ pub struct SchemaOptions {
     /// `int8` as a JSON number rather than a digit string where the caller decodes it (a
     /// host's `encoding.int8: number`). Inside a JSON document it is a number either way.
     pub int8_as_number: bool,
-    /// The value is inside a JSON document the database wrote.
-    pub in_json: bool,
+    /// The value is inside a JSON document this database wrote, whose writer writes each value
+    /// its own way.
+    pub in_json: Option<Dialect>,
     /// The value is one the caller passes (a parameter), not one the database returns: an
     /// array's elements are then non-null unless the statement says otherwise, where a result's
     /// may be null unless the statement shows they are not.
@@ -27,12 +30,14 @@ pub struct SchemaOptions {
 }
 
 impl SchemaOptions {
-    /// A value inside a JSON document, where `int8_as_number` has nothing to decide.
-    pub const IN_JSON: SchemaOptions = SchemaOptions { int8_as_number: false, in_json: true, input: false };
+    /// A value inside a JSON document `dialect` wrote, where `int8_as_number` has nothing to decide.
+    pub const fn in_json(dialect: Dialect) -> SchemaOptions {
+        SchemaOptions { int8_as_number: false, in_json: Some(dialect), input: false }
+    }
 
     /// A value the caller decodes itself: a result column, a parameter.
     pub fn wire(int8_as_number: bool) -> SchemaOptions {
-        SchemaOptions { int8_as_number, in_json: false, input: false }
+        SchemaOptions { int8_as_number, in_json: None, input: false }
     }
 
     /// The same options for a value the caller passes.
@@ -40,10 +45,17 @@ impl SchemaOptions {
         SchemaOptions { input: true, ..self }
     }
 
-    /// The same options for a value inside a JSON document.
+    /// The same options for a value inside a JSON document: one Postgres wrote, unless the value
+    /// stands in a document another database wrote.
     pub fn inside_json(self) -> SchemaOptions {
-        SchemaOptions { in_json: true, ..self }
+        SchemaOptions { in_json: Some(self.in_json.unwrap_or(Dialect::Postgres)), ..self }
     }
+}
+
+/// The JSON Schema of the JSON `dialect` writes for a document a statement built, of `content`:
+/// each value inside it as that database's JSON writer writes it.
+pub fn written(content: &Slot, dialect: Dialect) -> Value {
+    slot_schema(content, SchemaOptions::in_json(dialect))
 }
 
 /// The schema admitting null as well: a bare `type` becomes the two-member list, unless it is
@@ -87,8 +99,7 @@ fn bare_name(ty: &Type) -> &str {
 /// vector, a geometric type, a network address) and built-in system types, and the extensions'
 /// on Neon and Supabase (PostGIS's others, cube, seg, isn, intarray, h3, hll, ip4r, pgx_ulid,
 /// prefix, rdkit, roaringbitmap, semver, unit, VectorChord). An extension's type named nowhere
-/// here may have a cast to JSON, so inside a document it is any JSON value. The same list in
-/// src/in-document.ts, which tests/render.test.ts holds to this one.
+/// here may have a cast to JSON, so inside a document it is any JSON value.
 pub const POSTGRES_TEXT_IN_JSON: &[&str] = &[
     "bit", "varbit", "vector", "halfvec", "sparsevec", "point", "line", "lseg", "box", "path", "polygon", "circle", "inet", "cidr", "money", "tsvector", "tsquery", "regclass", "regtype", "ltree", "lquery", "ltxtquery",
     "oid", "pg_lsn", "jsonpath", "xid", "xid8", "oid8", "regdatabase", "regproc", "regprocedure", "regoper", "regoperator", "regnamespace", "regrole", "regcollation", "regconfig", "regdictionary",
@@ -103,7 +114,7 @@ pub const POSTGRES_TEXT_IN_JSON: &[&str] = &[
 /// names. A built-in structure (a geometric type, a bit string, a network address) is known by its
 /// own label, which a type of another schema never has, since the engine qualifies one: a composite
 /// of the user's named `public.point` is an object of its fields there. An extension's type is known
-/// by its name in whatever schema it was created in. The loader's in src/in-document.ts, `postgresInJson`.
+/// by its name in whatever schema it was created in.
 pub fn postgres_text_in_json(ty: &Type) -> bool {
     let name = bare_name(ty);
     match &ty.kind {
@@ -130,9 +141,11 @@ fn nothing() -> Value {
     json!({"not": {}})
 }
 
-/// A value the database writes as its text, where its own JSON form is a string too.
+/// A value the database writes as its text, where its own JSON form is a string too. A note of
+/// the engine's on what a database wrote goes in `$comment`, which JSON Schema keeps for notes
+/// to a schema's readers, and `description` holds the comment the database keeps on a column.
 fn text_of(ty: &Type) -> Value {
-    json!({"type": "string", "description": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})
+    json!({"type": "string", "$comment": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})
 }
 
 /// An I-Regexp (RFC 9485), which matches a whole value, as the ECMAScript expression JSON Schema's
@@ -199,57 +212,306 @@ fn non_finite(infinity: bool, nan: bool) -> Vec<&'static str> {
     out
 }
 
+/// What `dialect` writes inside a JSON document for a value of `ty`, where that is no structure
+/// the writer walks, or none where the value is one, or is the same JSON a caller's would be: an
+/// array, a row, a tuple, an enum, a union, a table and a document answer for their parts.
+fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
+    match dialect {
+        Dialect::Postgres => match &ty.kind {
+            // A type the format structures, a geometric type among them, or one Postgres has no
+            // cast to JSON for: its text.
+            _ if postgres_text_in_json(ty) => Some(text_of(ty)),
+            // An hstore is an object of its keys, each value text or null.
+            Kind::Map(_) if bare_name(ty) == "hstore" => Some(json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}})),
+            // PostGIS writes a geometry through its cast to JSON, as GeoJSON.
+            Kind::Geometry(_) if bare_name(ty) == "geometry" => Some(geojson()),
+            // A row whose columns were not read (a subquery's): an object of them.
+            Kind::Opaque if bare_name(ty) == "record" => Some(json!({"type": "object"})),
+            // An extension's type of no form the engine knows, which may have a cast to JSON, and a
+            // tagged union, which no Postgres type is: any JSON value.
+            Kind::Opaque | Kind::Geometry(_) | Kind::Map(_) => Some(json!({"$comment": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})),
+            Kind::TaggedUnion(_) => Some(json!({})),
+            // JSON has no number for a non-finite value, which Postgres writes as text.
+            Kind::Float(f) => Some(beside_text(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }}), non_finite(f.infinity, f.nan))),
+            Kind::Decimal(d) => Some(beside_text(json!({"type": "number", "format": "decimal"}), non_finite(d.infinity, d.nan))),
+            Kind::Bytes(_) if !matches!(bare_name(ty), "macaddr" | "macaddr8") => Some(json!({"type": "string", "format": "hex"})),
+            // A date or a timestamp in XSD's style, its year of four digits or more and ` BC` after
+            // one before the year 1, its fraction where it isn't zero, an offset in hours and
+            // minutes and its seconds where they aren't zero (its hours in three digits as far as a
+            // POSIX zone's summer reaches, `+168:59`); an infinity as its text; a time as its
+            // type's text; a UUID in lowercase. No RFC 3339 form writes all of them.
+            Kind::Date(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}( BC)?$")), d.infinity)),
+            Kind::DateTime(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}( BC)?$")), d.infinity)),
+            Kind::Instant(i) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?$")), i.infinity)),
+            Kind::Time(t) if t.offset => Some(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
+            Kind::Time(_) => Some(postgres_text(&format!("^{PG_TIME}$"))),
+            Kind::Uuid(_) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})),
+            _ => None,
+        },
+        Dialect::Mysql => match &ty.kind {
+            // A SET is its members joined by commas.
+            Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Some(json!({"type": "string"})),
+            // Binary data, a BIT among it, is its protocol type and its base64.
+            Kind::Bytes(_) => Some(mysql_binary()),
+            Kind::Array(_) if builtin_name(ty) == "bit" => Some(mysql_binary()),
+            // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time` refuses.
+            Kind::Instant(_) | Kind::DateTime(_) => Some(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
+            // A TIME, which runs past a day, with its fraction.
+            Kind::Time(_) | Kind::Duration(_) => Some(json!({"type": "string", "pattern": "^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
+            // A DATE as its text, a zero date among them.
+            Kind::Date(_) => Some(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"})),
+            Kind::Geometry(_) => Some(geojson()),
+            Kind::Float(f) => Some(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
+            Kind::Decimal(_) => Some(json!({"type": "number", "format": "decimal"})),
+            // A type of no form the engine knows: any JSON value.
+            Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
+            _ => None,
+        },
+        // SQLite writes a value as its storage class: a number or text. A blob it reads as JSONB,
+        // and fails on one that isn't: of what a column may keep, the blob is left out, as the
+        // engine's own NUMERIC leaves it.
+        Dialect::Sqlite => match &ty.kind {
+            Kind::Float(_) | Kind::Decimal(_) => Some(json!({"type": "number"})),
+            Kind::Bytes(_) => Some(Value::Bool(false)),
+            Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => None,
+            Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
+            _ => Some(json!({})),
+        },
+        // SQL Server's floats hold no NaN, and ClickHouse builds no document; each writes a value
+        // as JSON writes it, binary data as base64 and an instant as RFC 3339.
+        // SQL Server writes a uniqueidentifier in upper case.
+        Dialect::Sqlserver if matches!(ty.kind, Kind::Uuid(_)) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"})),
+        Dialect::Sqlserver | Dialect::Clickhouse => match &ty.kind {
+            Kind::Float(f) => Some(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
+            Kind::Decimal(_) => Some(json!({"type": "number", "format": "decimal"})),
+            Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
+            _ => None,
+        },
+    }
+}
+
+/// The date and the time of day of a Postgres date or timestamp's text inside a document.
+const PG_DATE: &str = "[0-9]{4,}-[0-9]{2}-[0-9]{2}";
+const PG_TIME: &str = "[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?";
+
+/// Text of the form a pattern matches.
+fn postgres_text(pattern: &str) -> Value {
+    json!({"type": "string", "pattern": pattern})
+}
+
+/// A date's or a timestamp's text and, beside it, infinity, which Postgres writes as `infinity`
+/// or `-infinity`.
+fn beside_infinity(text: Value, infinity: bool) -> Value {
+    if infinity { json!({"anyOf": [text, {"enum": ["infinity", "-infinity"]}]}) } else { text }
+}
+
+/// A GeoJSON geometry, as PostGIS and MySQL write a spatial value inside a document.
+fn geojson() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"type": {"type": "string"}, "coordinates": {}, "geometries": {}, "bbox": {}, "crs": {}},
+        "required": ["type"],
+        "additionalProperties": false,
+        "$comment": "a GeoJSON geometry"
+    })
+}
+
+/// Binary data as MySQL writes it inside a document: `base64:type15:AQI=`, the number its protocol type.
+fn mysql_binary() -> Value {
+    json!({"type": "string", "pattern": "^base64:type[0-9]+:", "$comment": "binary data, as base64:type<n>:<base64>"})
+}
+
+/// A number's schema, and beside it the text a non-finite value is written as.
+fn beside_text(number: Value, text: Vec<&'static str>) -> Value {
+    if text.is_empty() { number } else { json!({"anyOf": [number, {"enum": text}]}) }
+}
+
+/// An integer's least and greatest value, to 64 bits.
+fn integer_bounds(i: &IntegerType) -> Option<(i128, i128)> {
+    match (i.bits, i.unsigned) {
+        (bits @ 1..=64, true) => Some((0, i128::from(u64::MAX >> (64 - bits)))),
+        (bits @ 1..=64, false) => Some((i128::from(i64::MIN >> (64 - bits)), i128::from(i64::MAX >> (64 - bits)))),
+        _ => None,
+    }
+}
+
+/// The OpenAPI format registry's name for an integer's width, `int8` to `uint64`.
+pub const WIDTH_FORMATS: [&str; 8] = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"];
+fn width_format(i: &IntegerType) -> Option<&'static str> {
+    let at = match i.bits {
+        8 => 0,
+        16 => 2,
+        32 => 4,
+        64 => 6,
+        _ => return None,
+    };
+    Some(WIDTH_FORMATS[at + usize::from(i.unsigned)])
+}
+
+/// A JSON Schema in one short line, as [`Type::short`] writes a type: an object's keys
+/// (`{ id: int64, name?: string }`, and `*: T` for its others), an array's items (`string[]`,
+/// `[int32, string]`), a union (`number | 'NaN'`), a value that may be null with `?`, an integer by
+/// its width's format (`int64`, `uint8`), else by its bounds where they are a width's and else by
+/// them, a format or a pattern in parentheses, and any JSON as `any`.
+pub fn short(schema: &Value) -> String {
+    let m = match schema {
+        Value::Bool(false) => return "never".into(),
+        Value::Object(m) => m,
+        _ => return "any".into(),
+    };
+    if m.contains_key("not") {
+        return "never".into();
+    }
+    let null = json!({"type": "null"});
+    if let Some(Value::Array(members)) = m.get("anyOf") {
+        let parts: Vec<String> = members.iter().filter(|s| **s != null).map(short).collect();
+        return maybe_null(parts, members.contains(&null));
+    }
+    if let Some(Value::Array(values)) = m.get("enum") {
+        return values.iter().map(|v| if let Value::String(s) = v { format!("'{}'", s.replace('\'', "''")) } else { v.to_string() }).collect::<Vec<_>>().join(" | ");
+    }
+    let kinds: Vec<&str> = match m.get("type") {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
+        _ => return "any".into(),
+    };
+    let parts: Vec<String> = kinds.iter().filter(|k| **k != "null").map(|k| kind_short(k, m)).collect();
+    if parts.is_empty() {
+        return "null".into();
+    }
+    maybe_null(parts, kinds.contains(&"null"))
+}
+
+/// Alternatives in one line, and `?` after them where null is one too.
+fn maybe_null(parts: Vec<String>, null: bool) -> String {
+    let joined = parts.join(" | ");
+    match (null, joined.contains(" | ")) {
+        (false, _) => joined,
+        (true, true) => format!("({joined})?"),
+        (true, false) => format!("{joined}?"),
+    }
+}
+
+/// One of a schema's JSON types in short ([`short`]).
+fn kind_short(kind: &str, m: &Map<String, Value>) -> String {
+    let format = m.get("format").and_then(Value::as_str);
+    match kind {
+        "string" => match (format, m.get("pattern").and_then(Value::as_str)) {
+            (_, Some(pattern)) => format!("string(/{pattern}/)"),
+            (Some(format), None) => format!("string({format})"),
+            (None, None) => "string".into(),
+        },
+        "integer" if format.is_some_and(|f| WIDTH_FORMATS.contains(&f)) => format.unwrap_or_default().into(),
+        "integer" => {
+            let bound = |key: &str| m.get(key).and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+            match (bound("minimum"), bound("maximum")) {
+                (Some(min), Some(max)) => match (1..=64u32).find(|bits| (min, max) == (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) || (min, max) == (0, (1i128 << bits) - 1)) {
+                    Some(bits) if min < 0 => format!("int{bits}"),
+                    Some(bits) => format!("uint{bits}"),
+                    None => format!("integer({min}..{max})"),
+                },
+                _ => format.map_or_else(|| "integer".into(), |f| format!("integer({f})")),
+            }
+        }
+        "number" => format.map_or_else(|| "number".into(), |f| format!("number({f})")),
+        "array" => match m.get("prefixItems").and_then(Value::as_array) {
+            Some(prefix) => {
+                let mut items: Vec<String> = prefix.iter().map(short).collect();
+                match m.get("items") {
+                    Some(Value::Bool(false)) => {}
+                    rest => items.push(format!("...{}", rest.map_or_else(|| "any".into(), short))),
+                }
+                format!("[{}]", items.join(", "))
+            }
+            None => {
+                let items = m.get("items").map_or_else(|| "any".into(), short);
+                if items.contains(' ') { format!("({items})[]") } else { format!("{items}[]") }
+            }
+        },
+        "object" => {
+            let required: Vec<&str> = m.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            let mut fields: Vec<String> = m.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(k, s)| format!("{k}{}: {}", if required.contains(&k.as_str()) { "" } else { "?" }, short(s))).collect();
+            match m.get("additionalProperties") {
+                Some(Value::Bool(false)) => {}
+                Some(other) => fields.push(format!("*: {}", short(other))),
+                None if fields.is_empty() => return "object".into(),
+                None => fields.push("*: any".into()),
+            }
+            if fields.is_empty() { "{}".into() } else { format!("{{ {} }}", fields.join(", ")) }
+        }
+        other => other.into(),
+    }
+}
+
 impl Type {
     /// The JSON Schema of a value of this type, standing where `opts` says.
     pub fn json_schema(&self, opts: SchemaOptions) -> Value {
+        if let Some(form) = opts.in_json.and_then(|dialect| in_document(self, dialect)) {
+            return form;
+        }
         match &self.kind {
-            // Inside a document, a type Postgres writes as its text there, a geometric type among
-            // them, which it has no cast to JSON for.
-            _ if opts.in_json && postgres_text_in_json(self) => text_of(self),
             Kind::Boolean(_) => json!({"type": "boolean"}),
             // An enum's values as its base writes them: a boolean or a number as itself where its
-            // schema is a JSON number or boolean, else as its text.
+            // schema, or one of its members (a number's beside the text of its NaN), is a JSON
+            // number or boolean, else as its text; with its base's schema where that is one kind.
             Kind::Enum(e) => {
                 let mut base = e.ty.json_schema(opts);
+                let kind = |s: &Value| s.get("type").and_then(Value::as_str).map(str::to_owned);
+                let kinds: Vec<String> = match base.get("anyOf").and_then(Value::as_array) {
+                    Some(members) => members.iter().filter_map(kind).collect(),
+                    None => kind(&base).into_iter().collect(),
+                };
                 let as_json = |v: &str| -> Value {
-                    match base.get("type").and_then(Value::as_str) {
-                        Some("boolean") => Value::Bool(v == "true"),
-                        Some("integer" | "number") => serde_json::from_str::<serde_json::Number>(v).map(Value::Number).unwrap_or_else(|_| Value::String(v.into())),
-                        _ => Value::String(v.into()),
+                    if kinds.iter().any(|k| k == "boolean") {
+                        Value::Bool(v == "true")
+                    } else if kinds.iter().any(|k| k == "integer" || k == "number") {
+                        serde_json::from_str::<serde_json::Number>(v).map(Value::Number).unwrap_or_else(|_| Value::String(v.into()))
+                    } else {
+                        Value::String(v.into())
                     }
                 };
                 let values: Vec<Value> = e.texts().map(as_json).collect();
-                if let Value::Object(map) = &mut base {
-                    map.insert("enum".into(), Value::Array(values));
-                    base
-                } else {
-                    json!({"enum": values})
+                match &mut base {
+                    Value::Object(map) if !map.contains_key("anyOf") => {
+                        map.insert("enum".into(), Value::Array(values));
+                        base
+                    }
+                    _ => json!({"enum": values}),
                 }
             }
             // An oid is not one of the numbers JSON has a number for: Postgres writes its text.
             Kind::Integer(_) if bare_name(self) == "oid" => text_of(self),
+            // Inside a document, a number: its width as the OpenAPI format registry names it, and
+            // its bounds, which a validator asserts where it asserts no format, but a bound past
+            // 2^53 where the format says it, which a JavaScript reader writes back as no integer.
+            Kind::Integer(i) if opts.in_json.is_some() => {
+                let mut schema = json!({"type": "integer"});
+                let width = width_format(i);
+                if let Some(width) = width {
+                    schema["format"] = json!(width);
+                }
+                if let Some((min, max)) = integer_bounds(i) {
+                    let exact = |n: i128| width.is_none() || n.unsigned_abs() <= (1 << 53) - 1;
+                    for (key, bound) in [("minimum", min), ("maximum", max)] {
+                        if exact(bound) {
+                            schema[key] = json!(bound);
+                        }
+                    }
+                }
+                schema
+            }
             // A wide integer is its digits where the caller decodes it, unless `int8_as_number`.
             Kind::Integer(i) => {
                 let format = integer_format(i);
-                let digits = format != Some("int32") && !opts.in_json && !opts.int8_as_number;
+                let digits = format != Some("int32") && !opts.int8_as_number;
                 let mut schema = json!({"type": if digits { "string" } else { "integer" }});
                 if let Some(format) = format {
                     schema["format"] = json!(format);
                 }
                 schema
             }
-            Kind::Float(f) => {
-                let number = json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }});
-                // JSON has no number for a non-finite value, so Postgres writes one inside a
-                // document as text.
-                let text = non_finite(f.infinity, f.nan);
-                if opts.in_json && !text.is_empty() { json!({"anyOf": [number, {"enum": text}]}) } else { number }
-            }
-            Kind::Decimal(d) if opts.in_json => {
-                let number = json!({"type": "number", "format": "decimal"});
-                let text = non_finite(d.infinity, d.nan);
-                if text.is_empty() { number } else { json!({"anyOf": [number, {"enum": text}]}) }
-            }
+            Kind::Float(f) => json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }}),
+            Kind::Decimal(_) if opts.in_json.is_some() => json!({"type": "number", "format": "decimal"}),
             Kind::Decimal(_) => json!({"type": "string", "format": "decimal"}),
             Kind::Text(t) => match &t.pattern {
                 Some(pattern) => json!({"type": "string", "pattern": ecma_pattern(pattern)}),
@@ -267,15 +529,13 @@ impl Type {
             // A time that reaches 24:00:00, as Postgres's do, is past RFC 3339's too.
             Kind::Instant(i) => beside_format("date-time", i.infinity),
             Kind::ZonedDateTime(z) if z.offset_only => beside_format("date-time", z.infinity),
-            Kind::ZonedDateTime(_) => json!({"type": "string", "description": "a date and time with its time zone, a region or an offset"}),
-            Kind::DateTime(_) => json!({"type": "string", "description": "a date and time without a time zone, as the database wrote it (2026-10-20T10:00:00.123456)"}),
+            Kind::ZonedDateTime(_) => json!({"type": "string", "$comment": "a date and time with its time zone, a region or an offset"}),
+            Kind::DateTime(_) => json!({"type": "string", "$comment": "a date and time without a time zone, as the database wrote it (2026-10-20T10:00:00.123456)"}),
             Kind::Date(d) => beside_format("date", d.infinity),
             Kind::Time(t) if t.offset && t.bounds.max.as_deref() != Some("24:00:00") => json!({"type": "string", "format": "time"}),
             Kind::Time(t) if t.offset => text_of(self),
-            Kind::Time(_) => json!({"type": "string", "description": "a time of day without a time zone (10:00:00.5)"}),
+            Kind::Time(_) => json!({"type": "string", "$comment": "a time of day without a time zone (10:00:00.5)"}),
             Kind::Bytes(_) if matches!(bare_name(self), "macaddr" | "macaddr8") => text_of(self),
-            // Postgres writes its own hex inside a document.
-            Kind::Bytes(_) if opts.in_json => json!({"type": "string", "format": "hex"}),
             // `format: byte` is the table's word; `contentEncoding` is the JSON Schema 2020-12
             // spelling of the same base64, kept beside it for validators.
             Kind::Bytes(_) => json!({"type": "string", "format": "byte", "contentEncoding": "base64"}),
@@ -300,29 +560,27 @@ impl Type {
                         (true, false) => nullable(schema),
                     }
                 });
-                if let (Some(extra), Value::Object(map)) = (&r.extra, &mut schema) {
-                    map.insert("additionalProperties".into(), slot_schema(extra, opts));
-                }
+                schema["additionalProperties"] = r.extra.as_ref().map_or(Value::Bool(false), |extra| slot_schema(extra, opts));
                 schema
             }
             // A table nested in a value as an array of objects, a row each.
-            Kind::Table(t) => json!({"type": "array", "items": object(&t.columns, |c| slot_schema(&c.slot(), opts))}),
-            // What a statement built: its keys and items are inside the document.
+            Kind::Table(t) => json!({"type": "array", "items": closed(object(&t.columns, |c| slot_schema(&c.slot(), opts)))}),
+            // The JSON itself, as the engine wrote its schema: what a statement built, as its
+            // database wrote it there, or the values a CHECK's JSON Schema admits; else any JSON,
+            // null included.
+            Kind::Json(JsonType { schema: Some(_), .. }) => self.schema().unwrap_or(Value::Bool(true)),
+            // What a statement built, which no analysis has written yet: its keys and items are
+            // inside the document.
             Kind::Json(JsonType { content: Some(content), .. }) => {
                 let schema = content.ty.json_schema(opts.inside_json());
                 if content.nullable { nullable(schema) } else { schema }
             }
-            // The values a CHECK's JSON Schema admits, as the engine reduced it; else any JSON,
-            // null included.
-            Kind::Json(JsonType { schema: Some(_), .. }) => self.schema().unwrap_or(Value::Bool(true)),
             Kind::Json(_) | Kind::Unknown => json!({}),
             Kind::Null => json!({"type": "null"}),
-            // An hstore is an object of its keys inside a document, each value text or null.
-            Kind::Map(_) if bare_name(self) == "hstore" && opts.in_json => json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}}),
             Kind::Map(_) if bare_name(self) == "hstore" => text_of(self),
             // A map as its entries, each a key and its value, in order.
             Kind::Map(m) => {
-                let entry = json!({"type": "object", "properties": {"key": slot_schema(&m.key, opts), "value": slot_schema(&m.value, opts)}, "required": ["key", "value"]});
+                let entry = json!({"type": "object", "properties": {"key": slot_schema(&m.key, opts), "value": slot_schema(&m.value, opts)}, "required": ["key", "value"], "additionalProperties": false});
                 json!({"type": "array", "items": entry})
             }
             // A tuple as a list of its values, each of its own type: its elements, then its
@@ -344,26 +602,18 @@ impl Type {
             Kind::TaggedUnion(t) if t.alternatives.is_empty() => nothing(),
             Kind::TaggedUnion(t) => json!({"anyOf": t.alternatives.iter().map(|a| {
                 let value = a.ty.json_schema(opts);
-                json!({"type": "object", "properties": {"tag": {"const": a.tag}, "value": if a.nullable { nullable(value) } else { value }}, "required": ["tag", "value"]})
+                json!({"type": "object", "properties": {"tag": {"const": a.tag}, "value": if a.nullable { nullable(value) } else { value }}, "required": ["tag", "value"], "additionalProperties": false})
             }).collect::<Vec<_>>()}),
             Kind::Union(_) if matches!(builtin_name(self), "inet" | "cidr") => text_of(self),
             // One of several types, the execution's or each value's; of none, no value, and every
             // value of an intersection of none.
-            Kind::Union(u) if u.members.is_empty() => nothing(),
-            Kind::Union(u) => json!({"anyOf": u.members.iter().map(|m| m.json_schema(opts)).collect::<Vec<_>>()}),
+            // Of its members, those a value may be: inside a document, a SQLite column's blob is none.
+            Kind::Union(u) => match u.members.iter().map(|m| m.json_schema(opts)).filter(|s| *s != Value::Bool(false)).collect::<Vec<_>>() {
+                members if members.is_empty() => nothing(),
+                members => json!({"anyOf": members}),
+            },
             Kind::Intersection(u) if u.members.is_empty() => json!({}),
             Kind::Intersection(u) => json!({"allOf": u.members.iter().map(|m| m.json_schema(opts)).collect::<Vec<_>>()}),
-            // A row whose columns were not read (a subquery's) is an object of them inside a document.
-            Kind::Opaque if bare_name(self) == "record" && opts.in_json => json!({"type": "object"}),
-            // PostGIS writes a geometry inside a document through its cast to JSON, as GeoJSON.
-            Kind::Geometry(_) if bare_name(self) == "geometry" && opts.in_json => {
-                json!({"type": "object", "properties": {"type": {"type": "string"}}, "required": ["type"], "description": "a GeoJSON geometry"})
-            }
-            // An extension's type of no form the engine knows, which may have a cast to JSON: any
-            // JSON value inside a document.
-            Kind::Opaque | Kind::Geometry(_) if opts.in_json && !postgres_text_in_json(self) => {
-                json!({"description": format!("pg type {}", self.label.as_deref().unwrap_or(self.kind.name()))})
-            }
             // Every other type is a plain string, which is how Postgres prints it, named in the
             // description.
             _ => text_of(self),
@@ -396,18 +646,34 @@ impl Type {
     }
 }
 
-/// An object of `fields`, every key required, each spelled by `field`; of a name given twice, the
-/// last, as JSON reads such an object.
+/// An object of `fields`, each spelled by `field` with its title and its comment, every key required
+/// but one the object may leave out; of a name given twice, the last, as JSON reads such an object.
 fn object(fields: &[Field], field: impl Fn(&Field) -> Value) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::with_capacity(fields.len());
     for f in fields {
-        properties.insert(f.name.clone(), field(f));
-        if !required.contains(&json!(f.name)) {
+        let mut schema = field(f);
+        if let Value::Object(keywords) = &mut schema {
+            if let Some(title) = &f.title {
+                keywords.insert("title".into(), json!(title));
+            }
+            if let Some(comment) = &f.comment {
+                keywords.insert("description".into(), json!(comment));
+            }
+        }
+        properties.insert(f.name.clone(), schema);
+        required.retain(|name| name != &json!(f.name));
+        if !f.optional {
             required.push(json!(f.name));
         }
     }
     json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// An object schema that holds no key it does not name.
+fn closed(mut schema: Value) -> Value {
+    schema["additionalProperties"] = Value::Bool(false);
+    schema
 }
 
 #[cfg(test)]
@@ -415,9 +681,14 @@ mod tests {
     use super::*;
     use crate::types::{DecimalType, FloatType, Slot};
 
-    const WIRE: SchemaOptions = SchemaOptions { int8_as_number: false, in_json: false, input: false };
-    const INT8N: SchemaOptions = SchemaOptions { int8_as_number: true, in_json: false, input: false };
-    const IN_JSON: SchemaOptions = SchemaOptions::IN_JSON;
+    const WIRE: SchemaOptions = SchemaOptions { int8_as_number: false, in_json: None, input: false };
+    const INT8N: SchemaOptions = SchemaOptions { int8_as_number: true, in_json: None, input: false };
+    const IN_JSON: SchemaOptions = SchemaOptions::in_json(Dialect::Postgres);
+
+    /// A 64-bit integer inside a document: a JSON number of its width.
+    fn int64() -> Value {
+        json!({"type": "integer", "format": "int64"})
+    }
 
     fn numeric() -> Type {
         Type::decimal(DecimalType { infinity: true, nan: true, ..DecimalType::default() }).named("numeric")
@@ -448,7 +719,7 @@ mod tests {
             (Type::null(), json!({"type": "null"})),
             (Type::bytes().named("bytea"), json!({"type": "string", "format": "byte", "contentEncoding": "base64"})),
             (Type::unknown(), json!({})),
-            (Type::opaque("ltree"), json!({"type": "string", "description": "pg type ltree"})),
+            (Type::opaque("ltree"), json!({"type": "string", "$comment": "pg type ltree"})),
         ] {
             assert_eq!(ty.json_schema(WIRE), wire, "{ty:?}");
         }
@@ -465,19 +736,19 @@ mod tests {
         // Postgres writes an infinite date or timestamp as the text `infinity`, which no date format admits.
         let infinite = |schema: Value| json!({"anyOf": [schema, {"enum": ["infinity", "-infinity"]}]});
         let time = |offset: bool, max: Option<&str>| Type::new(Kind::Time(TimeType { tick: tick(), offset, bounds: Bounds { max: max.map(Into::into), ..Bounds::default() } }));
-        let wall = json!({"type": "string", "description": "a date and time without a time zone, as the database wrote it (2026-10-20T10:00:00.123456)"});
-        for opts in [WIRE, IN_JSON, WIRE.as_input()] {
+        let wall = json!({"type": "string", "$comment": "a date and time without a time zone, as the database wrote it (2026-10-20T10:00:00.123456)"});
+        for opts in [WIRE, WIRE.as_input()] {
             assert_eq!(Type::new(Kind::DateTime(DateTimeType { tick: tick(), ..DateTimeType::default() })).named("timestamp").json_schema(opts), wall);
             assert_eq!(Type::new(Kind::Instant(InstantType { tick: tick(), ..InstantType::default() })).named("timestamptz").json_schema(opts), json!({"type": "string", "format": "date-time"}));
             assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: tick(), offset_only: true, ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "format": "date-time"}));
             assert_eq!(Type::new(Kind::Instant(InstantType { tick: tick(), infinity: true, ..InstantType::default() })).named("timestamptz").json_schema(opts), infinite(json!({"type": "string", "format": "date-time"})));
             assert_eq!(Type::new(Kind::Date(DateType { infinity: true, ..DateType::default() })).named("date").json_schema(opts), infinite(json!({"type": "string", "format": "date"})));
             assert_eq!(Type::new(Kind::Date(DateType::default())).named("date").json_schema(opts), json!({"type": "string", "format": "date"}));
-            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: tick(), ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "description": "a date and time with its time zone, a region or an offset"}));
-            assert_eq!(time(false, Some("24:00:00")).named("time").json_schema(opts), json!({"type": "string", "description": "a time of day without a time zone (10:00:00.5)"}));
-            assert_eq!(time(false, None).json_schema(opts), json!({"type": "string", "description": "a time of day without a time zone (10:00:00.5)"}));
+            assert_eq!(Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: tick(), ..ZonedDateTimeType::default() })).json_schema(opts), json!({"type": "string", "$comment": "a date and time with its time zone, a region or an offset"}));
+            assert_eq!(time(false, Some("24:00:00")).named("time").json_schema(opts), json!({"type": "string", "$comment": "a time of day without a time zone (10:00:00.5)"}));
+            assert_eq!(time(false, None).json_schema(opts), json!({"type": "string", "$comment": "a time of day without a time zone (10:00:00.5)"}));
             // Postgres's timetz reaches 24:00:00.
-            assert_eq!(time(true, Some("24:00:00")).named("timetz").json_schema(opts), json!({"type": "string", "description": "pg type timetz"}));
+            assert_eq!(time(true, Some("24:00:00")).named("timetz").json_schema(opts), json!({"type": "string", "$comment": "pg type timetz"}));
             assert_eq!(time(true, None).json_schema(opts), json!({"type": "string", "format": "time"}));
         }
     }
@@ -490,7 +761,7 @@ mod tests {
 
     #[test]
     fn inside_json_the_database_spells_int8_numeric_and_bytea() {
-        assert_eq!(Type::integer(64).json_schema(IN_JSON), json!({"type": "integer", "format": "int64"}));
+        assert_eq!(Type::integer(64).json_schema(IN_JSON), int64());
         // A non-finite float or decimal is text inside a document: `{"f": "Infinity"}`.
         assert_eq!(numeric().json_schema(IN_JSON), json!({"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]}));
         assert_eq!(float8().json_schema(IN_JSON), json!({"anyOf": [{"type": "number", "format": "double"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]}));
@@ -506,7 +777,7 @@ mod tests {
     fn inside_json_an_hstore_is_an_object_of_nullable_text() {
         let hstore = Type::new(Kind::Map(crate::types::MapType { key: Box::new(Slot::non_null(Type::text())), value: Box::new(Slot::nullable(Type::text())), size: None })).named("public.hstore");
         assert_eq!(hstore.json_schema(IN_JSON), json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}}));
-        assert_eq!(hstore.json_schema(WIRE), json!({"type": "string", "description": "pg type public.hstore"}));
+        assert_eq!(hstore.json_schema(WIRE), json!({"type": "string", "$comment": "pg type public.hstore"}));
     }
 
     #[test]
@@ -517,13 +788,15 @@ mod tests {
         assert_eq!(Type::one_of(Type::integer(32), vec!["1".into()]).json_schema(WIRE), json!({"type": "integer", "format": "int32", "enum": [1]}));
         assert_eq!(Type::one_of(Type::integer(64), vec!["1".into()]).json_schema(WIRE), json!({"type": "string", "format": "int64", "enum": ["1"]}));
         assert_eq!(Type::one_of(Type::boolean(), vec!["true".into()]).json_schema(WIRE), json!({"type": "boolean", "enum": [true]}));
+        // Inside a document, of a number written beside the text of its NaN: each value a number.
+        assert_eq!(Type::one_of(float8(), vec!["1.5".into(), "2".into()]).json_schema(IN_JSON), json!({"enum": [1.5, 2]}));
         // A result's elements may be NULL, as any Postgres array's may, unless the statement shows
         // they are not; a parameter's are strict.
         let ints = Type::array(Slot::nullable(Type::integer(32)));
         assert_eq!(ints.json_schema(WIRE), json!({"type": "array", "items": {"anyOf": [{"type": "integer", "format": "int32"}, {"type": "null"}]}}));
         assert_eq!(ints.json_schema(WIRE.as_input()), json!({"type": "array", "items": {"type": "integer", "format": "int32"}}));
         let strict = Type::array(Slot::non_null(Type::integer(64)));
-        assert_eq!(strict.json_schema(IN_JSON)["items"], json!({"type": "integer", "format": "int64"}));
+        assert_eq!(strict.json_schema(IN_JSON)["items"], int64());
         assert_eq!(strict.json_schema(WIRE)["items"], json!({"type": "string", "format": "int64"}));
         // A structured parameter's member keeps its array's NULL elements, which the run time binds.
         let texts = Type::array(Slot::nullable(Type::text()));
@@ -548,9 +821,10 @@ mod tests {
                     "meta": {"anyOf": [{}, {"type": "null"}]},
                 },
                 "required": ["id", "name", "meta"],
+                "additionalProperties": false,
             })
         );
-        assert_eq!(users.json_schema(IN_JSON)["properties"]["id"], json!({"type": "integer", "format": "int64"}));
+        assert_eq!(users.json_schema(IN_JSON)["properties"]["id"], int64());
         assert_eq!(users.json_schema(INT8N)["properties"]["id"], json!({"type": "integer", "format": "int64"}));
         let many = Type::array(Slot::nullable(users.clone()));
         assert_eq!(many.json_schema(WIRE), json!({"type": "array", "items": nullable(users.json_schema(WIRE))}));
@@ -563,12 +837,13 @@ mod tests {
         let expected = json!({
             "type": "object",
             "properties": {
-                "id": {"type": "integer", "format": "int64"},
+                "id": int64(),
                 "title": {"type": ["string", "null"]},
                 "body": {},
                 "blob": {"type": "string", "format": "hex"},
             },
             "required": ["id", "title", "body", "blob"],
+            "additionalProperties": false,
         });
         // The same whatever `int8_as_number` says.
         let built = Type::json_of(Slot::non_null(post.clone()));
@@ -593,17 +868,21 @@ mod tests {
         assert_eq!(ecma_pattern("$5[^a]"), "^(?:\\$5[^a])$");
     }
 
-    /// OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64 bits, which MySQL's
-    /// BIGINT UNSIGNED and ClickHouse's UInt64 reach, takes no format, nor does a wider one.
+    /// Outside a document, OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64
+    /// bits, which MySQL's BIGINT UNSIGNED and ClickHouse's UInt64 reach, takes no format, nor does
+    /// a wider one. Inside one, each width the registry names takes its own, `uint64` among them.
     #[test]
-    fn an_integer_past_a_signed_64_bits_takes_no_format() {
+    fn an_integers_width_is_its_format() {
         let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits, unsigned: true, ..IntegerType::default() }));
-        assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "int64"}));
-        assert_eq!(unsigned(64).json_schema(IN_JSON), json!({"type": "integer"}));
+        assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "uint32", "minimum": 0, "maximum": u32::MAX}));
+        // A bound past 2^53 is the format's alone: a JavaScript reader would round it.
+        assert_eq!(unsigned(64).json_schema(IN_JSON), json!({"type": "integer", "format": "uint64", "minimum": 0}));
+        // A width the registry names no format for keeps its bounds.
+        assert_eq!(Type::integer(24).json_schema(IN_JSON), json!({"type": "integer", "minimum": -8388608, "maximum": 8388607}));
         assert_eq!(unsigned(64).json_schema(WIRE), json!({"type": "string"}));
         assert_eq!(unsigned(64).json_schema(INT8N), json!({"type": "integer"}));
         assert_eq!(Type::integer(128).json_schema(IN_JSON), json!({"type": "integer"}));
-        assert_eq!(Type::integer(64).json_schema(IN_JSON), json!({"type": "integer", "format": "int64"}));
+        assert_eq!(Type::integer(64).json_schema(IN_JSON), int64());
     }
 
     /// JSON Schema 2020-12 refuses an empty `prefixItems`, `anyOf` and `allOf`.
@@ -621,14 +900,155 @@ mod tests {
     /// type named nowhere may have a cast, so it is any JSON value there, and its text elsewhere.
     #[test]
     fn inside_json_a_type_of_no_known_form_is_any_json() {
-        assert_eq!(Type::opaque("ltree").json_schema(IN_JSON), json!({"type": "string", "description": "pg type ltree"}));
-        assert_eq!(Type::opaque("money").json_schema(IN_JSON), json!({"type": "string", "description": "pg type money"}));
-        assert_eq!(Type::opaque("public.unheard_of").json_schema(IN_JSON), json!({"description": "pg type public.unheard_of"}));
-        assert_eq!(Type::opaque("public.unheard_of").json_schema(WIRE), json!({"type": "string", "description": "pg type public.unheard_of"}));
+        assert_eq!(Type::opaque("ltree").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type ltree"}));
+        assert_eq!(Type::opaque("money").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type money"}));
+        assert_eq!(Type::opaque("public.unheard_of").json_schema(IN_JSON), json!({"$comment": "pg type public.unheard_of"}));
+        assert_eq!(Type::opaque("public.unheard_of").json_schema(WIRE), json!({"type": "string", "$comment": "pg type public.unheard_of"}));
         // A built-in structure is known by its own label, which a composite of the user's, whose label is qualified, never has.
         let point = |name: &str| Type::structure(vec![field("x", Type::double(), false)]).named(name);
-        assert_eq!(point("point").json_schema(IN_JSON), json!({"type": "string", "description": "pg type point"}));
+        assert_eq!(point("point").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type point"}));
         assert_eq!(point("public.point").json_schema(IN_JSON)["type"], json!("object"));
+    }
+
+    /// Each database's JSON writer writes a value its own way inside a document it builds.
+    #[test]
+    fn inside_json_each_database_writes_its_own_json() {
+        use crate::types::{ArrayType, DateTimeType, InstantType, MICROSECOND};
+        let instant = Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), ..InstantType::default() })).named("timestamp");
+        let wall = Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), ..DateTimeType::default() })).named("datetime");
+        let mysql = SchemaOptions::in_json(Dialect::Mysql);
+        // MySQL writes a DATETIME or a TIMESTAMP with a space, which RFC 3339 refuses.
+        for ty in [&instant, &wall] {
+            assert_eq!(ty.json_schema(mysql)["pattern"], json!("^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"));
+        }
+        assert_eq!(instant.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
+        assert_eq!(Type::bytes().named("varbinary").json_schema(mysql)["pattern"], json!("^base64:type[0-9]+:"));
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::text())) })).named("set");
+        assert_eq!(set.json_schema(mysql), json!({"type": "string"}));
+        // MySQL has no NaN, and SQLite writes an infinity as the number 9e999.
+        assert_eq!(float8().json_schema(mysql), json!({"type": "number", "format": "double"}));
+        assert_eq!(float8().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!({"type": "number"}));
+        // SQL Server writes binary data as base64.
+        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "byte", "contentEncoding": "base64"}));
+        // A blob is no JSON value SQLite writes, so no document holds one.
+        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!(false));
+    }
+
+    /// What the TypeScript printer once held in a table of its own, now the engine's: each value
+    /// as its database's writer writes it inside a document.
+    #[test]
+    fn inside_json_each_writer_answers_for_its_own_types() {
+        use crate::types::{TaggedUnionType, ZonedDateTimeType};
+        // Postgres 19's oid8 and regdatabase, a pgvector vector, an isbn and a point are their text.
+        for name in ["oid8", "regdatabase", "vector", "halfvec", "sparsevec", "geography", "cube", "seg", "isbn", "semver", "ulid"] {
+            assert_eq!(Type::opaque(name).json_schema(IN_JSON)["type"], json!("string"), "{name}");
+        }
+        // PostGIS writes GeoJSON.
+        let geometry = Type::new(Kind::Geometry(crate::types::GeometryType::default())).named("geometry");
+        assert_eq!(geometry.json_schema(IN_JSON)["required"], json!(["type"]));
+        // On MySQL a truth value may be `true` or 1, and a type of no known form is any JSON value.
+        let mysql = SchemaOptions::in_json(Dialect::Mysql);
+        assert_eq!(Type::union(vec![Type::boolean(), Type::integer(64)]).json_schema(mysql)["anyOf"][0], json!({"type": "boolean"}));
+        assert_eq!(Type::opaque("mystery").json_schema(mysql), json!({}));
+        // A tagged union is no form a database writes into a document.
+        let choice = Type::new(Kind::TaggedUnion(TaggedUnionType { alternatives: vec![] }));
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlserver] {
+            assert_eq!(choice.json_schema(SchemaOptions::in_json(dialect)), json!({}));
+        }
+        // SQL Server writes a datetimeoffset as RFC 3339.
+        let offset = Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: "1/10000000".into(), offset_only: true, ..ZonedDateTimeType::default() })).named("datetimeoffset");
+        assert_eq!(offset.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
+        // SQLite's INTEGER that may hold a REAL is either number.
+        let either = Type::union(vec![Type::integer(64), Type::double()]);
+        assert_eq!(either.json_schema(SchemaOptions::in_json(Dialect::Sqlite))["anyOf"][1], json!({"type": "number"}));
+        // A box and a range are their text.
+        let point = Type::structure(vec![field("x", Type::double(), false), field("y", Type::double(), false)]);
+        assert_eq!(Type::structure(vec![field("high", point.clone(), false), field("low", point, false)]).named("box").json_schema(IN_JSON)["type"], json!("string"));
+        assert_eq!(Type::new(Kind::Range(crate::types::RangeType { subtype: Box::new(Type::integer(32)) })).named("int4range").json_schema(IN_JSON)["type"], json!("string"));
+        // A row whose columns were not read is an object of them; two keys of one name keep the last.
+        assert_eq!(Type::opaque("record").json_schema(IN_JSON), json!({"type": "object"}));
+        let twice = Type::structure(vec![field("x", Type::text(), false), field("x", Type::integer(32), true)]);
+        assert_eq!(twice.json_schema(IN_JSON)["properties"]["x"]["anyOf"][1], json!({"type": "null"}));
+        assert_eq!(twice.json_schema(IN_JSON)["required"], json!(["x"]));
+    }
+
+    /// Postgres writes a date, a timestamp and a time inside a document in forms no RFC 3339
+    /// format admits all of: a BC year, a five-digit one, an offset with seconds or of more than a day.
+    #[test]
+    fn inside_json_postgres_writes_its_dates_as_their_text() {
+        use crate::types::{DateTimeType, DateType, InstantType, TimeType, MICROSECOND};
+        let pattern = |ty: Type| {
+            let schema = ty.json_schema(IN_JSON);
+            let text = schema.get("anyOf").map_or(schema.clone(), |a| a[0].clone());
+            let re = regex::Regex::new(text["pattern"].as_str().unwrap()).unwrap();
+            move |text: &str| re.is_match(text)
+        };
+        let date = pattern(Type::new(Kind::Date(DateType { infinity: true, ..DateType::default() })));
+        let timestamp = pattern(Type::new(Kind::DateTime(DateTimeType { tick: MICROSECOND.into(), infinity: true, ..DateTimeType::default() })));
+        let instant = pattern(Type::new(Kind::Instant(InstantType { tick: MICROSECOND.into(), infinity: true, ..InstantType::default() })));
+        let time = pattern(Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), ..TimeType::default() })));
+        let timetz = pattern(Type::new(Kind::Time(TimeType { tick: MICROSECOND.into(), offset: true, ..TimeType::default() })));
+        for (form, good, bad) in [
+            (&date, &["2026-01-01", "0044-03-15 BC", "294276-12-31"][..], &["2026-01-01T00:00:00", "26-01-01"][..]),
+            (&timestamp, &["2026-01-01T12:00:00", "2026-01-01T12:00:00.5", "4714-11-24T00:00:00 BC"][..], &["2026-01-01 12:00:00", "2026-01-01T12:00:00+00:00"][..]),
+            (&instant, &["2025-12-31T22:30:00-08:00", "1799-12-31T19:03:58-04:56:02", "0044-03-15T12:00:00-07:52:58 BC", "2026-07-08T12:59:00+168:59"][..], &["2026-01-01T12:00:00", "2026-01-01T12:00:00Z", "2026-01-01T12:00:00+1000:00"][..]),
+            (&time, &["12:00:00", "24:00:00", "12:00:00.25"][..], &["12:00:00+05:30", "12:00"][..]),
+            (&timetz, &["12:00:00+00", "12:00:00.25+05:30", "12:00:00-04:56:02"][..], &["12:00:00"][..]),
+        ] {
+            for text in good {
+                assert!(form(text), "{text}");
+            }
+            for text in bad {
+                assert!(!form(text), "{text}");
+            }
+        }
+    }
+
+    /// A document a statement built is described by what its database writes there: a closed
+    /// object of its keys, a key it may leave out not required, a key's comment its description.
+    #[test]
+    fn a_built_document_is_written_as_its_database_writes_it() {
+        let mut maybe = field("maybe", Type::text(), false);
+        maybe.optional = true;
+        let mut noted = field("noted", Type::boolean(), false);
+        noted.comment = Some("Set by the importer".into());
+        let row = Slot::non_null(Type::structure(vec![field("n", float8(), false), maybe, noted]));
+        assert_eq!(
+            written(&row, Dialect::Postgres),
+            json!({
+                "type": "object",
+                "properties": {
+                    "n": {"anyOf": [{"type": "number", "format": "double"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]},
+                    "maybe": {"type": "string"},
+                    "noted": {"type": "boolean", "description": "Set by the importer"},
+                },
+                "required": ["n", "noted"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(written(&row, Dialect::Mysql)["properties"]["n"], json!({"type": "number", "format": "double"}));
+        // The analysis carries the schema, and the engine keeps its own reading beside it.
+        let built = Type::json_of(row.clone()).with_documents_written(Dialect::Postgres, &|_| None);
+        assert_eq!(built.schema(), Some(written(&row, Dialect::Postgres)));
+        assert!(matches!(&built.kind, Kind::Json(JsonType { content: Some(_), .. })));
+        assert_eq!(serde_json::to_value(&built).unwrap()["schema"]["$schema"], json!(crate::types::CANONICAL_SCHEMA));
+        assert!(serde_json::to_value(&built).unwrap().get("content").is_none());
+        // A document inside an array of them is written too.
+        let many = Type::array(Slot::non_null(Type::json_of(row))).with_documents_written(Dialect::Sqlite, &|_| None);
+        let Kind::Array(a) = &many.kind else { unreachable!() };
+        assert_eq!(a.element.ty.schema().unwrap()["properties"]["n"], json!({"type": "number"}));
+    }
+
+    /// A schema in short reads as a type does in short.
+    #[test]
+    fn a_schema_in_short() {
+        let row = Slot::non_null(Type::structure(vec![field("id", Type::integer(64), false), field("n", float8(), true), field("tags", Type::array(Slot::nullable(Type::text())), false)]));
+        assert_eq!(short(&written(&row, Dialect::Postgres)), "{ id: int64, n: (number(double) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[] }");
+        assert_eq!(short(&json!({"type": "object", "properties": {"a": {"type": "string", "format": "uuid"}}, "required": [], "additionalProperties": {"type": "integer"}})), "{ a?: string(uuid), *: integer }");
+        assert_eq!(short(&json!({"type": "array", "prefixItems": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": ["string", "null"]}], "items": false})), "[uint8, string?]");
+        assert_eq!(short(&json!({"type": "integer", "minimum": 1, "maximum": 10})), "integer(1..10)");
+        assert_eq!(short(&json!({"type": "integer", "format": "uint64", "minimum": 0})), "uint64");
+        assert_eq!((short(&json!(true)), short(&json!({})), short(&json!(false)), short(&json!({"type": "object"}))), ("any".into(), "any".into(), "never".into(), "object".into()));
     }
 
     #[test]

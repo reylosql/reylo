@@ -35,11 +35,13 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 
 /// Each column's type of the named tables of the current schema, for [`typed`]: its
 /// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
-/// comment, empty for none (a view's column has its table column's), and its character set, NULL
-/// for a column that is no text. Each table is named as a column's origin in the prepare names it,
+/// comment, empty for none (a view's column has its table column's), its character set, NULL
+/// for a column that is no text, the SRID a spatial column's `SRID` attribute fixes, NULL for
+/// none, and whether its table is a view. Each table is named as a column's origin in the prepare names it,
 /// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW' from information_schema.columns c \
+    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The parameter each `?` of the rewritten text is, by where it stands as the parser counts:
@@ -139,6 +141,10 @@ pub(crate) struct Typed {
     /// Per `ENUM` and `SET` column of those tables, by table as the server names it and column in
     /// lower case, its type with the labels it declares, which the prepare does not give.
     pub labelled: HashMap<(String, String), crate::types::Type>,
+    /// Per spatial column of those tables, by table as the server names it and column in lower
+    /// case, its type with the shape and SRID it declares, which the prepare does not give
+    /// ([`crate::mysql_types::spatial`]).
+    pub spatial: HashMap<(String, String), crate::types::Type>,
     /// The character set each string column of those tables stores its values in, by table as the
     /// server names it and column in lower case ([`crate::mysql_types::character_set`]).
     pub charsets: HashMap<(String, String), String>,
@@ -179,18 +185,27 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         // members, each one of its labels, which the prepare types as text.
         let unsigned = if column_type.contains("unsigned") { 32 } else { 0 };
         let width = column_type.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse::<u32>().ok());
+        // A spatial column's shape and SRID, which the prepare describes as any geometry. A view's
+        // column is none: MySQL lists the shape an expression declares (`ST_MakeEnvelope` a
+        // polygon), which its values need not have.
+        let srid = row.get(7).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+        let view = row.get(8).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1"));
         let ty = match data_type.to_ascii_lowercase().as_str() {
             "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
             "tinyint" if column_type.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
             "bit" => Some(crate::mysql_types::bits(width)),
             "enum" => Some(crate::mysql_types::enumeration(labels)),
             "set" => Some(crate::mysql_types::set_of(labels)),
+            other if !view => crate::mysql_types::spatial(other, srid),
             _ => None,
         };
         if matches!(data_type.to_ascii_lowercase().as_str(), "enum" | "set") {
             if let Some(ty) = &ty {
                 out.labelled.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
             }
+        }
+        if let Some(ty) = ty.as_ref().filter(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_))) {
+            out.spatial.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
         }
         let comment = row.get(5).and_then(as_str).filter(|c| !c.is_empty()).map(String::from);
         if let Some(charset) = row.get(6).and_then(as_str).filter(|c| !c.is_empty()) {
@@ -221,14 +236,21 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     let mut written: HashMap<String, Option<(String, String)>> = HashMap::new();
     for (param, table, target) in filled(statement, names, Fill::Bare) {
         let known = columns.get_key_value(&table).or_else(|| columns.get_key_value(&server_name(&table)?));
-        let place = known.and_then(|(name, known)| {
+        let column = known.and_then(|(name, known)| {
             let column = match &target {
                 Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
                 Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
             };
-            // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
-            column.filter(|(_, ty, _, _)| ty.is_none()).map(|(column, _, _, _)| (name.clone(), column.clone()))
+            column.map(|column| (name, column))
         });
+        // A spatial column's shape and SRID reach a bare parameter the SELECT that feeds an INSERT
+        // writes to it as well, which MySQL types by its column as it does one in VALUES.
+        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_)))) {
+            let ty = Some(ty.clone());
+            found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
+        }
+        // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
+        let place = column.filter(|(_, (_, ty, _, _))| ty.is_none()).map(|(name, (column, _, _, _))| (name.clone(), column.clone()));
         written.entry(param).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
     }
     out.written = written.into_iter().filter_map(|(param, place)| place.map(|place| (param, place))).collect();
@@ -480,7 +502,7 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
         }
     }
     let rows = rows.unwrap_or_default();
-    let generated = refused_by(&rows);
+    let generated = refused_by(&rows, &checked);
     // Per table as the server names it: each column in lower case, whether it may hold NULL, and
     // whether it is INVISIBLE.
     let mut columns: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
@@ -528,15 +550,16 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     Some(out)
 }
 
-/// Per table, the columns (in lower case) a NULL in which a NOT NULL generated column refuses
-/// (error 1048, naming the generated column), from [`COLUMNS_QUERY`]'s rows: those its expression
-/// is NULL for wherever they are NULL ([`crate::mysql_nulls::nulls_with`]), through the generated
-/// columns it reads in turn. A column an expression reads otherwise, as through `coalesce`, may be
-/// NULL, and so may any column of an expression the parser does not read.
-fn refused_by(rows: &[Vec<serde_json::Value>]) -> HashMap<String, HashSet<String>> {
-    // Per table, each generated column's strict columns, and the NOT NULL generated columns.
+/// Per table, the columns (in lower case) a NULL in which a generated column refuses, by its NOT
+/// NULL (error 1048, naming the generated column) or by a CHECK of the table that tests it IS NOT
+/// NULL (`checked`, per table, [`refuses_null`]), from [`COLUMNS_QUERY`]'s rows: those its
+/// expression is NULL for wherever they are NULL ([`crate::mysql_nulls::nulls_with`]), through the
+/// generated columns it reads in turn. A column an expression reads otherwise, as through
+/// `coalesce`, may be NULL, and so may any column of an expression the parser does not read.
+fn refused_by(rows: &[Vec<serde_json::Value>], checked: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+    // Per table, each generated column's strict columns, and the generated columns that refuse NULL.
     let mut strict: HashMap<&str, HashMap<String, Vec<String>>> = HashMap::new();
-    let mut not_null: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut refusing: HashMap<&str, Vec<String>> = HashMap::new();
     for row in rows {
         let (Some(table), Some(column), Some(nullable), Some(extra), Some(expression)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str), row.get(3).and_then(as_str), row.get(4).and_then(as_str)) else { continue };
         let extra = extra.to_ascii_uppercase();
@@ -546,13 +569,13 @@ fn refused_by(rows: &[Vec<serde_json::Value>]) -> HashMap<String, HashSet<String
         let read = crate::mysql::check_clause(expression).and_then(|text| crate::mysql::parse_expr(&text));
         let reads = read.map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default();
         let column = column.to_ascii_lowercase();
-        if nullable.eq_ignore_ascii_case("NO") {
-            not_null.entry(table).or_default().push(column.clone());
+        if nullable.eq_ignore_ascii_case("NO") || checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) {
+            refusing.entry(table).or_default().push(column.clone());
         }
         strict.entry(table).or_default().insert(column, reads);
     }
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-    for (table, generated) in not_null {
+    for (table, generated) in refusing {
         let reads = &strict[table];
         let mut refused: HashSet<String> = HashSet::new();
         let mut next: Vec<String> = generated.iter().flat_map(|g| reads[g].iter().cloned()).collect();

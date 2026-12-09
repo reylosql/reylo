@@ -2,18 +2,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createProcessor } from '@mdx-js/mdx';
-import { remarkCodeTab } from 'fumadocs-core/mdx-plugins';
+import { remarkCodeTab } from 'darjeeling/mdx';
 import type { Plugin } from 'vite';
+import { builtContent } from './built-content.ts';
 import { SHOW_RUST } from './languages.ts';
 import { pageFiles } from './page-files.ts';
-import { rustContent } from './rust-content.ts';
 import { isErrorExample, renderErrors } from './sql-errors.ts';
 import { declarations, tablesMeta } from './table-hovers.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 
 export { pageFiles };
 
-// Twoslash runs TypeScript's JavaScript API (6.0, from fumadocs-twoslash), which cannot run a
+// Twoslash runs TypeScript's JavaScript API (6.0, from Darjeeling), which cannot run a
 // content mapper, and Reylo's mapper needs a database. So `nub run capture` (scripts/
 // capture-types.ts) runs the loader's own analysis on every `.sql` block of the pages, with the
 // scratch databases, and writes the module the mapper returns for each into lib/sql-modules.json.
@@ -32,7 +32,7 @@ export { pageFiles };
 //   analyzed in each, and a `ts twoslash` block that imports it follows the page's dialect choice,
 //   as under a code-tab group of dialects.
 // - A block's dialect is its `tab` when that is Postgres, MySQL or SQLite; else the enclosing
-//   <Dialect value> (or <Tab value>) panel's; else its `dialect="postgres|mysql|sqlite|clickhouse"` meta
+//   <Dialect value> (or <Tab value>) panel's; else its `dialect="postgres|mysql|sqlite|clickhouse|sqlserver"` meta
 //   attribute's, which this plugin removes; else, for a `ts twoslash` block, the dialect of the
 //   `.sql` blocks it imports; else Postgres.
 // - The page is several files, shown in order: content/docs/index.mdx (the title, the opening and the
@@ -46,7 +46,7 @@ export { pageFiles };
 //   statement that differs per dialect beside its `main.ts` tab.
 // - Such file tabs, once the TypeScript beside them follows, become one tab named for the file
 //   (`users.sql`), whose panel follows the page's dialect choice as well, and the group gets a
-//   <DialectSwitch aside>, which docs-kit draws at the right end of its strip: `main.ts | users.sql`
+//   <DialectSwitch aside>, which Darjeeling draws at the right end of its strip: `main.ts | users.sql`
 //   on the left, Postgres | MySQL | SQLite on the right (`mergeDialectFiles`).
 // - An inference card, `<InferenceCard>`, is an element of the Inference section: its ```sql file="<name>.sql"``` block
 //   (with `dialect="all"`, or one per dialect) is a statement whose types the card shows, and its
@@ -59,7 +59,7 @@ export { pageFiles };
 //   `bun` or `bun:sqlite` gets Bun's types, and one that names `D1Database` without importing it
 //   gets Cloudflare's Workers types.
 //
-// scripts/capture-types.ts parses the pages as Fumadocs does and calls `plan` below, so the
+// scripts/capture-types.ts parses the pages as Darjeeling does and calls `plan` below, so the
 // capture and the build always agree on which statement each import needs.
 
 export type Attribute = { type: string; name?: string; value?: unknown };
@@ -77,23 +77,25 @@ export type MdNode = {
 type Code = MdNode & { type: 'code'; value: string };
 
 /** The dialects of the main page's examples, whose code tabs and switch name them in this order. */
-export const DIALECTS = ['Postgres', 'MySQL', 'SQLite', 'ClickHouse'] as const;
+export const DIALECTS = ['Postgres', 'MySQL', 'SQLite', 'ClickHouse', 'SQL Server'] as const;
 /** A database's name, as the page's tabs and switches show it. */
 export type DialectName = (typeof DIALECTS)[number];
-export type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse';
-const DIALECT_OF: Record<string, Dialect> = { postgres: 'postgres', mysql: 'mysql', sqlite: 'sqlite', clickhouse: 'clickhouse' };
-export const DIALECT_NAME: Record<Dialect, DialectName> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', clickhouse: 'ClickHouse' };
+export type Dialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse' | 'sqlserver';
+const DIALECT_OF: Record<string, Dialect> = { postgres: 'postgres', mysql: 'mysql', sqlite: 'sqlite', clickhouse: 'clickhouse', sqlserver: 'sqlserver', 'sql server': 'sqlserver' };
+export const DIALECT_NAME: Record<Dialect, DialectName> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', clickhouse: 'ClickHouse', sqlserver: 'SQL Server' };
 /**
- * The dialects one statement can be written for at once: those that take Reylo's own placeholders.
+ * The dialects one statement can be written for at once: those that take Reylo's own placeholders,
+ * which SQL Server's copy shows in T-SQL's own `@name` (`nativeCopy`).
  * ClickHouse writes each parameter with its type, so no statement with one is its own and another
  * dialect's, and a card that reads alike on each of these speaks for every dialect a card can.
  */
-export const SHARED: readonly Dialect[] = ['postgres', 'mysql', 'sqlite'];
+export const SHARED: readonly Dialect[] = ['postgres', 'mysql', 'sqlite', 'sqlserver'];
 /** The client an example calls `db`: the one Basic usage builds in each dialect. */
 const CLIENT: Record<Dialect, string> = {
   postgres: 'import("postgres").Sql',
   mysql: 'import("mysql2/promise").Pool',
   sqlite: 'import("better-sqlite3").Database',
+  sqlserver: 'import("mssql").ConnectionPool',
   clickhouse: 'import("@clickhouse/client").ClickHouseClient',
 };
 /** A tab or panel value or a meta attribute naming a dialect, in any case. */
@@ -116,7 +118,7 @@ export type Block = {
   dialect: Dialect;
   /** Where the dialect came from; `default` is Postgres for want of anything else. */
   from: 'tab' | 'panel' | 'meta' | 'default';
-  /** The code-tab group (Fumadocs' CodeBlockTabs) the block is a tab of, when its tab is a dialect. */
+  /** The code-tab group (Darjeeling's CodeBlockTabs) the block is a tab of, when its tab is a dialect. */
   group: MdNode | undefined;
   line: number;
   hash: string;
@@ -129,13 +131,69 @@ export type Block = {
 /** The key a statement's module has in lib/sql-modules.json, under its dialect and file name. */
 export const hashOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
-/** A Fumadocs meta attribute, such as `title="main.ts"`. */
+/**
+ * Each statement written once for every dialect, as SQL Server's examples show it, by the shared
+ * text's hash: only the engine's lexer knows which `:name` is a placeholder, so `nub run capture`
+ * (scripts/capture-types.ts) writes these from it, into lib/sql-modules.json's `$native`, and the
+ * build reads them there, again whenever the file changes, so a running dev server shows a new
+ * capture. While a capture runs, `nativeFrom` holds its lexer and `captured` what it wrote.
+ */
+let captured: Record<string, string> | undefined;
+let nativeFrom: ((sql: string) => string) | undefined;
+let nativeRead: { stamp: string; texts: Record<string, string> } | undefined;
+
+/** Writes each SQL Server copy with `lex` from now on, for the capture, which then saves them (`capturedNative`). */
+export function captureNative(lex: (sql: string) => string) {
+  nativeFrom = lex;
+  captured = {};
+}
+
+/** The SQL Server copies a capture wrote, by the shared text's hash. */
+export const capturedNative = (): Record<string, string> => Object.fromEntries(Object.entries(captured ?? {}).sort(([a], [b]) => a.localeCompare(b)));
+
+/**
+ * A statement written once for every dialect as SQL Server's examples show it, each `:name` in
+ * T-SQL's own `@name` (the rule for examples in AGENTS.md); the block itself where it has none.
+ */
+export function nativeText(sql: string): string {
+  if (nativeFrom) return (captured![hashOf(sql)] = nativeFrom(sql));
+  if (!sql.includes(':')) return sql;
+  const file = path.join(process.cwd(), 'lib', 'sql-modules.json');
+  const stat = existsSync(file) ? statSync(file) : undefined;
+  const stamp = stat ? `${stat.mtimeMs}:${stat.size}` : '';
+  if (nativeRead?.stamp !== stamp) nativeRead = { stamp, texts: (readModules() as { $native?: Record<string, string> }).$native ?? {} };
+  const text = nativeRead.texts[hashOf(sql)];
+  if (text === undefined) throw new Error(`lib/sql-modules.json holds no SQL Server copy of the statement written for every dialect that starts ${JSON.stringify(sql.slice(0, 60))}; run \`nub run capture\` in site/ (with the scratch databases running), then build again.`);
+  return text;
+}
+function nativeCopy(code: Code): Code {
+  const value = nativeText(code.value);
+  return value === code.value ? code : { ...code, value, data: { ...code.data } };
+}
+
+/**
+ * A statement written once for several dialects whose SQL Server copy differs (`nativeCopy`) shows
+ * a panel per dialect, in a <DialectTabs follow> that follows the page's dialect choice, so that a
+ * reader on SQL Server reads `@name`. Runs last, once the blocks' meta attributes are gone.
+ */
+function showNative(blocks: Block[]) {
+  for (const block of blocks) {
+    if (block.dialect !== 'sqlserver' || block.from !== 'meta' || block.group?.type !== 'code' || block.node === block.group || isErrorExample(block.group)) continue;
+    const code = block.group as Code;
+    const at = block.parent.children!.indexOf(code);
+    if (at < 0) continue;
+    const panels = blocks.filter((b) => b.group === code).map((b) => jsx('Dialect', [['value', DIALECT_NAME[b.dialect]]], [b.node === code ? { ...code, data: { ...code.data } } : b.node]));
+    block.parent.children!.splice(at, 1, jsx('DialectTabs', [['follow', null]], panels));
+  }
+}
+
+/** A code block's meta attribute, such as `title="main.ts"`. */
 const attribute = (meta: string | null | undefined, name: string) => new RegExp(`(?:^|\\s)${name}=(?:"([^"]*)"|'([^']*)'|(\\S+))`).exec(meta ?? '')?.slice(1).find((v) => v !== undefined);
 
 export const isTwoslash = (node: MdNode) => (node.lang === 'ts' || node.lang === 'tsx') && /(?:^|\s)twoslash(?:\s|$)/.test(node.meta ?? '');
 
 /**
- * Every code block of the page, in order, with its file name and dialect. Fumadocs' remarkCodeTab
+ * Every code block of the page, in order, with its file name and dialect. Darjeeling's remarkCodeTab
  * has already run: a group of code tabs is a CodeBlockTabs element, and each block's `tab` and
  * `tab-group` have moved from its meta into `data`.
  */
@@ -157,22 +215,24 @@ export function collect(tree: MdNode): Block[] {
         // `all`, or a list (`postgres,mysql,sqlite`): the same statement in each of them.
         const shares = metaDialect === 'all' ? DIALECTS.map((d) => DIALECT_OF[d.toLowerCase()]) : metaDialect?.includes(',') ? metaDialect.split(',').map((d) => dialectOf(d.trim())) : undefined;
         const every = shares !== undefined;
-        if (metaDialect !== undefined && (every ? shares.includes(undefined) : !dialectOf(metaDialect))) throw new Error(`${where(code)}: dialect="${metaDialect}" names no dialect; write postgres, mysql, sqlite, clickhouse, a list of them or all.`);
+        if (metaDialect !== undefined && (every ? shares.includes(undefined) : !dialectOf(metaDialect))) throw new Error(`${where(code)}: dialect="${metaDialect}" names no dialect; write postgres, mysql, sqlite, clickhouse, sqlserver, a list of them or all.`);
         const dialect = tabDialect ?? panelDialect ?? dialectOf(metaDialect) ?? 'postgres';
         const name = attribute(code.meta, 'title') ?? attribute(code.meta, 'file') ?? (tab && !tabDialect ? tab : undefined);
         const card = node.name === INFERENCE_CARD ? node : undefined;
         const shared = { node: code, parent: node, name, line: code.position?.start.line ?? 0, hash: hashOf(code.value), ...(card && { inferenceCard: true }) };
         // In a card, a dialect's statement is analyzed against the card's schema for that dialect, and
         // its module is keyed by both texts.
-        const local = (d: Dialect) => {
+        const local = (d: Dialect, text = code.value) => {
           const schema = card && cardSchema(card, d);
-          return schema === undefined ? {} : { schema, hash: hashOf(`${schema}\n\0\n${code.value}`) };
+          return schema === undefined ? {} : { schema, hash: hashOf(`${schema}\n\0\n${text}`) };
         };
         // The same statement in several dialects: one block per dialect, grouped as a code-tab group
-        // of dialects is, so that an import of it expands into a panel per dialect.
+        // of dialects is, so that an import of it expands into a panel per dialect. SQL Server's
+        // writes each placeholder in T-SQL's own `@name` (`nativeCopy`).
         if (every)
           for (const d of shares as Dialect[]) {
-            blocks.push({ ...shared, ...local(d), order: blocks.length, dialect: d, from: 'meta', group: code });
+            const own = d === 'sqlserver' && !isErrorExample(code) ? nativeCopy(code) : code;
+            blocks.push({ ...shared, node: own, hash: hashOf(own.value), ...local(d, own.value), order: blocks.length, dialect: d, from: 'meta', group: code });
           }
         else
           blocks.push({
@@ -197,7 +257,7 @@ function attr(node: MdNode, name: string): unknown {
 const where = (node: MdNode) => `line ${node.position?.start.line ?? '?'}`;
 
 /** A database's own page, whose every example is that database's. */
-const DIALECT_PAGE = /(^|\/)(postgres|mysql|sqlite|clickhouse)\.mdx$/;
+const DIALECT_PAGE = /(^|\/)(postgres|mysql|sqlite|clickhouse|sqlserver)\.mdx$/;
 /** A file of the main page's sections, which share its schema (lib/page-files.ts). */
 const MAIN_PAGE = /(^|\/)content\/sections\/[^/]+\.mdx$/;
 
@@ -223,8 +283,12 @@ function cardSchema(card: MdNode, dialect: Dialect): string | undefined {
   return (schemas.find((c) => dialectOf(of(c)) === dialect) ?? schemas.find((c) => of(c) === 'all'))?.value;
 }
 
-/** A `.sql` block that a page analyzes: every SQL block named `*.sql` but the schema and the error examples (a TypeScript tab named Bun.sql is not one). */
-export const isStatement = (block: Block) => (block.node.lang ?? 'sql') === 'sql' && !!block.name?.endsWith('.sql') && block.name !== SCHEMA_FILE && !MIGRATION_FILE.test(block.name) && !isErrorExample(block.node);
+/** A `.sql` block that a page analyzes: every SQL block named `*.sql` but schemas, migrations, and error examples (a TypeScript tab named Bun.sql is not one). */
+export const isStatement = (block: Block) => {
+  if ((block.node.lang ?? 'sql') !== 'sql' || !block.name?.endsWith('.sql') || isErrorExample(block.node)) return false;
+  const base = path.posix.basename(block.name);
+  return base !== SCHEMA_FILE && !MIGRATION_FILE.test(base);
+};
 
 /** `import getUser from "./get_user.sql"`. */
 const IMPORT = /\b(?:from|import)\s+["']\.\/([^"']+\.sql)["']/g;
@@ -325,10 +389,10 @@ const jsx = (name: string, attributes: [string, string | null][], children: MdNo
   children,
 });
 
-/** A file's tree as Fumadocs has it when this plugin runs: its Rust content left out where the docs leave Rust out (lib/rust-content.ts), MDX parsed, then code tabs grouped. */
+/** A file's tree as Darjeeling has it when this plugin runs: as the site builds it (lib/built-content.ts), MDX parsed, then code tabs grouped. */
 export function parsePage(file: string): MdNode {
-  // fumadocs-mdx takes the frontmatter off before it parses; blank lines keep the line numbers.
-  const text = rustContent(readFileSync(file, 'utf8')).replace(/^---\n[\s\S]*?\n---\n/, (m) => '\n'.repeat(m.split('\n').length - 1));
+  // Darjeeling takes the frontmatter off before it parses; blank lines keep the line numbers.
+  const text = builtContent(readFileSync(file, 'utf8')).replace(/^---\n[\s\S]*?\n---\n/, (m) => '\n'.repeat(m.split('\n').length - 1));
   const processor = createProcessor();
   const tree = processor.parse(text) as unknown as MdNode;
   (remarkCodeTab as unknown as (this: unknown) => (tree: MdNode) => void).call(processor)(tree);
@@ -442,7 +506,7 @@ export function readModules(site = process.cwd()): Modules {
 /**
  * Each code-tab group's file tabs that each say their dialect (`users.sql (Postgres)`,
  * `users.sql (MySQL)`, `users.sql (SQLite)`) become one tab, `users.sql`, holding <DialectTabs follow>
- * with a <Dialect value> panel per block, and the group gets a <DialectSwitch aside>, which docs-kit
+ * with a <Dialect value> panel per block, and the group gets a <DialectSwitch aside>, which Darjeeling
  * draws at the right end of the strip (its code-tabs.tsx). A tab per file and dialect made a strip of
  * four tabs that ran wider than the column on nine of the pages' examples, and on a phone on every
  * one; the strip is now a tab per file and the switch. Runs after the TypeScript beside them has
@@ -453,7 +517,7 @@ function mergeDialectFiles(blocks: Block[]) {
   for (const block of blocks) {
     // The file is the tab's label without its dialect: `users.sql` of `users.sql (MySQL)`, and
     // `main.ts` of `main.ts (MySQL)` where the TypeScript differs per dialect too.
-    const label = /^(.+) \((Postgres|MySQL|SQLite|ClickHouse)\)$/.exec(block.node.data?.tab ?? '');
+    const label = /^(.+) \((Postgres|MySQL|SQLite|ClickHouse|SQL Server)\)$/.exec(block.node.data?.tab ?? '');
     if (!label || !block.group || block.group.name !== 'CodeBlockTabs' || block.from !== 'meta' || dialectOf(label[2]) !== block.dialect) continue;
     const files = groups.get(block.group) ?? new Map<string, Block[]>();
     files.set(label[1]!, [...(files.get(label[1]!) ?? []), block]);
@@ -479,7 +543,7 @@ function mergeDialectFiles(blocks: Block[]) {
       for (const block of list) dialects.add(block.dialect);
     }
     // The switch offers the dialects the group shows; with the page's choice elsewhere, the group
-    // shows its first (docs-kit's style.css).
+    // shows its first (Darjeeling's style.css).
     const offered = DIALECTS.filter((d) => dialects.has(DIALECT_OF[d.toLowerCase()]!));
     if (offered.length) group.children!.push(jsx('DialectSwitch', [['aside', null], ...(offered.length < DIALECTS.length ? [['dialects', offered.join(',')] as [string, string]] : [])], []));
   }
@@ -497,7 +561,7 @@ const TYPE_WIDTH = { side: 30, rows: 64 } as const;
 export function moduleTypes(module: string): { params: string | undefined; row: string; cardinality: string } {
   const params = /^export type Params = (.*);$/m.exec(module)?.[1];
   const row = /^export type Row = (.*);$/m.exec(module)?.[1];
-  const cardinality = /declare const query: Query<[\s\S]*, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse)", QueryError> & \{/.exec(module)?.[1];
+  const cardinality = /declare const [\w$]+: Query<[\s\S]*, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", QueryError> & \{/.exec(module)?.[1];
   if (params === undefined || row === undefined || cardinality === undefined) throw new Error(`a module lib/remark-mapper.ts cannot read:\n${module}`);
   return { params: params === 'Record<never, never>' ? undefined : params, row, cardinality };
 }
@@ -538,22 +602,20 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
         jsx('InferenceCardRow', [['label', 'Params']], [codeNode('ts', params ? formatType(params, width) : 'void')]),
         jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('ts', formatType(resultType(row, cardinality), width))]),
       ];
-      // The same statement as `#[reylo::query]` types it, where the docs show Rust (lib/languages.ts).
+      // The same statement as `#[reylo::query]` types it, where the docs show Rust (lib/languages.ts). Every
+      // card must hold its Rust types whether or not the docs show Rust, so that turning Rust on breaks no build.
       const captured = captures[dialect]?.[block.name!]?.[block.hash];
-      if (SHOW_RUST && captured === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no type descriptor for the ${DIALECT_NAME[dialect]} statement ${block.name} of this inference card; run \`nub run capture\` in site/ (with the scratch databases running and REYLO_DOCS_RUST naming the Rust renderer), then build again.`);
-      const rust = !SHOW_RUST || captured === undefined
+      if (captured === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no type descriptor for the ${DIALECT_NAME[dialect]} statement ${block.name} of this inference card; run \`nub run capture\` in site/ (with the scratch databases running and REYLO_DOCS_RUST naming the Rust renderer), then build again.`);
+      if (captured.rust === undefined) throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no Rust types for the ${DIALECT_NAME[dialect]} statement ${block.name}; run \`nub run capture\` with REYLO_DOCS_RUST naming the Rust renderer.`);
+      const rust = !SHOW_RUST
         ? []
-        : captured.rust === undefined
-          ? (() => {
-              throw new Error(`${page}:${block.line}: lib/inference-captures.json holds no Rust types for the ${DIALECT_NAME[dialect]} statement ${block.name}; run \`nub run capture\` with REYLO_DOCS_RUST naming the Rust renderer.`);
-            })()
-          : 'error' in captured.rust
-            ? [jsx('InferenceCardRow', [['label', 'Error']], [codeNode('text', captured.rust.error)])]
-            : [
-                // A statement with no parameters has a unit `Query`, which says nothing worth a row.
-                ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', captured.rust.params)])]),
-                jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', captured.rust.returns)]),
-              ];
+        : 'error' in captured.rust
+          ? [jsx('InferenceCardRow', [['label', 'Error']], [codeNode('text', captured.rust.error)])]
+          : [
+              // A statement with no parameters has a unit `Query`, which says nothing worth a row.
+              ...(/^pub struct Query;$/.test(captured.rust.params.trim()) ? [] : [jsx('InferenceCardRow', [['label', 'Params']], [codeNode('rust', captured.rust.params)])]),
+              jsx('InferenceCardRow', [['label', 'Returns']], [codeNode('rust', captured.rust.returns)]),
+            ];
       rows.push(
         jsx('InferenceLanguages', [], [
           jsx('InferenceLanguage', [['value', 'TypeScript']], [jsx('InferenceCardTypes', [], typescript)]),
@@ -587,7 +649,7 @@ function renderInferenceCards(tree: MdNode, blocks: Block[], modules: Modules, p
 
 export function remarkMapper() {
   return (tree: MdNode, file: { path?: string; data?: Record<string, unknown> }) => {
-    // fumadocs-mdx hands remark plugins the loader's compiler (its own remark-include uses it):
+    // Darjeeling hands remark plugins the compiler (`file.data._compiler`):
     // with the captured modules as a dependency of the page, the dev server compiles the page again
     // after a capture, instead of keeping the error it showed while the capture was missing.
     const compiler = file.data?._compiler as { addDependency(file: string): void } | undefined;
@@ -613,7 +675,7 @@ export function remarkMapper() {
         continue;
       }
       // Each copy names its dialect, `// @variant:`, so the page's Markdown, which shows the block
-      // once, says which dialect each type is (docs-kit's twoslash.ts).
+      // once, says which dialect each type is (Darjeeling's Twoslash).
       const panels = variants.map((variant) => jsx('Dialect', [['value', DIALECT_NAME[variant.dialect]]], [{ ...block.node, data: { ...block.node.data }, value: `// @variant: ${DIALECT_NAME[variant.dialect]}\n${withSetup(block, variant, modules, page)}` }]));
       const index = block.parent.children!.indexOf(block.node);
       block.parent.children!.splice(index, 1, jsx('DialectTabs', [['follow', null]], panels));
@@ -634,13 +696,14 @@ export function remarkMapper() {
     } catch (e) {
       throw new Error((e as Error).message.startsWith(page) ? (e as Error).message : `${page}: ${(e as Error).message}`);
     }
-    // The dialect and the file name are read (and `play`, by lib/live/inference.ts); Shiki and Twoslash do not know the attributes.
-    for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
+    // The dialect and the file name are read (and `play`, by lib/live/inference.ts, and `min_version`, by scripts/check-version-floor.ts); Shiki and Twoslash do not know the attributes.
+    for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play|min_version)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
     for (const b of blocks) {
       // A statement in every dialect is one node with a block per dialect: it takes the first's tables.
       if ((b.node.lang ?? '') !== 'sql' || b.name === SCHEMA_FILE || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;
       const meta = hoverMeta(pageSchema(b.dialect), b.node.value);
       if (meta) b.node.meta = `${b.node.meta ?? ''} ${meta}`.trim();
     }
+    showNative(blocks);
   };
 }

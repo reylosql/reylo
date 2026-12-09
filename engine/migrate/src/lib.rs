@@ -6,7 +6,7 @@
 //! history row, so a file that cannot (a statement that cannot run in a transaction beside others;
 //! MySQL's DDL beside anything) is refused.
 //!
-//! Postgres, MySQL and SQLite, a libSQL server's (Turso's) among SQLite's (`libsql`). The commands are in `commands`; the comparator is `catalog`; the
+//! Postgres, MySQL, SQLite and SQL Server, a libSQL server's (Turso's) among SQLite's (`libsql`). The commands are in `commands`; the comparator is `catalog`; the
 //! lexer that splits and classifies statements is `sql`; the connections and shadows are `db`; the
 //! replays the shadows run are `replay`, which the cache of what they reached (`cache`) shortens;
 //! `lock` is the project's lock file; `terminal` is the spinner and the SQL's colours an interactive
@@ -36,7 +36,12 @@ pub mod lock;
 #[cfg(feature = "cli")]
 pub mod locks;
 #[cfg(feature = "cli")]
+mod held;
+#[cfg(feature = "cli")]
+mod past;
+#[cfg(feature = "cli")]
 mod replay;
+mod keys;
 pub mod sql;
 pub mod terminal;
 mod time;
@@ -44,8 +49,8 @@ mod time;
 pub mod turso;
 
 #[cfg(feature = "cli")]
-pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, run_sql, status, Choices, Push};
-pub use commands::{deploy_on_host, release_on_host, status_on_host, Embedded, Options};
+pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, named_url, release_database, run_sql, status, Choices, NamedUrl, Push};
+pub use commands::{deploy_on_host, release_on_host, status_on_host, Declared, Embedded, Options};
 
 /// What went wrong, as a sentence for the person running the command, with the database's own code
 /// for it where the database gave one: Postgres's SQLSTATE or MySQL's error number. A reader decides
@@ -74,16 +79,17 @@ impl Error {
     }
 
     /// Whether the database gave up waiting for another session's lock: Postgres's
-    /// `lock_not_available` (55P03, at `lock_timeout`) or MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205).
+    /// `lock_not_available` (55P03, at `lock_timeout`), MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205), or
+    /// SQLite's `SQLITE_BUSY`, where another connection writes to the database past its busy timeout.
     pub fn waited_for_a_lock(&self) -> bool {
-        matches!(self.code.as_deref(), Some("55P03" | "1205"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "SQLITE_BUSY"))
     }
 
-    /// Whether the database stopped a statement at a limit on its time: a lock waited for
-    /// ([`Error::waited_for_a_lock`]), Postgres's `statement_timeout` (`query_canceled`, 57014) or
-    /// MySQL's `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024).
+    /// Whether the database stopped a statement at a limit on its time: a lock waited for past its
+    /// limit (55P03, 1205), Postgres's `statement_timeout` (`query_canceled`, 57014) or MySQL's
+    /// `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024). SQLite's busy waits for no limit of time.
     pub fn timed_out(&self) -> bool {
-        self.waited_for_a_lock() || matches!(self.code.as_deref(), Some("57014" | "3024"))
+        matches!(self.code.as_deref(), Some("55P03" | "1205" | "57014" | "3024"))
     }
 }
 
@@ -106,25 +112,30 @@ pub enum Dialect {
     Postgres,
     Mysql,
     Sqlite,
+    Sqlserver,
 }
 
 impl Dialect {
     /// The database a URL's scheme names.
     pub fn of_url(url: &str) -> Result<Dialect, Error> {
+        use reylo_engine_core::dialect::Dialect as Core;
         let lower = url.to_ascii_lowercase();
         let scheme = lower.split_once(':').map(|(s, _)| s).unwrap_or_default();
-        match scheme {
-            "postgres" | "postgresql" => Ok(Dialect::Postgres),
-            "mysql" | "mariadb" => Ok(Dialect::Mysql),
-            "sqlite" | "file" => Ok(Dialect::Sqlite),
-            // A libSQL server's database, Turso Cloud's among them, named as `@libsql/client` names it.
-            "libsql" | "https" | "http" | "wss" | "ws" => Ok(Dialect::Sqlite),
+        // The schemes the type check reads, from the engine's one table of them, then those only
+        // the migrations read.
+        match Core::of_scheme(scheme) {
+            Some(Core::Postgres) => Ok(Dialect::Postgres),
+            Some(Core::Mysql) => Ok(Dialect::Mysql),
+            Some(Core::Sqlite) => Ok(Dialect::Sqlite),
+            Some(Core::Sqlserver) => Ok(Dialect::Sqlserver),
             // ClickHouse, whose statements Reylo types and whose schema it does not migrate.
             // Its URL carries secrets in its query too, a token or a header's value, so the message names the server alone.
-            "clickhouse+http" | "clickhouse+https" => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet, which this URL names: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            Some(Core::Clickhouse) => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            // A libSQL server's database, Turso Cloud's among them, named as `@libsql/client` names it.
+            None if matches!(scheme, "libsql" | "https" | "http" | "wss" | "ws") => Ok(Dialect::Sqlite),
             // A bare path, or one on a Windows drive (`C:\app.db`): any other scheme names a database Reylo doesn't read.
-            _ if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
-            _ => Err(Error::new(format!("no database for the URL's scheme: {}", redact(url)))),
+            None if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
+            None => Err(Error::new(format!("unsupported database URL scheme: {}", redact(url)))),
         }
     }
 
@@ -133,6 +144,7 @@ impl Dialect {
             Dialect::Postgres => "postgres",
             Dialect::Mysql => "mysql",
             Dialect::Sqlite => "sqlite",
+            Dialect::Sqlserver => "sqlserver",
         }
     }
 
@@ -143,6 +155,7 @@ impl Dialect {
             Dialect::Postgres => Core::Postgres,
             Dialect::Mysql => Core::Mysql,
             Dialect::Sqlite => Core::Sqlite,
+            Dialect::Sqlserver => Core::Sqlserver,
         })
     }
 
@@ -267,6 +280,8 @@ mod tests {
         assert_eq!(Dialect::of_url("./dev.db").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url("C:\\app.db").unwrap(), Dialect::Sqlite);
         assert_eq!(Dialect::of_url(":memory:").unwrap(), Dialect::Sqlite);
+        assert_eq!(Dialect::of_url("sqlserver://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
+        assert_eq!(Dialect::of_url("mssql://sa:x@localhost/app").unwrap(), Dialect::Sqlserver);
         assert_eq!(Dialect::of_url("libsql://app-acme.turso.io").unwrap(), Dialect::Sqlite);
         assert!(Dialect::of_url("duckdb:./app.db").is_err());
         assert_eq!(percent_decode("a%20b%2"), "a b%2");

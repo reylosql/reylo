@@ -33,10 +33,10 @@
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
 import { DecodeError, describe, ParameterError, type Columns, type Kind } from "./values.ts";
-import { canonical, decimalOf, integerOf, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
+import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
 import { rowOf } from "./row.ts";
 import { readClickhouseError } from "./query-error.ts";
-import type { AnyClient as Client, Bound, Marks, QueryModule, Runtime } from "./execute.ts";
+import { takeSignal, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
 
 type AnyClient = Record<string, any>;
 
@@ -383,6 +383,68 @@ function unread(type: Named, column: string): DecodeError {
 }
 
 /**
+ * What gives a value read as the type `came` the representation the type `described` reads, where
+ * a column of `described` keeps every value of `came` (`kept`): a narrower whole number as the
+ * bigint of a wide one, true and false as a whole number's 1 and 0, a whole number as a decimal's
+ * text, an instant with the digits of a finer clock, and a tuple's members as an object of the
+ * names `described` gives them, or as an array where it gives none. Undefined where the value is
+ * already the one `described` reads.
+ */
+function into(came: Named, described: Named): ((v: unknown) => unknown) | undefined {
+  const [from, to] = [plain(came), plain(described)];
+  const part = (t: Named, at: number): Named | undefined => {
+    const a = t.args[at];
+    return a === undefined ? undefined : "type" in a ? a.type : "member" in a ? a.of : undefined;
+  };
+  if (from.name === "Nullable" || to.name === "Nullable") {
+    const inner = into(from.name === "Nullable" ? part(from, 0)! : from, to.name === "Nullable" ? part(to, 0)! : to);
+    return inner && ((v) => (v === null ? null : inner(v)));
+  }
+  // A Variant's value is its member's own, and nothing has the type Nothing but a NULL.
+  if (to.name === "Variant" || from.name === "Nothing") return undefined;
+  const intoWhole = integerOf(to.name);
+  if (intoWhole) {
+    const wide = intoWhole.bits >= 64;
+    if (from.name === "Bool") return wide ? (v) => (v ? 1n : 0n) : (v) => (v ? 1 : 0);
+    const whole = integerOf(from.name);
+    return whole && whole.bits < 64 && wide ? (v) => BigInt(v as number) : undefined;
+  }
+  if (decimalOf(to) && integerOf(from.name)) return (v) => String(v);
+  if (to.name === "DateTime64") {
+    const digits = (t: Named) => {
+      const a = t.args[0];
+      return t.name === "DateTime" ? 0 : a !== undefined && "number" in a ? Number(a.number) : 3;
+    };
+    const [held, wanted] = [digits(from), digits(to)];
+    if (held >= wanted) return undefined;
+    const zeros = "0".repeat(wanted - held);
+    return (v) => `${(v as string).slice(0, -1)}${held === 0 ? "." : ""}${zeros}Z`;
+  }
+  if (to.name === "Array") {
+    const element = into(part(from, 0)!, part(to, 0)!);
+    return element && ((v) => (v as unknown[]).map(element));
+  }
+  if (to.name === "Map") {
+    const [key, value] = [into(part(from, 0)!, part(to, 0)!), into(part(from, 1)!, part(to, 1)!)];
+    return key || value ? (v) => (v as { key: unknown; value: unknown }[]).map((pair) => ({ key: key ? key(pair.key) : pair.key, value: value ? value(pair.value) : pair.value })) : undefined;
+  }
+  if (to.name === "Tuple") {
+    // A tuple whose members each have a name is read as an object of them, and any other as an array.
+    const names = (t: Named) => (t.args.length > 0 && t.args.every((a) => "member" in a) ? t.args.map((a) => ("member" in a ? a.member : "")) : undefined);
+    const [held, wanted] = [names(from), names(to)];
+    const members = to.args.map((_, i) => into(part(from, i)!, part(to, i)!));
+    if (members.every((m) => m === undefined) && (held === undefined) === (wanted === undefined)) return undefined;
+    const build = wanted === undefined ? undefined : rowOf(wanted);
+    return (v) => {
+      const values = held === undefined ? (v as unknown[]) : held.map((name) => (v as Record<string, unknown>)[name]);
+      const out = values.map((value, i) => (members[i] ? members[i](value) : value));
+      return build ? build(out) : out;
+    };
+  }
+  return undefined;
+}
+
+/**
  * The error a statement raised after its result began, where the result ends with one:
  * `__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n`, the tag the
  * response's own (`X-ClickHouse-Exception-Tag`), which no row's bytes end with by chance. The end
@@ -469,16 +531,27 @@ function rowsOf(bytes: Uint8Array, query: QueryModule<"clickhouse">): unknown[] 
     return read;
   });
   const columns: Columns | undefined = query.columns;
+  // What gives each column's values the representation of the type the check read, where it differs.
+  const as: (((v: unknown) => unknown) | undefined)[] = [];
   if (columns !== undefined) {
     if (columns.length !== width) throw changed(query, `${width} column${width === 1 ? "" : "s"} where the type check read ${columns.length}`);
     columns.forEach(([name, , described], i) => {
       // The one column of a statement that returns a value has no name the value goes by, and
       // ClickHouse's name for an expression holds each constant in it, a parameter's value too.
       if (name !== names[i] && !query.value) throw changed(query, `the column "${names[i]}" where the type check read "${name}"`);
-      if (described !== undefined && canonical(described) !== canonical(types[i]!)) throw changed(query, `the column "${name}" as ${types[i]} where the type check read ${described}`);
+      if (described === undefined) return;
+      // A type the check's keeps, as ClickHouse gives where it folds in a value it knows as the
+      // statement runs: a CASE one value settles comes back as its branch's type.
+      const read = parseType(described);
+      if (read === undefined ? canonical(described) !== canonical(types[i]!) : !kept(parsed[i]!, read)) throw changed(query, `the column "${name}" as ${types[i]} where the type check read ${described}`);
+      if (read !== undefined) as[i] = into(parsed[i]!, read);
     });
   }
-  const reads = parsed.map((type, i) => readerOf(type, names[i]!));
+  const reads = parsed.map((type, i) => {
+    const read = readerOf(type, names[i]!);
+    const to = as[i];
+    return to === undefined ? read : (r: Reader) => to(read(r));
+  });
   const build = query.row ?? rowOf(names);
   const rows: unknown[] = [];
   while (r.at < bytes.length) {
@@ -762,26 +835,62 @@ function texts(query: QueryModule<"clickhouse">, { text, values, names, marks }:
 }
 
 /** A ClickHouse statement's rows on an `@clickhouse/client` client, or undefined on any other client. */
+/** What a ClickHouse statement's cancel holds: Reylo's own controller of the request, whose abort the client takes until the response's headers arrive, and the response's stream once they have. */
+type Cancel = { readonly controller: { readonly signal: unknown; abort(): void }; stream?: unknown };
+
+/**
+ * A statement's rows on a ClickHouse client, which a signal cancels where the statement writes
+ * nothing: ClickHouse keeps what a killed write wrote, so one that may write has none
+ * (`takeSignal`). It aborts the request, through a controller of the call's own, so that the app's
+ * signal is never handed to the client, and the response's stream, which the client no longer
+ * watches the controller for once its headers have come, either of which frees the request's
+ * socket, and kills the statement by its id on the server, which has nothing to kill once the
+ * statement finished. Every failure of a request Reylo aborted is the cancellation's own, so the
+ * call rejects with the signal's reason.
+ */
 async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound: Bound): Promise<unknown[] | undefined> {
   if (!isClient(c)) return undefined;
+  const scope = globalThis as { crypto?: { randomUUID?(): string }; AbortController?: new () => Cancel["controller"] };
+  const id = bound.signal !== undefined && query.readOnly === true && scope.AbortController !== undefined ? scope.crypto?.randomUUID?.() : undefined;
+  const signal = id !== undefined ? takeSignal(query, bound, true) : undefined;
+  const cancel: Cancel | undefined = signal !== undefined ? { controller: new scope.AbortController!() } : undefined;
+  try {
+    return await clickhouseRows(c, query, bound, id, signal, cancel);
+  } catch (error) {
+    if (cancel !== undefined && signal?.aborted) throw signal.reason;
+    throw error;
+  }
+}
+
+async function clickhouseRows(c: Client, query: QueryModule<"clickhouse">, bound: Bound, id: string | undefined, signal: AbortSignal | undefined, cancel: Cancel | undefined): Promise<unknown[]> {
   const { text, names } = bound;
   const settings: Record<string, string> = { default_format: FORMAT };
   texts(query, bound).forEach((value, i) => (settings[`param_${names[i]}`] = value));
-  let response: { stream?: unknown; response_headers?: unknown } | undefined;
+  let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
   try {
-    response = await c.exec({ query: text, clickhouse_settings: settings });
+    const running = c.exec({ query: text, clickhouse_settings: settings, ...(cancel !== undefined ? { query_id: id, abort_signal: cancel.controller.signal } : {}) });
+    const read = Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => {
+      if (cancel !== undefined) cancel.stream = r?.stream;
+      return { ...r, read: await bytesOf(r?.stream) };
+    });
+    response = await whileRunning(read, signal, () => {
+      cancel!.controller.abort();
+      const stream = cancel!.stream as { destroy?(): unknown; cancel?(): Promise<unknown> } | undefined;
+      if (typeof stream?.destroy === "function") stream.destroy();
+      else stream?.cancel?.().catch(() => {});
+      return c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } });
+    });
   } catch (error) {
     throw tooLong(error, names, settings) ?? error;
   }
-  const headers = response?.response_headers as Record<string, unknown> | undefined;
+  const headers = response.response_headers as Record<string, unknown> | undefined;
   const tag = headers?.["x-clickhouse-exception-tag"];
   // A statement's own SETTINGS clause outranks the request's, and a format it names is the result's.
   const format = headers?.["x-clickhouse-format"];
   if (typeof format === "string" && format !== "" && format !== FORMAT) {
-    await bytesOf(response?.stream);
     throw new DecodeError(`${query.source ?? "The statement"} returned its result in the format ${format}, and Reylo reads ${FORMAT}: take the format out of the statement's SETTINGS (default_format).`);
   }
-  const { bytes, error } = await bytesOf(response?.stream);
+  const { bytes, error } = response.read;
   const tagged = typeof tag === "string" && tag !== "";
   const failed = tagged ? midStreamError(bytes, tag) : undefined;
   if (failed) throw failed;
