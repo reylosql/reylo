@@ -2698,8 +2698,9 @@ impl<'a> Engine<'a> {
         // read from a WITH query is settled from that query's own probe, whose arms are combined.
         let own = own_provenance(sql, parsed, raw.columns.len());
         // A table read twice: a top-level `alias.column` names its reading, though, the table the
-        // alias is a reading of and whether an outer join of the top FROM nulls it, where no set
-        // operation leaves the provenance unsure.
+        // alias is a reading of and whether an outer join of the top FROM nulls it. A column whose
+        // provenance a set operation leaves unsure is no column `own` vouches for, and is read
+        // here for none.
         // A table's width is its columns the catalog read, where one relation goes by the name.
         let width = |name: &str| {
             let mut tables = known.values().filter(|(n, _)| n == name);
@@ -2708,7 +2709,7 @@ impl<'a> Engine<'a> {
                 _ => None,
             }
         };
-        let aliased = if repeated && !grouping && !parsed.is_some_and(|p| p.has_set_op) { aliased_columns(sql, raw.columns.len(), &width) } else { Vec::new() };
+        let aliased = if repeated && !grouping { aliased_columns(sql, raw.columns.len(), &width) } else { Vec::new() };
         // A column read straight from a WITH query, a derived table or a function in FROM is as
         // nullable as that item's own result says, whatever the catalog says of the table column
         // behind it. Each item answers by its place in the FROM, so a table read twice changes
@@ -2805,6 +2806,9 @@ impl<'a> Engine<'a> {
         let count = names.len();
         // The subqueries that read the items before them, of which only the columns shown non-null are settled.
         let mut partly: HashSet<usize> = HashSet::new();
+        // The items whose every column is settled, by the SQL or a describe of their own: what a
+        // `*` over them expands to, where the others hold only the columns read by name.
+        let mut whole: HashSet<usize> = HashSet::new();
         let Some((reads, queries)) = infer::item_reads(sql) else { return Some(Vec::new()) };
         // The columns each target is, asked beside the items' own probes.
         let places = self.places(sql, count, trust);
@@ -2816,6 +2820,7 @@ impl<'a> Engine<'a> {
             // user's function of the name may stand in for, or `JSON_TABLE`.
             if let Some(known) = query.known.as_ref().filter(|k| k.builtin.is_none_or(|name| !trust.checked(name))) {
                 settled.insert(i, known.columns.iter().map(|c| ItemColumn { name: c.name.clone(), nullable: c.nullable, document: None, values: None }).collect());
+                whole.insert(i);
                 continue;
             }
             if query.sql.is_empty() {
@@ -2899,6 +2904,7 @@ impl<'a> Engine<'a> {
                 let refuted: Vec<String> = columns.iter().filter(|c| c.nullable && !assumed.contains(&c.name)).map(|c| c.name.clone()).collect();
                 if !read_itself || refuted.is_empty() {
                     settled.insert(i, columns);
+                    whole.insert(i);
                     break;
                 }
                 assumed.extend(refuted);
@@ -2953,12 +2959,25 @@ impl<'a> Engine<'a> {
                         _ => items.iter().find_map(|item| unsettled(*item, column.as_str())),
                     };
                 }
-                // Each item's columns of a `*`: a WITH query's SEARCH and CYCLE columns follow its
-                // statement's, and say nothing.
+                // Each item's columns of a `*`, where it was described whole and fills its share: a
+                // WITH query's SEARCH and CYCLE columns follow its statement's, and say nothing.
                 ItemRead::Star { .. } => {
-                    for (item, place) in spans {
-                        let (infer::Item::Query(item), Some(place)) = (item, place) else { continue };
-                        match settled.get(&item).filter(|columns| columns.len() + queries[item].extra == place.len()) {
+                    let star = place.clone();
+                    for (item, span) in spans {
+                        let infer::Item::Query(item) = item else { continue };
+                        let Some(place) = span else {
+                            // Where an outer join nulls an item whose columns the `*`'s are not told
+                            // apart from, any of them may be one of its, which provenance may trace to
+                            // a table the join does not null (a LATERAL item's column of the table
+                            // before it).
+                            if nulled(item) {
+                                for at in star.clone() {
+                                    out[at] = Some((None, ItemColumn { name: names[at].to_string(), nullable: true, document: None, values: None }));
+                                }
+                            }
+                            continue;
+                        };
+                        match settled.get(&item).filter(|columns| whole.contains(&item) && columns.len() + queries[item].extra == place.len()) {
                             Some(columns) => {
                                 for (at, c) in place.zip(columns) {
                                     out[at] = Some(answer(item, c));
@@ -3647,7 +3666,7 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
     }
     // Each target's columns by its place ([`crate::analysis::places`]): one `*` is what the others leave, and
     // a column of none, as between two of them, owns nothing.
-    let star = |r: &infer::ItemRead| matches!(r, infer::ItemRead::Star { .. });
+    let star = |r: &infer::ItemRead| r.is_star();
     // A `*` of tables alone is their columns, each its own as a bare reference to it is.
     let tables = |r: &infer::ItemRead| matches!(r, infer::ItemRead::Star { items: Some(items) } if items.iter().all(|(_, item)| *item == infer::Item::Table));
     let Some(reads) = infer::target_reads(sql) else { return vec![false; count] };

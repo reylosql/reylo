@@ -1,3 +1,6 @@
+aggregates_no_empty_set.sql: many () -> { user_id: int4, cost: int8, unpriced: bool }
+aggregates_plain_beside_rollup.sql: many () -> { unpriced: bool }
+aggregates_rollup.sql: many () -> { cost: int8, unpriced: bool? }
 cte_rollup.sql: many () -> { n: int8, user_id: int4?, t: text(¬NUL)? }
 cube.sql: many () -> { initiator_id: int4?, model: text(¬NUL)? }
 derived_count.sql: many () -> { n: int8 }
@@ -6,11 +9,31 @@ every_set.sql: many () -> { initiator_id: int4, n: int8 }
 exists_rollup.sql: many () -> { a: int4 }
 explicit_row.sql: many () -> { a: int4?, count: int8 }
 explicit_row_in_rollup.sql: many () -> { r: record?, count: int8 }
+key_between.sql: many () -> { w: bool? }
+key_cast_to_own_type.sql: many () -> { a: int4? }
+key_default_name.sql: many () -> { coalesce: int4?, count: int8 }
+key_default_name_beside_its_column.sql: many () -> { upper: text(¬NUL)?, count: int8 }
+key_default_name_in_array.sql: one () -> { arr: int4?[] }
+key_default_name_in_cte.sql: many () -> { coalesce: int4?, count: int8 }
+key_default_name_inserted.sql: many () -> { v: int4? }
+key_default_name_keyword_function.sql: many () -> { current_date: date?, count: int8 }
+key_default_name_operator.sql: many () -> { ?column?: int4?, count: int8 } !! reylo23: Column 1 has no name: the database calls it "?column?", which is no identifier and may differ on another driver or server. Give it one with `as`.
+key_function_notation_key.sql: many () -> { x: int4?, count: int8 }
+key_function_notation_renamed.sql: many () -> { aa: int4?, count: int8 }
+key_function_notation_target.sql: many () -> { x: int4?, count: int8 }
+key_in_array_subquery.sql: many () -> { arr: int4?[]? }
+key_position_past_star.sql: many () -> { id: int4?, a: int4?, b: int4?, s: text(¬NUL)?, arr: int4?[]? }
+key_qualified_function.sql: many () -> { l: text(¬NUL)? }
+key_row_field.sql: many () -> { a: int4? } value
+key_spelled_twice.sql: many () -> { x: int8? }
 lateral_outer_key.sql: many () -> { x: int4? }
 lateral_outer_sets.sql: many () -> { x: int4? }
 plain_beside_rollup.sql: many () -> { initiator_id: int4, n: int8 }
+qualified_key_beside.sql: many () -> { id: int4, n: int8 }
 rollup.sql: many () -> { initiator_id: int4? }
 row_spelled_twice.sql: many () -> { r: record?, count: int8 }
 set_and_rollup.sql: many () -> { initiator_id: int4? }
+star_narrowed_key.sql: many () -> { id: int4?, a: int4?, b: int4?, s: text(¬NUL)? }
+star_narrowed_key_cte.sql: many () -> { b: int4? }
 two_tables.sql: many () -> { initiator_id: int4? }
 with_empty.sql: many () -> { initiator_id: int4? }

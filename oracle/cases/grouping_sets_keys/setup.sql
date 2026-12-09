@@ -9,3 +9,9 @@ insert into u values (1);
 -- `ROW(a, b)` is one grouping key, the row, where `(a, b)` lists two.
 create table rt (a int not null, b int not null);
 insert into rt values (1, 1);
+-- Aggregates under grouping sets with no empty set: every group holds a row.
+create table usage_rows (user_id int not null, model text, cost bigint);
+-- Postgres matches a grouping key by meaning, not by how it is spelled.
+create table g (id int primary key, a int not null, b int, s text not null);
+insert into g values (1, 1, null, 'x'), (2, 2, 5, 'y'), (3, 3, 6, 'z');
+create table t2 (v int);

@@ -1001,10 +1001,14 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     if target_named_by_with(top, with.as_ref()) {
         return Plan::default();
     }
-    // A grouping set nulls a grouping column in its super-aggregate rows, which a probe over the
-    // `FROM` alone would never show: a leaf there proves nothing.
+    // A grouping set nulls a grouping key in the rows of a set that leaves it out, which a probe
+    // over the `FROM` alone never shows: every target that is or holds a key outside an aggregate
+    // is nulled after it is read ([`GroupingKeys::null`]), and a leaf proves the rest, which the
+    // sets leave as they are: an aggregate's arguments, and a column no set nulls.
     let grouped = matches!(top, NodeEnum::SelectStmt(s) if s.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))));
-    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !grouped && !s.group_clause.is_empty());
+    // Every group holds a row where no set the GROUP BY expands to is empty: `()`, a ROLLUP's or a
+    // CUBE's last, is one group over every row, none at all included.
+    let plain_group_by = matches!(top, NodeEnum::SelectStmt(s) if !s.group_clause.is_empty() && !s.group_clause.iter().all(may_be_empty_set));
     let windows: &[Node] = match top {
         NodeEnum::SelectStmt(s) => &s.window_clause,
         _ => &[],
@@ -1014,9 +1018,9 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let rows = Rows::of(top).map(|rows| (rows, Level::of(&from, &withs, columns)));
     let froms = (dialect == Dialect::Postgres).then(|| vec![Level::of(&from, &withs, columns)]);
     let fields = row_fields(&serde_json::to_value(&parsed.protobuf).unwrap_or_default());
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: (!grouped).then(Vec::new), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), grouped: plain_group_by, narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, &targets, dialect, trust) };
     let scope = match top {
-        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && !grouped => Some(Scope::of(s, &mut reader)),
+        NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => Some(Scope::of(s, &mut reader)),
         _ => None,
     };
     // A column the WHERE narrows only by a call of a name a user also defined is narrowed in the
@@ -1040,7 +1044,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         // `(row).*` is as many columns as the row's type has, none at all included, which the
         // rules do not count: a `*` whose columns the plan leaves to the describe.
         if spreads(val) {
-            let expanded = match (scope.as_ref(), level.as_ref(), val.node.as_ref()) {
+            // Under grouping sets a `*` is the describe's, which the sets' keys degrade.
+            let expanded = match (scope.as_ref().filter(|_| keys.is_none()), level.as_ref(), val.node.as_ref()) {
                 (Some(scope), Some(level), Some(NodeEnum::ColumnRef(c))) => star_columns(c, level).map(|columns| {
                     columns.iter().map(|column| {
                         let node = Node { node: Some(NodeEnum::ColumnRef(column.clone())) };
@@ -1067,7 +1072,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
         let claim = match &keys {
-            Some(keys) => claim.map(|c| keys.null(c, Some((position, rt.name.as_str(), starred)), val, trust)),
+            Some(keys) => claim.map(|c| keys.null(c, Some((position, crate::jsonshape::figured_name(rt).as_deref(), starred)), val, trust)),
             None => claim,
         };
         if plan.star {
@@ -1110,9 +1115,22 @@ pub fn grouping_nulled(sql: &str, trust: &Trust) -> Option<Vec<bool>> {
                 return Some(true);
             }
             let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
-            Some(keys.holds(&tree, trust, true) || keys.is_key(Some((position, rt.name.as_str(), starred)), &tree))
+            let name = crate::jsonshape::figured_name(rt);
+            Some(keys.holds(&tree, trust, true) || (keys.constant && !aggregated(&tree, trust)) || keys.is_key(Some((position, name.as_deref(), starred)), &tree))
         })
         .collect()
+}
+
+/// Whether an item of a GROUP BY may expand to the empty set: `()`, a ROLLUP or a CUBE, GROUPING SETS
+/// that hold one, a parenthesized list of such; never an expression.
+fn may_be_empty_set(node: &Node) -> bool {
+    use protobuf::GroupingSetKind as K;
+    let Some(NodeEnum::GroupingSet(set)) = node.node.as_ref() else { return false };
+    match set.kind {
+        k if k == K::GroupingSetEmpty as i32 || k == K::GroupingSetRollup as i32 || k == K::GroupingSetCube as i32 => true,
+        k if k == K::GroupingSetSets as i32 => set.content.iter().any(may_be_empty_set),
+        _ => set.content.iter().all(may_be_empty_set),
+    }
 }
 
 /// The expressions a statement's grouping sets group by, which each is NULL in the rows of a set
@@ -1123,6 +1141,13 @@ struct GroupingKeys {
     trees: Vec<String>,
     names: Vec<String>,
     positions: Vec<usize>,
+    /// The names of the columns the keys read, and of the fields they select from rows: a target
+    /// that reads a column or a field of one of these names outside an aggregate may be or hold
+    /// the key, however the two are spelled, which Postgres matches by meaning (`a::bigint` and
+    /// `a::int8`).
+    columns: Vec<String>,
+    /// Whether a key reads no column: any target may then be it.
+    constant: bool,
 }
 
 impl GroupingKeys {
@@ -1186,8 +1211,11 @@ impl GroupingKeys {
                 }
             }
             keys.trees.push(key_tree(v).to_string());
+            let read = column_names(v);
+            keys.constant |= read.is_empty();
+            keys.columns.extend(read);
         }
-        let mut keys = GroupingKeys { trees: Vec::new(), names: Vec::new(), positions: Vec::new() };
+        let mut keys = GroupingKeys { trees: Vec::new(), names: Vec::new(), positions: Vec::new(), columns: Vec::new(), constant: false };
         let items: Vec<serde_json::Value> = s.group_clause.iter().map(|item| canonical(&serde_json::to_value(item).unwrap_or_default())).collect();
         let always: Vec<String> = items.iter().flat_map(always).collect();
         for item in &items {
@@ -1197,11 +1225,26 @@ impl GroupingKeys {
         // expression, which another column may hold too (`ARRAY[concat(x)]` beside `concat(x) AS
         // k` under `ROLLUP (k)`). An input column of the name would come first, so this may add an
         // expression the grouping sets leave alone, which costs precision only.
+        // A position past a `*` is one of the columns it expands to, which no target here names: a
+        // key that may be any of them.
+        let starred = s.target_list.iter().any(|t| matches!(t.node.as_ref(), Some(NodeEnum::ResTarget(rt)) if rt.val.as_deref().is_some_and(spreads)));
+        keys.constant |= starred && !keys.positions.is_empty();
         for (position, target) in s.target_list.iter().enumerate() {
             let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
             let Some(val) = rt.val.as_deref() else { continue };
-            if (!rt.name.is_empty() && keys.names.contains(&rt.name)) || keys.positions.contains(&(position + 1)) {
-                keys.trees.push(key_tree(&serde_json::to_value(val).unwrap_or_default()).to_string());
+            // A bare name in the GROUP BY may be an output column's, its alias or else the name
+            // Postgres gives it (`rollup (coalesce)`), which a name the port does not figure may
+            // be any of.
+            let named = match crate::jsonshape::figured_name(rt) {
+                Some(name) => keys.names.contains(&name),
+                None => !keys.names.is_empty(),
+            };
+            if named || keys.positions.contains(&(position + 1)) {
+                let val = serde_json::to_value(val).unwrap_or_default();
+                keys.trees.push(key_tree(&val).to_string());
+                let read = column_names(&val);
+                keys.constant |= read.is_empty();
+                keys.columns.extend(read);
             }
         }
         keys
@@ -1214,10 +1257,11 @@ impl GroupingKeys {
     /// value it is the value's nullable self; where it sits inside, an array of it may hold the
     /// NULL as an element (`ARRAY[a]` under `ROLLUP (a)`), and nothing is known. `column` is the
     /// output column's position, name and whether a `*` stands before it, where `val` is one.
-    fn null(&self, claim: Expr, column: Option<(usize, &str, bool)>, val: &Node, trust: &Trust) -> Expr {
+    fn null(&self, claim: Expr, column: Option<(usize, Option<&str>, bool)>, val: &Node, trust: &Trust) -> Expr {
         let tree = key_tree(&serde_json::to_value(val).unwrap_or_default());
         // A key below the value's root may be NULL inside it, whether or not the value is a key too.
-        if self.holds(&tree, trust, true) {
+        // A key that reads no column may be any value no aggregate gives.
+        if self.holds(&tree, trust, true) || (self.constant && !aggregated(&tree, trust)) {
             Expr::Nullable(Box::new(unsure_elements(claim)))
         } else if self.is_key(column, &tree) {
             Expr::Nullable(Box::new(claim))
@@ -1227,29 +1271,32 @@ impl GroupingKeys {
     }
 
     /// Whether the value of canonical tree `tree`, of output column `column`, is a key whole.
-    fn is_key(&self, column: Option<(usize, &str, bool)>, tree: &serde_json::Value) -> bool {
-        let named = column.is_some_and(|(position, name, starred)| (!name.is_empty() && self.names.iter().any(|n| n == name)) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
-        named || self.trees.contains(&tree.to_string())
+    fn is_key(&self, column: Option<(usize, Option<&str>, bool)>, tree: &serde_json::Value) -> bool {
+        // A GROUP BY cannot name GROUPING's column.
+        if tree.pointer("/node/GroupingFunc").is_some() {
+            return false;
+        }
+        // A name the port of `FigureColname` does not figure may be any bare name of a key.
+        let by_name = |name: Option<&str>| match name {
+            Some(name) => self.names.iter().any(|n| n == name),
+            None => !self.names.is_empty(),
+        };
+        let named = column.is_some_and(|(position, name, starred)| by_name(name) || (!self.positions.is_empty() && (starred || self.positions.contains(&(position + 1)))));
+        named || self.trees.contains(&tree.to_string()) || self.reads_key_column(tree)
+    }
+
+    /// Whether `v` is a column reference or a field of a row that reads a name a key reads.
+    fn reads_key_column(&self, v: &serde_json::Value) -> bool {
+        read_names(v).iter().any(|n| self.columns.contains(n))
     }
 
     /// Whether `v` is or holds a key outside an aggregate, `v` itself left out with `below`.
     fn holds(&self, v: &serde_json::Value, trust: &Trust, below: bool) -> bool {
         // An aggregate's arguments and GROUPING's are read before the grouping sets null anything.
-        if v.pointer("/node/GroupingFunc").is_some() {
+        if aggregated(v, trust) {
             return false;
         }
-        if let Some(call) = v.pointer("/node/FuncCall") {
-            let name = call.get("funcname").and_then(|f| f.as_array()).and_then(|f| f.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(|n| n.as_str()).unwrap_or_default();
-            let arity = call.get("args").and_then(|a| a.as_array()).map_or(0, Vec::len);
-            // The aggregates the rules read ([`Reader::aggregates`]); any other call of a key may
-            // be NULL with it.
-            const READ: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg", "json_object_agg", "jsonb_object_agg"];
-            let window = call.get("over").is_some_and(|o| !o.is_null());
-            if !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || (READ.contains(&name) && trust.aggregates(name, arity))) {
-                return false;
-            }
-        }
-        if !below && v.get("node").is_some() && self.trees.contains(&v.to_string()) {
+        if !below && v.get("node").is_some() && (self.trees.contains(&v.to_string()) || self.reads_key_column(v)) {
             return true;
         }
         match v {
@@ -1258,6 +1305,49 @@ impl GroupingKeys {
             _ => false,
         }
     }
+}
+
+/// Whether `v` is an aggregate the rules read, or GROUPING, whose arguments are read before the
+/// grouping sets null anything; any other call of a key may be NULL with it.
+fn aggregated(v: &serde_json::Value, trust: &Trust) -> bool {
+    if v.pointer("/node/GroupingFunc").is_some() {
+        return true;
+    }
+    let Some(call) = v.pointer("/node/FuncCall") else { return false };
+    let name = call.get("funcname").and_then(|f| f.as_array()).and_then(|f| f.last()).and_then(|n| n.pointer("/node/String/sval")).and_then(|n| n.as_str()).unwrap_or_default();
+    let arity = call.get("args").and_then(|a| a.as_array()).map_or(0, Vec::len);
+    // The aggregates the rules read ([`Reader::aggregates`]).
+    const READ: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "bit_and", "bit_or", "bool_and", "bool_or", "every", "string_agg", "json_object_agg", "jsonb_object_agg"];
+    let window = call.get("over").is_some_and(|o| !o.is_null());
+    !window && (call.get("agg_star").and_then(|a| a.as_bool()) == Some(true) || (READ.contains(&name) && trust.aggregates(name, arity)))
+}
+
+/// The names one node reads: a column reference's column (a whole row's, for its alias alone),
+/// the fields a selection from a row picks, and the name of a call of one argument, which may be
+/// a column of the row it is given (`a(t)` is `t.a`); `*` is none.
+fn read_names(v: &serde_json::Value) -> Vec<String> {
+    let names = |list: Option<&serde_json::Value>| -> Vec<String> { list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(|s| s.as_str()).map(String::from)).collect() };
+    let mut out: Vec<String> = names(v.pointer("/node/ColumnRef/fields")).into_iter().last().into_iter().collect();
+    out.extend(names(v.pointer("/node/AIndirection/indirection")));
+    if v.pointer("/node/FuncCall/args").and_then(|a| a.as_array()).is_some_and(|a| a.len() == 1) {
+        out.extend(names(v.pointer("/node/FuncCall/funcname")).into_iter().last());
+    }
+    out
+}
+
+/// Every name a parse tree reads ([`read_names`]), at any depth.
+fn column_names(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        out.extend(read_names(v));
+        match v {
+            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    walk(v, &mut out);
+    out
 }
 
 /// A parse tree as a grouping key is compared: [`canonical`], with each column reference by its
@@ -2495,7 +2585,8 @@ struct Reader<'a> {
     /// Each of `leaves` as the statement writes it, before a RETURNING's old or new row is read as
     /// the target relation's.
     sources: Vec<Node>,
-    /// Whether the expressions belong to a SELECT with a plain `GROUP BY`, where no group is empty.
+    /// Whether the expressions belong to a SELECT whose `GROUP BY` expands to no empty set, where
+    /// no group is empty.
     grouped: bool,
     /// The columns, as written, that cannot be NULL where the reader stands: inside a CASE arm
     /// whose WHEN is strict in them, or after a WHEN that tested them `IS NULL` and failed, and
@@ -3272,7 +3363,9 @@ impl Reader<'_> {
         let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), grouped: false, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
-        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, None, inner, self.trust) } else { value };
+        // Its one target is output column 1, by the name it carries.
+        let name = single_target(select).and_then(crate::jsonshape::figured_name);
+        let value = if select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) { GroupingKeys::of(select).null(value, Some((0, name.as_deref(), false)), inner, self.trust) } else { value };
         if array {
             // Its elements are the subquery's values: arrays of arrays where they are arrays
             // ([`Nesting`]), and as the subquery's target says otherwise. A column it collects is
@@ -3376,6 +3469,11 @@ pub enum ItemRead {
 }
 
 impl ItemRead {
+    /// Whether this target is a `*`, as many columns as it expands to.
+    pub fn is_star(&self) -> bool {
+        matches!(self, ItemRead::Star { .. })
+    }
+
     /// Whether this target reads item `i`'s columns, or may: a bare name reads each item that may
     /// hold it.
     pub fn reads(&self, i: usize) -> bool {
@@ -3703,6 +3801,7 @@ impl Items<'_> {
         (!items.is_empty()).then(|| ItemRead::Bare { items, column: column.to_string(), tables, builtins })
     }
 
+
     /// `None` for a FROM whose names the reader does not follow: a join with an alias of its own.
     fn read(&mut self, node: &Node, nulled: bool) -> Option<()> {
         let alias = |a: Option<&protobuf::Alias>| a.map(|a| a.aliasname.clone());
@@ -3978,13 +4077,14 @@ impl Around {
 
 /// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
 /// statement's FROM, whose elements are that subquery's one column; [`places`] puts each in its
-/// column. `None` for a set operation or a `VALUES`.
+/// column. `None` for a set operation or a `VALUES`, and for a statement that groups by grouping
+/// sets, which null the keys such a subquery may read, where a probe over the FROM never sees it.
 pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
     crate::stack::run(|| {
         let parsed = crate::stack::parse(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
-        if set_kind(select).is_some() || !select.values_lists.is_empty() {
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
             return None;
         }
         let around = std::cell::OnceCell::new();
@@ -4114,29 +4214,32 @@ pub fn lateral_columns(sql: &str, trust: &Trust) -> Option<Vec<(String, bool)>> 
 /// function it calls, or the keyword of `CURRENT_DATE` and its kin. Any other expression has none
 /// the proof reads.
 pub(crate) fn function_item_name(f: &protobuf::RangeFunction) -> Option<String> {
-    use protobuf::SqlValueFunctionOp as Op;
     let Some(NodeEnum::List(first)) = f.functions.first()?.node.as_ref() else { return None };
     match first.items.first()?.node.as_ref()? {
         NodeEnum::FuncCall(c) => last_string(&c.funcname),
-        NodeEnum::SqlvalueFunction(v) => {
-            let name = match Op::try_from(v.op).ok()? {
-                Op::SvfopCurrentDate => "current_date",
-                Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
-                Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
-                Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
-                Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
-                Op::SvfopCurrentRole => "current_role",
-                Op::SvfopCurrentUser => "current_user",
-                Op::SvfopUser => "user",
-                Op::SvfopSessionUser => "session_user",
-                Op::SvfopCurrentCatalog => "current_catalog",
-                Op::SvfopCurrentSchema => "current_schema",
-                Op::SqlvalueFunctionOpUndefined => return None,
-            };
-            Some(name.to_string())
-        }
+        NodeEnum::SqlvalueFunction(v) => sql_value_function_name(v).map(String::from),
         _ => None,
     }
+}
+
+/// The name of `current_date`, `current_user` and the other functions SQL spells as keywords, as
+/// a FROM item and a result column take it.
+pub(crate) fn sql_value_function_name(v: &protobuf::SqlValueFunction) -> Option<&'static str> {
+    use protobuf::SqlValueFunctionOp as Op;
+    Some(match Op::try_from(v.op).ok()? {
+        Op::SvfopCurrentDate => "current_date",
+        Op::SvfopCurrentTime | Op::SvfopCurrentTimeN => "current_time",
+        Op::SvfopCurrentTimestamp | Op::SvfopCurrentTimestampN => "current_timestamp",
+        Op::SvfopLocaltime | Op::SvfopLocaltimeN => "localtime",
+        Op::SvfopLocaltimestamp | Op::SvfopLocaltimestampN => "localtimestamp",
+        Op::SvfopCurrentRole => "current_role",
+        Op::SvfopCurrentUser => "current_user",
+        Op::SvfopUser => "user",
+        Op::SvfopSessionUser => "session_user",
+        Op::SvfopCurrentCatalog => "current_catalog",
+        Op::SvfopCurrentSchema => "current_schema",
+        Op::SqlvalueFunctionOpUndefined => return None,
+    })
 }
 
 /// Whether an expression reads a column anywhere in it.
@@ -6690,16 +6793,18 @@ mod tests {
         // By its name, its position and its expression; an aggregate of it, GROUPING of it and a
         // column outside every grouping set are what they are.
         assert_eq!(nullable("SELECT 1 AS one, count(*) AS n FROM todos GROUP BY ROLLUP (one)"), [true, false]);
-        assert_eq!(nullable("SELECT 1 AS one, 'x' AS x FROM todos GROUP BY CUBE (1)"), [true, false]);
+        // A key that reads no column may be any value no aggregate gives, however it is spelled.
+        assert_eq!(nullable("SELECT 1 AS one, 'x' AS x FROM todos GROUP BY CUBE (1)"), [true, true]);
         assert_eq!(nullable("SELECT generate_series(1, n) + 1 AS g, count(n) AS c, GROUPING(generate_series(1, n)) AS k FROM todos GROUP BY ROLLUP (generate_series(1, n))"), [true, false, false]);
         assert_eq!(nullable("SELECT lower('A') AS l FROM todos GROUP BY GROUPING SETS ((lower('A')), ())"), [true]);
     }
 
     #[test]
-    fn a_grouping_set_takes_the_leaves_away() {
+    fn a_grouping_set_nulls_its_keys_over_the_leaves() {
+        // The leaves prove what the sets leave alone; a target that holds a key is nulled after.
         let p = pg("SELECT owner_id || '' AS o, count(*) AS n FROM todos GROUP BY ROLLUP (owner_id)");
-        assert_eq!(p.leaves, None);
-        assert!(!resolve(p.head[0].as_ref().unwrap(), None).non_null);
+        assert!(p.leaves.is_some());
+        assert!(!resolve(p.head[0].as_ref().unwrap(), Some(&[col(false, oid::TEXT)])).non_null);
         assert!(resolve(p.head[1].as_ref().unwrap(), None).non_null, "a count is still a count");
     }
 
@@ -6818,7 +6923,7 @@ mod tests {
         // A user's own `=` may be true of NULL, and a grouping set nulls the column again.
         let shadowed = Trust { shadowed: ["=".to_string()].into_iter().collect(), ..Default::default() };
         assert_eq!(plan("SELECT email FROM users WHERE email = $1", Dialect::Postgres, &shadowed).head[0], None);
-        assert_eq!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0], None);
+        assert!(pg("SELECT email FROM users WHERE email IS NOT NULL GROUP BY ROLLUP (email)").head[0].as_ref().is_none_or(|e| !resolve(e, Some(&[col(false, oid::TEXT)])).non_null));
     }
 
     #[test]

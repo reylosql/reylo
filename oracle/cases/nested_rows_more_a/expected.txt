@@ -16,5 +16,5 @@ a15_lateral_padded_outer.sql: many () -> { n: int8?, t: text(¬NUL)? }
 a16_lateral_functions.sql: many () -> { sub: text(¬NUL)?, nul: int8?, sub2: int8?, rs: text(¬NUL)? }
 a17_array_agg_filter.sql: many () -> { post_id: int8, arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? })[]? } key (post_id)
 a18_array_agg_no_group.sql: one () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? })[]? }
-a19_array_agg_grouping_sets.sql: many () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? }?)[]? }
+a19_array_agg_grouping_sets.sql: many () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? })[]? }
 a20_array_agg_left_join.sql: many () -> { id: int8, arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? }?)[] } key (id)
