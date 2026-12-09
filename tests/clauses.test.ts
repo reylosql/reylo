@@ -124,10 +124,12 @@ function refusals(q: Posts) {
   }
   assert.throws(() => q.extend(where`${points} > ${new Money()}`), /A filter binds an object at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes/);
   assert.throws(() => q.extend(where`${points} > ${{ at: 1 }}`), /A filter binds an object at its value 2/);
+  assert.throws(() => q.extend(where`${points} > ${NaN}`), /A filter binds NaN at its value 2/);
   assert.throws(() => q.extend(where`${where`${points} > 1`} or ${points} = 2`), /A filter holds a clause at its value 1: nest a condition or a sort as a sql fragment/);
   assert.throws(() => q.extend(where`${points} = ${q}`), /A filter holds a query at its value 2: a clause binds values, so write a subquery as SQL in the fragment\./);
   if (q.dialect === "postgres") {
     q.extend(where`${points} = any(${[1, 2]}::int[])`);
+    q.extend(where`${points} = any(${[[1], [2]]})`);
     assert.throws(() => q.extend(where`${points} = any(${[1, undefined]}::int[])`), /binds an array holding a value it can't bind at its value 2/);
   } else assert.throws(() => q.extend(where`${points} in (${[1, 2]})`), /A filter binds an array at its value 2/);
   // -0 rows is 0 rows.

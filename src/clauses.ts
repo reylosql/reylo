@@ -334,16 +334,19 @@ const STAND_IN = "\u0000";
 
 /**
  * What a clause can't bind as one value, named for its error, or undefined for one it can: a string,
- * a number, a bigint, a boolean, null or bytes on every dialect, and on Postgres an array of them,
- * which its drivers write as an array. Bytes are read by their tag rather than by `instanceof`, so
+ * a finite number, a bigint, a boolean, null or bytes on every dialect, and on Postgres an array of
+ * them, nested for more than one dimension, which its drivers write as an array. Bytes are read by their tag rather than by `instanceof`, so
  * that bytes made in another realm (Jest's environment, a vm context) are bytes: a Buffer's tag is
  * Uint8Array's.
  */
 function unbindable(v: unknown, dialect: "postgres" | "mysql" | "sqlite"): string | undefined {
+  // A number that isn't finite is no value SQLite holds, and a driver writes it as its own choice.
+  if (typeof v === "number" && !Number.isFinite(v)) return `${v}`;
   if (v === null || ["string", "number", "bigint", "boolean"].includes(typeof v)) return undefined;
   if (typeof v !== "object") return typeof v === "undefined" ? "undefined" : `a ${typeof v}`;
   if (Object.prototype.toString.call(v) === "[object Uint8Array]") return undefined;
-  if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => Array.isArray(e) || unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
+  // A Postgres array may nest, for a column of more than one dimension.
+  if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
   return v instanceof Date ? "a Date" : "an object";
 }
 
