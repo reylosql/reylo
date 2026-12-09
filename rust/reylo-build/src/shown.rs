@@ -156,7 +156,14 @@ fn record(row: &syn::ItemStruct) -> String {
 
 /// Items as Rust source, each path as a reader writes it.
 fn unparse(items: Vec<syn::Item>) -> String {
-    let text = prettyplease::unparse(&syn::File { shebang: None, attrs: Vec::new(), items });
+    let text = shorten(prettyplease::unparse(&syn::File { shebang: None, attrs: Vec::new(), items }));
+    // Printed again, so that a line is broken where the short paths make it too long, not where the
+    // full ones did: `Option<chrono::DateTime<chrono::Utc>>` stays on one line.
+    syn::parse_file(&text).map_or(text, |file| prettyplease::unparse(&file))
+}
+
+/// The expansion's full paths as a reader writes them.
+fn shorten(text: String) -> String {
     [
         ("::core::option::", ""),
         ("::std::vec::", ""),
@@ -171,4 +178,15 @@ fn unparse(items: Vec<syn::Item>) -> String {
     ]
     .iter()
     .fold(text, |text, (from, to)| text.replace(from, to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_breaks_where_the_short_paths_make_it_too_long() {
+        let item: syn::Item = syn::parse_quote!(type T = ::core::option::Option<::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>>;);
+        assert_eq!(unparse(vec![item]), "type T = Option<chrono::DateTime<chrono::Utc>>;\n");
+    }
 }
