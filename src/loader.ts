@@ -49,12 +49,12 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 
 /**
  * What the module of the statement `sql`, read from the file at `path`, is written from, for the app
- * at `app` (with `workspace`, for every package of its workspace, src/installed-drivers.ts), with the
- * session that analyzed it and the `reylo/.cache/` entry the analysis came from; or the error that
+ * at `app` (with `workspace`, for every package of its workspace, src/installed-drivers.ts), typed
+ * by the project's database or the one `url` names, with the session that analyzed it and the `reylo/.cache/` entry the analysis came from; or the error that
  * fails the build, which starts with `path`.
  */
-export async function moduleInputOf(path: string, sql: string, app: string | null = null, workspace = false): Promise<{ input: ModuleInput; session: Session; entry: string }> {
-  const session = await Session.for(dirname(path));
+export async function moduleInputOf(path: string, sql: string, app: string | null = null, workspace = false, url?: string): Promise<{ input: ModuleInput; session: Session; entry: string }> {
+  const session = await Session.for(dirname(path), process.env, url);
   let outcome = await session.analyze(sql);
   // A statement the database refuses may have been analyzed against a schema read a few seconds
   // before a migration (a session reads it again at most every 5 seconds, and SQLite's analysis
