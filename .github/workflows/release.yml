@@ -296,12 +296,15 @@ jobs:
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/release-tag-key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
           remote="git@github.com:$GITHUB_REPOSITORY.git"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null; then
-            echo "v$VERSION is already tagged"
-          else
-            git tag "v$VERSION" "$GITHUB_SHA"
-            git push "$remote" "refs/tags/v$VERSION"
-          fi
+          # go/v<version> is the same commit's version of the Go module in go/, which Go reads from a tag named after the module's directory
+          for tag in "v$VERSION" "go/v$VERSION"; do
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+              echo "$tag is already tagged"
+            else
+              git tag "$tag" "$GITHUB_SHA"
+              git push "$remote" "refs/tags/$tag"
+            fi
+          done
 
       # the notes go through env and a file so their text can't break out of the command; a re-dispatch with corrected notes rewrites an existing release's body, and leaves its assets as they are, the binaries npm serves, which this run's build did not make
       - name: Create release
