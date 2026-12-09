@@ -103,6 +103,13 @@ function refusals(q: Posts) {
   const slashed = () => q.extend(where`${points} = 'a\\' or ${points} > ${1}`);
   if (q.dialect === "mysql") assert.throws(slashed, inside);
   else slashed();
+  if (q.dialect === "mysql") {
+    // MySQL runs an executable comment's text, so a quote inside one opens a string.
+    assert.throws(() => q.extend(where`${points} = 1 /*! ' */ or ${points} = ${1} /*! ' */`), inside);
+    // `--` before a value is minus a negative there, and before a no-break space no comment.
+    q.extend(where`${points} --${1} > 0`);
+    assert.throws(() => q.extend(where`${points} = 1 --\u00a0'\n or ${points} = ${1} -- '`), inside);
+  }
   if (q.dialect === "postgres") assert.throws(() => q.extend(where`${points}::text = $$${1}$$`), inside);
   // A value that is a whole sort key is the same for every row; one inside a key sorts.
   assert.throws(() => q.extend(orderBy`${"title"} desc`), /A sort binds a value as a whole sort key, which is the same for every row and sorts nothing/);
@@ -324,6 +331,20 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
     }
   }
   assert.ok(held > 10, `the corpus holds ${held} readings of comments`);
+  // Every placeholder the engine finds is code to the reader, outside any string, name or comment.
+  const params = corpus.cases as { about: string; text: string; readings: Partial<Record<string, { params?: string[] }>> }[];
+  for (const c of params) {
+    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+      const names = c.readings[dialect]?.params;
+      if (names === undefined) continue;
+      const { code } = readMode(c.text, dialect, true);
+      for (const name of new Set(names)) {
+        // A placeholder is written `:name`, or in a dialect's own form, as SQLite's `$name` and `@name`.
+        const at = [...c.text.matchAll(new RegExp(`[:$@]${name}(?![\\p{L}\\p{N}_])`, "gu"))].map((m) => m.index!);
+        assert.ok(at.some((i) => code[i]), `${dialect}: ${c.about}: the placeholder ${name} is code`);
+      }
+    }
+  }
 });
 
 test("clauses' placeholders are marked where they are written, not inside a column's name", () => {

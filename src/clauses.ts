@@ -324,10 +324,12 @@ const STAND_IN = "\u0000";
 /** A value a clause binds as it is: a string, a number, a bigint, a boolean or null, bytes, an array of these, or a plain object, which drivers write as JSON. Any other object is of a class, each driver's to write as it chooses. */
 function plain(v: unknown): boolean {
   if (v === null || typeof v !== "object") return typeof v !== "symbol" && typeof v !== "function";
-  if (v instanceof Uint8Array) return true;
+  // Read by their tags and prototypes rather than by `instanceof`, so that bytes and objects made in
+  // another realm (Jest's environment, a vm context) are what they are: a Buffer's tag is Uint8Array's.
+  if (Object.prototype.toString.call(v) === "[object Uint8Array]") return true;
   if (Array.isArray(v)) return v.every(plain);
   const proto = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
+  return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 /** What a reading of SQL text found: which characters are code, the comments, and whether it ends in code, in a line comment, or inside a string, a quoted name or a block comment. */
@@ -336,17 +338,23 @@ export type Reading = { readonly code: Uint8Array; readonly comments: readonly (
 /**
  * `text` read as `dialect` reads its strings, quoted names and comments, the rules of
  * engine/core/src/lexical.rs, which engine/core/tests/lexical.json holds this to. MySQL's text is
- * read both ways a session's sql_mode reads a backslash in a string, and a character is code only
- * where both read it so: a clause can't know the session's mode.
+ * read each way a session's sql_mode reads it (a backslash in a string as an escape or as itself, a
+ * double quote as a string's or a name's), and a character is code only where every reading has it
+ * so: a clause can't know the session's mode.
  */
 export function readText(text: string, dialect: "postgres" | "mysql" | "sqlite"): Reading {
   if (dialect !== "mysql") return readMode(text, dialect, false);
-  const [a, b] = [readMode(text, "mysql", true), readMode(text, "mysql", false)];
-  return { code: a.code.map((c, i) => c & b.code[i]!), comments: a.comments, end: a.end === "open" || b.end === "open" ? "open" : a.end === "line" || b.end === "line" ? "line" : "code" };
+  const readings = [readMode(text, "mysql", true), readMode(text, "mysql", false), readMode(text, "mysql", true, true)];
+  const ends = readings.map((r) => r.end);
+  return {
+    code: readings[0]!.code.map((c, i) => readings.every((r) => r.code[i]) ? c : 0),
+    comments: readings[0]!.comments,
+    end: ends.includes("open") ? "open" : ends.includes("line") ? "line" : "code",
+  };
 }
 
-/** `text` read as `dialect` reads it, a backslash in a MySQL string escaping the next character where `escapes` (no NO_BACKSLASH_ESCAPES); a double-quoted MySQL name (ANSI_QUOTES) reads as a string without escapes does. */
-export function readMode(text: string, dialect: "postgres" | "mysql" | "sqlite", escapes: boolean): Reading {
+/** `text` read as `dialect` reads it, a backslash in a MySQL string escaping the next character where `escapes` (no NO_BACKSLASH_ESCAPES), and a MySQL double quote opening a name rather than a string where `ansiQuotes`. */
+export function readMode(text: string, dialect: "postgres" | "mysql" | "sqlite", escapes: boolean, ansiQuotes = false): Reading {
   const code = new Uint8Array(text.length);
   const comments: [number, number][] = [];
   const word = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_$]/u.test(c);
@@ -366,11 +374,15 @@ export function readMode(text: string, dialect: "postgres" | "mysql" | "sqlite",
   while (i < text.length) {
     const c = text[i]!;
     const start = i;
-    // `--` begins a comment on MySQL only before whitespace or a control character; `#` does too there.
-    if ((c === "-" && text[i + 1] === "-" && (dialect !== "mysql" || !/[^\s\x00-\x1f\x7f]/.test(text[i + 2] ?? " "))) || (c === "#" && dialect === "mysql")) {
+    // `--` begins a comment on MySQL only before an ASCII space or control character, which a value's
+    // placeholder never is; `#` begins one there too.
+    if ((c === "-" && text[i + 1] === "-" && (dialect !== "mysql" || /[\t\n\v\f\r \x01-\x1f\x7f]/.test(text[i + 2] ?? " "))) || (c === "#" && dialect === "mysql")) {
       while (i < text.length && text[i] !== "\n" && !(dialect === "postgres" && text[i] === "\r")) i++;
       comments.push([start, i]);
       if (i === text.length) return { code, comments, end: "line" };
+    } else if (dialect === "mysql" && (text.startsWith("/*!", i) || text.startsWith("/*M!", i))) {
+      // MySQL and MariaDB run what such a comment holds as SQL, so it is read as code.
+      code[i++] = 1;
     } else if (c === "/" && text[i + 1] === "*") {
       // Postgres nests block comments; MySQL and SQLite end one at the first `*/`.
       let depth = 1;
@@ -386,7 +398,7 @@ export function readMode(text: string, dialect: "postgres" | "mysql" | "sqlite",
       const slash = dialect === "mysql" ? escapes : dialect === "postgres" && (text[i - 1] === "e" || text[i - 1] === "E") && !word(text[i - 2]);
       if (!quoted("'", slash)) return open();
     } else if (c === '"') {
-      if (!quoted('"', dialect === "mysql" && escapes)) return open();
+      if (!quoted('"', dialect === "mysql" && escapes && !ansiQuotes)) return open();
     } else if (c === "`" && dialect !== "postgres") {
       if (!quoted("`", false)) return open();
     } else if (c === "[" && dialect === "sqlite") {
