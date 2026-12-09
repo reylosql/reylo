@@ -1,9 +1,10 @@
 //! One database's engine as a WebAssembly component: the native program (engine/native) behind
-//! two exports. `call` answers a request the core answers with no database (`ping`, `lex`,
+//! three exports. `call` answers a request the core answers with no database (`ping`, `lex`,
 //! `config`), at once. `serve` answers any request the program answers on a line of its standard
 //! input, `open`, `run`, `query`, `describe`, `forget` and `close` among them, and returns when the
 //! answer is whole: the connections it opens are WASI sockets, which its host carries (jco's
-//! preview2-shim, in a worker where a call may wait on the network).
+//! preview2-shim, in a worker where a call may wait on the network). `rust` prints the Rust types
+//! of an analysis the engine finished, as the docs show them (reylo-build's `shown`).
 //!
 //! The program, its connections and its runtime live as long as the instance. The runtime runs
 //! only while `serve` does: before it returns, the tasks the request woke (a connection's own task,
@@ -19,15 +20,32 @@ type Program = reylo_engine::mysql::Mysql;
 #[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "mysql")))]
 type Program = reylo_engine::sqlite::Sqlite;
 
+#[cfg(feature = "postgres")]
+const DIALECT: reylo_engine::Dialect = reylo_engine::Dialect::Postgres;
+#[cfg(all(feature = "mysql", not(feature = "postgres")))]
+const DIALECT: reylo_engine::Dialect = reylo_engine::Dialect::Mysql;
+#[cfg(all(feature = "sqlite", not(feature = "postgres"), not(feature = "mysql")))]
+const DIALECT: reylo_engine::Dialect = reylo_engine::Dialect::Sqlite;
+
 wit_bindgen::generate!({
     inline: r#"
         package reylo:engine;
 
         world engine {
+            /// A statement's Rust types: its parameters, `Query { id: i32 }`, and what `.run()`
+            /// returns, each followed by the items it names.
+            record rust-types {
+                params: string,
+                returns: string,
+            }
+
             /// The core's answer to a request that needs no database.
             export call: func(request: string) -> string;
             /// The answer to one request line, with the request's id, as the native program writes it.
             export serve: func(request: string) -> string;
+            /// The Rust types of the engine's analysis of a statement (its `Analysis`, as JSON), or
+            /// the message `#[reylo::query]` fails with.
+            export rust: func(analysis: string) -> result<rust-types, string>;
         }
     "#,
 });
@@ -73,6 +91,12 @@ impl Guest for Engine {
                 answer
             })
         })
+    }
+
+    fn rust(analysis: String) -> Result<RustTypes, String> {
+        let analysis = serde_json::from_str(&analysis).map_err(|e| format!("the analysis is not JSON: {e}"))?;
+        let shown = reylo_build::shown::shown(DIALECT, &analysis)?;
+        Ok(RustTypes { params: shown.params, returns: shown.returns })
     }
 }
 
