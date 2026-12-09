@@ -4482,9 +4482,12 @@ impl Reader<'_> {
     /// it, since a JSON null cast so is NULL and any other value of a type the rules know is not
     /// (`coalesce(current_setting('x.y', true), 'off')::boolean`). Where the reader keeps no
     /// leaves, as inside a subquery, or the operand is a column, which is a leaf already, it stays
-    /// as it is.
+    /// as it is; and where it reads a parameter, which the probe writes as a NULL of no type, so
+    /// that the operand may take another type there (`coalesce($1, 'null')` is text, where the
+    /// statement reads `$1` as jsonb).
     fn typed_operand(&mut self, arg: &Node, operand: Expr) -> Expr {
-        if matches!(operand, Expr::Leaf(_)) || resolve(&operand, None).type_oid.is_some() {
+        let reads_parameter = || serde_json::to_string(arg).map_or(true, |text| text.contains("\"ParamRef\""));
+        if matches!(operand, Expr::Leaf(_)) || resolve(&operand, None).type_oid.is_some() || reads_parameter() {
             return operand;
         }
         let Some(leaves) = self.leaves.as_mut() else { return operand };
