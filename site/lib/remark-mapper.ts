@@ -104,6 +104,9 @@ const dialectOf = (value: unknown): Dialect | undefined => (typeof value === 'st
 
 /** The file whose blocks hold each dialect's schema, in the accordion near the top of a page. */
 export const SCHEMA_FILE = 'schema.sql';
+
+/** Whether a block's file is a schema, `schema.sql` in any directory (`reylo/schema.sql`, which Reylo Migrate reads), and so never a statement to type. */
+export const isSchemaFile = (name: string | undefined) => name === SCHEMA_FILE || !!name?.endsWith(`/${SCHEMA_FILE}`);
 /** A migration's file name, as `reylo migrate new` writes it: a file the page shows, never a statement. */
 export const MIGRATION_FILE = /^(\d{14}_[a-z0-9_]+|init)\.sql$/;
 
@@ -285,7 +288,7 @@ function cardSchema(card: MdNode, dialect: Dialect): string | undefined {
 }
 
 /** A `.sql` block that a page analyzes: every SQL block named `*.sql` but the schema and the error examples (a TypeScript tab named Bun.sql is not one). */
-export const isStatement = (block: Block) => (block.node.lang ?? 'sql') === 'sql' && !!block.name?.endsWith('.sql') && block.name !== SCHEMA_FILE && !MIGRATION_FILE.test(block.name) && !isErrorExample(block.node);
+export const isStatement = (block: Block) => (block.node.lang ?? 'sql') === 'sql' && !!block.name?.endsWith('.sql') && !isSchemaFile(block.name) && !MIGRATION_FILE.test(block.name) && !isErrorExample(block.node);
 
 /** `import getUser from "./get_user.sql"`. */
 const IMPORT = /\b(?:from|import)\s+["']\.\/([^"']+\.sql)["']/g;
@@ -697,7 +700,7 @@ export function remarkMapper() {
     for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play|min_version)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
     for (const b of blocks) {
       // A statement in every dialect is one node with a block per dialect: it takes the first's tables.
-      if ((b.node.lang ?? '') !== 'sql' || b.name === SCHEMA_FILE || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;
+      if ((b.node.lang ?? '') !== 'sql' || isSchemaFile(b.name) || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;
       const meta = hoverMeta(pageSchema(b.dialect), b.node.value);
       if (meta) b.node.meta = `${b.node.meta ?? ''} ${meta}`.trim();
     }
