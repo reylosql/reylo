@@ -568,7 +568,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     // Postgres types every use of `$1` as one parameter, which a cast or a column converts.
-    let typing = crate::uses::Typing::Shared(&analyze::converted_params);
+    let typing = crate::uses::Typing::Shared(&analyze::converted_at);
     crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
         crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })
@@ -5688,15 +5688,19 @@ mod tests {
 
     #[test]
     fn a_repeated_parameter_is_described_as_written_and_with_each_use_apart() {
-        // Both in the first round: the statement as the server runs it, and the one whose uses
-        // the server types each on its own ([`crate::uses`]).
-        let sql = "select id, name from users where name like :q or email like :q";
+        // Both in the first round: the statement as the server runs it, and the one with each use
+        // that converts the value a parameter of its own ([`crate::uses`]).
         let none = HashMap::new();
         let host = Host::new(&none);
-        assert!(analyze(sql, &host).is_none());
+        assert!(analyze("select :q::text as q from users where email like :q", &host).is_none());
         let needs = format!("{:?}", host.needs());
-        assert!(needs.contains("select id, name from users where name like $1 or email like $1"), "{needs}");
-        assert!(needs.contains("select id, name from users where name like $1 or email like $2"), "{needs}");
+        assert!(needs.contains("select $1::text as q from users where email like $1"), "{needs}");
+        assert!(needs.contains("select $1::text as q from users where email like $2"), "{needs}");
+        // Uses the server types as one, with nothing to convert them, are not split.
+        let host = Host::new(&none);
+        assert!(analyze("select id from users where name like :q or email like :q", &host).is_none());
+        let needs = format!("{:?}", host.needs());
+        assert!(needs.contains("where name like $1 or email like $1") && !needs.contains("email like $2"), "{needs}");
     }
 
     #[test]

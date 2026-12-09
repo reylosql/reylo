@@ -32,8 +32,8 @@ mod add_post {}
 mod set_nickname {}
 
 /// A parameter written twice, bound at each `?`.
-#[reylo::query("select title from posts where author_id = :author and id > (select min(id) from posts where author_id = :author)")]
-mod later_posts {}
+#[reylo::query("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
+mod author_posts {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -72,8 +72,8 @@ async fn main() -> Result<(), sqlx::Error> {
     tx.rollback().await?;
     println!("8. writes       {post:?}, {renamed} renamed");
 
-    let later: Vec<String> = later_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
-    assert_eq!(later, ["again"]);
-    println!("9. twice        {later:?}");
+    let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
+    assert_eq!(titles, ["hello", "again"]);
+    println!("9. twice        {titles:?}");
     Ok(())
 }

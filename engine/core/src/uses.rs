@@ -30,9 +30,10 @@ pub enum Typing<'a> {
     Apart,
     /// Every use as one parameter, as Postgres types each `$n`: a use whose place converts the value
     /// (a cast, a column it is written to) has the type it converts to, and any other use the one
-    /// type the database gives the parameter. The function names, by number, the `$n` of a
-    /// statement as the database runs it whose place converts the value.
-    Shared(&'a dyn Fn(&str) -> Vec<usize>),
+    /// type the database gives the parameter, and no null. The function names each use whose place
+    /// converts the value, by the byte offset of its `$n` in the statement as the database runs it,
+    /// or `None` where it cannot say, and then every use is compared apart.
+    Shared(&'a dyn Fn(&str) -> Option<Vec<usize>>),
 }
 
 /// The analysis of `sql`, whose parameters may repeat: what `analyze` answers for it where none
@@ -40,12 +41,25 @@ pub enum Typing<'a> {
 /// uses type it.
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typing: Typing, analyze: &dyn Fn(&str) -> Lazy<Analysis>) -> Lazy<Analysis> {
     let Some(text) = crate::structured::reading(sql, dialect, host)? else { return analyze(sql) };
-    let Some(apart) = crate::structured::read_as(sql, dialect, text).ok().and_then(|lexed| Apart::of(sql, &lexed).map(|apart| (lexed, apart))) else { return analyze(sql) };
-    let (lexed, apart) = apart;
+    let Ok(lexed) = crate::structured::read_as(sql, dialect, text) else { return analyze(sql) };
+    // The uses typed on their own, in text order: every use where the database types each apart,
+    // and where it types them as one, those whose place converts the value. The others stay one
+    // parameter in the statement apart too, which keeps it the statement the database prepares.
+    let converting: Vec<bool> = match &typing {
+        Typing::Apart => vec![true; lexed.placeholders.len()],
+        Typing::Shared(at) => {
+            let rewritten = crate::lex::rewrite(sql, &lexed, dialect.binds());
+            match at(&rewritten.sql) {
+                Some(at) => rewritten.spans.iter().map(|&(_, _, start, _)| at.contains(&start)).collect(),
+                None => vec![true; lexed.placeholders.len()],
+            }
+        }
+    };
+    let Some(apart) = Apart::of(sql, &lexed, &converting) else { return analyze(sql) };
     // Both in one round.
     let (each, whole) = (analyze(&apart.sql), analyze(sql));
     let (each, whole) = (each?, whole?);
-    Some(merged(sql, &lexed, dialect, &apart, each, whole, &typing))
+    Some(merged(sql, &lexed, dialect, &apart, &converting, each, whole, &typing))
 }
 
 /// The statement with each use of a parameter after its first written as a parameter of its own,
@@ -60,26 +74,30 @@ pub struct Apart {
 }
 
 impl Apart {
-    /// `None` where no parameter is written more than once. A later use of a name takes the name
-    /// with `_2`, `_3`… after it, one no other parameter has; a positional statement writes every
-    /// placeholder with its number, so that a bare `?` keeps its number, and a later use takes the
-    /// next number past the largest.
-    pub fn of(sql: &str, lexed: &Lexed) -> Option<Apart> {
-        if lexed.placeholders.len() == lexed.params.len() {
+    /// The statement with each use `apart` names (by its index in [`Lexed::placeholders`]) a
+    /// parameter of its own but for one use of each name, which keeps the name: its first use
+    /// `apart` does not name, else its first. `None` where that leaves every name as it is. A
+    /// renamed use takes the name with `_2`, `_3`… after it, one no other parameter has; a
+    /// positional statement writes every placeholder with its number, so that a bare `?` keeps its
+    /// number, and a renamed use takes the next number past the largest.
+    pub fn of(sql: &str, lexed: &Lexed, apart: &[bool]) -> Option<Apart> {
+        let mut renamed = vec![false; lexed.placeholders.len()];
+        for (_, uses) in grouped(lexed) {
+            let keeper = uses.iter().copied().find(|&k| !apart[k]).unwrap_or(uses[0]);
+            for k in uses {
+                renamed[k] = apart[k] && k != keeper;
+            }
+        }
+        if !renamed.contains(&true) {
             return None;
         }
         let positional = lexed.style == Style::Positional;
         let mut taken: Vec<String> = lexed.params.clone();
         let mut next = lexed.params.iter().filter_map(|n| n.parse::<usize>().ok()).max().unwrap_or(0) + 1;
         let (mut out, mut names, mut spans, mut last) = (String::with_capacity(sql.len() + 16), Vec::new(), Vec::new(), 0);
-        let mut first: Vec<&str> = Vec::new();
-        for p in &lexed.placeholders {
+        for (k, p) in lexed.placeholders.iter().enumerate() {
             let written = &sql[p.start..p.end];
-            let again = first.contains(&p.name.as_str());
-            if !again {
-                first.push(&p.name);
-            }
-            let name = match (again, positional) {
+            let name = match (renamed[k], positional) {
                 (false, _) => p.name.clone(),
                 (true, true) => {
                     let n = next;
@@ -158,37 +176,42 @@ impl Apart {
 
 /// The statement's analysis once its uses are compared: `whole` where each use agrees with its
 /// parameter's first, with the parameter as its uses type it; else the uses that differ, each an
-/// error at its place.
-fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analysis, whole: Analysis, typing: &Typing) -> Analysis {
-    // The names in `apart.sql` of the uses whose place converts the value, where the database types
-    // every use as one.
-    let converted: Option<Vec<&String>> = match typing {
-        Typing::Apart => None,
-        Typing::Shared(under) => Some(under(&each.rewritten.sql).into_iter().filter_map(|n| each.rewritten.order.get(n.wrapping_sub(1))).collect()),
-    };
+/// error at its place. `converting` says which uses are typed on their own ([`Typing`]).
+#[allow(clippy::too_many_arguments)]
+fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting: &[bool], each: Analysis, whole: Analysis, typing: &Typing) -> Analysis {
+    if let Typing::Shared(_) = typing {
+        // A statement the database refuses as it is written is the statement's error alone. One
+        // the database refuses only with its uses apart (a GROUP BY that repeats a select item's
+        // expression reads one parameter in both) says nothing of the uses.
+        if !whole.diagnostics.is_empty() {
+            return whole;
+        }
+        if !each.diagnostics.is_empty() {
+            // Nothing is known of the uses, so nothing is claimed of them: the statement is refused
+            // at the first use typed apart, with what makes the uses one.
+            let k = (0..lexed.placeholders.len()).find(|&k| apart.names[k] != lexed.placeholders[k].name).unwrap_or(0);
+            let p = &lexed.placeholders[k];
+            let written = &sql[p.start..p.end];
+            let message = format!("The uses of the parameter {written} cannot each be typed on their own here: cast each use to one type, or select it once in a with and read it from there.");
+            return bare(sql, lexed, dialect, vec![diag(message, p.start, p.end - p.start, CODE)]);
+        }
+    }
     let own = |k: usize| each.params.iter().find(|p| p.name == apart.names[k]);
     let mut differ = Vec::new();
     let mut params = whole.params.clone();
     for (name, uses) in grouped(lexed) {
         let Some(param) = params.iter_mut().find(|p| &p.name == name) else { continue };
-        // Each use's type and nullability, as a parameter written there once would have them.
-        let typed: Vec<Option<(Type, bool)>> = uses
-            .iter()
-            .map(|&k| {
-                let p = own(k)?;
-                let ty = match &converted {
-                    Some(converted) if !converted.contains(&&apart.names[k]) => param.ty.clone(),
-                    _ => p.ty.clone(),
-                };
-                Some((ty, p.nullable))
-            })
-            .collect();
-        let Some((first_ty, first_null)) = typed[0].clone() else { continue };
+        // Each use as a parameter written there once would be: its type, whether it takes null,
+        // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
+        // others takes their one type, and no null.
+        let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
+        let Some(first) = typed[0].clone() else { continue };
+        let first_ty = &first.ty;
         for (&k, use_) in uses.iter().zip(&typed).skip(1) {
-            let Some((ty, null)) = use_ else { continue };
-            let p = &lexed.placeholders[k];
+            let Some(here) = use_ else { continue };
+            let (ty, p) = (&here.ty, &lexed.placeholders[k]);
             let written = &sql[p.start..p.end];
-            if !same(ty, &first_ty) {
+            if !same(ty, first_ty) {
                 // A cast to one of the types makes the uses agree where their names tell them apart;
                 // two types of one kind and name differ in what the name leaves out, as a size,
                 // which a cast may not carry (MySQL's text casts are the bare placeholder). Reading
@@ -197,19 +220,21 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
                 let labels: Vec<&String> = [&ty.label, &first_ty.label].into_iter().flatten().collect();
                 let fix = match labels.as_slice() {
                     [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
-                    [a] if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&first_ty.kind) => format!("cast each use to one type, as in {written}::{a}, or {with}"),
+                    [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
                     _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&first_ty.kind) => format!("cast each use to one type, or {with}"),
                     _ => with.to_string(),
                 };
                 differ.push(diag(format!("The parameter {written} is {} here and {} at its first use: {fix}.", ty.short(), first_ty.short()), p.start, p.end - p.start, CODE));
-            } else if *null != first_null {
+            } else if here.schema != first.schema || here.optional != first.optional {
+                differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at its first use: write one schema at each use, or {}.", "select it once in a with and read it from there"), p.start, p.end - p.start, CODE));
+            } else if here.nullable != first.nullable {
                 // Either way makes them agree, unless the use made nullable is written to a column
                 // that refuses null, which only the other way avoids.
                 let (nullable, alone) = match &first_ty.label {
                     Some(label) => (format!(", as in {written}::nullable({label})"), format!(", as in {written}::{label}")),
                     None => (String::new(), String::new()),
                 };
-                let message = if first_null {
+                let message = if first.nullable {
                     format!("The parameter {written} takes null at its first use and not here: cast it here to nullable(…){nullable}, or its first use to its type alone.")
                 } else {
                     format!("The parameter {written} takes null here and not at its first use: cast it here to its type alone{alone}, or its first use to nullable(…).")
@@ -217,16 +242,14 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
                 differ.push(diag(message, p.start, p.end - p.start, CODE));
             }
         }
-        param.nullable = first_null;
+        param.nullable = first.nullable;
         if matches!(typing, Typing::Apart) {
             // The first use's parameter, with what any use adds: the comment of a column it is
             // written to, and a cast the run time checks the value against.
-            let mut first = own(uses[0]).cloned().unwrap_or_else(|| param.clone());
-            for &k in &uses[1..] {
-                if let Some(p) = own(k) {
-                    first.comment = first.comment.or_else(|| p.comment.clone());
-                    first.cast = first.cast.or_else(|| p.cast.clone());
-                }
+            let mut first = first.clone();
+            for here in typed[1..].iter().flatten() {
+                first.comment = first.comment.or_else(|| here.comment.clone());
+                first.cast = first.cast.or_else(|| here.cast.clone());
             }
             *param = Param { name: param.name.clone(), ..first };
         }
@@ -236,7 +259,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
     }
     let diagnostics = match typing {
         // The statement the database types is the one apart, whose checks place each error at its
-        // use.
+        // use, and what only the statement as it runs reports, which places an error by its name.
         Typing::Apart => {
             let mut out: Vec<Diagnostic> = Vec::new();
             for d in &each.diagnostics {
@@ -246,7 +269,6 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
                     out.push(d);
                 }
             }
-            // And what only the statement as it runs reports, which places an error by its name.
             let said: Vec<String> = out.iter().map(|d| d.message.clone()).collect();
             out.extend(whole.diagnostics.iter().filter(|d| !said.contains(&d.message)).cloned());
             out
@@ -280,7 +302,8 @@ mod tests {
     use crate::lex;
 
     fn apart(sql: &str, dialect: Dialect) -> Option<Apart> {
-        Apart::of(sql, &lex::lex(sql, dialect).unwrap())
+        let lexed = lex::lex(sql, dialect).unwrap();
+        Apart::of(sql, &lexed, &vec![true; lexed.placeholders.len()])
     }
 
     #[test]
@@ -295,6 +318,12 @@ mod tests {
         assert_eq!(apart("select @q, @q", Dialect::Sqlite).unwrap().sql, "select @q, @q_2");
         assert_eq!(apart("select @q, @q", Dialect::Sqlserver).unwrap().sql, "select @q, @q_2");
         assert_eq!(apart("select :auth.id, :auth.id::int", Dialect::Postgres).unwrap().sql, "select :auth.id, :auth.id_2::int");
+        // Only the uses named apart are renamed, the first of the others keeping the name.
+        let sql = "select :a, :a::int, :b, :a";
+        let lexed = lex::lex(sql, Dialect::Postgres).unwrap();
+        assert_eq!(Apart::of(sql, &lexed, &[false, true, false, false]).unwrap().sql, "select :a, :a_2::int, :b, :a");
+        assert_eq!(Apart::of(sql, &lexed, &[true, true, false, false]).unwrap().sql, "select :a_2, :a_3::int, :b, :a");
+        assert_eq!(Apart::of(sql, &lexed, &[false, false, true, false]), None);
     }
 
     #[test]
