@@ -9,7 +9,7 @@ import { basename, dirname, extname, matchesGlob, relative, resolve, sep } from 
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
-import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
+import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, place, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
 import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
@@ -500,12 +500,6 @@ function gitIgnored(dir: string, paths: string[], noIndex = false): Set<string> 
   // 0: some are ignored; 1: none is; anything else: what it wrote before it failed is no answer.
   // Git writes each path as it was given, but with `/` for `\` on Windows, which `resolve` turns back.
   return r.status === 0 ? new Set(r.stdout.split("\0").filter(Boolean).map((f) => resolve(dir, f))) : new Set();
-}
-
-/** The line and column, from 1, of a UTF-8 byte offset into `text`. */
-function place(text: string, bytes: number): string {
-  const before = Buffer.from(text, "utf8").subarray(0, bytes).toString("utf8");
-  return `${before.split("\n").length}:${before.length - before.lastIndexOf("\n")}`;
 }
 
 /** Writes `text` to `path`, which messages call `name`, unless it already reads so; refuses to write over a file the generator did not write. */

@@ -158,11 +158,8 @@ enum Round {
 fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
     Db::unbundle(answers);
     let answers: &Answers<Db::Describe> = answers;
-    match crate::stack::run(move || Db::round(sql, answers)) {
-        Response::Analysis { mut analysis } => {
-            crate::api::finish(&mut analysis, sql, Db::DIALECT);
-            Ok(Round::Done(Box::new(analysis)))
-        }
+    match crate::stack::run(move || crate::api::analyze::<Db>(sql, answers)) {
+        Response::Analysis { analysis } => Ok(Round::Done(Box::new(analysis))),
         Response::Need { needs } => Ok(Round::Needs(needs)),
         Response::Error { message } => Err(message),
         other => Err(format!("the engine answered a request for an analysis with {other:?}")),

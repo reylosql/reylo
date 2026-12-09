@@ -1232,6 +1232,12 @@ pub fn several_statements() -> String {
     format!("A typed .sql file holds one statement and this one holds several, {LEAVE_OUT}.")
 }
 
+/// The error of a file that holds no statement, only whitespace, comments and semicolons, on every
+/// database ([`crate::api::analyze`]).
+pub fn no_statement() -> String {
+    "A typed .sql file holds one statement and this one holds none: it is empty, or only comments and semicolons.".to_string()
+}
+
 /// The database's error on a command ([`Statement::Command`]), with how to leave the file out of
 /// the type check: a migration's `CREATE TABLE` prepares against a schema that already has the
 /// table on SQLite, and fails there.

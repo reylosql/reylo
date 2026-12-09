@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine, type Connection } from "../src/engine.ts";
 import { installedDrivers } from "../src/installed-drivers.ts";
-import { sqlModule } from "../src/loader.ts";
+import { compiledText, moduleInputOf, sqlModule } from "../src/loader.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
 import { reportedDiagnostics, type Reported } from "../src/mapper-diagnostics.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
@@ -809,6 +809,33 @@ test("a build fails on a statement the database refuses, at its line and column 
     await assert.rejects(sqlModule(file, sql), /bad\.sql:2:3: no such column: nmae$/);
   } finally {
     for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("a build fails on a file that holds no statement, or several, as the type check reports it", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    await assert.rejects(sqlModule(join(root, "later.sql"), "-- Every user, later.\n"), /later\.sql:1:1: A typed \.sql file holds one statement and this one holds none: it is empty, or only comments and semicolons\.$/);
+    await assert.rejects(sqlModule(join(root, "two.sql"), "select id from users;\nselect name from users;\n"), /two\.sql:1:1: A typed \.sql file holds one statement and this one holds several/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("Postgres: a build reads a file saved with a byte order mark as the statement after it, and runs the statement without it", { skip: live }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_marked", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-marked-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
+  try {
+    const { input } = await moduleInputOf(join(root, "user.sql"), "\uFEFF-- One user.\nselect name from users where id = :id\n");
+    assert.equal(compiledText(input).trimStart(), "-- One user.\nselect name from users where id = $1");
+    assert.equal(input.analysis.cardinality, "at_most_one");
+    await assert.rejects(sqlModule(join(root, "bad.sql"), "\uFEFFselect nmae from users"), /bad\.sql:1:8: column "nmae" does not exist/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await drop();
   }
 });
 

@@ -85,10 +85,11 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   // the build too.
   const descriptor = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.columnList || d.code === DIAGNOSTIC.columnListTable);
   if (descriptor) throw new Error(`${path}: ${descriptor.message}`);
-  // So does a statement the database refuses (a misspelled column, a dropped table), at its line
-  // and column, as the type check reports it: its module would run a statement nothing typed, with
-  // no columns and any number of rows.
-  const refused = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.refused);
+  // So does a statement the database refuses (a misspelled column, a dropped table), or its
+  // engine does (a file of no statement or of several), at its line and column, as the type check
+  // reports it: its module would run a statement nothing typed, with no columns and any number of
+  // rows.
+  const refused = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.refused || d.code === DIAGNOSTIC.untypable);
   if (refused) throw new Error(`${path}:${place(sql, refused.start)}: ${refused.message}`);
   const dialect = session.project.dialect;
   // Each placeholder's place in the compiled statement, where a driver takes the statement in
@@ -398,8 +399,9 @@ function literal(value: unknown): string {
 }
 
 /** The line and column, from 1, of a UTF-8 byte offset into `text`. */
-function place(text: string, bytes: number): string {
-  const before = text.slice(0, utf16(text, bytes));
+export function place(text: string, bytes: number): string {
+  // A byte order mark that opens the file is the encoding's, and no column an editor shows.
+  const before = text.slice(0, utf16(text, bytes)).replace(/^\uFEFF/, "");
   return `${before.split("\n").length}:${before.length - before.lastIndexOf("\n")}`;
 }
 

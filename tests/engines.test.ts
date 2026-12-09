@@ -99,7 +99,7 @@ test("an answer that is not a whole answer to its request, or no answer at all, 
 });
 
 test("each diagnostic code keeps its number, which the type check shows as TS<code>", () => {
-  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, mapperOption: 104 });
+  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, untypable: 10, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, mapperOption: 104 });
 });
 
 test("each database's engine names its database, and refuses another database's statement by name", async () => {
