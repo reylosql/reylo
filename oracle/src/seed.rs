@@ -1491,8 +1491,8 @@ fn array_has_null(text: &str, delimiter: char) -> bool {
 }
 
 /// Why a JSON value contradicts the schema that describes it, if it does: the first place, from
-/// `path`, that holds a value the schema admits none of, by the keywords that assert (its bounds
-/// and patterns among them; a format is a note). Where `deeper_arrays`, an array whose items hold
+/// `path`, that holds a value the schema admits none of, by the keywords that assert (its bounds,
+/// patterns and an integer's width format among them; any other format is a note). Where `deeper_arrays`, an array whose items hold
 /// no array may hold more levels, which `.run()` refuses (src/render.ts, `jsonNumbers`): Postgres
 /// writes a Postgres array with as many levels as its value has, which its type doesn't hold it to.
 pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, deeper_arrays: bool) -> Option<String> {

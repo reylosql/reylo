@@ -351,8 +351,8 @@ fn width_format(i: &IntegerType) -> Option<&'static str> {
 /// A JSON Schema in one short line, as [`Type::short`] writes a type: an object's keys
 /// (`{ id: int64, name?: string }`, and `*: T` for its others), an array's items (`string[]`,
 /// `[int32, string]`), a union (`number | 'NaN'`), a value that may be null with `?`, an integer by
-/// its width where its bounds are one's (`int64`, `uint8`) and else by them, a format or a pattern
-/// in parentheses, and any JSON as `any`.
+/// its width's format (`int64`, `uint8`), else by its bounds where they are a width's and else by
+/// them, a format or a pattern in parentheses, and any JSON as `any`.
 pub fn short(schema: &Value) -> String {
     let m = match schema {
         Value::Bool(false) => return "never".into(),
@@ -482,9 +482,8 @@ impl Type {
             // An oid is not one of the numbers JSON has a number for: Postgres writes its text.
             Kind::Integer(_) if bare_name(self) == "oid" => text_of(self),
             // Inside a document, a number: its width as the OpenAPI format registry names it, and
-            // its bounds, which a validator asserts where it asserts no format, but a bound a
-            // double can't hold exactly where the format says it, as a JavaScript reader would
-            // round it.
+            // its bounds, which a validator asserts where it asserts no format, but a bound past
+            // 2^53 where the format says it, which a JavaScript reader writes back as no integer.
             Kind::Integer(i) if opts.in_json.is_some() => {
                 let mut schema = json!({"type": "integer"});
                 let width = width_format(i);
@@ -686,7 +685,7 @@ mod tests {
     const INT8N: SchemaOptions = SchemaOptions { int8_as_number: true, in_json: None, input: false };
     const IN_JSON: SchemaOptions = SchemaOptions::in_json(Dialect::Postgres);
 
-    /// A 64-bit integer inside a document: a JSON number between its bounds.
+    /// A 64-bit integer inside a document: a JSON number of its width.
     fn int64() -> Value {
         json!({"type": "integer", "format": "int64"})
     }
@@ -869,10 +868,11 @@ mod tests {
         assert_eq!(ecma_pattern("$5[^a]"), "^(?:\\$5[^a])$");
     }
 
-    /// OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64 bits, which MySQL's
-    /// BIGINT UNSIGNED and ClickHouse's UInt64 reach, takes no format, nor does a wider one.
+    /// Outside a document, OpenAPI's `int64` holds a signed 64-bit integer: an unsigned one of 64
+    /// bits, which MySQL's BIGINT UNSIGNED and ClickHouse's UInt64 reach, takes no format, nor does
+    /// a wider one. Inside one, each width the registry names takes its own, `uint64` among them.
     #[test]
-    fn an_integer_past_a_signed_64_bits_takes_no_format() {
+    fn an_integers_width_is_its_format() {
         let unsigned = |bits: u32| Type::new(Kind::Integer(IntegerType { bits, unsigned: true, ..IntegerType::default() }));
         assert_eq!(unsigned(32).json_schema(IN_JSON), json!({"type": "integer", "format": "uint32", "minimum": 0, "maximum": u32::MAX}));
         // A bound past 2^53 is the format's alone: a JavaScript reader would round it.

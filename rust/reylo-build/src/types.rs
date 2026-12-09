@@ -636,8 +636,8 @@ impl Types {
             members.retain(|m| !matches!(m, SchemaMember::Literals(values) if values.iter().all(|v| v.is_string())));
         }
         // serde_json reads a number with a fraction as an f64, which rounds a decimal, beside the
-        // text of its NaN too.
-        if members.iter().any(|m| matches!(m, SchemaMember::Kind("number", m) if m.get("format").and_then(|f| f.as_str()) == Some("decimal"))) {
+        // text of its NaN or narrowed to values too.
+        if holds_decimal(schema) {
             return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
         }
         // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
@@ -653,6 +653,8 @@ impl Types {
                     Some(quote!(::std::string::String))
                 } else if values.iter().all(|v| v.is_i64()) {
                     Some(quote!(i64))
+                } else if values.iter().all(|v| v.is_u64()) {
+                    Some(quote!(u64))
                 } else if values.iter().all(|v| v.is_number()) {
                     Some(quote!(f64))
                 } else if values.iter().all(|v| v.is_boolean()) {
@@ -788,9 +790,8 @@ enum SchemaMember<'a> {
 }
 
 /// The Rust integer of the values an integer's JSON Schema admits: the one its width's format names,
-/// which the engine writes for an integer inside a document, else the narrowest that holds its
-/// bounds; `i64` where it names neither, as a CHECK's schema doesn't; and a JSON number past 64
-/// bits.
+/// which the engine writes for an integer inside a document; else an `i64`, as a CHECK's schema
+/// reads, or a `u64` where its bounds need one; and a JSON number where they pass 64 bits.
 fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 {
     match m.get("format").and_then(|f| f.as_str()) {
         Some("int8") => return quote!(i8),
@@ -803,22 +804,19 @@ fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 
         Some("uint64") => return quote!(u64),
         _ => {}
     }
-    let bound = |key: &str| m.get(key).and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
-    let (Some(min), Some(max)) = (bound("minimum"), bound("maximum")) else {
-        return if m.contains_key("minimum") || m.contains_key("maximum") { quote!(::reylo::serde_json::Number) } else { quote!(i64) };
-    };
-    let fits = |lo: i128, hi: i128| lo <= min && max <= hi;
-    match () {
-        _ if fits(0, u8::MAX.into()) && min >= 0 && max > i8::MAX.into() => quote!(u8),
-        _ if fits(i8::MIN.into(), i8::MAX.into()) => quote!(i8),
-        _ if min >= 0 && fits(0, u16::MAX.into()) && max > i16::MAX.into() => quote!(u16),
-        _ if fits(i16::MIN.into(), i16::MAX.into()) => quote!(i16),
-        _ if min >= 0 && fits(0, u32::MAX.into()) && max > i32::MAX.into() => quote!(u32),
-        _ if fits(i32::MIN.into(), i32::MAX.into()) => quote!(i32),
-        _ if min >= 0 && fits(0, u64::MAX.into()) && max > i64::MAX.into() => quote!(u64),
-        _ if fits(i64::MIN.into(), i64::MAX.into()) => quote!(i64),
-        _ => quote!(::reylo::serde_json::Number),
+    let bound = |key: &str| m.get(key).map(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+    match (bound("minimum"), bound("maximum")) {
+        (Some(None), _) | (_, Some(None)) => quote!(::reylo::serde_json::Number),
+        (min, Some(Some(max))) if max > i128::from(i64::MAX) => if min.flatten().is_some_and(|min| min >= 0) { quote!(u64) } else { quote!(::reylo::serde_json::Number) },
+        _ => quote!(i64),
     }
+}
+
+/// Whether a value `schema` describes may be a decimal: a number of the format `decimal`, its
+/// values listed or not, or an `anyOf` member that may be one.
+fn holds_decimal(schema: &serde_json::Value) -> bool {
+    let decimal = schema.get("format").and_then(|f| f.as_str()) == Some("decimal") && schema.get("type").is_some_and(|t| t == "number" || t.as_array().is_some_and(|ts| ts.iter().any(|t| t == "number")));
+    decimal || schema.get("anyOf").and_then(|a| a.as_array()).is_some_and(|members| members.iter().any(holds_decimal))
 }
 
 /// The kinds `schema` admits, an `anyOf`'s and a `type` list's each one, into `members`, and
@@ -1244,7 +1242,7 @@ mod tests {
         assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::opaque("ltree"))), string);
         assert_eq!(column(Dialect::Mysql, in_json(Dialect::Mysql, Type::array(Slot::non_null(Type::boolean())).named("bit"))), string);
         assert_ne!(column(Dialect::Postgres, in_json(Dialect::Postgres, point().named("public.point"))), string);
-        // An integer is the narrowest Rust integer that holds its type's bounds, and a decimal no Rust number reads exactly.
+        // An integer is the Rust integer its width's format names, and a decimal no Rust number reads exactly.
         let row = |ty: Type| Type::structure(vec![Field::new("n", ty, false)]);
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
         types.column(&in_json(Dialect::Postgres, row(Type::integer(16))), false, "c").unwrap();
@@ -1255,6 +1253,10 @@ mod tests {
         // So is one that may be NaN, which Postgres writes beside it as text.
         let numeric = Type::decimal(reylo_engine_core::types::DecimalType { precision: Some(20), min_scale: Some(2), max_scale: Some(2), nan: true, ..Default::default() });
         assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, row(numeric))).unwrap_err().contains("holds a decimal inside JSON"));
+        // And one narrowed to its values; an integer's values past i64 are a u64.
+        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None };
+        assert!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }))).unwrap_err().contains("holds a decimal inside JSON"));
+        assert_eq!(column(Dialect::Mysql, narrowed(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] }))).unwrap().0, "::reylo::sqlx::types::Json<u64>");
         // A timestamp is its text, `infinity` among it, and a float beside the text of its NaN any JSON.
         let stamp = Type::new(reylo_engine_core::types::Kind::DateTime(reylo_engine_core::types::DateTimeType { infinity: true, ..Default::default() }));
         assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, stamp)), string);
