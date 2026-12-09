@@ -275,10 +275,10 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                         })
                     }
                     // A vector the crate declares as its `pgvector::Vector`, under any name, or as a
-                    // `Vec<f32>`, in any `Option`s and `Vec`s, is bound through reylo's codec; a field of another type,
-                    // as `String` for `:v::vector::text`, as it is. A halfvec takes the codec as its
-                    // `pgvector::HalfVector` alone, and a vector never as one. The compiler picks
-                    // which by the field's type, through the items `vector_binds` writes into the module.
+                    // `Vec<f32>`, in any `Option`s and `Vec`s, is bound through reylo's codec, and a
+                    // halfvec as its `pgvector::HalfVector`; text, as `String` for `:v::vector::text`,
+                    // as it is; any other type fails to compile. The compiler picks which by the
+                    // field's type, through the items `vector_binds` writes into the module.
                     None if shape.bound_via().is_some() => {
                         vector_binds = true;
                         let kind = if shape.bound_via() == Some(types::Codec::HalfVector) {
@@ -479,9 +479,9 @@ impl Conversions {
 /// `(&&__ReyloBind::<K, _>(v, PhantomData)).reylo_bind()` takes the codec's method where `v` is, for
 /// a vector parameter (`K` `__ReyloVectorKind`), the crate's own `pgvector::Vector` or a `Vec<f32>`,
 /// and for a halfvec one (`__ReyloHalfVectorKind`) its `pgvector::HalfVector`, in any `Option`s and
-/// `Vec`s, and binds any other value as it is, one dereference further on: for a halfvec, only text
-/// the statement casts, since pgvector casts a vector or a `real[]` into a halfvec, rounding each
-/// value. Each kind takes only its own type through the codec for the same reason. They are
+/// `Vec`s, and binds text the statement casts as it is, one dereference further on. Any other type
+/// is a compile error, since pgvector casts arrays of numbers and the other kind into either type,
+/// rounding each value; each kind takes only its own type through the codec for the same reason. They are
 /// written in the module, against the crate's own `pgvector`, since reylo depends on no version of
 /// it; `HalfVector` only where a statement binds one, since the pgvector crate has it only with its
 /// halfvec feature.
@@ -492,18 +492,6 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
                 type Bound = ::reylo::__private::PgHalfVector;
                 fn bound(&self) -> Self::Bound {
                     ::reylo::__private::PgHalfVector(self.to_vec())
-                }
-            }
-            #[doc(hidden)]
-            #[diagnostic::on_unimplemented(message = "a halfvec parameter takes a `pgvector::HalfVector`, or text the statement casts, not `{Self}`")]
-            trait __ReyloHalfVectorText {}
-            impl __ReyloHalfVectorText for ::std::string::String {}
-            impl __ReyloHalfVectorText for &str {}
-            impl<T: __ReyloHalfVectorText> __ReyloHalfVectorText for ::core::option::Option<T> {}
-            impl<T: __ReyloHalfVectorText> __ReyloHalfVectorText for ::std::vec::Vec<T> {}
-            impl<T: ::core::clone::Clone + __ReyloHalfVectorText> __ReyloBindAsIs<T> for &__ReyloBind<__ReyloHalfVectorKind, T> {
-                fn reylo_bind(self) -> T {
-                    ::core::clone::Clone::clone(&self.0)
                 }
             }
         }
@@ -563,7 +551,17 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
         trait __ReyloBindAsIs<T> {
             fn reylo_bind(self) -> T;
         }
-        impl<T: ::core::clone::Clone> __ReyloBindAsIs<T> for &__ReyloBind<__ReyloVectorKind, T> {
+        // Outside the codec, a vector or a halfvec is bound as it is only as text the statement casts:
+        // pgvector casts a `real[]`, a `double precision[]`, an `integer[]`, a `numeric[]`, a vector
+        // and a halfvec into either type, rounding each value.
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = "a vector parameter takes a `pgvector::Vector` or a `Vec<f32>`, a halfvec parameter a `pgvector::HalfVector`, and either text the statement casts, not `{Self}`")]
+        trait __ReyloVectorText {}
+        impl __ReyloVectorText for ::std::string::String {}
+        impl __ReyloVectorText for &str {}
+        impl<T: __ReyloVectorText> __ReyloVectorText for ::core::option::Option<T> {}
+        impl<T: __ReyloVectorText> __ReyloVectorText for ::std::vec::Vec<T> {}
+        impl<K, T: ::core::clone::Clone + __ReyloVectorText> __ReyloBindAsIs<T> for &__ReyloBind<K, T> {
             fn reylo_bind(self) -> T {
                 ::core::clone::Clone::clone(&self.0)
             }

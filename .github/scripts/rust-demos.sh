@@ -112,9 +112,10 @@ grep -qE 'error\[E0271\]: type mismatch resolving `<[^`]*Mood as [^`]*Enum>::Id 
 echo '::endgroup::'
 
 echo '::group::a parameter the crate declares in a type its kind does not take fails to compile'
-# A cidr declared as text, which would reach the server as bytes it can't read, and a halfvec declared
-# as a real[] or a vector, which pgvector's casts would round into a halfvec: each a type error, with
-# pgvector's own sqlx support on. Each is checked alone, for its own error.
+# A cidr declared as text, which would reach the server as bytes it can't read; and a vector declared
+# as a double precision[], an integer[] or a halfvec, and a halfvec as a real[] or a vector, which
+# pgvector's casts would round: each a type error, with pgvector's own sqlx support on, so each type
+# would otherwise bind. Each is checked alone, for its own error.
 refuses() {
   local name=$1 query=$2 field=$3 expected=$4 refused=0
   cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
@@ -126,6 +127,10 @@ refuses() {
   grep -qE "$expected" "${RUNNER_TEMP:-/tmp}/$name.log" || { echo "::error::$name failed to compile for another reason"; exit 1; }
 }
 refuses cidr_as_text 'select :net::cidr::text as shown' 'net: String' 'a cidr parameter takes an `ipnetwork::IpNetwork` or an `ipnet::IpNet`'
-refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' '__ReyloHalfVectorText|a halfvec parameter takes'
-refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' '__ReyloHalfVectorText|a halfvec parameter takes'
+vector_text='__ReyloVectorText|a vector parameter takes'
+refuses vector_as_doubles 'update items set embedding = :near where id = 1' 'near: Vec<f64>' "$vector_text"
+refuses vector_as_integers 'update items set embedding = :near where id = 1' 'near: Vec<i32>' "$vector_text"
+refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' "$vector_text"
+refuses halfvec_as_values 'update halves set half = :near where id = 1' 'near: Vec<f32>' "$vector_text"
+refuses halfvec_as_vector 'update halves set half = :near where id = 1' 'near: pgvector::Vector' "$vector_text"
 echo '::endgroup::'
