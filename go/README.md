@@ -50,7 +50,7 @@ A `.sql.go` whose `.sql` file is gone is removed on the next run.
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null. A type with no Go mapping yet stops the run and says to cast it in the statement.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement.
 
 | Database type | Go |
 | --- | --- |
@@ -60,7 +60,8 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null. A ty
 | `boolean`, `bit` (SQL Server) | `bool` |
 | binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
-| dates and timestamps | `time.Time`; a time with no zone is read as UTC, and Postgres's `infinity` is an error when the row is read |
+| a timestamp with a zone | `time.Time`; Postgres's `infinity` is an error when the row is read |
+| a date, a timestamp with no zone | `time.Time`, its wall clock in UTC, read and bound as such whatever zone a driver uses |
 | `numeric`, `decimal`, `money` | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
@@ -68,13 +69,20 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null. A ty
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice; a column's elements are pointers where they may be null |
-| JSON the statement builds | a struct per object |
-| other JSON | `json.RawMessage` |
-| a value inside JSON that is a date or a time | its text, as the database writes it |
+| JSON the statement builds | a struct per object, read with `encoding/json` |
+| other JSON, and JSON a parameter's schema types | `json.RawMessage` |
+
+Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval, bytes or a network address as a `string`, a decimal as a `json.Number` on `database/sql`, and a float that may be NaN or infinite as `JSONFloat`, which reads Postgres's `"NaN"` and `"Infinity"`.
+
+pgx reads an array of an enum, a composite type, a bit string and a geometric type only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 
 ## Drivers
 
-`go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5. MySQL's `TIMESTAMP` comes back in the session's time zone, so set it to UTC (`time_zone=%27%2B00%3A00%27` in go-sql-driver/mysql's DSN) for the `time.Time` to be the instant the column holds.
+`go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5.
+
+- MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
+- MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
+- A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 
 ## Status
 
