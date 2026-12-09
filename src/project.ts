@@ -620,13 +620,13 @@ export function sqliteTarget(url: string, baseDir: string): string {
 }
 
 /**
- * The `file:` URL that names the file `path`, with `query` as its options where it has any: the
+ * The `sqlite:` URL that names the file `path`, with `query` as its options where it has any: the
  * inverse of `sqlitePath`, so the `%`, `?` and `#` that reading would take for an escape, the query
  * and the fragment are escaped (`sqlite_url` in engine/core/src/url.rs).
  */
 export function sqliteUrl(path: string, query: string): string {
   const escaped = path.replaceAll("%", "%25").replaceAll("?", "%3F").replaceAll("#", "%23");
-  return query ? `file:${escaped}?${query}` : `file:${escaped}`;
+  return query ? `sqlite:${escaped}?${query}` : `sqlite:${escaped}`;
 }
 
 /** The options a URL carries after its `?`, without its fragment: what `sqliteUrl` takes again. */

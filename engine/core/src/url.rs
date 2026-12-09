@@ -44,12 +44,12 @@ pub fn sqlite_target(url: &str, root: &Path) -> Result<String, String> {
     Ok(format!("file://{}{encoded}?{}", if path.starts_with('/') { "" } else { "/" }, options.join("&")))
 }
 
-/// The `file:` URL that names the file `path`, with `query` as its options where it has any: the
+/// The `sqlite:` URL that names the file `path`, with `query` as its options where it has any: the
 /// inverse of [`sqlite_path`], so the `%`, `?` and `#` that reading would take for an escape, the
 /// query and the fragment are escaped (`sqliteUrl` in src/project.ts).
 pub fn sqlite_url(path: &str, query: &str) -> String {
     let escaped = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
-    if query.is_empty() { format!("file:{escaped}") } else { format!("file:{escaped}?{query}") }
+    if query.is_empty() { format!("sqlite:{escaped}") } else { format!("sqlite:{escaped}?{query}") }
 }
 
 /// The options a URL carries after its `?`, without its fragment: what [`sqlite_url`] takes again.
@@ -125,6 +125,7 @@ mod tests {
         for path in ["/tmp/C#/app/dev.db", "/cwd/a?b.db", "/x%20y/dev.db", "/plain/dev.db"] {
             assert_eq!(sqlite_path(&sqlite_url(path, ""), Path::new("/")).unwrap(), path);
             let url = sqlite_url(path, "immutable=1");
+            assert!(url.starts_with("sqlite:"), "{url}");
             assert_eq!(sqlite_path(&url, Path::new("/")).unwrap(), path);
             assert_eq!(query(&url), "immutable=1");
         }

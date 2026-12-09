@@ -56,6 +56,7 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
   for (const path of ["/tmp/C#/app/dev.db", "/cwd/a?b.db", "/x%20y/dev.db", "/plain/dev.db"]) {
     assert.equal(sqlitePath(sqliteUrl(path, ""), "/"), path);
     const url = sqliteUrl(path, "immutable=1");
+    assert.match(url, /^sqlite:/);
     assert.equal(sqlitePath(url, "/"), path);
     assert.equal(urlQuery(url), "immutable=1");
   }
