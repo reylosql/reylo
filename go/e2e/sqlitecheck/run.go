@@ -70,4 +70,3 @@ func Run(t *testing.T, driver string) {
 		t.Fatal("a duplicate email inserted")
 	}
 }
-

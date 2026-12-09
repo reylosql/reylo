@@ -2,9 +2,9 @@ package mysqlcheck
 
 import (
 	"context"
-	"os"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
@@ -95,5 +95,7 @@ func mysqlRun(t *testing.T, dsn string) {
 }
 
 // The driver gives a DATETIME as text unless the DSN sets parseTime: both work.
-func TestMySQL(t *testing.T)          { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
-func TestMySQLParseTime(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true")) }
+func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
+func TestMySQLParseTime(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
+}
