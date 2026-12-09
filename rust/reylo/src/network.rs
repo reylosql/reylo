@@ -26,7 +26,19 @@ impl<T> PgHasArrayType for PgCidr<T> {
     }
 }
 
-impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgCidr<T> {
+/// The types a cidr parameter takes, so that a field of another type the crate declares for one is
+/// a compile error rather than bytes the server can't read.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "a cidr parameter takes an `ipnetwork::IpNetwork` or an `ipnet::IpNet`, not `{Self}`")]
+pub trait Network {}
+
+#[cfg(feature = "ipnetwork")]
+impl Network for crate::sqlx::types::ipnetwork::IpNetwork {}
+
+#[cfg(feature = "ipnet")]
+impl Network for crate::sqlx::types::ipnet::IpNet {}
+
+impl<'q, T: Encode<'q, Postgres> + Network> Encode<'q, Postgres> for PgCidr<T> {
     fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
         self.0.encode_by_ref(buf)
     }

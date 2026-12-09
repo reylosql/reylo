@@ -110,3 +110,17 @@ cat "${RUNNER_TEMP:-/tmp}/casts.log"
 grep -q 'planned_states::State` has no variant for one of the values of the enum cast into it' "${RUNNER_TEMP:-/tmp}/casts.log" || { echo '::error::a cast of a list into an enum lacking one of its values does not say so'; exit 1; }
 grep -qE 'error\[E0271\]: type mismatch resolving `<[^`]*Mood as [^`]*Enum>::Id == [^`]*EnumId<' "${RUNNER_TEMP:-/tmp}/casts.log" || { echo '::error::a cast of a Postgres enum type into a list does not fail on the type'; exit 1; }
 echo '::endgroup::'
+
+echo '::group::a parameter the crate declares in a type its kind does not take fails to compile'
+# A cidr declared as text, which would reach the server as bytes it can't read, and a vector declared
+# as a halfvec, which the vector codec would never round into: each a type error.
+cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
+printf '\n#[reylo::query("select :net::cidr::text as shown")]\npub mod cidr_as_text {\n    pub struct Params {\n        pub net: String,\n    }\n}\n\n#[reylo::query("select id from items order by embedding <-> :near limit 1")]\npub mod vector_as_halfvec {\n    pub struct Params {\n        pub near: pgvector::HalfVector,\n    }\n}\n' >> "$queries"
+refused=0
+DATABASE_URL="$server/rust_demo" cargo check -q -p demo-reylo --features live 2> "${RUNNER_TEMP:-/tmp}/kinds.log" || refused=$?
+mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
+cat "${RUNNER_TEMP:-/tmp}/kinds.log"
+[ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with a cidr declared as text and a vector declared as a halfvec'; exit 1; }
+grep -qE 'a cidr parameter takes an `ipnetwork::IpNetwork` or an `ipnet::IpNet`, not `(std::string::)?String`' "${RUNNER_TEMP:-/tmp}/kinds.log" || { echo '::error::a cidr declared as text does not say which types it takes'; exit 1; }
+grep -qE 'HalfVector.*(Encode|Type)|(Encode|Type).*HalfVector' "${RUNNER_TEMP:-/tmp}/kinds.log" || { echo '::error::a vector declared as a halfvec did not fail on its type'; exit 1; }
+echo '::endgroup::'

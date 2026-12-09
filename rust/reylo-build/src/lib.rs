@@ -276,12 +276,18 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                     }
                     // A vector the crate declares as its `pgvector::Vector`, under any name, or as a
                     // `Vec<f32>`, in any `Option`s and `Vec`s, is bound through reylo's codec; a field of another type,
-                    // as `String` for `:v::vector::text`, as it is. The compiler picks which by the
-                    // field's type, through the items `vector_binds` writes into the module.
+                    // as `String` for `:v::vector::text`, as it is. A halfvec takes the codec as its
+                    // `pgvector::HalfVector` alone, and a vector never as one. The compiler picks
+                    // which by the field's type, through the items `vector_binds` writes into the module.
                     None if shape.bound_via().is_some() => {
                         vector_binds = true;
-                        halfvec_binds |= shape.bound_via() == Some(types::Codec::HalfVector);
-                        quote!((&&__ReyloBind(::core::clone::Clone::clone(#this))).reylo_bind())
+                        let kind = if shape.bound_via() == Some(types::Codec::HalfVector) {
+                            halfvec_binds = true;
+                            quote!(__ReyloHalfVectorKind)
+                        } else {
+                            quote!(__ReyloVectorKind)
+                        };
+                        quote!((&&__ReyloBind::<#kind, _>(::core::clone::Clone::clone(#this), ::core::marker::PhantomData)).reylo_bind())
                     }
                     // A cidr in the crate's own type, bound inside the wrapper that declares it a cidr.
                     None if shape.declared() => {
@@ -470,16 +476,18 @@ impl Conversions {
 }
 
 /// The items a `Params` field the crate declares for a vector parameter is bound through:
-/// `(&&__ReyloBind(v)).reylo_bind()` takes the codec's method where `v` is the crate's own
-/// `pgvector::Vector` or a `Vec<f32>`, or with `halfvec` its `pgvector::HalfVector` too, in any
-/// `Option`s and `Vec`s, and binds any other value as it is, one dereference further on. They are
+/// `(&&__ReyloBind::<K, _>(v, PhantomData)).reylo_bind()` takes the codec's method where `v` is, for
+/// a vector parameter (`K` `__ReyloVectorKind`), the crate's own `pgvector::Vector` or a `Vec<f32>`,
+/// and for a halfvec one (`__ReyloHalfVectorKind`) its `pgvector::HalfVector`, in any `Option`s and
+/// `Vec`s, and binds any other value as it is, one dereference further on. Each kind takes only its
+/// own type, since pgvector casts a vector into a halfvec implicitly, rounding each value. They are
 /// written in the module, against the crate's own `pgvector`, since reylo depends on no version of
 /// it; `HalfVector` only where a statement binds one, since the pgvector crate has it only with its
 /// halfvec feature.
 fn vector_bind_items(halfvec: bool) -> TokenStream {
     let halfvec = halfvec.then(|| {
         quote! {
-            impl __ReyloVectorCodec for ::pgvector::HalfVector {
+            impl __ReyloVectorCodec<__ReyloHalfVectorKind> for ::pgvector::HalfVector {
                 type Bound = ::reylo::__private::PgHalfVector;
                 fn bound(&self) -> Self::Bound {
                     ::reylo::__private::PgHalfVector(self.to_vec())
@@ -490,32 +498,38 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
     quote! {
         #halfvec
         #[doc(hidden)]
-        struct __ReyloBind<T>(T);
+        struct __ReyloBind<K, T>(T, ::core::marker::PhantomData<K>);
         #[doc(hidden)]
-        trait __ReyloVectorCodec {
+        #[allow(dead_code)]
+        struct __ReyloVectorKind;
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        struct __ReyloHalfVectorKind;
+        #[doc(hidden)]
+        trait __ReyloVectorCodec<K> {
             type Bound;
             fn bound(&self) -> Self::Bound;
         }
-        impl __ReyloVectorCodec for ::pgvector::Vector {
+        impl __ReyloVectorCodec<__ReyloVectorKind> for ::pgvector::Vector {
             type Bound = ::reylo::__private::PgVector;
             fn bound(&self) -> Self::Bound {
                 ::reylo::__private::PgVector(self.to_vec())
             }
         }
         // A vector's values as they are, which no operator of pgvector's takes as a `real[]`.
-        impl __ReyloVectorCodec for ::std::vec::Vec<f32> {
+        impl __ReyloVectorCodec<__ReyloVectorKind> for ::std::vec::Vec<f32> {
             type Bound = ::reylo::__private::PgVector;
             fn bound(&self) -> Self::Bound {
                 ::reylo::__private::PgVector(::core::clone::Clone::clone(self))
             }
         }
-        impl<T: __ReyloVectorCodec> __ReyloVectorCodec for ::core::option::Option<T> {
+        impl<K, T: __ReyloVectorCodec<K>> __ReyloVectorCodec<K> for ::core::option::Option<T> {
             type Bound = ::core::option::Option<T::Bound>;
             fn bound(&self) -> Self::Bound {
                 self.as_ref().map(__ReyloVectorCodec::bound)
             }
         }
-        impl<T: __ReyloVectorCodec> __ReyloVectorCodec for ::std::vec::Vec<T> {
+        impl<K, T: __ReyloVectorCodec<K>> __ReyloVectorCodec<K> for ::std::vec::Vec<T> {
             type Bound = ::std::vec::Vec<T::Bound>;
             fn bound(&self) -> Self::Bound {
                 self.iter().map(__ReyloVectorCodec::bound).collect()
@@ -526,7 +540,7 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
             type Bound;
             fn reylo_bind(self) -> Self::Bound;
         }
-        impl<T: __ReyloVectorCodec> __ReyloBindVector for &&__ReyloBind<T> {
+        impl<K, T: __ReyloVectorCodec<K>> __ReyloBindVector for &&__ReyloBind<K, T> {
             type Bound = T::Bound;
             fn reylo_bind(self) -> T::Bound {
                 self.0.bound()
@@ -536,7 +550,7 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
         trait __ReyloBindAsIs<T> {
             fn reylo_bind(self) -> T;
         }
-        impl<T: ::core::clone::Clone> __ReyloBindAsIs<T> for &__ReyloBind<T> {
+        impl<K, T: ::core::clone::Clone> __ReyloBindAsIs<T> for &__ReyloBind<K, T> {
             fn reylo_bind(self) -> T {
                 ::core::clone::Clone::clone(&self.0)
             }
