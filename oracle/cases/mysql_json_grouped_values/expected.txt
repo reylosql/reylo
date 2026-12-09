@@ -97,8 +97,8 @@ rowless_window.sql: one () -> { o: json { r: uint64, l: (boolean | int64)?, n: i
 sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: any, c: any }?, b: json { t: string, a: int32[] }? }
 single_row_stats.sql: one () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)?, v: number(double)?, ba: uint64 }? }
 single_row_stats_top.sql: many () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)? } }
-st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, *: any }? }? }
-st_collect_top.sql: many () -> { o: json { k: string?, x: string?, g: { type: string, *: any }? } }
+st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? }? }
+st_collect_top.sql: many () -> { o: json { k: string?, x: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
 sub_every_type_grouped.sql: one () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 }? }
 top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean | int64, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, k: string?, bits: (boolean | uint64)?, y: uint64?, tags: string?, n: int64 } }
 top_every_type_grouped.sql: many () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 } }

@@ -608,8 +608,11 @@ impl Type {
             Kind::Union(_) if matches!(builtin_name(self), "inet" | "cidr") => text_of(self),
             // One of several types, the execution's or each value's; of none, no value, and every
             // value of an intersection of none.
-            Kind::Union(u) if u.members.is_empty() => nothing(),
-            Kind::Union(u) => json!({"anyOf": u.members.iter().map(|m| m.json_schema(opts)).collect::<Vec<_>>()}),
+            // Of its members, those a value may be: inside a document, a SQLite column's blob is none.
+            Kind::Union(u) => match u.members.iter().map(|m| m.json_schema(opts)).filter(|s| *s != Value::Bool(false)).collect::<Vec<_>>() {
+                members if members.is_empty() => nothing(),
+                members => json!({"anyOf": members}),
+            },
             Kind::Intersection(u) if u.members.is_empty() => json!({}),
             Kind::Intersection(u) => json!({"allOf": u.members.iter().map(|m| m.json_schema(opts)).collect::<Vec<_>>()}),
             // Every other type is a plain string, which is how Postgres prints it, named in the

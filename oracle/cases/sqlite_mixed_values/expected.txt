@@ -21,7 +21,7 @@ lag_parameter_value.sql: many (p: int64) -> { v: int64? }
 lead_text_default.sql: many () -> { v: unknown? }
 min_untyped.sql: many () -> { v: unknown? }
 numeric_beside_number.sql: many () -> { v: NUMERIC(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), w: NUMERIC(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), x: NUMERIC(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes), z: NUMERIC(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
-numeric_in_json.sql: many () -> { v: json { due: int64 | number | string | any, on: int64 | number | string | any } }
+numeric_in_json.sql: many () -> { v: json { due: int64 | number | string, on: int64 | number | string } }
 numeric_union.sql: many () -> { d: date(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes) }
 subquery_compound.sql: many () -> { v: unknown }
 view_compound.sql: many () -> { v: unknown }

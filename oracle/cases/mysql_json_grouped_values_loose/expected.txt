@@ -69,7 +69,7 @@ rowless_sub_cast.sql: one () -> { o: json { n: int64, s: { c: int64 }? } }
 rowless_sub_in_case.sql: one () -> { o: json { n: int64, s: any } }
 rowless_sub_in_coalesce.sql: one () -> { o: json { n: int64, s: any } }
 sibling_rollups.sql: many () -> { id: int | bigint, a: json { t: string?, c: int64? }?, b: json { k: string, c: int64 }? }
-st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, *: any }? }? }
-st_collect_top.sql: many () -> { o: json { k: string?, g: { type: string, *: any }? } }
+st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? }? }
+st_collect_top.sql: many () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
 top_no_group_expr.sql: one () -> { o: json { x: string?, i: int64?, t: (boolean | int64)?, n: int64 } }
 truth_loose_grouped_bare.sql: one () -> { o: json { t: boolean | int64, b: boolean | int64, n: int64 }? }

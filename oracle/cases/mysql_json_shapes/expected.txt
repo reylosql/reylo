@@ -59,7 +59,7 @@ object_dynamic_key.sql: many () -> { o: json? }
 object_every_type.sql: many () -> { o: json { flag: int8, score: number(decimal)?, ratio: number(double)?, born: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, seen: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, doc: any, raw: string(/^base64:type[0-9]+:/)?, kind: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string? } }
 object_expressions.sql: many () -> { o: json { next: int64, upper: string?, len: int64, half: number(decimal)?, null: any, one: int64, text: string, now: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), sum: number(decimal)? } }
 object_from_dual.sql: one () -> { o: json { one: int64, t: boolean, n: any } }
-object_geometry.sql: one () -> { o: json { pt: { type: string, *: any }? } }
+object_geometry.sql: one () -> { o: json { pt: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
 object_group.sql: many () -> { o: json { id: int32, n: int64, last: int32? } }
 object_group_subquery.sql: one () -> { j: json { name: string, posts: int64 }? }
 object_group_subquery_limit.sql: one () -> { j: json { name: string, posts: int64 }? }

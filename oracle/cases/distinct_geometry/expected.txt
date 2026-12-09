@@ -1,1 +1,1 @@
-geometry.sql: one () -> { docs: jsonb ({ type: string, *: any }?)[]?, shapes: {public.geometry?}? }
+geometry.sql: one () -> { docs: jsonb ({ type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }?)[]?, shapes: {public.geometry?}? }
