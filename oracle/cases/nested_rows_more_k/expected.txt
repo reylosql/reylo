@@ -9,7 +9,7 @@ k08_values_out.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: i
 k09_json_to_recordset_out.sql: many () -> { j: jsonb? }
 k10_field_select.sql: many () -> { s: text(¬NUL)? }
 k11_cast_text.sql: many () -> { s: text(¬NUL)? }
-k12_qualified_star.sql: many () -> { j: jsonb { street: int4 } }
+k12_qualified_star.sql: many () -> { j: jsonb { street: int32 } }
 k13_cte_in_subquery.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
 k14_quoted_upper_out.sql: one () -> { arr: record?[] }
 k15_quoted_lower_out.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }

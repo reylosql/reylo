@@ -49,7 +49,9 @@ type Type struct {
 	Of           *Type       `json:"type"` // an enum's: the kind its values are
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
-	Content      *Slot       `json:"content"`
+	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
+	// JSON its database writes there. Without one, any JSON.
+	Schema json.RawMessage `json:"schema"`
 }
 
 type EnumValue struct {

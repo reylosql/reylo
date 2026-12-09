@@ -8,7 +8,7 @@ hidden_in_having.sql: many () -> { s: varchar(≤20)?, a: int? }
 hidden_in_subquery.sql: at_most_one () -> { v: int | bigint?, n: bigint? }
 json_subqueries.sql: one () -> { c: int | bigint?, j: json?, ja: json? }
 no_aggregate.sql: at_most_one (id: int32) -> { id: int, s: varchar(≤20), n: bigint }
-own_aggregate.sql: one () -> { x: varchar?, o: json { s: unknown?, n: unknown? }, guarded: varchar, missing: boolean }
+own_aggregate.sql: one () -> { x: varchar?, o: json { s: any, n: any }, guarded: varchar, missing: boolean }
 subquery_on_aggregate.sql: one (x: int32) -> { m: int | bigint?, n: bigint? }
 tested_column.sql: one () -> { b: int?, n: bigint }
 uncorrelated.sql: one () -> { c: bigint, n: bigint, bare: bigint, named: bigint, e: boolean, outer_bare: bigint? }

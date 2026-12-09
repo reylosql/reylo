@@ -1,12 +1,11 @@
 // The engine's type model as TypeScript text. Reylo gives every value it returns its type itself,
 // on every driver (src/values.ts): one representation per SQL type, so
-// a column's type is its kind's, from the same table the run time decodes with. Inside a JSON value
-// the database has already serialized it, so the same type reads as JSON writes it there, and a
-// value nothing types there, or a `json` or `jsonb` value nothing constrains, is any JSON value:
-// `Json`, which the generated module imports from `reylo`.
+// a column's type is its kind's, from the same table the run time decodes with. A JSON value is
+// the JSON itself, which its JSON Schema describes: of a document a statement builds, the JSON the
+// engine found its database writes there. A `json` or `jsonb` value nothing constrains is any JSON
+// value: `Json`, which the generated module imports from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { bareName, isMysqlSet, nestsAnyDeep, postgresArray, schemaOf, type EngineType, type Field, type Slot } from "./engine-type.ts";
-import { inDocument, JSON_TYPE, postgresInJson } from "./in-document.ts";
+import { admitsArray, bareName, isMysqlSet, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
 import { columnKind, isRowKind, kindType as typeOfKind, RANGE_BOUNDS, type Dialect, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -26,7 +25,7 @@ function codecType(codec: Codec, t: EngineType, member: (t: EngineType) => strin
 const rangeOf = (bound: string, input = false) => `{ empty: true } | { lower?: ${bound}; upper?: ${bound}; bounds${input ? "?" : ""}: ${RANGE_BOUNDS.map((b) => JSON.stringify(b)).join(" | ")} }`;
 
 /** Any JSON value, as a module names it: the type `reylo` exports. */
-export { JSON_TYPE };
+export const JSON_TYPE = "Json";
 
 /** What a JSON parameter with no schema takes, the type `reylo` exports: any value `JSON.stringify` writes. */
 export const JSON_INPUT_TYPE = "JsonInput";
@@ -37,175 +36,95 @@ export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INP
 export const ident = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
 
 /**
- * The TypeScript of a value inside a document the database built, typed by the SQL value it was
- * written from, as the database writes that value in there: a scalar's by the table of each
- * database's writers (src/in-document.ts), an enum's labels, a tuple's elements, a union's
- * members, and any JSON value for one nothing types.
- */
-function jsonImage(t: EngineType, dialect: Dialect, inUnion = false): string {
-  const form = inDocument(t, dialect, inUnion);
-  if (form !== undefined) return form;
-  switch (t.kind) {
-    case "enum": return enumLiteral(t, jsonImage(t.type, dialect, inUnion));
-    case "tuple": return tupleOf(t, (e) => jsonImage(e, dialect));
-    case "union": {
-      const parts = t.members.map((m) => jsonImage(m, dialect, true));
-      return parts.includes(JSON_TYPE) ? JSON_TYPE : [...new Set(parts.flatMap((part) => part.split(" | ")))].join(" | ");
-    }
-    // A structure standing where no walk reaches it, a union's member or a tuple's element: its
-    // Postgres name's form, a row whose columns were not read among them, else any JSON.
-    default:
-      return (dialect === "postgres" ? postgresInJson(t) : undefined) ?? JSON_TYPE;
-  }
-}
-
-/**
  * `codecs`: the project file's `js.codecs`, which give a value of a family another type at every
  * position outside JSON (src/codecs.ts).
  */
-export function renderType(t: EngineType, inJson = false, dialect: Dialect = "postgres", codecs: Codecs = {}): string {
-  const codec = inJson ? undefined : leafCodec(t, dialect, codecs);
-  if (codec !== undefined) return codecType(codec, t, (e) => renderType(e, false, dialect));
-  // A value inside a document as the database writes it there (src/in-document.ts).
-  const form = inJson ? inDocument(t, dialect) : undefined;
-  if (form !== undefined) return form;
+export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs: Codecs = {}): string {
+  const codec = leafCodec(t, dialect, codecs);
+  if (codec !== undefined) return codecType(codec, t, (e) => renderType(e, dialect));
   switch (t.kind) {
     // An enum's labels, a CHECK's list, or a literal.
     case "enum":
-      return enumLiteral(t, renderType(t.type, inJson, dialect, codecs));
+      return enumLiteral(t, renderType(t.type, dialect, codecs));
     case "tuple":
-      return tupleOf(t, (e) => renderType(e, inJson, dialect, codecs));
+      return tupleOf(t, (e) => renderType(e, dialect, codecs));
     case "array": {
       // A MySQL SET is a Set of its members, and its text on another database.
-      if (isMysqlSet(t)) return !inJson && dialect === "mysql" ? `Set<${renderType(t.element.type, false, dialect, codecs)}>` : "string";
-      if (!inJson) {
-        const kind = columnKind(t, dialect);
-        if (!kind.endsWith("[]")) return typeOfKind(kind);
-      }
+      if (isMysqlSet(t)) return dialect === "mysql" ? `Set<${renderType(t.element.type, dialect, codecs)}>` : "string";
+      const kind = columnKind(t, dialect);
+      if (!kind.endsWith("[]")) return typeOfKind(kind);
       // Postgres lets any array hold NULL elements, whatever a column's NOT NULL says, so a result's
       // elements may be null unless the statement builds the array from values it shows are not
       // (`array[1, 2]`, `array_agg` over a NOT NULL column). A parameter's are strict
       // (`renderParamType`).
-      const item = renderType(t.element.type, inJson, dialect, codecs);
+      const item = renderType(t.element.type, dialect, codecs);
       const inner = t.element.nullable ? orNull(item) : item;
       if (nestsAnyDeep(t)) return `NestedArray<${inner}>`;
       // An array of arrays reads `(number | null)[][]`: an inner array takes no more parentheses.
       return /[|&]/.test(inner) && !/^(?:\(.*\)\[\]|NestedArray<.*>)(?:\[\])*$/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
     case "struct":
-      // A row inside a document is an object of its fields.
-      if (inJson) return renderFields(t.fields, dialect, t.extra);
       // A Postgres row value, and a geometric type, is an object of its fields, each as a column
       // of its type is (src/values.ts), and so is a ClickHouse tuple whose elements have names. Of
       // two fields of one name the object keeps the last, as the decoder does.
-      if (dialect === "postgres" || dialect === "clickhouse") return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, false, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
+      if (dialect === "postgres" || dialect === "clickhouse") return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
       break;
-    // A JSON value: what the statement built, the values a schema admits, or any JSON.
+    // A JSON value: the JSON its schema describes, what a statement built as its database writes
+    // it or what a CHECK admits, or any JSON.
     case "json":
-      if (t.content !== undefined) {
-        const content = renderType(t.content.type, true, dialect);
-        return t.content.nullable ? orNull(content) : content;
-      }
       return t.schema === undefined ? JSON_TYPE : schemaType(schemaOf(t));
     case "tagged_union":
-      // A tagged union is one alternative, `{ tag, value }`; inside a document, whose form of it the
-      // engine does not read, any JSON.
-      if (inJson) break;
-      return t.alternatives.length ? t.alternatives.map((a) => `{ tag: ${JSON.stringify(a.tag)}; value: ${a.nullable ? orNull(renderType(a.type, false, dialect, codecs)) : renderType(a.type, false, dialect, codecs)} }`).join(" | ") : "never";
+      // A tagged union is one alternative, `{ tag, value }`.
+      return t.alternatives.length ? t.alternatives.map((a) => `{ tag: ${JSON.stringify(a.tag)}; value: ${a.nullable ? orNull(renderType(a.type, dialect, codecs)) : renderType(a.type, dialect, codecs)} }`).join(" | ") : "never";
     // A ClickHouse Variant's value is its member's own, read as a column of that type is
     // (src/decode-clickhouse.ts), so its type is the union of its members'; a member of no known
     // type leaves any value. A codec of the Variant whole, whose members are all of its family,
     // took it above; past that no codec reaches a member, since the value no longer says which
     // member it is (src/codecs.ts, `planOf`).
     case "union": {
-      if (inJson || dialect !== "clickhouse") break;
-      const members = [...new Set(t.members.map((m) => renderType(m, false, dialect)))];
+      if (dialect !== "clickhouse") break;
+      const members = [...new Set(t.members.map((m) => renderType(m, dialect)))];
       return members.includes("unknown") ? "unknown" : members.join(" | ");
     }
     // A Postgres range is an object of its bounds, a multirange an array of ranges.
     case "range":
     case "multirange":
-      if (!inJson && dialect === "postgres") {
-        const range = rangeOf(renderType(t.subtype, false, dialect, codecs));
+      if (dialect === "postgres") {
+        const range = rangeOf(renderType(t.subtype, dialect, codecs));
         return t.kind === "range" ? range : `(${range})[]`;
       }
       break;
-    // Inside a document the database built, a value nothing types is still JSON; anywhere else
-    // (SQLite's `json_extract`, a column of no declared type) it may be any value.
+    // A value nothing types (SQLite's `json_extract`, a column of no declared type) may be any value.
     case "unknown":
-      return inJson ? JSON_TYPE : "unknown";
+      return "unknown";
   }
-  return inJson ? jsonImage(t, dialect) : typeOfKind(columnKind(t, dialect));
+  return typeOfKind(columnKind(t, dialect));
 }
 
-/** The kinds of element whose JSON is never an array, so that a Postgres array of them inside a document is deeper than one level exactly where one of its elements is an array. */
-const FLAT_ELEMENTS: ReadonlySet<EngineType["kind"]> = new Set(["boolean", "integer", "float", "decimal", "text", "bytes", "uuid", "enum", "date", "time", "datetime", "instant", "zoned_datetime", "duration", "struct", "map"]);
-
 /**
- * What the run time reads inside a document a statement builds (src/values.ts, `numbersInJson`):
- * on Postgres, a float or a decimal that may be NaN or an infinity, which Postgres writes there as
- * the text `"NaN"`, `"Infinity"` or `"-Infinity"` and the run time gives as that number, `true`;
- * on every dialect but ClickHouse, an integer wider than a double holds exactly, whose number past
- * 2^53 - 1 JSON.parse may already have rounded and the run time refuses, `"integer"`, or
- * `"unsigned"` for an unsigned one; `items` for
- * an array's elements (through nested arrays where Postgres's own may nest), `keys` for an
- * object's fields; undefined where it holds none. It walks the type as `renderType` prints it, so
- * each place printed `number` there is one the run time reads. It marks `flat` each Postgres array
- * inside JSON the run time holds to one level.
+ * What the run time reads inside a JSON value (src/values.ts, `numbersInJson`), by its schema: on
+ * every dialect but ClickHouse, an integer that may pass 2^53 - 1, whose number JSON.parse may
+ * already have rounded and the run time refuses, `"integer"`, or `"unsigned"` for one never below
+ * zero; on Postgres, each array whose items hold no array, which the run time holds to that one
+ * level, `flat`, as Postgres holds no array to the dimensions its type has, or reads at any depth
+ * where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and `others` for where
+ * those stand; undefined where it holds none. Outside a JSON value it walks a Postgres array of
+ * them.
  */
-export function jsonNumbers(t: EngineType, inJson = false, dialect: Dialect = "postgres"): JsonNumbers | undefined {
-  const name = bareName(t);
+export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres"): JsonNumbers | undefined {
   switch (t.kind) {
-    case "float":
-    case "decimal":
-      return inJson && dialect === "postgres" && (t.nan === true || t.infinity === true) ? true : undefined;
-    case "integer":
-      // A signed integer of 55 bits or more, or an unsigned one of 54 or more, holds a number past 2^53 - 1.
-      if (!inJson || dialect === "clickhouse" || (dialect === "postgres" && name === "oid") || (t.unsigned ? t.bits : t.bits - 1) <= 53) return undefined;
-      return t.unsigned ? "unsigned" : "integer";
-    case "enum":
-      return jsonNumbers(t.type, inJson, dialect);
-    case "union": {
-      // An integer of one width or another (MySQL's `bigint | int`), and on SQLite an integer
-      // column that may hold a REAL, whose whole number from 2^53 to 2^63 may be a rounded integer,
-      // as a column of it reads (src/decode-sqlite.ts); a union that may also be text, as a SQLite
-      // NUMERIC is, or a float elsewhere, holds numbers a double may hold exactly.
-      const numeric = (m: EngineType) => m.kind === "integer" || (dialect === "sqlite" && m.kind === "float");
-      if (!inJson || (dialect === "postgres" && inDocument(t, "postgres") !== undefined) || !t.members.every(numeric)) return undefined;
-      const read = t.members.map((m) => jsonNumbers(m, true, dialect));
-      return read.includes("unsigned") ? "unsigned" : read.includes("integer") ? "integer" : undefined;
-    }
     case "array": {
-      if (inJson ? dialect === "postgres" && inDocument(t, "postgres") !== undefined : dialect !== "postgres" || !columnKind(t, "postgres").endsWith("[]")) return undefined;
-      const items = jsonNumbers(t.element.type, inJson, dialect);
-      // A Postgres array inside a document has as many levels as its value, which the run time
-      // holds to one, as it does a column's (src/values.ts, `numbersInJson`), unless the project lets
-      // it nest; an array whose elements may be JSON arrays themselves can't be told from a deeper one.
-      const flat = inJson && dialect === "postgres" && !nestsAnyDeep(t) && postgresArray(t) && FLAT_ELEMENTS.has(t.element.type.kind);
-      if (items === undefined && !flat) return undefined;
-      return { items: items ?? false, ...(nestsAnyDeep(t) ? { deep: true as const } : {}), ...(flat ? { flat: true as const } : {}) };
-    }
-    case "struct": {
-      if (!inJson || (dialect === "postgres" && inDocument(t, "postgres") !== undefined)) return undefined;
-      const keys = lastOfEachName(t.fields).flatMap((f): [string, JsonNumbers][] => {
-        const inner = jsonNumbers(f.type, true, dialect);
-        return inner === undefined ? [] : [[f.name, inner]];
-      });
-      return keys.length ? { keys } : undefined;
+      if (dialect !== "postgres" || !columnKind(t, "postgres").endsWith("[]")) return undefined;
+      const items = jsonNumbers(t.element.type, dialect);
+      return items === undefined ? undefined : { items, ...(nestsAnyDeep(t) ? { deep: true as const } : {}) };
     }
     case "json":
-      if (t.content !== undefined) return jsonNumbers(t.content.type, true, dialect);
       return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect);
     default:
       return undefined;
   }
 }
 
-/**
- * Where JSON a schema describes holds a 64-bit integer, as `jsonNumbers` reads it: the schema the
- * engine writes for a document whose shape is no struct, `json_build_array(…)`'s or a
- * `json_object` with a computed key's, names one `{ "type": "integer", "format": "int64" }`.
- */
 /** Whether a schema admits a number at its top, which an alternative reading as nothing would leave unread. */
 function admitsNumber(schema: unknown): boolean {
   if (schema === false) return false;
@@ -234,6 +153,14 @@ function floatOnly(schema: unknown): boolean {
   return kinds.includes("number") && kinds.every((k) => k === "number" || k === "null");
 }
 
+/** Past 2^53 - 1 a double holds no integer exactly. */
+const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX_SAFE_INTEGER;
+
+/**
+ * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): an integer that may
+ * pass 2^53 - 1, which a 64-bit integer's `format` says or its bounds, and on Postgres an array
+ * whose items hold no array.
+ */
 function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
@@ -249,11 +176,21 @@ function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefin
     return read.length && read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(read[0])) ? read[0] : undefined;
   }
   const kinds = kindsOf(m);
-  if (kinds.includes("integer") && m.format === "int64" && kinds.every((k) => k === "integer" || k === "null")) return "integer";
+  if (kinds.includes("integer") && kinds.every((k) => k === "integer" || k === "null")) {
+    if (m.format === "int64" || m.format === "uint64") return m.format === "uint64" ? "unsigned" : "integer";
+    const bounded = typeof m.minimum === "number" && typeof m.maximum === "number";
+    return bounded && (unsafe(m.minimum) || unsafe(m.maximum)) ? ((m.minimum as number) >= 0 ? "unsigned" : "integer") : undefined;
+  }
   if (kinds.includes("array")) {
     const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect) ?? null) : [];
     const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect) : undefined;
-    return items === undefined && !elements.some((at) => at !== null) ? undefined : { items: items ?? false, ...(elements.some((at) => at !== null) ? { elements } : {}) };
+    // An array a statement built holds no deeper array than its items, but one Postgres wrote from
+    // a Postgres array may: Postgres holds no array to the dimensions its type has. Where the
+    // project lets such an array nest, its items are read at any depth.
+    const nests = schemaNests(m);
+    const flat = dialect === "postgres" && !nests && m.prefixItems === undefined && m.items !== undefined && !admitsArray(m.items);
+    if (items === undefined && !elements.some((at) => at !== null) && !flat) return undefined;
+    return { items: items ?? false, ...(elements.some((at) => at !== null) ? { elements } : {}), ...(nests ? { deep: true as const } : {}), ...(flat ? { flat: true as const } : {}) };
   }
   if (kinds.includes("object")) {
     const properties = m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties) ? (m.properties as Record<string, unknown>) : {};
@@ -318,6 +255,7 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
     case "array": {
       const prefix = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaType(s, false, input)) : [];
       const rest = m.items === undefined ? JSON_TYPE : schemaType(m.items, false, input);
+      if (schemaNests(m) && !prefix.length) return `NestedArray<${rest}>`;
       if (!prefix.length) return rest === "never" ? "[]" : `${grouped(rest)}[]`;
       const min = typeof m.minItems === "number" ? m.minItems : 0;
       const items = prefix.map((item, i) => (i < min ? item : `${grouped(item)}?`));
@@ -353,11 +291,27 @@ function literalType(v: unknown): string {
   return "unknown";
 }
 
-/** A union of JSON types: `Json` absorbs the rest, and `never` adds nothing. */
+/** Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `true` of `boolean`. */
+const literalOf = (part: string, primitive: string) =>
+  part.split(" | ").every((p) => (primitive === "string" ? stringLiteral(p) : primitive === "number" ? /^-?\d+(\.\d+)?([eE][+-]?\d+)?n?$/.test(p) : primitive === "boolean" && (p === "true" || p === "false")));
+
+/** Whether a type is one string's literal, as `literalType` writes it. */
+function stringLiteral(part: string): boolean {
+  try {
+    return typeof JSON.parse(part) === "string";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A union of JSON types: `Json` absorbs the rest, a primitive its literals (`string` takes the
+ * `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
+ */
 function union(parts: string[]): string {
   const kept = [...new Set(parts)];
   if (kept.includes(JSON_TYPE)) return JSON_TYPE;
-  const real = kept.filter((p) => p !== "never");
+  const real = kept.filter((p) => p !== "never" && !["string", "number", "boolean"].some((primitive) => kept.includes(primitive) && literalOf(p, primitive)));
   return real.length ? real.join(" | ") : "never";
 }
 
@@ -418,20 +372,6 @@ function grouped(ts: string): string {
 export function lastOfEachName<T extends { name: string }>(items: readonly T[]): T[] {
   const last = new Map(items.map((item, i) => [item.name, i]));
   return items.filter((item, i) => last.get(item.name) === i);
-}
-
-/** An object type of JSON-encoded fields, each nullable as the engine says. */
-function renderFields(fields: readonly Field[], dialect: Dialect, extra?: Slot): string {
-  fields = lastOfEachName(fields);
-  const each = fields.map((f) => [f, f.nullable ? orNull(renderType(f.type, true, dialect)) : renderType(f.type, true, dialect)] as const);
-  // An open object's other keys: an index signature, which each named field's type must also fit.
-  if (extra !== undefined) {
-    const other = extra.nullable ? orNull(renderType(extra.type, true, dialect)) : renderType(extra.type, true, dialect);
-    const all = [...new Set([other, ...each.map(([f, t]) => (f.optional ? `${t} | undefined` : t))])].join(" | ");
-    return `{ ${[...each.map(([f, t]) => `${ident(f.name)}${f.optional ? "?" : ""}: ${t}`), `[key: string]: ${all}`].join("; ")} }`;
-  }
-  // A key that may be absent, as SQL Server's `for json` leaves out one whose value is NULL.
-  return fields.length ? `{ ${each.map(([f, t]) => `${ident(f.name)}${f.optional ? "?" : ""}: ${t}`).join("; ")} }` : "Record<never, never>";
 }
 
 /**
@@ -498,7 +438,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // A Postgres row value takes an object of its fields, each as a member of a structured parameter
   // takes it, null where the field may be; a geometric type the object it returns.
   if (dialect === "postgres" && t.kind === "struct" && members === undefined && kind !== "text") {
-    if (!isRowKind(kind)) return renderType(t, false, dialect, codecs);
+    if (!isRowKind(kind)) return renderType(t, dialect, codecs);
     return t.fields.length ? `{ ${lastOfEachName(t.fields).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderParamType(f.type, dialect, true, undefined, codecs))}`).join("; ")} }` : "Record<never, never>";
   }
   if (dialect !== "sqlite") {
@@ -531,5 +471,5 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
       return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
     }
   }
-  return renderType(t, false, dialect, codecs);
+  return renderType(t, dialect, codecs);
 }

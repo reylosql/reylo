@@ -27,10 +27,18 @@ type UserWithPostsRow struct {
 	Posts   []UserWithPostsPost  `json:"posts"`
 }
 
+// UserWithPostsRole is one of the values its column allows.
+type UserWithPostsRole string
+
+const (
+	UserWithPostsRoleAdmin  UserWithPostsRole = "admin"
+	UserWithPostsRoleMember UserWithPostsRole = "member"
+)
+
 // UserWithPostsProfile is the object in the column profile.
 type UserWithPostsProfile struct {
-	Name string   `json:"name"`
-	Role UserRole `json:"role"`
+	Name string            `json:"name"`
+	Role UserWithPostsRole `json:"role"`
 }
 
 // UserWithPostsPost is each element of the column posts.

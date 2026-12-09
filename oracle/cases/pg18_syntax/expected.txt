@@ -15,15 +15,15 @@ returning_error.sql: many (name: unknown, id: unknown) -> {  } !! reylo6: missin
 returning_exprs_delete.sql: at_most_one (id: int4) -> { old_shout: text(¬NUL), new_shout: text(¬NUL)?, either: text(¬NUL), shout: text(¬NUL) }
 returning_exprs_insert.sql: one (id: int4, name: text(¬NUL)) -> { inserted: bool, before: text(¬NUL), old_shout: text(¬NUL)?, new_shout: text(¬NUL), up: text(¬NUL) }
 returning_from_named_old.sql: many () -> { from_other: text(¬NUL), new_name: text(¬NUL), nick: text(¬NUL)? }
-returning_json.sql: one (id: int4, name: text(¬NUL)) -> { j: json { old: text(¬NUL)?, new: text(¬NUL), nick: text(¬NUL)? } }
-returning_json_update.sql: at_most_one (name: text(¬NUL), id: int4) -> { j: json { old: text(¬NUL), new: text(¬NUL), row: { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? } } }
+returning_json.sql: one (id: int4, name: text(¬NUL)) -> { j: json { old: string?, new: string, nick: string? } }
+returning_json_update.sql: at_most_one (name: text(¬NUL), id: int4) -> { j: json { old: string, new: string, row: { id: int32, name: string, nick: string?, o: string? } } }
 returning_merge_alias.sql: many (id: int4, name: text(¬NUL)) -> { action: text(¬NUL), old_name: text(¬NUL)?, new_name: text(¬NUL), cur: text(¬NUL), inserted: bool }
 returning_merge_by_source.sql: many () -> { action: text(¬NUL), source_name: text(¬NUL)?, source_id: int4?, cur: text(¬NUL), old_name: text(¬NUL), new_name: text(¬NUL)? }
 returning_merge_by_target.sql: many () -> { source_name: text(¬NUL), cur: text(¬NUL), old_name: text(¬NUL)?, new_name: text(¬NUL) }
 returning_merge_delete.sql: many () -> { old_name: text(¬NUL), new_name: text(¬NUL)?, cur: text(¬NUL), source_name: text(¬NUL) }
-returning_row_or_column.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb?, after: jsonb { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, old_row: text(¬NUL)?, n_name: text(¬NUL) }
-returning_rows.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, after: jsonb { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, now_name: text(¬NUL), j: json { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? } }
-returning_rows_insert.sql: one (id: int4, name: text(¬NUL)) -> { before: jsonb { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }?, after: jsonb { id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }?, old_name: text(¬NUL)?, old_shout: text(¬NUL)? }
+returning_row_or_column.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb?, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: text(¬NUL)?, n_name: text(¬NUL) }
+returning_rows.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb { id: int32, name: string, nick: string?, o: string? }, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, now_name: text(¬NUL), j: json { id: int32, name: string, nick: string?, o: string? } }
+returning_rows_insert.sql: one (id: int4, name: text(¬NUL)) -> { before: jsonb { id: int32, name: string, nick: string?, o: string? }?, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }?, old_name: text(¬NUL)?, old_shout: text(¬NUL)? }
 returning_subquery.sql: at_most_one (name: text(¬NUL), id: int4) -> { same: int8, inner_old: text(¬NUL)?, known: bool }
 returning_table_named_old.sql: one (id: int4, name: text(¬NUL)) -> { from_table: text(¬NUL), new_name: text(¬NUL) }
 returning_table_named_old_alias.sql: one (id: int4, name: text(¬NUL)) -> { old_name: text(¬NUL)?, from_table: text(¬NUL) }
@@ -32,8 +32,8 @@ returning_target_alias_old.sql: one (id: int4, name: text(¬NUL)) -> { from_tabl
 returning_update_named_old.sql: at_most_one (name: text(¬NUL), id: int4) -> { from_table: text(¬NUL), new_name: text(¬NUL) }
 returning_using.sql: at_most_one (id: int4) -> { other_name: text(¬NUL), old_name: text(¬NUL), new_name: text(¬NUL)?, name: text(¬NUL) }
 returning_with_query.sql: at_most_one (id: int4) -> { was: text(¬NUL)?, now: text(¬NUL)? }
-returning_with_query_json.sql: many () -> { j: json { now: text(¬NUL)?, was: text(¬NUL)? }, up: text(¬NUL)?, was: text(¬NUL)? }
-returning_with_query_param.sql: at_most_one (id: int4) -> { j: json { now: text(¬NUL)?, was: text(¬NUL)? }, up: text(¬NUL)? }
+returning_with_query_json.sql: many () -> { j: json { now: string?, was: string? }, up: text(¬NUL)?, was: text(¬NUL)? }
+returning_with_query_param.sql: at_most_one (id: int4) -> { j: json { now: string?, was: string? }, up: text(¬NUL)? }
 temporal_conflict.sql: at_most_one (room: int4, during: int4range, who: text(¬NUL)) -> { who: text(¬NUL) } !! reylo13: ON CONFLICT (room, during) matches no unique index or constraint of `bookings`: none has exactly (room, during) as its key. The server prepares this statement and refuses every execution (42P10).
 temporal_conflict_any.sql: at_most_one (room: int4, during: int4range, who: text(¬NUL)) -> { who: text(¬NUL) }
 temporal_full_key.sql: many (room: int4, during: int4range) -> { who: text(¬NUL) }

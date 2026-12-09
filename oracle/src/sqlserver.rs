@@ -878,7 +878,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                                 let money = matches!(ty.label.as_deref(), Some("money" | "smallmoney"));
                                 let why = variant_contradiction(ty, value)
                                     .or_else(|| sized_contradiction(ty, value, text))
-                                    .or_else(|| if money || matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', true) });
+                                    .or_else(|| if money || matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
                                 if let Some(why) = why {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }

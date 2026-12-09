@@ -1,9 +1,9 @@
 columns.sql: at_most_one (id: int4) -> { tags: text(¬NUL, 'a' | 'b')[], sizes: varchar(¬NUL, 's' | 'm')[]?, both_ways: text(¬NUL, 'b')[]?, or_null: text(¬NUL, 'a')[]?, sized: text(¬NUL, 'a')[]?, l: text(¬NUL, 'x' | 'y')[]?, loose: text(¬NUL)?[]?, containing: text(¬NUL)?[]?, other: text(¬NUL)?[]?, numbers: int4?[]? }
 folded.sql: many () -> { tags: text(¬NUL)?[]? }
-json.sql: many () -> { doc: jsonb { tags: text(¬NUL, 'a' | 'b')[] } }
+json.sql: many () -> { doc: jsonb { tags: ('a' | 'b')[] } }
 left_join.sql: many () -> { tags: text(¬NUL, 'a' | 'b')[]? }
 returning.sql: one (id: int4, tags: text(¬NUL, 'a' | 'b')[]) -> { tags: text(¬NUL, 'a' | 'b')[] }
-row.sql: many () -> { doc: jsonb { id: int4, tags: text(¬NUL, 'a' | 'b')[], sizes: varchar(¬NUL, 's' | 'm')[]?, both_ways: text(¬NUL, 'b')[]?, or_null: text(¬NUL, 'a')[]?, sized: text(¬NUL, 'a')[]?, l: text(¬NUL, 'x' | 'y')[]?, loose: text(¬NUL)?[]?, containing: text(¬NUL)?[]?, other: text(¬NUL)?[]?, numbers: int4?[]? } }
+row.sql: many () -> { doc: jsonb { id: int32, tags: ('a' | 'b')[], sizes: (('s' | 'm')[])?, both_ways: 'b'[]?, or_null: 'a'[]?, sized: 'a'[]?, l: (('x' | 'y')[])?, loose: string?[]?, containing: string?[]?, other: string?[]?, numbers: int32?[]? } }
 subquery.sql: many () -> { tags: text(¬NUL, 'a' | 'b')[] }
 union.sql: many () -> { tags: text(¬NUL)?[] }
 view.sql: many () -> { tags: text(¬NUL)?[] }

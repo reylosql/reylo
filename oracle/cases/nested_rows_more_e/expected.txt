@@ -21,7 +21,7 @@ e20_lateral_grouping_sets.sql: many () -> { k: int8?, b: int8? }
 e21_lateral_right_join_inside.sql: many () -> { k: int8? }
 e22_nested_right_join_inside.sql: many () -> { id: int8, arr: (record{ k: int8? }?)[] } key (id)
 e23_lateral_full_join_inside.sql: many () -> { k: int8? }
-e24_lateral_aggregates_more.sql: many () -> { sa: text(¬NUL)?, ba: bool?, aa: int8?[]?, ja: jsonb int8[]?, cb: int8 }
+e24_lateral_aggregates_more.sql: many () -> { sa: text(¬NUL)?, ba: bool?, aa: int8?[]?, ja: jsonb int64[]?, cb: int8 }
 e25_lateral_filter_grouped.sql: many () -> { s: numeric? }
 e26_nested_filter_grouped.sql: many () -> { id: int8, arr: (record{ post_id: int8, s: numeric?, m: int8? })[] } key (id)
 e27_lateral_window_frames.sql: many () -> { ex: numeric?, fv: int8?, lg: int8? }

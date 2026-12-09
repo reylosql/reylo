@@ -147,35 +147,53 @@
       "name": "doc",
       "type": {
        "kind": "json",
-       "content": {
-        "type": {
-         "kind": "struct",
-         "fields": [
-          {
-           "name": "n",
-           "type": {
-            "kind": "float",
-            "exponent_bits": 11,
-            "mantissa_bits": 52,
-            "infinity": true,
-            "nan": true,
-            "label": "float8"
-           }
-          },
-          {
-           "name": "x",
-           "type": {
-            "kind": "float",
-            "exponent_bits": 11,
-            "mantissa_bits": 52,
-            "infinity": true,
-            "nan": true,
-            "label": "float8"
+       "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+         "n": {
+          "anyOf": [
+           {
+            "type": "number",
+            "format": "double"
            },
-           "nullable": true
-          }
-         ]
-        }
+           {
+            "enum": [
+             "NaN",
+             "Infinity",
+             "-Infinity"
+            ]
+           }
+          ]
+         },
+         "x": {
+          "anyOf": [
+           {
+            "anyOf": [
+             {
+              "type": "number",
+              "format": "double"
+             },
+             {
+              "enum": [
+               "NaN",
+               "Infinity",
+               "-Infinity"
+              ]
+             }
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ]
+         }
+        },
+        "required": [
+         "n",
+         "x"
+        ],
+        "additionalProperties": false
        },
        "label": "json"
       }
@@ -246,7 +264,7 @@
     "pgDriver"
    ]
   },
-  "code": "import { definePostgresQuery, readNumber, readJson, jsonNumbers, nonFiniteCheck, pgDriver } from \"reylo/module\";\nexport const sql = \"select json_build_object('n', 'NaN'::float8, 'x', $1::float8) as doc, id from payments where id = $2\";\nexport const raw = \"select json_build_object('n', 'NaN'::float8, 'x', :x::float8) as doc, id from payments where id = :id\\n\";\nexport const params = [\"x\",\"id\"];\nexport default definePostgresQuery({ sql: raw, params, cardinality: \"maybeOne\", readOnly: true, text: sql, order: [\"x\",\"id\"], marks: [[50,52],[98,100]], inputs: {\"x\":{\"type\":{\"kind\":\"float\",\"exponent_bits\":11,\"mantissa_bits\":52,\"infinity\":true,\"nan\":true,\"label\":\"float8\"},\"kind\":\"float\",\"nullable\":false},\"id\":{\"type\":{\"kind\":\"integer\",\"bits\":32,\"label\":\"int4\"},\"kind\":\"int\",\"nullable\":false}}, columns: [[\"doc\",\"json\"],[\"id\",\"int\"]], readers: { int: readNumber, json: readJson }, row: (v) => ({ \"doc\": v[0], \"id\": v[1] }), nonFinite: [{\"keys\":[[\"n\",true],[\"x\",true]]},null], jsonNumbers, valueChecks: { nonFinite: nonFiniteCheck }, source: \"non_finite.sql\", sqlcommenter: true, drivers: [pgDriver] });\n"
+  "code": "import { definePostgresQuery, readNumber, readJson, nonFiniteCheck, pgDriver } from \"reylo/module\";\nexport const sql = \"select json_build_object('n', 'NaN'::float8, 'x', $1::float8) as doc, id from payments where id = $2\";\nexport const raw = \"select json_build_object('n', 'NaN'::float8, 'x', :x::float8) as doc, id from payments where id = :id\\n\";\nexport const params = [\"x\",\"id\"];\nexport default definePostgresQuery({ sql: raw, params, cardinality: \"maybeOne\", readOnly: true, text: sql, order: [\"x\",\"id\"], marks: [[50,52],[98,100]], inputs: {\"x\":{\"type\":{\"kind\":\"float\",\"exponent_bits\":11,\"mantissa_bits\":52,\"infinity\":true,\"nan\":true,\"label\":\"float8\"},\"kind\":\"float\",\"nullable\":false},\"id\":{\"type\":{\"kind\":\"integer\",\"bits\":32,\"label\":\"int4\"},\"kind\":\"int\",\"nullable\":false}}, columns: [[\"doc\",\"json\"],[\"id\",\"int\"]], readers: { int: readNumber, json: readJson }, row: (v) => ({ \"doc\": v[0], \"id\": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, source: \"non_finite.sql\", sqlcommenter: true, drivers: [pgDriver] });\n"
  },
  {
   "name": "postgres: count",

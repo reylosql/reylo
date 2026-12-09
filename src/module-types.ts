@@ -174,7 +174,7 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   // A family the project file's `js.codecs` gives another type is that type (src/codecs.ts).
   const kept = lastOfEachName(analysis.columns);
   const columns = kept.map((c) => {
-    const type = renderType(c.type, false, dialect, codecs);
+    const type = renderType(c.type, dialect, codecs);
     return [`${ident(c.name)}: ${c.nullable ? orNull(type) : type}`, c.comment] as const;
   });
   const row = analysis.value || !columns.length ? undefined : objectTypeAt(columns);
@@ -190,7 +190,7 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
     diagnostics,
     params: paramTypes.length ? objectType(paramTypes) : "Record<never, never>",
     // A statement whose one column has no name gives that column's values, with no key to document.
-    row: analysis.value ? (analysis.columns[0]!.nullable ? orNull(renderType(analysis.columns[0]!.type, false, dialect, codecs)) : renderType(analysis.columns[0]!.type, false, dialect, codecs)) : (row?.text ?? "never"),
+    row: analysis.value ? (analysis.columns[0]!.nullable ? orNull(renderType(analysis.columns[0]!.type, dialect, codecs)) : renderType(analysis.columns[0]!.type, dialect, codecs)) : (row?.text ?? "never"),
     keys: row?.at.map((start, i) => ({ name: kept[i]!.name, column: analysis.columns.indexOf(kept[i]!), start, length: ident(kept[i]!.name).length, field: row.end[i]! - start })),
     cardinality,
     names,
@@ -208,5 +208,5 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
 export function standardColumnsType(columns: Analysis["columns"], dialect: Dialect, codecs: Codecs = {}): string | undefined {
   if (dialect === "clickhouse") return undefined;
   const raw = dialect === "postgres" ? "string" : "string | number | bigint | Uint8Array";
-  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, false, dialect, codecs)} }`).join(", ")}]`;
+  return `readonly [${columns.map((c) => `{ readonly name: ${JSON.stringify(c.name)}; decode(value: ${raw}): ${renderType(c.type, dialect, codecs)} }`).join(", ")}]`;
 }

@@ -1,7 +1,7 @@
-aggregate.sql: one () -> { j: jsonb int4?[][]? }
-column.sql: many () -> { j: jsonb { a: int4?[], s: text(¬NUL)?[]? } }
-constructed.sql: one () -> { j: jsonb { a: int4[] } }
-lateral.sql: one () -> { j: jsonb { a: int4?[] } }
-literal.sql: one () -> { j: jsonb { a: int4[] } }
+aggregate.sql: one () -> { j: jsonb int32?[][]? }
+column.sql: many () -> { j: jsonb { a: int32?[], s: string?[]? } }
+constructed.sql: one () -> { j: jsonb { a: int32[] } }
+lateral.sql: one () -> { j: jsonb { a: int32?[] } }
+literal.sql: one () -> { j: jsonb { a: int32[] } }
 to_jsonb_column.sql: many () -> { j: jsonb }
-whole_row.sql: many () -> { j: jsonb { id: int8, a: int4?[], s: text(¬NUL)?[]? } }
+whole_row.sql: many () -> { j: jsonb { id: int64, a: int32?[], s: string?[]? } }

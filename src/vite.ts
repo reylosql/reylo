@@ -19,9 +19,16 @@ type VitestContext = {
   experimental_defineCacheKeyGenerator?(generate: (module: { id: string }) => false | undefined): void;
 };
 
+/** Whether `id` is a module the plugin makes: a `.sql` file's, or reylo's placeholder, filled with the project's migrations. A Vite id may carry a query (`?v=…`), which no file's path holds. */
+function makes(id: string): boolean {
+  return id.endsWith(".sql") || isPlaceholder(id.replace(/\?.*$/, ""));
+}
+
 export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
+  // The directories the placeholder lists, whose files added or removed change it.
+  const dirs = new Set<string>();
   return {
     name: "reylo",
     enforce: "pre" as const,
@@ -53,15 +60,15 @@ export default function reylo() {
     load: {
       filter: { id: /\.sql$|embedded-migrations\.[jt]s(?:\?.*)?$/ },
       async handler(this: { addWatchFile(id: string): void; warn(message: string): void }, id: string) {
+        if (!makes(id)) return null;
         // reylo's placeholder takes the project's migrations, for `migrate`.
-        // A Vite id may carry a query (`?v=…`), which no file's path holds.
-        if (isPlaceholder(id.replace(/\?.*$/, ""))) {
-          const { code, watched, warning } = await (await tooling(root)).embeddedModule(root);
+        if (!id.endsWith(".sql")) {
+          const { code, watched, dirs: listed, warning } = await (await tooling(root)).embeddedModule(root);
           if (warning) this.warn(warning);
-          for (const file of watched) this.addWatchFile(file);
+          for (const file of [...watched, ...listed]) this.addWatchFile(file);
+          for (const dir of listed) dirs.add(dir);
           return { code, map: null };
         }
-        if (!id.endsWith(".sql")) return null;
         const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"), root);
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
@@ -70,15 +77,27 @@ export default function reylo() {
       },
     },
     // Vitest keeps a transformed module across runs (`fsModuleCache`, on by default from Vitest
-    // 5.0.5), keyed by its file's text, and in watch mode keeps its key until that file changes. A
-    // `.sql` module changes with the analysis (a migration), the project file and `.env` as well,
-    // and a key generator is synchronous where the module may wait on the database, so Vitest
-    // keeps none: `load` makes each one again, from `reylo/.cache/` while the schema is unchanged.
+    // 5.0.5), keyed by its file's text, and in watch mode keeps its key until that file changes.
+    // Every module `load` makes changes with more than its file: a `.sql` module with the analysis
+    // (a migration), the project file and `.env`, and the placeholder with the project's migrations.
+    // A key generator is synchronous where a module may wait on the database, so Vitest keeps none:
+    // `load` makes each one again, from `reylo/.cache/` while the schema is unchanged.
     configureVitest(context: VitestContext) {
-      const key = ({ id }: { id: string }) => (id.endsWith(".sql") ? false : undefined);
+      const key = ({ id }: { id: string }) => (makes(id) ? false : undefined);
       // Vitest 4 has only the experimental name, which Vitest 5 keeps as a deprecated one.
       if (context.defineCacheKeyGenerator) context.defineCacheKeyGenerator(key);
       else context.experimental_defineCacheKeyGenerator?.(key);
+    },
+    // The dev server's watcher, which Vitest's watch mode reads too, reports an entry added to or
+    // removed from a directory as that entry, which no module was built from: the placeholder lists
+    // the migrations directory, so such an entry, a file or a directory, is reported as a change to
+    // the directory, which rebuilds the placeholder and reruns what imports it, as an edit to a
+    // migration does.
+    configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
+      const listed = (path: string) => {
+        if (dirs.has(dirname(path))) server.watcher.emit("change", dirname(path));
+      };
+      for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, listed);
     },
     async buildEnd() {
       await releaseConnections();

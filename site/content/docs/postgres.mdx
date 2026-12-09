@@ -358,7 +358,7 @@ Inside JSON, a value can differ from the same value in a column:
 | A year outside 1–9999 | Postgres's own year |
 | PostGIS `geometry` | GeoJSON |
 | A type with no JSON cast, such as `vector` | its text |
-| A non-finite float or `numeric` | `NaN`, `Infinity` or `-Infinity` |
+| A non-finite float or `numeric` | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
 <Pairs>
 
@@ -366,7 +366,7 @@ Inside JSON, a value can differ from the same value in a column:
 - `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: 9007199254740992 }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: 12.5 }`
-- `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: NaN }`
+- `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: "NaN" }`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
 - `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
 - `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
