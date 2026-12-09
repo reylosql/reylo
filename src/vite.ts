@@ -36,9 +36,9 @@ function canonical(path: string): string {
 export default function reylo() {
   // The project whose migrations the bundle carries: Vite's root, else the working directory.
   let root = process.cwd();
-  // The directories the placeholder lists, whose entries added or removed change it, by their
-  // canonical path, each to the path the build watches.
-  const dirs = new Map<string, string>();
+  // Each directory a placeholder lists, by its canonical path, to the placeholders that list it: an
+  // entry added to or removed from it changes them.
+  const listers = new Map<string, Set<string>>();
   return {
     name: "reylo",
     enforce: "pre" as const,
@@ -76,7 +76,10 @@ export default function reylo() {
           const { code, watched, dirs: listed, warning } = await (await tooling(root)).embeddedModule(root);
           if (warning) this.warn(warning);
           for (const file of [...watched, ...listed]) this.addWatchFile(file);
-          for (const dir of listed) dirs.set(canonical(dir), dir);
+          for (const dir of listed) {
+            const key = canonical(dir);
+            listers.set(key, (listers.get(key) ?? new Set()).add(id.replace(/\?.*$/, "")));
+          }
           return { code, map: null };
         }
         const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"), root);
@@ -99,14 +102,15 @@ export default function reylo() {
       else context.experimental_defineCacheKeyGenerator?.(key);
     },
     // The dev server's watcher, which Vitest's watch mode reads too, reports an entry added to or
-    // removed from a directory as that entry, which no module was built from: the placeholder lists
-    // the migrations directory, so such an entry, a file or a directory, is reported as a change to
-    // the directory, which rebuilds the placeholder and reruns what imports it, as an edit to a
-    // migration does.
+    // removed from a directory as that entry, which no module was built from: an entry, a file or a
+    // directory, of a directory a placeholder lists is reported as a change to the placeholder's own
+    // file, which rebuilds it and reruns what imports it, as an edit to a migration does. The
+    // placeholder is a module on every platform, where a directory is not: Vite keeps a directory
+    // it watches under the path as given, which on Windows is not the path Vitest looks it up by.
     configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
       const listed = (path: string) => {
-        const dir = dirs.size ? dirs.get(canonical(dirname(path))) : undefined;
-        if (dir !== undefined) server.watcher.emit("change", dir);
+        const placeholders = listers.size ? listers.get(canonical(dirname(path))) : undefined;
+        for (const placeholder of placeholders ?? []) server.watcher.emit("change", placeholder);
       };
       for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, listed);
     },

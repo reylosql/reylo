@@ -74,7 +74,7 @@ test("reylo/rollup and reylo/rolldown are reylo/vite's plugin", async () => {
 
 // Every module the plugin makes changes with more than its file, so Vitest's module cache keeps
 // none; and the placeholder lists the migrations directory, so a migration added or removed, which
-// the dev server's watcher reports as that file alone, is reported as a change to the directory.
+// the dev server's watcher reports as that file alone, is reported as a change to the placeholder.
 test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuilds the placeholder when an entry of the migrations directory is added or removed", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-vite-watch-"));
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
@@ -105,5 +105,5 @@ test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuild
   listeners.add!(join(alias, "reylo", "migrations", "20260102000000_name.sql"));
   listeners.add!(join(root, "get_user.sql"));
   listeners.addDir!(join(root, "src"));
-  assert.deepEqual(changed, [migrations, migrations, migrations, migrations, migrations]);
+  assert.deepEqual(changed, [placeholder, placeholder, placeholder, placeholder, placeholder]);
 });
