@@ -196,7 +196,7 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         NodeEnum::SelectStmt(s) if crate::infer::untested(s, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
         _ => std::collections::HashSet::new(),
     };
-    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), own_aggregates: 0 };
+    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), entered_tested: std::collections::HashSet::new(), own_aggregates: 0 };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -465,6 +465,9 @@ struct Builder<'a> {
     /// The contexts of a window's FILTER in an untested one, whose condition is the FILTER alone,
     /// which every row the window reads passed.
     window_filters: std::collections::HashSet<usize>,
+    /// The contexts of nested SELECTs entered where the context around read rows that passed its
+    /// WHERE and inner joins' ON ([`Builder::tested`]).
+    entered_tested: std::collections::HashSet<usize>,
     /// How many of its context's own aggregates the walk stands in, windows left out: a window's
     /// argument is read in the rows the group gives, which the WHERE of an untested context never
     /// tested.
@@ -1197,6 +1200,9 @@ impl Builder<'_> {
         if crate::infer::untested(select, self.trust, Some(level)) {
             self.untested.insert(self.next_ctx);
         }
+        if self.tested() {
+            self.entered_tested.insert(self.next_ctx);
+        }
     }
 
     /// Whether what the walk reads where it stands is read over rows that passed the context's
@@ -1221,9 +1227,9 @@ impl Builder<'_> {
         let mut wider: Vec<Node> = Vec::new();
         for (d, (around_ctx, around, _)) in self.stack[..depth].iter().enumerate() {
             if *around != from {
-                // An untested context around reads its inner joins as LEFT ones here too: what
-                // stands inside it may stand outside its aggregates.
-                let untested = self.untested.contains(around_ctx);
+                // An untested context around reads its inner joins as LEFT ones here too, unless the
+                // query inside it stands inside its aggregates, reading rows that passed them.
+                let untested = self.untested.contains(around_ctx) && !self.entered_tested.contains(&self.stack[d + 1].0);
                 wider.extend(around.iter().cloned().map(|item| if untested { untested_joins(item) } else { item }).map(|item| if d == 0 { item } else { lateral_item(item) }));
             }
         }

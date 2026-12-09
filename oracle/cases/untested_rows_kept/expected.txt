@@ -10,4 +10,5 @@ grouped_fd_rollup.sql: many () -> { l: text(¬NUL), c: int8 }
 grouped_json_path.sql: many () -> { n: text(¬NUL), c: int8 }
 grouped_rollup_tail.sql: many () -> { a: text(¬NUL), c: int8 }
 json_agg_inner_join.sql: one () -> { j: jsonb ({ a: string })[]?, c: int8 }
+json_subquery_in_agg.sql: one () -> { j: jsonb ({ a: string })[]? }
 lateral_agg.sql: many () -> { xs: text(¬NUL)?[]? }
