@@ -648,7 +648,7 @@ fn generate_command(args: &[String]) -> i32 {
                 Some(url) => Some(url.to_string()),
                 None => rest.next().cloned(),
             };
-            match url.filter(|u| !u.is_empty()).map(|u| named_url(&u)) {
+            match url.filter(|u| !u.is_empty() && !u.starts_with('-')).map(|u| named_url(&u)) {
                 Some(Ok(url)) => builder = builder.url(url),
                 Some(Err(why)) => {
                     eprintln!("reylo generate: {why} (reylo generate --help)");
@@ -693,8 +693,10 @@ fn generate_command(args: &[String]) -> i32 {
 /// shell's, from the working directory, as `reylo analyze --url` reads one, so it is written out in
 /// full, which no project's root then moves.
 fn named_url(url: &str) -> Result<String, String> {
-    if project::dialect_of(url) != Some(reylo_engine_core::dialect::Dialect::Sqlite) {
-        return Ok(url.to_string());
+    match project::dialect_of(url) {
+        None => return Err(format!("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {url:?}")),
+        Some(reylo_engine_core::dialect::Dialect::Sqlite) => {}
+        Some(_) => return Ok(url.to_string()),
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     let path = project::sqlite_path(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
@@ -817,6 +819,14 @@ mod tests {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }
         }
+    }
+
+    #[test]
+    fn a_named_url_is_checked_and_a_relative_sqlite_path_read_from_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(super::named_url("file:x.db").unwrap(), format!("file:{}", cwd.join("x.db").display()));
+        assert_eq!(super::named_url("postgres://h/db").unwrap(), "postgres://h/db");
+        assert!(super::named_url("redis://x").is_err());
     }
 
     #[test]

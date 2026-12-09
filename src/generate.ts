@@ -5,14 +5,14 @@
 // runs with no build step of Reylo's and type-checks on any TypeScript, with no content mapper.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
-import { basename, dirname, extname, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
 import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
-import { dialectOf, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem } from "./project.ts";
+import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem } from "./project.ts";
 import { anyEngine, MissingEngine, type Engine, type Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
@@ -58,7 +58,7 @@ export async function generateTypescript(args: string[]): Promise<number> {
     const flag = arg === "-o" ? "out" : /^--(out|url)(=|$)/.exec(arg)?.[1];
     if (flag === "out" || flag === "url") {
       const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
-      if (!value) return usage(`--${flag} takes ${flag === "out" ? "a file" : "a database URL"}`);
+      if (!value || (flag === "url" && value.startsWith("-"))) return usage(`--${flag} takes ${flag === "out" ? "a file" : "a database URL"}`);
       values[flag] = value;
     } else if (arg.startsWith("-")) return usage(`unknown option ${arg}`);
     else inputs.push(arg);
@@ -145,7 +145,11 @@ export async function generate(inputs: string[], out: string, base: string, url?
 
   // From the package the file is written into, where its command is run again: so every checkout,
   // wherever it ran the command, writes the same line.
-  const from = inputs.map((input) => shown(packageDir(dirname(out)), resolve(base, input)));
+  // A glob that ends in a separator matches directories alone, so it keeps it.
+  const from = inputs.map((input) => {
+    const path = shown(packageDir(dirname(out)), resolve(base, input));
+    return SEPARATOR.test(input.at(-1) ?? "") && path !== "." ? `${path}/` : path;
+  });
   const text = [
     `${MARK} from ${from.join(", ")}: edit the queries and run it again, never this file.`,
     `import * as reylo from "reylo/module";`,
@@ -272,12 +276,20 @@ type IsHome = (dir: string) => boolean;
  * leaves it out as it does `node_modules`.
  */
 function homes(engine: Pick<Engine, "call"> | MissingEngine): IsHome {
-  const of = new Map<string, string>();
+  const of = new Map<string, string | null>();
   return (dir) => {
     const parent = dirname(dir);
-    let home = of.get(parent);
-    if (home === undefined) of.set(parent, (home = dirname(resolveProject(engine, parent, process.env, { urlGiven: true }).cache)));
-    return home === dir;
+    // A directory is a project's only where a project file or a package's manifest names one, so a
+    // folder named reylo in a tree with neither is read.
+    const root = packageDir(parent);
+    const key = findProjectFile(parent) ?? (existsSync(join(root, "package.json")) || existsSync(join(root, "Cargo.toml")) ? root : undefined);
+    if (key === undefined) return false;
+    if (!of.has(key)) {
+      const project = resolveProject(engine, parent, process.env, { urlGiven: true });
+      // A project file that can't be read names no directory, as rust/reylo-build reads it.
+      of.set(key, project.unread ? null : dirname(project.cache));
+    }
+    return of.get(key) === dir;
   };
 }
 

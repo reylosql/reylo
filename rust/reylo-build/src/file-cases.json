@@ -1,5 +1,5 @@
 {
-  "tree": ["src/a.sql", "src/users/get.sql", "src/users/notes.md", "src/posts/list.SQL", "src/target/skip.sql", "src/.hidden/skip.sql", "src/.server/kept.sql", "src/gen/made.sql", "other/x.sql", "😀/q/a.sql", "gen/a.sql", "gen/b.sql", "scratch/q/get_user.sql", "scratch/q/list_users.sql", "many/1.sql", "many/2.sql", "many/3.sql", "many/4.sql", "many/5.sql", "many/6.sql", "many/7.sql", "kept/.gitkeep", "kept/q.sql", "outer/a.sql", "outer/sub/kept.sql", "outer/sub/skip.sql", "withmod/a.sql", "withmod/x.sql", "withmod/mod/m.sql", "app/[slug]/page.sql", "sorted/q/x.sql", "sorted/q-old/y.sql", "links/real/r.sql", "home/package.json", "home/src/q.sql", "home/reylo/schema.sql", "home/reylo/migrations/1_init.sql", "custom/package.json", "custom/.reylo.yaml", "custom/db/migrations/1_init.sql", "custom/reylo/q.sql"],
+  "tree": ["src/a.sql", "src/users/get.sql", "src/users/notes.md", "src/posts/list.SQL", "src/target/skip.sql", "src/.hidden/skip.sql", "src/.server/kept.sql", "src/gen/made.sql", "other/x.sql", "😀/q/a.sql", "gen/a.sql", "gen/b.sql", "scratch/q/get_user.sql", "scratch/q/list_users.sql", "many/1.sql", "many/2.sql", "many/3.sql", "many/4.sql", "many/5.sql", "many/6.sql", "many/7.sql", "kept/.gitkeep", "kept/q.sql", "outer/a.sql", "outer/sub/kept.sql", "outer/sub/skip.sql", "withmod/a.sql", "withmod/x.sql", "withmod/mod/m.sql", "app/[slug]/page.sql", "sorted/q/x.sql", "sorted/q-old/y.sql", "links/real/r.sql", "home/package.json", "home/src/q.sql", "home/reylo/schema.sql", "home/reylo/migrations/1_init.sql", "custom/package.json", "custom/.reylo.yaml", "custom/db/migrations/1_init.sql", "custom/reylo/q.sql", "loose/reylo/q.sql"],
   "texts": {"home/package.json": "{}", "custom/package.json": "{}", "custom/.reylo.yaml": "dir: db\n"},
   "links": {"links/alias": "real"},
   "gitignore": {"": "src/gen/\ngen/*.sql\nscratch/\nmany/*.sql\nkept/\nwithmod/x.sql\n", "outer/sub": "skip.sql\n"},
@@ -57,6 +57,7 @@
     {"case": "so does a glob", "paths": ["home/**/*.sql"], "files": ["home/src/q.sql"]},
     {"case": "the Reylo directory is read whole when it is named", "paths": ["home/reylo"], "files": ["home/reylo/migrations/1_init.sql", "home/reylo/schema.sql"]},
     {"case": "and by a glob whose path names it", "paths": ["home/reylo/migrations/*.sql"], "files": ["home/reylo/migrations/1_init.sql"]},
-    {"case": "the project file's dir names the Reylo directory", "paths": ["custom"], "files": ["custom/reylo/q.sql"]}
+    {"case": "the project file's dir names the Reylo directory", "paths": ["custom"], "files": ["custom/reylo/q.sql"]},
+    {"case": "a folder named reylo where no project file or package names a project is read", "paths": ["loose"], "files": ["loose/reylo/q.sql"]}
   ]
 }

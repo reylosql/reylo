@@ -226,6 +226,8 @@ struct Located {
     source: String,
     /// What to say where no URL is set.
     missing: String,
+    /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
+    given: bool,
 }
 
 static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new());
@@ -246,7 +248,7 @@ fn locate(manifest: &Path, given: Option<&str>) -> Result<Located, String> {
         None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
     };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
-    let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url() };
+    let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url(), given: given.is_some() };
     if given.is_some() {
         return Ok(located);
     }
@@ -277,7 +279,7 @@ pub fn declares_schema(dir: &Path) -> Result<bool, String> {
     Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
 }
 
-fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
+pub(crate) fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
 
@@ -484,7 +486,7 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Val
     let server = path.to_string_lossy().to_string();
     // A file that is gone is a database that cannot be reached: the entries are used as they are.
     if !path.exists() {
-        return offline(located, queries, &statement, &server, true, &located.cannot_connect(url, "it does not exist"));
+        return offline(located, queries, &statement, &server, !located.given, &located.cannot_connect(url, "it does not exist"));
     }
     let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut schema = sqlite_schema(&conn)?;

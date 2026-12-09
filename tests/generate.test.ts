@@ -183,6 +183,10 @@ test("reylo generate typescript --url types the queries by the database it names
   const params = (out: string) => /\n  type Params = (.*);\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
   assert.equal(reylo(root, ["generate", "typescript", "src", "--out", "own.ts"]).status, 0);
   assert.equal(params("own.ts"), "{ id: number }");
+  // A file --url names that is not there is that database, unreachable: never the project's analysis.
+  const missing = reylo(root, ["generate", "typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
+  assert.equal(missing.status, 1, missing.out);
+  assert.equal(existsSync(join(root, "missing.ts")), false);
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
     const r = reylo(join(root, "other"), ["generate", "typescript", "../src", "--out", "../named.ts", ...flag]);
     assert.equal(r.status, 0, r.err);
@@ -194,6 +198,7 @@ test("reylo generate typescript --url types the queries by the database it names
   assert.equal(params("unset.ts"), "{ id: string }");
   assert.deepEqual(reylo(root, ["generate", "typescript", "src", "--out", "x.ts", "--url"]), { status: 2, out: "", err: "reylo generate: --url takes a database URL (reylo generate typescript --help)\n" });
   assert.equal(reylo(root, ["generate", "typescript", "src", "--out", "x.ts", "--url", "redis://x"]).status, 2);
+  assert.equal(reylo(root, ["generate", "typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate: --url takes a database URL (reylo generate typescript --help)\n");
 });
 
 test("a directory's search and a glob leave out the project's Reylo directory, which holds its schema and migrations, unless it is named", () => {

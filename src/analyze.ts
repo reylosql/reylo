@@ -201,9 +201,10 @@ export class Session {
    * fails reads that server's entry alone, since another's says nothing of the database the URL
    * asks for, and a mistyped host would otherwise build from whichever database was analyzed
    * last. A database that is a file has no server to mistake: its project built elsewhere, as in
-   * a container, names the same file at another path.
+   * a container, names the same file at another path; but a file the caller named (`--url`) is the
+   * one it asked for, so a typo in it reads no other database's entry.
    */
-  #offlineEntry(sql: string, others = !this.project.url || this.project.dialect === "sqlite"): { file: string; entry: Entry } | undefined {
+  #offlineEntry(sql: string, others = !this.project.url || (this.project.dialect === "sqlite" && this.#given === undefined)): { file: string; entry: Entry } | undefined {
     const own = this.entryFile(sql);
     const entry = readEntry(own);
     if (entry) return { file: own, entry };

@@ -397,7 +397,19 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     // The inputs from the crate the file is written into, where its command is run again, so that
     // every checkout, wherever it ran the command, writes the same header; a build script's inputs
     // are read from the crate already, as given.
-    let from: Vec<String> = if build_script { inputs.to_vec() } else { inputs.iter().map(|input| relative(&package_dir(out), &base.join(input))).collect() };
+    // A glob that ends in a separator matches directories alone, so it keeps it.
+    let package = package_dir(&files::normal(out));
+    let from: Vec<String> = if build_script {
+        inputs.to_vec()
+    } else {
+        inputs
+            .iter()
+            .map(|input| {
+                let path = relative(&package, &files::normal(&base.join(input)));
+                if input.ends_with(std::path::is_separator) && path != "." { format!("{path}/") } else { path }
+            })
+            .collect()
+    };
     let header = format!("{MARK} from {}: edit the queries and run it again, never this file.\n\n", from.join(", "));
     format_file(header, tokens)
 }
@@ -544,6 +556,7 @@ mod tests {
         assert_eq!(header(&dir.join("src"), "queries"), from("src/queries"));
         assert_eq!(header(&dir, "src/queries"), from("src/queries"));
         assert_eq!(header(&dir, "."), from("."));
+        assert_eq!(header(&dir.join("src"), "../src/queries/*/"), from("src/queries/*/"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

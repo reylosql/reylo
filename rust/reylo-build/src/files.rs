@@ -19,15 +19,31 @@ pub struct Found {
 /// Whether a directory is the Reylo directory of the project its parent belongs to (`reylo/`, or the
 /// one the project file's `dir` names, [`crate::analysis::home`]): it holds the schema, the
 /// migrations, the lock and the cache, none of them a query, so a search leaves it out as it does
-/// [`SKIPPED`]. Each parent's project is resolved once.
-#[derive(Default)]
-struct Homes(std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>);
+/// [`SKIPPED`]. A directory is a project's only where a project file or a package's manifest names
+/// one, so a folder named `reylo` in a tree with neither is read. Each project is resolved once.
+struct Homes {
+    env: std::collections::HashMap<String, String>,
+    of: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
+}
+
+impl Default for Homes {
+    fn default() -> Self {
+        let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        // A relative REYLO_CONFIG is the shell's, from the working directory, never from each directory searched.
+        if let (Some(file), Ok(cwd)) = (env.get("REYLO_CONFIG").filter(|f| !f.is_empty()).cloned(), std::env::current_dir()) {
+            env.insert("REYLO_CONFIG".into(), cwd.join(file).to_string_lossy().into_owned());
+        }
+        Homes { env, of: Default::default() }
+    }
+}
 
 impl Homes {
     fn is_home(&self, dir: &Path) -> bool {
+        use reylo_engine::project::{find, package_dir, Project};
         let Some(parent) = dir.parent() else { return false };
-        let mut of = self.0.borrow_mut();
-        let home = of.entry(parent.to_path_buf()).or_insert_with(|| crate::analysis::home(parent).ok().map(|(_, home)| normal(&home)));
+        let Some(key) = find(parent, &self.env).or_else(|| package_dir(parent, &self.env)) else { return false };
+        let mut of = self.of.borrow_mut();
+        let home = of.entry(key).or_insert_with(|| Project::resolve(parent, self.env.clone()).ok().map(|project| normal(&crate::analysis::home_of(&project))));
         home.as_deref() == Some(dir)
     }
 }
@@ -133,7 +149,7 @@ fn sorted(paths: &mut Vec<PathBuf>) {
 
 /// `path` with its `.` components dropped and each `..` taking the component before it, by its text
 /// alone, as Node's `path.resolve` reads a path, so that one file reached two ways is one file.
-fn normal(path: &Path) -> PathBuf {
+pub(crate) fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
