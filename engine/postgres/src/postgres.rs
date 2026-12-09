@@ -899,6 +899,11 @@ fn immutable(host: &Host, functions: &[String]) -> Lazy<infer::Immutable> {
         if flag(6) == Some(true) {
             immutable.aggregates.insert(name.to_string());
         }
+        // Without the eighth column, any overload may be an aggregate.
+        if flag(7) != Some(false) {
+            immutable.some_aggregate.insert(name.to_string());
+        }
+        immutable.listed.insert(name.to_string());
     }
     Some(immutable)
 }

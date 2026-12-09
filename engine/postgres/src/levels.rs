@@ -446,6 +446,21 @@ impl Level {
 
     /// Whether a call that reads these columns outside its subqueries, and holds a subquery or
     /// not, is this query's ([`Level::owns`]).
+    /// Whether a call, as its JSON holds it, may read a column of this FROM, which an aggregate
+    /// must to be this query's: one qualified by an item's name, a bare one no item lacks for
+    /// certain, or an item's whole row. One that reads none of them is a query's inside this one.
+    pub fn may_read(&self, call: &Value) -> bool {
+        let mut reads = Vec::new();
+        for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
+            references(part, &mut reads);
+        }
+        reads.iter().any(|fields| match fields.as_slice() {
+            [Some(column)] => !self.lacks(column) || self.items.iter().any(|i| i.name.as_deref() == Some(column.as_str())),
+            [Some(item), _] => self.items.iter().any(|i| i.name.as_deref().is_none_or(|n| n == item)),
+            _ => true,
+        })
+    }
+
     fn owns_reads(&self, reads: &[Vec<Option<String>>], subquery: bool) -> bool {
         (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
             [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || self.whole_row(column),

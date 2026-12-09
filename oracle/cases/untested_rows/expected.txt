@@ -1,0 +1,11 @@
+constant_beside_count.sql: one () -> { v: text(¬NUL)?, c: int8 }
+empty_grouping_set.sql: many () -> { x: text(¬NUL)? }
+expression.sql: many () -> { l: text(¬NUL) }
+grouped.sql: many () -> { a: text(¬NUL), c: int8 } key (a)
+having_alone.sql: many () -> { x: text(¬NUL)? }
+inside_aggregate.sql: one () -> { xs: text(¬NUL)[]? }
+outer_only_column.sql: many () -> { x: text(¬NUL)?, c: int8 }
+rows_passed.sql: many () -> { x: text(¬NUL) }
+scalar_outer.sql: many () -> { x: text(¬NUL)? }
+unknown_columns_item.sql: many () -> { x: text(¬NUL)?, c: int8 }
+window_key_aggregate.sql: many () -> { x: text(¬NUL)? }
