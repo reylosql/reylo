@@ -27,9 +27,16 @@ func TestPgx(t *testing.T) {
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
+	}
+	// A ? member left out takes its column's default, and an empty array is an empty array.
+	for i, want := range []string{"{}", "{new}"} {
+		var tags string
+		if err := pool.QueryRow(ctx, "select tags::text from users where id = $1", ids[i].ID).Scan(&tags); err != nil || tags != want {
+			t.Fatalf("user %d's tags %q %v, want %q", i, tags, err, want)
+		}
 	}
 	// A rows parameter's bytea travels as the text Postgres reads, and a nil one inserts nothing.
 	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff\\0" {

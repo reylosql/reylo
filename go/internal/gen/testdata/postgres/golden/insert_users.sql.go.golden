@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role) ORDER BY "reylo.e"."reylo.n"
+const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role", "tags") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END, CASE WHEN ("reylo.e"."reylo.v" -> 'tags') IS NOT NULL THEN "users"."tags" ELSE ('{new}'::text[])::text[] END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role, "tags" text[]) ORDER BY "reylo.e"."reylo.n"
 returning id`
 
 // InsertUsersQuery is the statement in insert_users.sql, with its parameters.
@@ -29,6 +29,7 @@ type InsertUsersUser struct {
 	Bio    *string    `json:"bio"`
 	Avatar *JSONBytes `json:"avatar"`
 	Role   *UserRole  `json:"role,omitempty"`
+	Tags   *[]string  `json:"tags,omitempty"`
 }
 
 // Run runs the statement and returns every row.

@@ -456,6 +456,10 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
 			}
 			tag += ",omitempty"
+			if strings.HasPrefix(ft, "[]") {
+				// omitempty leaves out an empty slice too, which a row gives to mean an empty array.
+				ft = "*" + ft
+			}
 		}
 		if f.Comment != "" {
 			b.WriteString(comment(f.Comment, "\t"))

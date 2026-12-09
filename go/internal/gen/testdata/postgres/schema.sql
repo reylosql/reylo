@@ -6,7 +6,8 @@ create table users (
   bio text,
   role user_role not null default 'member',
   created_at timestamptz not null default now(),
-  avatar bytea
+  avatar bytea,
+  tags text[] not null default '{new}'
 );
 comment on column users.bio is 'Shown on the profile page';
 create table posts (
