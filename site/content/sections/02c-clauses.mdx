@@ -4,6 +4,12 @@ title: "Dynamic queries"
 
 ## Dynamic queries
 
+<Callout title="Preview">
+
+Dynamic queries are in preview, so `.extend()` and its clause helpers may still change.
+
+</Callout>
+
 Filter and sort a list query dynamically with `.extend()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
@@ -30,7 +36,7 @@ from posts
 where user_id = :user_id
 ```
 
-Calling `.extend()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too. These helpers are in preview and may change in a future release.
+Calling `.extend()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too.
 
 <Accordions>
 <Accordion title="Generated SQL" id="dynamic-queries-sql">
