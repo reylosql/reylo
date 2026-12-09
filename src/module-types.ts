@@ -4,7 +4,7 @@
 // are. It imports nothing from Node, so a browser can run it beside the engine.
 import type { Analysis, Dialect, Lexed } from "./engine.ts";
 import { MYSQL_CODES } from "./error-codes-mysql.ts";
-import { DIAGNOSTIC } from "./engine-core.ts";
+import { DIAGNOSTIC, untypedBy } from "./engine-core.ts";
 import { docComment } from "./doc-comment.ts";
 import { UNTYPED } from "./query-module.ts";
 import type { Codecs } from "./codecs.ts";
@@ -171,7 +171,11 @@ export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, le
   const diagnostics: FileDiagnostic[] = analysis.diagnostics.map((d) => ({ message: d.message, start: d.start, length: d.length, code: d.code }));
   if (strictParams) diagnostics.push(...untypedParams(sql, analysis, placeholders, projectFile));
   const cardinality = analysis.cardinality === "at_most_one" ? "maybeOne" : analysis.cardinality;
-  if (analysis.diagnostics.some((d) => d.code === DIAGNOSTIC.refused) || (dialect === "postgres" && analysis.kind === undefined)) return { diagnostics, ...UNTYPED, names, queryError: queryErrorType(dialect, undefined) };
+  if (untypedBy(analysis)) return { diagnostics, ...UNTYPED, names, queryError: queryErrorType(dialect, undefined) };
+  // A Postgres statement the analysis did not read, which the server's describe alone types (one
+  // nested past the analysis's depth, or syntax its parser lacks), reports no error, so its query
+  // is not left `any`: its parameters and rows are `unknown`.
+  if (dialect === "postgres" && analysis.kind === undefined) return { diagnostics, params: "unknown", row: "unknown", cardinality, names, queryError: queryErrorType(dialect, undefined) };
   // A family the project file's `js.codecs` gives another type is that type (src/codecs.ts).
   const kept = lastOfEachName(analysis.columns);
   const columns = kept.map((c) => {

@@ -141,7 +141,7 @@ export function mapperHandlers(): MapperHandlers {
       const { dialect } = session.project;
       // The engine's lexer names the parameters. A statement it cannot read (a placeholder form the
       // dialect would misread, named and positional mixed) comes back from the analysis as an error
-      // at its place; until then nothing is proved, so the row count is `many`.
+      // at its place, and its query is untyped (`UNTYPED`).
       let lexed: Lexed | undefined;
       try {
         lexed = await session.lex(sql);

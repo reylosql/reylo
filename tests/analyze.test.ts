@@ -18,6 +18,7 @@ import { mysqlStandIn } from "./mysql-stand-in.ts";
 import { refusedLogin, Unreachable } from "../src/connection.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
+import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
@@ -812,6 +813,41 @@ test("a build fails on a statement the database refuses, at its line and column 
   }
 });
 
+test("a build fails on a file of several statements, which a typed file cannot hold, and builds a typed statement whose error is the type check's to report", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    const several = "select id from users;\nselect name from users;\n";
+    writeFileSync(join(root, "two.sql"), several);
+    await assert.rejects(sqlModule(join(root, "two.sql"), several), /two\.sql:1:1: A typed \.sql file holds one statement and this one holds several/);
+    // Two columns of one name is an error of a statement the engine typed, as a TypeScript error is.
+    const named = "select id as a, name as a from users";
+    writeFileSync(join(root, "named.sql"), named);
+    assert.match((await sqlModule(join(root, "named.sql"), named)).code, /select id as a, name as a from users/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("Postgres: a build fails on COPY ... TO STDOUT, which a typed file cannot hold, and the type check leaves its query untyped", { skip: live }, async () => {
+  const own = await postgresDatabase("reylo_cannot_hold", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-cannot-hold-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const copy = "copy users (name) to stdout\n";
+  try {
+    writeFileSync(join(root, "copy.sql"), copy);
+    await assert.rejects(sqlModule(join(root, "copy.sql"), copy), /copy\.sql:1:1: COPY \.\.\. FROM STDIN and COPY \.\.\. TO STDOUT/);
+    const outcome = await (await Session.for(root)).analyze(copy);
+    assert.ok(outcome.ok);
+    const types = moduleTypes(copy, outcome.analysis, "postgres", undefined, true);
+    assert.deepEqual([types.params, types.row, types.cardinality], ["any", "any", undefined]);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
 test("a parameter written twice is an error at each later use, which the type check places and a build fails on; a with reads the value twice", async () => {
   const { root, env } = project();
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
@@ -826,7 +862,7 @@ test("a parameter written twice is an error at each later use, which the type ch
     assert.equal(outcome.analysis.diagnostics[0]!.message, "The parameter :q appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :q::<type> as q) select … from input");
     const file = join(root, "search.sql");
     writeFileSync(file, twice);
-    await assert.rejects(sqlModule(file, twice), /search\.sql: The parameter :q appears more than once/);
+    await assert.rejects(sqlModule(file, twice), /search\.sql:2:30: The parameter :q appears more than once/);
     // SQLite's own forms and its numbered placeholder are names too; a bare ? never repeats.
     for (const sql of ["select id from users where name = @q or name = @q", "select id from users where id = ?1 or id = ?1", "select id from users where id = ? or id = ?1"]) {
       const refused = await session.analyze(sql);

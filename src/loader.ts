@@ -14,7 +14,7 @@ import { jsonNumbers, lastOfEachName } from "./render.ts";
 import { analysisWithBases, analysisWithNestedArrays, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { planLibraries, planOf, type Codecs, type Library, type Plan } from "./codecs.ts";
 import type { Dialect } from "./execute.ts";
-import { DIAGNOSTIC, type Analysis, type Lexed } from "./engine-core.ts";
+import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
 import { installedDrivers } from "./installed-drivers.ts";
 
 export type SqlModule = {
@@ -56,19 +56,26 @@ export async function sqlModule(path: string, sql: string, app?: string | null):
 export async function moduleInputOf(path: string, sql: string, app: string | null = null, workspace = false): Promise<{ input: ModuleInput; session: Session; entry: string }> {
   const session = await Session.for(dirname(path));
   let outcome = await session.analyze(sql);
-  // A statement the database refuses may have been analyzed against a schema read a few seconds
+  // A statement nothing typed may have been analyzed against a schema read a few seconds
   // before a migration (a session reads it again at most every 5 seconds, and SQLite's analysis
   // replays it): it is analyzed again when the schema has changed since.
-  if (outcome.ok && outcome.analysis.diagnostics.some((d) => d.code === DIAGNOSTIC.refused) && (await session.recheck())) outcome = await session.analyze(sql);
+  if (outcome.ok && untypedBy(outcome.analysis) && (await session.recheck())) outcome = await session.analyze(sql);
   if (!outcome.ok) throw new Error(`${path}: ${outcome.message}`);
   if (outcome.unverified) warnUnverified(outcome.unverified);
   // Each domain written as its base type, which the run time decodes its values by.
   const analysis = analysisWithBases(outcome.analysis);
-  // A statement whose placeholders break a rule fails the build: one the engine could not read,
-  // named and positional mixed, or a parameter written more than once, since each parameter appears
-  // once so that one place types it.
-  const unread = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.unreadPlaceholders || d.code === DIAGNOSTIC.mixedPlaceholders || d.code === DIAGNOSTIC.repeatedParameter);
-  if (unread) throw new Error(`${path}: ${unread.message}`);
+  // A column list that does not read, or that disagrees with the table its insert writes, fails
+  // the build, before the database's own refusal of the insert it writes.
+  const descriptor = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.columnList || d.code === DIAGNOSTIC.columnListTable);
+  if (descriptor) throw new Error(`${path}: ${descriptor.message}`);
+  // A statement nothing typed fails the build, at its line and column as the type check places it:
+  // its module would run a statement with no columns and any number of rows. That is one whose
+  // placeholders break a rule (unread, named and positional mixed, a parameter written more than
+  // once), one the database refuses (a misspelled column, a dropped table), and one a typed file
+  // cannot hold (several statements, a COPY through the connection). The type check's other errors
+  // are of a statement it typed, which a build leaves to the type check, as it leaves TypeScript's.
+  const untyped = untypedBy(analysis);
+  if (untyped) throw new Error(`${path}:${place(sql, untyped.start)}: ${untyped.message}`);
   let params: string[];
   if (session.project.dialect === "mysql") {
     // A MySQL session reads its strings by its sql_mode, which the analysis asked for: its
@@ -81,15 +88,6 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
       throw new Error(`${path}: ${(e as Error).message}`);
     }
   }
-  // A column list that does not read, or that disagrees with the table its insert writes, fails
-  // the build too.
-  const descriptor = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.columnList || d.code === DIAGNOSTIC.columnListTable);
-  if (descriptor) throw new Error(`${path}: ${descriptor.message}`);
-  // So does a statement the database refuses (a misspelled column, a dropped table), at its line
-  // and column, as the type check reports it: its module would run a statement nothing typed, with
-  // no columns and any number of rows.
-  const refused = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.refused);
-  if (refused) throw new Error(`${path}:${place(sql, refused.start)}: ${refused.message}`);
   const dialect = session.project.dialect;
   // Each placeholder's place in the compiled statement, where a driver takes the statement in
   // pieces or with its values written in, or where the run time writes a number a driver would bind
