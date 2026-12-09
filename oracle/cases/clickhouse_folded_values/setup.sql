@@ -49,3 +49,9 @@ CREATE VIEW v0_1326 AS SELECT a1.c1 AS c0, 'a' AS c1 FROM t0_1326 AS a1;
 
 -- exists_branch.sql, exists_branch_limited.sql, aggregate_condition.sql and parameter_branch.sql: an EXISTS that finds no row as the type check reads the table takes the CASE to its aggregate, and one that finds the rows a run's table holds takes it to the constant, a row for each of them; a LIMIT 1 still bounds it, a condition of an aggregate's own keeps the one row, and a parameter takes the choice either way.
 CREATE TABLE t0_exists (c0 Float64) ENGINE = MergeTree ORDER BY tuple();
+
+-- later_condition.sql (--generate clickhouse --seed 48368210480 --case 590): the first WHEN, which a parameter's value settles as the statement runs, decides the CASE before the second, which holds the aggregate.
+CREATE TABLE t0_590 (c0 Nullable(Int32)) ENGINE = MergeTree ORDER BY tuple();
+
+-- crossed_bounds.sql (--generate clickhouse --seed 48368210480 --case 1097): a BETWEEN whose lower bound, a parameter, passes what the UInt8 max(1) can be folds to 0, its aggregates with it.
+CREATE TABLE t1_1097 (c0 Array(Int32)) ENGINE = Memory;

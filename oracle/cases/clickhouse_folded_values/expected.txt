@@ -5,12 +5,14 @@ array_branch.sql: many () -> { c0: String(UTF-8, ill-formed)?, c1: Int32?[], c2:
 bool_branch.sql: many (p2: Int64, p3: String(UTF-8, ill-formed), p4: Float64, p1: Float64) -> { c0: String(UTF-8, ill-formed), c1: Bool? }
 cast_decimal_branch.sql: many (p1: Int64, p2: Date, p3: Date, p4: Int64) -> { c0: String(UTF-8, ill-formed), c1: UInt8?, c2: DateTime, c3: Decimal(19,4)? }
 column_branch.sql: many (p1: Int64) -> { c0: Decimal(19,4)?, c1: UInt8, c2: UInt8 }
+crossed_bounds.sql: many (p1: Int64) -> { c0: UInt8 }
 datetime_branch.sql: many (p1: String(UTF-8, ill-formed)) -> { c0: DateTime?, c1: Float64, c2: UInt64, c3: Bool }
 decimal_branch.sql: many (p1: String(UTF-8, ill-formed)?, p2: Decimal(18,4), p3: Date) -> { a1.c0: Int64?, a1.c1: String(UTF-8, ill-formed)[], a2.c0: String(UTF-8, ill-formed)?, a2.c1: Decimal(19,4)?, c2: Decimal(19,4)?, c3: String(UTF-8, ill-formed), a5.c0: Int64?, a5.c1: String(UTF-8, ill-formed)[] }
 decimal_constant_branch.sql: many (p1: String(UTF-8, ill-formed), p2: String(UTF-8, ill-formed), p3: Decimal(18,4)) -> { c0: Decimal(19,4)?, c1: Float64, c2: UInt8, c3: String(UTF-8, ill-formed) }
 exists_branch.sql: many () -> { c0: Float64 }
 exists_branch_limited.sql: at_most_one () -> { c0: Float64 }
 int_branch.sql: many (p1: Float64, p2: String(UTF-8, ill-formed)) -> { c0: Int64, c1: UInt8 }
+later_condition.sql: many (p1: String(UTF-8, ill-formed)) -> { c0: Bool? }
 nested_bool_branch.sql: many (p2: String(UTF-8, ill-formed), p3: String(UTF-8, ill-formed), p4: String(UTF-8, ill-formed), p5: DateTime, p6: Int64, p7: String(UTF-8, ill-formed), p8: Date?, p9: Float64, p10: String(UTF-8, ill-formed), p11: String(UTF-8, ill-formed), p12: DateTime?, p13: String(UTF-8, ill-formed), p14: Bool, p1: DateTime?) -> { c0: DateTime?, c1: String(UTF-8, ill-formed), c2: Bool?, c3: Int32? }
 null_branch.sql: many (p1: Float64) -> { c0: UInt8, c1: Float64?, c2: UInt8, c3: UInt8 }
 null_decimal_branch.sql: many (p1: Int64) -> { c0: Decimal(19,2)?, c1: Bool, c2: UInt8[], c3: UInt8 }
