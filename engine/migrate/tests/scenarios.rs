@@ -2986,7 +2986,7 @@ async fn a_shadow_left_by_a_killed_run_is_swept(mut p: P) {
     let mut server = Server::open(&mut target, &p.url, None).await.unwrap();
     let held = server.shadow().await.unwrap();
     let dead = format!("reylo_shadow_dead{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-    target.exec(&format!("create database {dead} template template0")).await.unwrap();
+    target.exec(&format!("create database {dead}{}", if p.d == Dialect::Postgres { " template template0" } else { "" })).await.unwrap();
     target.close().await;
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     // A run that makes shadows sweeps first, as a dry run does.
