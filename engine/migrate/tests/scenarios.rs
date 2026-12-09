@@ -4785,6 +4785,7 @@ on!(
     a_role_a_database_ran_is_refused_before_its_replay,
     autovacuum_in_template1_moves_no_cache_key,
     an_object_added_to_template1_is_in_no_shadow,
+    a_public_schema_that_grants_nothing_to_public_is_no_drift,
     an_object_the_comparison_does_not_read_is_not_a_match,
     a_failed_concurrent_index_leaves_nothing,
     a_database_with_its_own_sys_jobs_migrates_as_postgres,
@@ -8346,21 +8347,29 @@ mod adversarial {
         p.schema("create table t (id int);");
         reylo_migrate::cache::set_enabled(Some(false));
         // Checked while template1 still has the table, which is dropped before anything is asserted.
-        let checked = if made.is_ok() {
-            let same = p.rows("select count(distinct (datcollate, datctype, encoding))::text as n from pg_database where datname in (current_database(), 'template1')").await;
-            Some((same[0].text("n").to_string(), p.dry_run().await, p.output()))
-        } else {
-            None
-        };
+        let checked = if made.is_ok() { Some((p.dry_run().await, p.output())) } else { None };
         reylo_migrate::cache::set_enabled(None);
         let mut t1 = Db::connect(&template1, &p.dir).await.unwrap();
         t1.exec("drop table reylo_from_template1").await.unwrap();
         t1.close().await;
         made.unwrap();
-        let (same, code, out) = checked.unwrap();
-        assert_eq!(same, "1", "the target's encoding and locale are template1's");
+        let same = p.rows("select count(distinct (datcollate, datctype, encoding))::text as n from pg_database where datname in (current_database(), 'template1')").await;
+        assert_eq!(same[0].text("n"), "1", "the target's encoding and locale are template1's");
+        let (code, out) = checked.unwrap();
         assert_eq!(code, 1, "{out}");
         assert_has!(out, r"✗ This database was changed outside its migrations\n    create table reylo_from_template1 \(");
+    }
+
+    /// A database made from a template1 whose `public` grants nothing to PUBLIC, as hardening
+    /// revokes it, is no drift: each shadow, a copy of template0, takes back template0's grant before
+    /// it is given the target's.
+    pub async fn a_public_schema_that_grants_nothing_to_public_is_no_drift(mut p: P) {
+        p.exec("revoke all on schema public from public").await;
+        p.file("20261027100000_t.sql", "create table t (id int);");
+        p.schema("create table t (id int);");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
     pub async fn an_object_the_comparison_does_not_read_is_not_a_match(mut p: P) {

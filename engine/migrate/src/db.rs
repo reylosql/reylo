@@ -2495,6 +2495,11 @@ impl Server {
             for (_, schema) in owned.extensions.iter().filter(|(e, s)| owned.role.is_some() && !leave.contains(&e.to_lowercase()) && !platform_schema(s) && s != "pg_catalog") {
                 let _ = db.exec(&format!("create schema if not exists {}", ident(schema))).await;
             }
+            // `public` as the target has it: template0's grant to PUBLIC first taken back, since the
+            // target's may lack it (revoked in the template it was made from), then the target's grants.
+            if *copy_schema_grants {
+                let _ = db.exec("revoke all on schema public from public").await;
+            }
             for statement in if *copy_schema_grants { schema_grants.iter() } else { platform_schema_grants.iter() } {
                 let _ = db.exec(statement).await;
             }
