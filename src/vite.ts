@@ -88,16 +88,16 @@ export default function reylo() {
       if (context.defineCacheKeyGenerator) context.defineCacheKeyGenerator(key);
       else context.experimental_defineCacheKeyGenerator?.(key);
     },
-    // The dev server's watcher, which Vitest's watch mode reads too, reports a file added to or
-    // removed from a directory as that file, which no module was built from: the placeholder lists
-    // the migrations directory, so such a file is reported as a change to the directory, which
-    // rebuilds the placeholder and reruns what imports it, as an edit to a migration does.
-    configureServer(server: { watcher: { on(event: "add" | "unlink", listener: (file: string) => void): unknown; emit(event: "change", file: string): boolean } }) {
-      const listed = (file: string) => {
-        if (dirs.has(dirname(file))) server.watcher.emit("change", dirname(file));
+    // The dev server's watcher, which Vitest's watch mode reads too, reports an entry added to or
+    // removed from a directory as that entry, which no module was built from: the placeholder lists
+    // the migrations directory, so such an entry, a file or a directory, is reported as a change to
+    // the directory, which rebuilds the placeholder and reruns what imports it, as an edit to a
+    // migration does.
+    configureServer(server: { watcher: { on(event: "add" | "unlink" | "addDir" | "unlinkDir", listener: (path: string) => void): unknown; emit(event: "change", path: string): boolean } }) {
+      const listed = (path: string) => {
+        if (dirs.has(dirname(path))) server.watcher.emit("change", dirname(path));
       };
-      server.watcher.on("add", listed);
-      server.watcher.on("unlink", listed);
+      for (const event of ["add", "unlink", "addDir", "unlinkDir"] as const) server.watcher.on(event, listed);
     },
     async buildEnd() {
       await releaseConnections();
