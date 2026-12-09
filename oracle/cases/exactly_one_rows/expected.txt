@@ -14,6 +14,7 @@ nested_outer_join.sql: many () -> { n: int8? }
 null_value_scalar.sql: one () -> { r: text(¬NUL)? }
 on_conflict_cte_scalar.sql: one () -> { r: text(¬NUL)? }
 trigger_cte_scalar.sql: one () -> { r: text(¬NUL)? }
+values_limit_one_scalar.sql: one () -> { r: text(¬NUL) }
 values_limit_zero_scalar.sql: one () -> { r: text(¬NUL)? }
 values_scalar.sql: one () -> { r: text(¬NUL) }
 where_false_scalar.sql: one () -> { r: text(¬NUL)? }

@@ -3296,14 +3296,20 @@ impl<'a> Engine<'a> {
             let mut pending = false;
             for (col, subquery) in described.columns.iter_mut().zip(&subqueries) {
                 let Some((alone, around)) = subquery.as_ref().filter(|_| col.nullable) else { continue };
-                match (self.exactly_one(alone, trust), self.probe(around, trust)) {
-                    (Some(true), Some(Some(settled))) => {
-                        if let [only] = settled.columns.as_slice() {
-                            col.nullable = only.nullable;
+                // The value is described only where the row count holds, which most scalar
+                // lookups do not.
+                match self.exactly_one(alone, trust) {
+                    Some(true) => match self.probe(around, trust) {
+                        Some(Some(settled)) => {
+                            if let [only] = settled.columns.as_slice() {
+                                col.nullable = only.nullable;
+                            }
                         }
-                    }
-                    (None, _) | (_, None) => pending = true,
-                    _ => {}
+                        Some(None) => {}
+                        None => pending = true,
+                    },
+                    Some(false) => {}
+                    None => pending = true,
                 }
             }
             if pending {
