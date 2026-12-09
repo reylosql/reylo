@@ -167,11 +167,11 @@ impl Options {
     /// text; None for a project with neither, whose migrations are its schema.
     fn schema_text(&self) -> Result<Option<String>, Error> {
         if let Some(d) = &self.declared {
-            return d.text().map(|t| t.map(str::to_string)).map_err(|e| Error::new(e.to_string()));
+            return d.text().map(|t| t.map(|t| without_mark(t).to_string())).map_err(|e| Error::new(e.to_string()));
         }
         Ok(match &self.embedded {
-            Some(e) => e.schema.clone(),
-            None => std::fs::read_to_string(&self.schema).ok(),
+            Some(e) => e.schema.as_deref().map(|t| without_mark(t).to_string()),
+            None => std::fs::read_to_string(&self.schema).ok().map(|t| without_mark(&t).to_string()),
         })
     }
 
@@ -496,6 +496,12 @@ fn then(line: impl AsRef<str>, what: &[(&str, &[&str])]) -> String {
     format!("{}\n{}", line.as_ref(), steps(2, what))
 }
 
+/// A file's text without the byte order mark an editor may open it with, which is no part of its
+/// SQL: Postgres and MySQL read it as part of the first word, and refuse the statement.
+pub(crate) fn without_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn normalized(sql: &str) -> String {
     line_feeds(sql).trim_end_matches(|c: char| c.is_ascii_whitespace()).to_string()
 }
@@ -547,6 +553,7 @@ fn migrations_of(dir: &Path, named: impl Iterator<Item = (String, Option<String>
     let mut strays = Vec::new();
     for (name, sql) in named {
         let path = dir.join(&name);
+        let sql = sql.map(|s| without_mark(&s).to_string());
         if name == INIT {
             files.push(Migration { sql: sql.unwrap_or_default(), name, time: "00000000000000".into(), path });
         } else if let Some(m) = NAME.captures(&name) {

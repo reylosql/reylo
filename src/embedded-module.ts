@@ -19,7 +19,7 @@ import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.t
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
 import { resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
-import { canonical, normalized } from "./migration-text.ts";
+import { canonical, normalized, withoutMark } from "./migration-text.ts";
 
 /** Each part after its length, the first 4 bytes of the SHA-256 in hex, as `digest` writes a lock's checksums (engine/migrate/src/lock.rs). */
 function digest(parts: string[]): string {
@@ -275,7 +275,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   } else {
     names = migrations;
   }
-  const list = names.map((name) => ({ name, sql: readFileSync(join(migrationsDir, name), "utf8") }));
+  const list = names.map((name) => ({ name, sql: withoutMark(readFileSync(join(migrationsDir, name), "utf8")) }));
   return { list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
 }
 

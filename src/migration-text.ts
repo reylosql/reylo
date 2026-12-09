@@ -5,6 +5,9 @@
 // that an edit to a comment, to spacing or to line endings is no edit there either. It runs inside
 // a Durable Object, so it imports nothing.
 
+/** A file's text without the byte order mark an editor may open it with, which is no part of its SQL (`without_mark` in engine/migrate/src/commands.rs). */
+export const withoutMark = (text: string): string => (text.startsWith("\ufeff") ? text.slice(1) : text);
+
 /** The text with its `\r\n` line endings as `\n` and no trailing ASCII spacing. */
 export function normalized(sql: string): string {
   return sql.replace(/\r\n/g, "\n").replace(/[ \t\n\f\r]+$/, "");
@@ -21,10 +24,11 @@ const TAG = /^[A-Za-z0-9_]$|^[^\x00-\x7f]$/u;
  * it: what a lock's checksum covers. Quoted text (`'…'`, `"…"`, `` `…` ``, and Postgres's
  * `$tag$…$tag$`) and MySQL's `/*! … *\/` are kept as written, and so is everything after a string,
  * a comment, a `--` or a `#` that the databases read differently, or a comment that never ends, so
- * that text one of them runs is never dropped as a comment.
+ * that text one of them runs is never dropped as a comment. A byte order mark that opens the text
+ * is no part of it.
  */
 export function canonical(sql: string): string {
-  const b = Array.from(sql);
+  const b = Array.from(withoutMark(sql));
   let out = "";
   let space = false;
   let k = 0;
