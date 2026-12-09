@@ -1217,8 +1217,8 @@ function slonikTemplate(text: string, marks: Marks | undefined, values: readonly
     if (!/^\$[0-9]+$/.test(written)) throw new TypeError(`Reylo cannot run this statement on Slonik: its mark at ${start} covers ${JSON.stringify(written)}, not a placeholder such as $1.`);
     return Number(written.slice(1));
   });
-  // A query defined by hand may use a parameter twice, which the type check refuses: Slonik's tag
-  // binds every value on its own, so the second use would be a parameter of its own type.
+  // Slonik's tag binds every value on its own, so a parameter used twice would be two parameters,
+  // each of its own type, where the analysis typed one.
   if (new Set(numbers).size < numbers.length) {
     throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag binds each use on its own, so the server would type each one separately. Use each parameter once, and select it in a with to read it twice.`);
   }

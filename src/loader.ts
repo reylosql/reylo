@@ -65,8 +65,8 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   // Each domain written as its base type, which the run time decodes its values by.
   const analysis = analysisWithBases(outcome.analysis);
   // A statement whose placeholders break a rule fails the build: one the engine could not read,
-  // named and positional mixed, or a parameter written more than once, since each parameter appears
-  // once so that one place types it.
+  // named and positional mixed, or a parameter whose uses differ in type or in taking null, since
+  // its one value is bound at each.
   const unread = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.unreadPlaceholders || d.code === DIAGNOSTIC.mixedPlaceholders || d.code === DIAGNOSTIC.repeatedParameter);
   if (unread) throw new Error(`${path}: ${unread.message}`);
   let params: string[];
