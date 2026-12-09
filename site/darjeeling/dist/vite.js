@@ -100,13 +100,8 @@ function collections({ mdx, collections: own = {} }) {
     ];
     const byName = new Map(list.map((collection) => [collection.name, collection]));
     let root = process.cwd();
-    const compilers = new Map();
-    const compilerFor = (development) => {
-        let compiler = compilers.get(development);
-        if (!compiler)
-            compilers.set(development, (compiler = import("./mdx/compile.js").then(({ createCompiler }) => createCompiler({ root, development }))));
-        return compiler;
-    };
+    let compiler;
+    const compilerFor = () => (compiler ??= import("./mdx/compile.js").then(({ createCompiler }) => createCompiler({ root })));
     const cache = new Map();
     return {
         name: 'darjeeling:collections',
@@ -158,8 +153,7 @@ function collections({ mdx, collections: own = {} }) {
                 const collection = byName.get(params.get('collection') ?? '');
                 if (!collection)
                     throw new Error(`${file}: no collection named ${params.get('collection')} (darjeeling({ collections }) in vite.config.ts)`);
-                const development = this.environment.mode === 'dev';
-                const key = `${id}\0${development}\0${createHash('sha1').update(code).digest('hex')}`;
+                const key = `${id}\0${createHash('sha1').update(code).digest('hex')}`;
                 const hit = cache.get(key);
                 if (hit) {
                     const result = await hit.result;
@@ -175,7 +169,7 @@ function collections({ mdx, collections: own = {} }) {
                     watched.push(dependency);
                     this.addWatchFile(dependency);
                 };
-                const result = compilerFor(development)
+                const result = compilerFor()
                     .then((compile) => compile(code, file, collection, addDependency))
                     .then(({ code, map }) => ({ code, map: map, moduleType: 'js' }))
                     .finally(collectAfterCompile);
