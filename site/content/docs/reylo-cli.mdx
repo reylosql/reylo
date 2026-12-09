@@ -270,7 +270,7 @@ To run a generator without `.reylo.yaml`, pass the command after `--` (using `DA
 ```sh
 reylo generate -- node scripts/gen-zod.ts
 reylo generate 'src/queries/**/*.sql' -- python3 scripts/gen_models.py
-reylo generate 'src/queries/**/*.sql' --url "$STAGING_DATABASE_URL" -- node scripts/gen-zod.ts --out src/zod.ts
+reylo generate 'src/queries/**/*.sql' --url "$STAGING_DATABASE_URL" -- node scripts/gen-zod.ts
 ```
 
 Pass `.sql` files, directories, or quoted globs to scope `params.queries`. The full `params.schema` is always sent, and `params.scoped` becomes `true`:
