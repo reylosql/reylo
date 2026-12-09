@@ -1777,7 +1777,7 @@ impl<'a> Engine<'a> {
         for read in infer::item_reads(sql).map(|(reads, _)| reads).unwrap_or_default() {
             let infer::ItemRead::Star { items: Some(items) } = read else { continue };
             if items.len() > 1 {
-                for probe in items.iter().filter_map(|(name, _)| jsonshape::item_star_probe(sql, name)) {
+                for probe in items.iter().filter_map(|(name, _)| jsonshape::item_star_probe(sql, name.as_deref()?)) {
                     self.prewarm(&probe);
                 }
             }
@@ -1885,7 +1885,7 @@ impl<'a> Engine<'a> {
                 (infer::ItemRead::Star { items: Some(items) }, _) => {
                     for ((name, _), (item, span)) in items.iter().zip(spans) {
                         let infer::Item::Query(item) = item else { continue };
-                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false, Some(name.as_str()))));
+                        wanted.extend(span.clone().into_iter().flatten().map(|at| (at, *item, described[at].name.as_str(), false, name.as_deref())));
                     }
                 }
                 _ => {}
@@ -1983,8 +1983,9 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let mut widths = Vec::with_capacity(items.len());
+            // An item of no name has no `SELECT <item>.*` to describe: its width is what the others leave.
             for (name, _) in items {
-                widths.push(match jsonshape::item_star_probe(sql, name).map(|probe| self.probe(&probe, trust)) {
+                widths.push(match name.as_deref().and_then(|name| jsonshape::item_star_probe(sql, name)).map(|probe| self.probe(&probe, trust)) {
                     Some(Some(described)) => described.map(|d| d.columns.len()),
                     Some(None) => {
                         pending = true;
