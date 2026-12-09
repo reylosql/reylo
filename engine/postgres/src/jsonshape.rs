@@ -1563,6 +1563,21 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
     })
 }
 
+/// `SELECT <name>.* FROM <the statement's FROM>`, whose describe has the columns of the FROM item
+/// that goes by `name`, as a `*` of the statement shows them ([`crate::infer::ItemRead::Star`]).
+pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
+    crate::stack::run(|| {
+        let parsed = crate::stack::parse(sql).ok()?;
+        let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
+        let (_, from, with) = top_context(top)?;
+        // A write whose target goes by a WITH query's name: the probe would read the query.
+        if target_named_by_with(top, with.as_ref()) {
+            return None;
+        }
+        select_text(parsed.protobuf.version, &[star_of(name)], &from, None, with.as_ref())
+    })
+}
+
 /// The alias of the subquery [`wrapped_text`] reads its columns from.
 const WRAPPED: &str = "reylo_probe";
 

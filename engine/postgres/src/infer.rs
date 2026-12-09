@@ -3361,11 +3361,12 @@ pub enum ItemRead {
     /// One result column: `coalesce(c, '[]')` of such a reference `c`, which is that column's
     /// array or an empty one, and never NULL.
     Defaulted { item: usize, column: String },
-    /// `*` or `item.*`: every column of item `item` in order, or of something else (`None`).
-    Star { item: Option<usize> },
-    /// `*` or `item.*` over tables alone: every column a table of the statement's own FROM
-    /// shows, whose provenance is that column, as [`ItemRead::Table`]'s is.
-    TableStar,
+    /// `*`, `item.*` or `(row).*`: every column of each of `items` in turn, by the name it goes by,
+    /// as `item.*` shows its item's and a bare `*` every FROM item's, in the FROM's order. `None`
+    /// where that is not known: `(row).*`, a join that merges its sides' columns with USING or
+    /// NATURAL, an item of no name. A table's columns have the provenance of a bare reference to
+    /// them, as [`ItemRead::Table`]'s.
+    Star { items: Option<Vec<(String, Item)>> },
     /// One result column: a bare name of a column of one of the items `items` among several items,
     /// which is the one item whose columns, as its probe describes them, hold the name, where none
     /// of the tables `tables` (by the names the catalog gives them) has a column of the name, and
@@ -3379,7 +3380,8 @@ impl ItemRead {
     /// hold it.
     pub fn reads(&self, i: usize) -> bool {
         match self {
-            ItemRead::Column { item, .. } | ItemRead::Defaulted { item, .. } | ItemRead::Star { item: Some(item) } => *item == i,
+            ItemRead::Column { item, .. } | ItemRead::Defaulted { item, .. } => *item == i,
+            ItemRead::Star { items: Some(items) } => items.iter().any(|(_, item)| matches!(item, Item::Query(q) if *q == i)),
             ItemRead::Bare { items, .. } => items.contains(&i),
             _ => false,
         }
@@ -3472,8 +3474,7 @@ thread_local! {
 
 /// Per target of the select list, or of a write's RETURNING list, what it reads of the FROM items
 /// that are statements of their own, and those items. `None` when the statement is a set
-/// operation or a `VALUES`, reads no such item, or when a `(row).*` hides how many columns a
-/// target is.
+/// operation or a `VALUES`, or reads no such item.
 pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
     let (reads, queries) = crate::stack::kept(&READS, sql, || crate::stack::run(|| reads_here(sql)))?;
     let read = |i: usize| reads.iter().any(|r| r.reads(i));
@@ -3579,15 +3580,13 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
                 },
                 _ => ItemRead::Other,
             },
-            // `(row).*` is as many columns as the row's type has.
-            Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))) => return None,
+            // `(row).*` is as many columns as the row's type has, of no item the reader names.
+            Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))) => ItemRead::Star { items: None },
             Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
                 Some((last, qualifier)) if matches!(last.node, Some(NodeEnum::AStar(_))) => match strings(qualifier)?.as_slice() {
-                    [] if items.tables() => ItemRead::TableStar,
-                    [] => ItemRead::Star { item: items.only() },
-                    [name] if matches!(items.find(|n| n == Some(name.as_str())), Some(Item::Table)) => ItemRead::TableStar,
-                    [name] => ItemRead::Star { item: items.named(name) },
-                    _ => ItemRead::Star { item: None },
+                    [] => ItemRead::Star { items: items.all() },
+                    [name] => ItemRead::Star { items: items.find(|n| n == Some(name.as_str())).map(|item| vec![(name.clone(), item)]) },
+                    _ => ItemRead::Star { items: None },
                 },
                 _ => {
                     // A bare name says which item it reads only when there is one.
@@ -3664,8 +3663,8 @@ enum Shows {
 }
 
 /// What one FROM item is to the reader.
-#[derive(Debug, Clone, Copy)]
-enum Item {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Item {
     /// A statement of its own, by its place in [`Items::queries`].
     Query(usize),
     /// A table, a view or anything else the catalog names, read by name and not a WITH query.
@@ -3875,9 +3874,13 @@ impl Items<'_> {
         }
     }
 
-    /// Whether the FROM has items and every one is a table.
-    fn tables(&self) -> bool {
-        !self.names.is_empty() && self.names.iter().all(|(_, item)| matches!(item, Item::Table))
+    /// Every item of the FROM in order, by the name it goes by, as a bare `*` shows their columns:
+    /// `None` where a join merges its sides' columns, which a `*` shows first, or an item has no name.
+    fn all(&self) -> Option<Vec<(String, Item)>> {
+        if self.merged || self.names.is_empty() {
+            return None;
+        }
+        self.names.iter().map(|(name, item)| Some((name.clone()?, *item))).collect()
     }
 
     /// The statement of the one item of the FROM, when it has one item and that one has one.
@@ -6869,13 +6872,17 @@ mod tests {
         assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT id FROM users"), None);
         assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT x FROM public.a"), None);
         assert_eq!(item_reads("SELECT id FROM users"), None);
-        // A `*` is every column of the one item, or of the item it names.
+        // A `*` is every column of each FROM item in turn, or of the item it names.
+        let star = |items: &[(&str, Item)]| ItemRead::Star { items: Some(items.iter().map(|(n, i)| (n.to_string(), *i)).collect()) };
         let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT *, x FROM a").unwrap();
-        assert_eq!(reads, vec![ItemRead::Star { item: Some(0) }, column(0, "x")]);
+        assert_eq!(reads, vec![star(&[("a", Item::Query(0))]), column(0, "x")]);
         let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT u.*, a.*, a.x FROM users u, a").unwrap();
-        assert_eq!(reads, vec![ItemRead::TableStar, ItemRead::Star { item: Some(0) }, column(0, "x")]);
-        assert_eq!(item_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), None);
-        assert_eq!(item_reads("WITH a AS (SELECT ROW(1, 2)::pair AS p) SELECT (p).*, p FROM a"), None);
+        assert_eq!(reads, vec![star(&[("u", Item::Table)]), star(&[("a", Item::Query(0))]), column(0, "x")]);
+        let (reads, _) = item_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users").unwrap();
+        assert_eq!(reads, vec![star(&[("a", Item::Query(0)), ("users", Item::Table)])]);
+        // A join that merges its sides' columns shows them first, and `(row).*` is of no item.
+        assert_eq!(target_reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a JOIN a b USING (x)"), Some(vec![ItemRead::Star { items: None }]));
+        assert_eq!(item_reads("WITH a AS (SELECT ROW(1, 2)::pair AS p) SELECT (p).*, p FROM a").unwrap().0, vec![ItemRead::Star { items: None }, column(0, "p")]);
     }
 
     #[test]
@@ -6893,9 +6900,10 @@ mod tests {
         assert_eq!(reads("WITH w AS (INSERT INTO t DEFAULT VALUES RETURNING id) SELECT w.id FROM w"), vec![ItemRead::Column { item: 0, column: "id".into() }]);
         assert_eq!(item_reads("WITH v AS (SELECT 1 AS id), w AS (UPDATE t SET n = v.id FROM v RETURNING t.id) SELECT w.id FROM w").unwrap().1[0].sql, "WITH v AS (SELECT 1 AS id) UPDATE t SET n = v.id FROM v RETURNING t.id");
         assert_eq!(reads("WITH w AS (DELETE FROM t RETURNING id) SELECT w.id FROM w"), vec![ItemRead::Other]);
-        assert_eq!(reads("SELECT u.id + 1, u.* FROM users u"), vec![ItemRead::Other, ItemRead::TableStar]);
-        assert_eq!(reads("SELECT * FROM users u JOIN posts p ON p.user_id = u.id"), vec![ItemRead::TableStar]);
-        assert_eq!(reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), vec![ItemRead::Star { item: None }]);
+        let star = |items: &[(&str, Item)]| ItemRead::Star { items: Some(items.iter().map(|(n, i)| (n.to_string(), *i)).collect()) };
+        assert_eq!(reads("SELECT u.id + 1, u.* FROM users u"), vec![ItemRead::Other, star(&[("u", Item::Table)])]);
+        assert_eq!(reads("SELECT * FROM users u JOIN posts p ON p.user_id = u.id"), vec![star(&[("u", Item::Table), ("p", Item::Table)])]);
+        assert_eq!(reads("WITH a AS (SELECT 1 AS x) SELECT * FROM a, users"), vec![star(&[("a", Item::Query(0)), ("users", Item::Table)])]);
         assert_eq!(reads("SELECT s.id FROM users u, LATERAL (SELECT u.id) s"), vec![ItemRead::Column { item: 0, column: "id".into() }]);
         // A set operation at the top hides which arm a column is.
         assert_eq!(target_reads("SELECT id FROM users UNION SELECT id FROM posts"), None);
@@ -6928,7 +6936,7 @@ mod tests {
         // A function is the same call in a select list, its parameters kept, under the name the
         // item's one column goes by.
         let (reads, queries) = item_reads("SELECT * FROM lower($1)").unwrap();
-        assert_eq!(reads, vec![ItemRead::Star { item: Some(0) }]);
+        assert_eq!(reads, vec![ItemRead::Star { items: Some(vec![("lower".to_string(), Item::Query(0))]) }]);
         assert_eq!(queries, vec![ItemQuery { sql: "SELECT lower($1) AS value".into(), columns: vec!["lower".into()], with: None, nulled: false, known: None, ordinality: None, lateral: false, around: None, extra: 0, reduced: Vec::new() }]);
         assert_eq!(item_reads("SELECT t FROM now() AS t").unwrap().1[0].columns, vec!["t"]);
         assert_eq!(item_reads("SELECT v FROM now() AS t (v)").unwrap().1[0].columns, vec!["v"]);
