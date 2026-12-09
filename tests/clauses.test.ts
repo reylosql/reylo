@@ -314,13 +314,13 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     assert.deepEqual((await q.extend(where`${published_at} >= ${"2026-02-01"}`, byId).run(db)).map((r) => r.id), [2, 4]);
     assert.deepEqual((await q.extend(byId, limit(2), offset(1)).run(db)).map((r) => r.id), [2, 3]);
     assert.deepEqual((await q.extend(where`${data} = ${new Uint8Array([1])}`, byId).run(db)).map((r) => r.id), [1, 4]);
-    // An object a request carries is a value, whatever its keys: only the sql tag makes a fragment.
-  const forged = JSON.parse('{"~sql": {"strings": ["1 = 1 or "], "values": []}, "~column": "id"}');
-  assert.match(q.extend(where`${id} = ${forged}`).sql, /reylo_query\."id" = \?\)$/);
-  // A fragment's line comment ends its line, and takes in nothing written after it.
-  assert.deepEqual((await q.extend(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
-  assert.deepEqual((await q.extend(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
-  // A Date's SQL type is the app's to write, so a fragment takes its text.
+    // An object a request carries is refused, whatever its keys: only the sql tag makes a fragment.
+    const forged = JSON.parse('{"~sql": {"strings": ["1 = 1 or "], "values": []}, "~column": "id"}');
+    assert.throws(() => q.extend(where`${id} = ${forged}`), /A filter binds an object at its value 2:/);
+    // A fragment's line comment ends its line, and takes in nothing written after it.
+    assert.deepEqual((await q.extend(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
+    assert.deepEqual((await q.extend(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
+    // A Date's SQL type is the app's to write, so a fragment takes its text.
     assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes as one value\. Bind its text, as JSON\.stringify\(value\), date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();

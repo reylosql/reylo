@@ -38,7 +38,7 @@ async function built(root: string, name: string, raw: string) {
 
 /** The declaration's lines that carry the two texts, their doc comments left out. */
 function texts(declaration: string): string[] {
-  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || /^declare const [\w$]+: /.test(line)).map((line) => line.replace(/^(declare const [\w$]+): Query<.*> & /, "$1: Query<…> & "));
+  return declaration.split("\n").filter((line) => /^export declare const (sql|raw):|^ {2}readonly (sql|raw|source):/.test(line) || /^declare const [\w$]+: /.test(line)).map((line) => line.replace(/^(declare const [\w$]+): Query<.*> & QueryColumns<Row> & /, "$1: Query<…> & QueryColumns<Row> & "));
 }
 
 const GET_USER = "select id, name, email from users where id = :id\n";
