@@ -293,11 +293,11 @@ impl EnumType {
         self.values.iter().map(|v| v.value.as_str())
     }
 
-    /// The type one of its values is of: its `type`, or over a union, the first member that holds
-    /// the value, as a reader tries them in order.
+    /// The type one of its values is of: its `type`, or over a union, the first member whose
+    /// kind's form the value is written in, as a reader tries them in order.
     pub fn type_of(&self, text: &str) -> &Type {
         match &self.ty.kind {
-            Kind::Union(u) => u.members.iter().find(|m| enum_value(&m.kind, text).is_ok()).unwrap_or(&self.ty),
+            Kind::Union(u) => u.members.iter().find(|m| of_form(&m.kind, text)).unwrap_or(&self.ty),
             _ => &self.ty,
         }
     }
@@ -336,7 +336,7 @@ pub struct TupleType {
 
 /// Named fields, in order, and with `extra`, any other key holding a value in its slot.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(from = "StructWire")]
+#[serde(try_from = "StructWire")]
 pub struct StructType {
     pub fields: Vec<Field>,
     /// Fields for every key a pattern matches, which a JSON source's object may have; written in
@@ -372,16 +372,20 @@ impl<'de> Deserialize<'de> for AnyField {
     }
 }
 
-impl From<StructWire> for StructType {
-    fn from(wire: StructWire) -> StructType {
+/// A struct lists its named fields, then its pattern fields, one spelling of the keys it holds.
+impl TryFrom<StructWire> for StructType {
+    type Error = String;
+
+    fn try_from(wire: StructWire) -> Result<StructType, String> {
         let (mut fields, mut patterns) = (Vec::new(), Vec::new());
         for f in wire.fields {
             match f {
+                AnyField::Named(f) if !patterns.is_empty() => return Err(format!("field {:?} follows a pattern field, and a struct lists its named fields first", f.name)),
                 AnyField::Named(f) => fields.push(f),
                 AnyField::Pattern(p) => patterns.push(p),
             }
         }
-        StructType { fields, patterns, extra: wire.extra }
+        Ok(StructType { fields, patterns, extra: wire.extra })
     }
 }
 
@@ -1933,6 +1937,9 @@ impl Type {
                 if type_name(&r.target).is_none() {
                     return fail(format!("a ref points into the document's types, as #/types/ and a name of letters, digits, '.', '-' and '_', not {:?}", r.target));
                 }
+                if self.label.is_some() || self.title.is_some() || self.comment.is_some() {
+                    return fail("a ref carries its name and its ext alone; the type it names carries the rest".into());
+                }
             }
             Kind::TaggedUnion(t) => {
                 let mut tags = std::collections::HashSet::new();
@@ -1963,44 +1970,50 @@ impl Type {
 /// Only what the format settles refuses a value: its characters in a character set other than
 /// Unicode's, US-ASCII and ISO-8859-1, a pattern, a duration, a float wider than a double's
 /// precision, a tick no decimal fraction writes, and how times with different offsets order are
-/// not read.
-fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
-    let bounded = |bounds: &Bounds| if within(text, bounds, number_order) { Ok(Some(text.to_string())) } else { Err("outside its type's bounds") };
-    const FIELDS: &str = "a date or a time with a field out of its range";
-    const FORM: &str = "not written in ISO 8601's extended form, as the format writes its kind";
-    const TICK: &str = "between two of its type's ticks";
+/// not read. A text written in no form of its kind is refused as [`Refused::Form`], and one that
+/// is, but lies outside what its type holds, as [`Refused::Value`].
+fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, Refused> {
+    use Refused::{Form, Value};
+    let bounded = |bounds: &Bounds| if within(text, bounds, number_order) { Ok(Some(text.to_string())) } else { Err(Value("outside its type's bounds")) };
+    const FIELDS: Refused = Form("a date or a time with a field out of its range");
+    const FORM: Refused = Form("not written in ISO 8601's extended form, as the format writes its kind");
+    const TICK: Refused = Value("between two of its type's ticks");
     match kind {
-        // A union's value is of the first member whose text it is.
-        Kind::Union(u) => u.members.iter().find_map(|m| enum_value(&m.kind, text).ok()).ok_or("of none of its union's members"),
-        Kind::Boolean(_) => ["true", "false"].contains(&text).then(|| Some(text.to_string())).ok_or("not true or false"),
+        // A union's value is of the first member whose kind's form it is written in, whatever that
+        // member's bounds, and is then one of that member's values.
+        Kind::Union(u) => match u.members.iter().find(|m| of_form(&m.kind, text)) {
+            Some(member) => enum_value(&member.kind, text),
+            None => Err(Form("written in the form of none of its union's members")),
+        },
+        Kind::Boolean(_) => ["true", "false"].contains(&text).then(|| Some(text.to_string())).ok_or(Form("not true or false")),
         // -0 writes 0, and a float's -0 equals it.
         Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) if text == "-0" => enum_value(kind, "0"),
-        Kind::Integer(_) if !is_canonical_number(text) || text.contains('.') => Err("no whole number in canonical text"),
-        Kind::Integer(i) if !holds_bits(text, i) => Err("past its type's width"),
+        Kind::Integer(_) if !is_canonical_number(text) || text.contains('.') => Err(Form("no whole number in canonical text")),
+        Kind::Integer(i) if !holds_bits(text, i) => Err(Value("past its type's width")),
         Kind::Integer(i) => bounded(&i.bounds),
         Kind::Float(f) if is_canonical_number(text) => {
-            let value = float_value(text, f)?;
+            let value = float_value(text, f).map_err(Value)?;
             bounded(&f.bounds).map(|_| Some(value))
         }
-        Kind::Decimal(d) if is_canonical_number(text) && !holds_scale(text, d) => Err("more digits than its type's precision and scales hold"),
+        Kind::Decimal(d) if is_canonical_number(text) && !holds_scale(text, d) => Err(Value("more digits than its type's precision and scales hold")),
         Kind::Decimal(d) if is_canonical_number(text) => bounded(&d.bounds),
-        Kind::Float(_) | Kind::Decimal(_) => Err("no number in canonical text"),
-        Kind::Text(t) => text_value(text, t).map(|()| Some(text.to_string())),
+        Kind::Float(_) | Kind::Decimal(_) => Err(Form("no number in canonical text")),
+        Kind::Text(t) => text_value(text, t).map(|()| Some(text.to_string())).map_err(Value),
         Kind::Bytes(b) => match base64_length(text) {
-            None => Err("no base64 in canonical text"),
-            Some(length) if b.size.as_ref().is_some_and(|size| !sized(length, size)) => Err("longer or shorter than its type's size"),
+            None => Err(Form("no base64 in canonical text")),
+            Some(length) if b.size.as_ref().is_some_and(|size| !sized(length, size)) => Err(Value("longer or shorter than its type's size")),
             Some(_) => Ok(Some(text.to_string())),
         },
         Kind::Uuid(u) => {
             let form = text.len() == 36 && text.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() });
             if !form {
-                return Err("no UUID in RFC 9562's text form");
+                return Err(Form("no UUID in RFC 9562's text form"));
             }
             let digits = text.replace('-', "").to_ascii_lowercase();
             let (version, variant) = (digits.as_bytes()[12], digits.as_bytes()[16]);
             let versioned = |versions: &Vec<u8>| matches!(variant, b'8' | b'9' | b'a' | b'b') && versions.iter().any(|v| version == b'0' + v);
             if u.versions.as_ref().is_some_and(|versions| !versioned(versions)) {
-                return Err("of none of its type's versions");
+                return Err(Value("of none of its type's versions"));
             }
             Ok(Some(digits))
         }
@@ -2017,7 +2030,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
             let low = bounds.min.is_some() || bounds.exclusive_min.is_some() || at >= midnight("0001-01-01");
             let high = bounds.max.is_some() || bounds.exclusive_max.is_some() || at < midnight("+10000-01-01");
             if !(low && high && within(text, bounds, |a, b| moment_order(kind, a, b))) {
-                return Err("outside its type's range");
+                return Err(Value("outside its type's range"));
             }
             Ok(Some(format!("{at}.{fraction}")))
         }
@@ -2026,13 +2039,13 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
             let at = at.ok_or(FIELDS)?;
             let (named, zone) = suffix(zone).ok_or(FORM)?;
             if z.offset_only && !matches!(offset(named), Some((Some(_), ""))) {
-                return Err("in a zone that is no UTC offset");
+                return Err(Value("in a zone that is no UTC offset"));
             }
             if !on_tick(z.tick.as_deref(), at, fraction) {
                 return Err(TICK);
             }
             if !within(text, &z.bounds, |a, b| moment_order(kind, a, b)) {
-                return Err("outside its type's bounds");
+                return Err(Value("outside its type's bounds"));
             }
             Ok(Some(format!("{at}.{fraction}{zone}")))
         }
@@ -2049,7 +2062,7 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
                     return Err(TICK);
                 }
                 if !within(text, &t.bounds, |a, b| time_order(t, a, b)) {
-                    return Err("outside its type's bounds");
+                    return Err(Value("outside its type's bounds"));
                 }
                 return Ok(Some(format!("{time}.{fraction}{east:+}")));
             }
@@ -2066,11 +2079,63 @@ fn enum_value(kind: &Kind, text: &str) -> Result<Option<String>, &'static str> {
                 range.exclusive_max = Some("24:00:00".into());
             }
             if !within(text, &range, |a, b| time_order(t, a, b)) {
-                return Err("outside its type's range");
+                return Err(Value("outside its type's range"));
             }
             Ok(Some(format!("{time}.{fraction}")))
         }
+        Kind::Duration(_) if !duration_form(text) => Err(Form("no ISO 8601 duration in canonical text")),
         _ => Ok(None),
+    }
+}
+
+/// Why a text is no value of a kind: it is written in no form of the kind's canonical text, or it
+/// is, and lies outside what the type holds (its width, bounds, tick, size or versions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Form(&'static str),
+    Value(&'static str),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Form(why) | Refused::Value(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Whether a text is written in the form of a kind's canonical text, whatever its type's bounds:
+/// what an enum over a union reads its members by.
+fn of_form(kind: &Kind, text: &str) -> bool {
+    !matches!(enum_value(kind, text), Err(Refused::Form(_)))
+}
+
+/// Whether a text is an ISO 8601 duration as rule 5 writes one: `P`, then its parts, each with a
+/// sign of its own where it needs one, months and days before a `T` and the time after it, the
+/// seconds alone with a fraction (`P1M-1D`, `PT-0.5S`).
+fn duration_form(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('P') else { return false };
+    let (date, time) = rest.split_once('T').map_or((rest, None), |(date, time)| (date, Some(time)));
+    let parts = |mut text: &str, units: &str| -> Option<usize> {
+        let mut count = 0;
+        while !text.is_empty() {
+            let body = text.strip_prefix('-').unwrap_or(text);
+            let end = body.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+            let (number, unit) = (&body[..end], body[end..].chars().next()?);
+            let (whole, fraction) = number.split_once('.').map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if !units.contains(unit) || !digits(whole) || fraction.is_some_and(|f| unit != 'S' || !digits(f)) {
+                return None;
+            }
+            count += 1;
+            text = &body[end + unit.len_utf8()..];
+        }
+        Some(count)
+    };
+    match (parts(date, "YMWD"), time.map(|time| parts(time, "HMS"))) {
+        (Some(date), None) => date > 0,
+        (Some(_), Some(Some(time))) => time > 0,
+        _ => false,
     }
 }
 
@@ -2811,13 +2876,21 @@ mod tests {
         read(mixed).check().unwrap();
         assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer", "bits": 32}, {"kind": "text"}]}, "values": [{"value": "1"}, {"value": "1"}]})).check().is_err());
         assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer", "bits": 32}, {"kind": "struct", "fields": []}]}, "values": [{"value": "1"}]})).check().is_err());
-        // 300 is past an 8-bit integer, so it is the text "300"; true and false are a boolean member whole.
-        let small = |values: Value| -> EnumType {
-            serde_json::from_value(json!({"type": {"kind": "union", "members": [{"kind": "integer", "bits": 8}, {"kind": "boolean"}, {"kind": "text"}]}, "values": values})).unwrap()
-        };
-        let e = small(json!([{"value": "1"}, {"value": "300"}, {"value": "true"}]));
-        assert_eq!(["1", "300", "true"].map(|v| e.type_of(v).kind.name()), ["integer", "text", "boolean"]);
+        // A value is of the first member whose form it is written in, bounds aside: 300 is an 8-bit
+        // integer's form and past its width, so no value; true and false are a boolean member whole.
+        let of = |members: Value, values: Value| -> EnumType { serde_json::from_value(json!({"type": {"kind": "union", "members": members}, "values": values})).unwrap() };
+        let small = |values: Value| of(json!([{"kind": "integer", "bits": 8}, {"kind": "boolean"}, {"kind": "text"}]), values);
+        let e = small(json!([{"value": "1"}, {"value": "x"}, {"value": "true"}]));
+        assert_eq!(["1", "x", "true"].map(|v| e.type_of(v).kind.name()), ["integer", "text", "boolean"]);
+        assert!(Type::new(Kind::Enum(small(json!([{"value": "300"}])))).check().unwrap_err().contains("past its type's width"));
         assert!(Type::new(Kind::Enum(small(json!([{"value": "true"}, {"value": "false"}, {"value": "x"}])))).check().unwrap_err().contains("both booleans"));
+        // A kind whose values the check does not read still reads its form: 5 is no duration, and a
+        // text's pattern is no part of its form.
+        let e = of(json!([{"kind": "duration"}, {"kind": "integer"}]), json!([{"value": "P1D"}, {"value": "5"}]));
+        assert_eq!(["P1D", "5"].map(|v| e.type_of(v).kind.name()), ["duration", "integer"]);
+        Type::new(Kind::Enum(e)).check().unwrap();
+        assert!(Type::new(Kind::Enum(of(json!([{"kind": "duration"}, {"kind": "integer"}]), json!([{"value": "abc"}])))).check().is_err());
+        assert_eq!(of(json!([{"kind": "text", "pattern": "[a-z]+"}, {"kind": "integer"}]), json!([{"value": "5"}])).type_of("5").kind.name(), "text");
         // A field read or written alone, a tool's own facts, and pattern fields after the named ones.
         let object = json!({"kind": "struct", "ext": {"heyapi": {"x": 1}}, "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}, "read_only": true},
@@ -2834,11 +2907,14 @@ mod tests {
         assert!(error.contains("never both"), "{error}");
         let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"name": "a", "type": {"kind": "integer", "bits": "wide"}}]})).unwrap_err().to_string();
         assert!(error.contains("expected u32"), "{error}");
+        let error = serde_json::from_value::<Type>(json!({"kind": "struct", "fields": [{"pattern": "a.*", "type": {"kind": "text"}}, {"name": "b", "type": {"kind": "text"}}]})).unwrap_err().to_string();
+        assert!(error.contains("named fields first"), "{error}");
         // A named type, by `#/types/` and its name, which may hold itself.
         round(json!({"kind": "ref", "ref": "#/types/comment"}));
         for target in ["comment", "#/types/", "#/types/a/b", "#/types/a~1b", "#/types/user%20role"] {
             assert!(read(json!({"kind": "ref", "ref": target})).check().is_err(), "{target}");
         }
+        assert!(read(json!({"kind": "ref", "ref": "#/types/comment", "title": "A comment"})).check().is_err());
         let descriptor = |types: Value, column: Value| -> StatementDescriptor {
             serde_json::from_value(json!({"$schema": SCHEMA, "dialect": {"name": "postgres", "version": "18"}, "sql": "select 1", "params": [],
                 "result": {"kind": "table", "cardinality": "many", "columns": [{"name": "c", "type": column}]}, "types": types, "diagnostics": []})).unwrap()

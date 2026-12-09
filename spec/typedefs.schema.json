@@ -522,7 +522,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member that holds it. Never itself an enum.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of such kinds, whose members are read in order: each value is of the first member whose kind's canonical text form it is written in, and must then be one of that member's values. Never itself an enum.",
           "$ref": "#/$defs/Type"
         },
         "values": {
@@ -834,7 +834,8 @@
                 "$ref": "#/$defs/PatternField"
               }
             ]
-          }
+          },
+          "description": "Its named fields first, then its pattern fields."
         },
         "extra": {
           "description": "Keys no field names and no pattern matches, any number, each holding a value in this slot, as JSON Schema's `additionalProperties`. A key is text.",

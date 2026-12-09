@@ -565,8 +565,17 @@ impl Type {
                         (true, false) => nullable(schema),
                     }
                 });
-                // A pattern field's keys, whole, as an ECMAScript expression finds them.
-                let patterns: Map<String, Value> = r.patterns.iter().map(|p| (ecma_pattern(&p.pattern), slot_schema(&Slot::new(p.ty.clone(), p.nullable), opts))).collect();
+                // A pattern field's keys, whole, as an ECMAScript expression finds them; a key two
+                // fields of one pattern cover holds a value both allow.
+                let mut patterns: Map<String, Value> = Map::new();
+                for p in &r.patterns {
+                    let (key, slot) = (ecma_pattern(&p.pattern), slot_schema(&Slot::new(p.ty.clone(), p.nullable), opts));
+                    let both = match patterns.remove(&key) {
+                        Some(before) => json!({"allOf": [before, slot]}),
+                        None => slot,
+                    };
+                    patterns.insert(key, both);
+                }
                 if !patterns.is_empty() {
                     schema["patternProperties"] = Value::Object(patterns);
                 }
@@ -586,8 +595,8 @@ impl Type {
                 if content.nullable { nullable(schema) } else { schema }
             }
             Kind::Json(_) | Kind::Unknown => json!({}),
-            // A named type as JSON Schema names one, in the `$defs` written beside it.
-            Kind::Ref(r) => json!({"$ref": format!("#/$defs/{}", r.target.trim_start_matches("#/types/"))}),
+            // A named type is its descriptor's, which a type's schema cannot reach: it claims nothing.
+            Kind::Ref(_) => json!({}),
             Kind::Null => json!({"type": "null"}),
             Kind::Map(_) if bare_name(self) == "hstore" => text_of(self),
             // A map as its entries, each a key and its value, in order.

@@ -966,6 +966,7 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         if let Some(record) = record {
             let fields: Vec<String> = items(&record["fields"])
                 .iter()
+                .filter(|f| f.get("name").is_some())
                 .map(|f| {
                     // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
                     let json_array = dialect == Dialect::Postgres && column_kind(&f["type"], dialect) == "json[]" && self::kind(&f["type"]["element"]["type"]) == "json";
