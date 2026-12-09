@@ -94,6 +94,17 @@ func mysqlRun(t *testing.T, dsn string) {
 	if err != nil || len(born) != 1 || born[0].ID != list[1].ID {
 		t.Fatalf("born %v %v", born, err)
 	}
+	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
+	bulkBio := "bulk"
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+		t.Fatalf("insert rows: %d %v", n, err)
+	}
+	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
+		t.Fatalf("insert no rows: %d %v", n, err)
+	}
+	if _, err := db.ExecContext(ctx, "delete from users where email in ('c@x', 'd@x')"); err != nil {
+		t.Fatal(err)
+	}
 	var seen int
 	for r, err := range (mysqldb.UsersByRoleQuery{Role: mysqldb.UsersByRoleRoleAdmin, Since: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}).All(ctx, db) {
 		if err != nil {

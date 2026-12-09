@@ -305,6 +305,7 @@ func (m *mapper) scan(c column) string {
 // where the driver converts it itself. A JSON document is read with encoding/json on both targets,
 // since pgx gives a document whose content is text as its raw JSON.
 func (m *mapper) reader(t *Type, goType string) string {
+	t = valueKind(t)
 	switch {
 	case t == nil:
 		return ""
@@ -312,18 +313,21 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "parseJSON"
 	case m.pkg.target == pgx:
 		return ""
-	case t.Kind == "date" || t.Kind == "datetime":
+	}
+	switch t.Kind {
+	case "date", "datetime":
 		return "parseWallClock"
-	case goType == "time.Time":
+	case "instant", "zoned_datetime":
 		// MySQL's driver gives text unless the DSN asks for parseTime.
 		return "parseTime"
-	case goType == "time.Duration":
+	case "duration":
 		return "parseDuration"
-	case goType == "uuid.UUID":
+	case "uuid":
 		return "parseUUID"
-	case goType == "json.RawMessage":
+	case "json":
 		return "parseRaw"
-	case isSet(t):
+	}
+	if isSet(t) {
 		return "parseSet"
 	}
 	return ""
@@ -333,7 +337,7 @@ func (m *mapper) reader(t *Type, goType string) string {
 // field through one of reylo.go's writers. A nil slice for a parameter that takes no null binds as
 // an empty one, and a JSON document as its text, on both targets.
 func (m *mapper) bind(s Slot, goType, field string) string {
-	t := s.Type
+	t := valueKind(s.Type)
 	nullable := s.Nullable || s.Optional
 	use := func(name, arg string) string {
 		m.pkg.uses[name] = true
@@ -342,18 +346,19 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
+	if strings.HasPrefix(goType, "[]") && !nullable {
+		field = use("orEmpty", field)
+	}
 	switch {
 	case t.Kind == "json" && t.Content == nil && nullable:
 		return use("rawOrNull", field)
 	case t.Kind == "json" && t.Content == nil:
 		return use("rawArg", field)
-	case t.Kind == "json" && nullable:
+	case (t.Kind == "json" || structured(t)) && nullable:
+		// A document, or a row parameter's fields, which the statement reads as JSON.
 		return use("jsonOrNull", field)
-	case t.Kind == "json":
+	case t.Kind == "json" || structured(t):
 		return use("jsonArg", field)
-	}
-	if strings.HasPrefix(goType, "[]") && !nullable {
-		field = use("orEmpty", field)
 	}
 	if m.pkg.target == pgx {
 		return field

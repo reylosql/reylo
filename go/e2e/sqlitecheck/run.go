@@ -66,6 +66,12 @@ func Run(t *testing.T, driver string) {
 		j, _ := json.Marshal(p)
 		t.Fatalf("profile %s %v", j, err)
 	}
+	// A rows parameter binds as the JSON SQLite's json_each reads.
+	bulkBio := "bulk"
+	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
+	if err != nil || len(bulk) != 2 {
+		t.Fatalf("insert rows: %v %v", bulk, err)
+	}
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")
 	}

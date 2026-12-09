@@ -74,7 +74,11 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "column \"c\" is an array of the enum public.role"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "column \"c\" is the composite public.point"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
-		{sqlLib, "mysql", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
+		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
+		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "text"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
+		{sqlLib, "sqlite", &Type{Kind: "boolean"}, true, "int64"},
+		{sqlLib, "sqlite", &Type{Kind: "boolean"}, false, "bool"},
+		{sqlLib, "sqlserver", &Type{Kind: "uuid"}, true, "uuid.UUID"},
 		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, false, "column \"c\" is integer, which has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "unknown"}, true, "json.RawMessage"},
 	} {

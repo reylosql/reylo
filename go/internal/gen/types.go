@@ -170,7 +170,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if t.Element == nil {
 			return "", fmt.Errorf("%s is an array with no element type", at.where)
 		}
-		if m.pkg.target == sqlLib && !at.inJSON && !isSet(t) {
+		if m.pkg.target == sqlLib && !at.inJSON && !isSet(t) && !(at.param && structured(t)) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
 		}
@@ -231,40 +231,117 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", at.where, label)
 }
 
-// inDocument is the Go type of a value inside a JSON document, which encoding/json reads, where the
-// JSON the database writes there is no value of the type it has elsewhere (src/in-document.ts): text
-// where the database writes its text, json.Number for a decimal's exact digits, and JSONFloat for a
-// float that may be NaN or infinite. The other types read as they do outside a document.
-func (m *mapper) inDocument(t *Type) (string, bool) {
-	postgres := m.pkg.dialect == "postgres"
-	switch {
-	case postgres && postgresText(t):
-		return "string", true
-	case t.Kind == "float" && (t.NaN || t.Infinity):
-		// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
-		m.pkg.uses["JSONFloat"] = true
-		return "JSONFloat", true
-	case t.Kind == "decimal" && !postgres:
-		m.file.imports["encoding/json"] = true
-		return "json.Number", true
-	case isSet(t), !postgres && t.Kind == "array" && t.Label == "bit":
-		// MySQL writes a SET as its members joined by commas, and a BIT as its base64.
-		return "string", true
-	case t.Kind == "bytes" && postgres:
-		// Postgres writes a bytea as \x and its hex, and reads one back from that text.
-		m.pkg.uses["JSONBytes"] = true
-		return "JSONBytes", true
+// docForm is the JSON a database writes inside a document for a value of t, as src/in-document.ts
+// says it, which this follows case by case: "string", "number", "boolean", "any" for a value of any
+// shape, or "" for a structure whose parts answer for themselves (an array, a row, an enum, a
+// document).
+func docForm(dialect string, t *Type) string {
+	if isSet(t) {
+		// MySQL writes a SET as its members joined by commas.
+		return "string"
+	}
+	switch dialect {
+	case "sqlite":
+		// A value as its storage class: a number, text, or a NUMERIC's either. A BOOLEAN holds 0 and 1.
+		switch t.Kind {
+		case "integer", "float", "decimal", "boolean":
+			return "number"
+		case "text":
+			return "string"
+		case "enum", "array", "tuple", "struct", "json", "table", "intersection", "tagged_union", "null", "unknown":
+			return ""
+		}
+		return "any"
+	case "postgres":
+		switch t.Kind {
+		case "array", "struct", "union":
+			if postgresText(t) {
+				return "string"
+			}
+			if t.Label == "hstore" || strings.HasSuffix(t.Label, ".hstore") || t.Kind == "union" {
+				return "any"
+			}
+			return ""
+		case "integer":
+			if postgresText(t) {
+				return "string"
+			}
+			return "number"
+		case "bytes", "duration", "range", "multirange", "xml":
+			return "string"
+		case "opaque", "map", "geometry", "zoned_datetime":
+			if postgresText(t) {
+				return "string"
+			}
+			return "any"
+		}
+	case "mysql":
+		if t.Kind == "bytes" || t.Kind == "array" && t.Label == "bit" {
+			// Its base64.
+			return "string"
+		}
 	}
 	switch t.Kind {
-	case "bytes", "date", "datetime", "time", "instant", "zoned_datetime", "duration", "range", "multirange", "xml":
-		// Their text: Postgres's bytea in hex, MySQL's binary in base64, a date or a time with no offset.
+	case "boolean":
+		return "boolean"
+	case "integer", "float", "decimal":
+		return "number"
+	case "text", "uuid", "bytes", "date", "instant", "datetime", "zoned_datetime", "time", "duration", "range", "multirange", "xml":
+		return "string"
+	case "array", "struct", "enum", "json":
+		return ""
+	}
+	return "any"
+}
+
+// inDocument is the Go type encoding/json reads a value inside a document into, from the JSON its
+// database writes there, or false for a structure goType answers for.
+func (m *mapper) inDocument(t *Type) (string, bool) {
+	postgres := m.pkg.dialect == "postgres"
+	switch docForm(m.pkg.dialect, t) {
+	case "string":
+		switch {
+		case t.Kind == "uuid":
+			// A UUID's text, which uuid.UUID reads.
+			m.file.imports["github.com/google/uuid"] = true
+			return "uuid.UUID", true
+		case t.Kind == "bytes" && postgres:
+			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
+			m.pkg.uses["JSONBytes"] = true
+			return "JSONBytes", true
+		}
 		return "string", true
-	case "opaque", "map", "geometry", "union", "tagged_union", "tuple", "intersection":
-		// A form the type doesn't say, or JSON of any shape.
+	case "number":
+		switch {
+		case t.Kind == "float" && (t.NaN || t.Infinity):
+			// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
+			m.pkg.uses["JSONFloat"] = true
+			return "JSONFloat", true
+		case t.Kind == "decimal" && postgres:
+			// Exact, and it reads Postgres's "NaN" and infinities too.
+			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
+			return "pgtype.Numeric", true
+		case t.Kind == "decimal":
+			m.file.imports["encoding/json"] = true
+			return "json.Number", true
+		case t.Kind == "boolean":
+			// SQLite's 0 or 1.
+			return "int64", true
+		}
+		return "", false
+	case "boolean":
+		return "bool", true
+	case "any":
 		m.file.imports["encoding/json"] = true
 		return "json.RawMessage", true
 	}
-	return "", false
+	switch t.Kind {
+	case "array", "struct", "enum", "json", "unknown":
+		return "", false
+	}
+	// A union, a tuple and the like, which Go has no type for: any JSON.
+	m.file.imports["encoding/json"] = true
+	return "json.RawMessage", true
 }
 
 // unread says why a driver can't read or bind a value of t outside a JSON document, where the
@@ -294,9 +371,24 @@ func (m *mapper) unread(t *Type, at place) string {
 	return ""
 }
 
-// isSet says whether t is MySQL's SET: a distinct array of its members.
+// valueKind is the type a value of t has: an enum's own kind where its values are a number, a
+// date or the like, which every reader and writer then treats as that kind.
+func valueKind(t *Type) *Type {
+	if t != nil && t.Kind == "enum" && t.Of != nil && t.Of.Kind != "text" {
+		return t.Of
+	}
+	return t
+}
+
+// structured says whether t is a row parameter's, `::row(…)` or `::rows(…)`: a row, or an array of
+// rows, which the statement reads from the JSON it is bound as.
+func structured(t *Type) bool {
+	return t.Kind == "struct" || t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "struct"
+}
+
+// isSet says whether t is MySQL's SET, which its label names: a distinct array of its members.
 func isSet(t *Type) bool {
-	return t.Kind == "array" && t.Distinct && (t.Label == "set" || t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum")
+	return t.Kind == "array" && t.Label == "set"
 }
 
 // postgresText says whether Postgres writes a value of t inside a JSON document as its text, where

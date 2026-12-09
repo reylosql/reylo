@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,6 +150,16 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 		return []byte(`"-Infinity"`), nil
 	}
 	return json.Marshal(float64(f))
+}
+
+// jsonArg binds a value as its JSON text, nil as JSON's null.
+func jsonArg(v any) driver.Valuer { return jsonValue{v} }
+
+type jsonValue struct{ v any }
+
+func (j jsonValue) Value() (driver.Value, error) {
+	b, err := json.Marshal(j.v)
+	return string(b), err
 }
 
 // orEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
