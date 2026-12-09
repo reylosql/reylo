@@ -110,6 +110,16 @@ impl Shape {
         }
     }
 
+    /// The decode type of an array's elements, the value's own or inside its `Option`; none for
+    /// a value that is no array.
+    pub fn element_decode_ty(&self) -> Option<TokenStream2> {
+        match self {
+            Shape::Vec(element) => Some(element.decode_ty()),
+            Shape::Option(s) => s.element_decode_ty(),
+            Shape::Leaf { .. } => None,
+        }
+    }
+
     /// The enum at the bottom of the type, if there is one.
     pub fn enumeration(&self) -> Option<&EnumRef> {
         match self {
@@ -1461,14 +1471,16 @@ mod tests {
             let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
             let column = types.column(&t, false, "c").map(|s| (s.ty().to_string(), s.decode_ty().to_string())).map_err(|e| e.to_string());
             let param = types.param(&t, true, "p").map(|(s, _)| (s.ty().to_string(), s.encode(quote!(&self.p)).to_string())).map_err(|e| e.to_string());
-            let array = Type::array(Slot::non_null(t)).named("public._d");
+            let array = Type::array(Slot::nullable(t)).named("public._d");
             let element = types.param(&array, false, "e").map(|(s, _)| (s.ty().to_string(), s.encode(quote!(&self.e)).to_string())).map_err(|e| e.to_string());
-            (column, param, element, types.serialize)
+            // An array column, decoded through `reylo::__private::array` with its element's decode type.
+            let elements = types.column(&array, true, "a").map(|s| (s.decode_ty().to_string(), s.element_decode_ty().map(|e| e.to_string()))).map_err(|e| e.to_string());
+            (column, param, element, elements, types.serialize)
         };
         for (base, ty) in bases {
             let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
             let by_base = typed(BTreeMap::new(), ty.clone().named(base));
-            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok(), "{base}: {by_base:?}");
+            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
             assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
         }
         // A cidr behind a domain is still bound declared a cidr.

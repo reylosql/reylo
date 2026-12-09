@@ -211,7 +211,12 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
         let local = format_ident!("__reylo_{}", i);
-        gets.push(quote!(let #local = ::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?;));
+        // A Postgres array is checked by its element, through its domains (`reylo::__private::array`).
+        let get = match (dialect, shape.element_decode_ty()) {
+            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #index)?),
+            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?),
+        };
+        gets.push(quote!(let #local = #get;));
         if !shape.decoded_as_is() {
             let decoded = shape.decode(quote!(#local), &column.name);
             // Typed, since a vector converts into the field's type with `From`, which the crate's

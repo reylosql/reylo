@@ -225,5 +225,35 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(set(addr, "10.0.0.5/8".parse().expect("a network")).run(&mut *tx).await.is_err());
     tx.rollback().await?;
     println!("30. domains     {d:?}");
+
+    let a = get_domain_arrays::Query { id: 1 }.run(&pool).await?.expect("domain_arrays 1");
+    let (addrs, nets, macs): (&Vec<Option<IpNetwork>>, &Vec<Option<IpNetwork>>, &Vec<Option<MacAddress>>) = (&a.addrs, &a.nets, &a.macs);
+    let (flags, masks): (&Vec<Option<BitVec>>, &Vec<Option<BitVec>>) = (&a.flags, &a.masks);
+    let (halves, embeddings): (&Vec<Option<pgvector::HalfVector>>, &Vec<Option<pgvector::Vector>>) = (&a.halves, &a.embeddings);
+    let shown = |v: &Vec<Option<IpNetwork>>| v.iter().map(|n| n.map(|n| n.to_string())).collect::<Vec<_>>();
+    assert_eq!((shown(addrs), shown(nets)), (vec![Some("10.0.0.5/8".to_string())], vec![Some("10.0.0.0/8".to_string()), Some("192.168.0.0/16".to_string())]));
+    assert_eq!((macs.len(), flags.len(), masks.len(), halves.len()), (1, 1, 2, 1));
+    assert_eq!(embeddings.iter().map(|e| e.as_ref().map(|e| e.to_vec())).collect::<Vec<_>>(), [Some(vec![1.0, 2.5, -3.0]), Some(vec![0.0, 0.0, 1.0])]);
+    let all = |v: &Vec<Option<IpNetwork>>| v.iter().flatten().copied().collect::<Vec<_>>();
+    let set = |nets: Vec<IpNetwork>| set_domain_arrays::Query {
+        addrs: all(addrs),
+        nets,
+        macs: macs.iter().flatten().copied().collect(),
+        flags: flags.iter().flatten().cloned().collect(),
+        masks: masks.iter().flatten().cloned().collect(),
+        halves: halves.iter().flatten().cloned().collect(),
+        embeddings: embeddings.iter().flatten().cloned().collect(),
+        id: 1,
+    };
+    let mut tx = pool.begin().await?;
+    assert_eq!(set(all(nets)).run(&mut *tx).await?, 1);
+    let written = get_domain_arrays::Query { id: 1 }.run(&mut *tx).await?.expect("domain_arrays 1");
+    tx.rollback().await?;
+    assert_eq!(written, a);
+    // A cidr in an array of a cidr domain, bound as a cidr: host bits refused, not zeroed.
+    let mut tx = pool.begin().await?;
+    assert!(set(vec!["10.0.0.5/8".parse().expect("a network")]).run(&mut *tx).await.is_err());
+    tx.rollback().await?;
+    println!("31. domain[]    {a:?}");
     Ok(())
 }

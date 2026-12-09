@@ -288,3 +288,11 @@ pub mod get_domained {}
 /// A domain over each of them, bound as its base type: the cidr one declared a cidr.
 #[reylo::query("update domained set addr = :addr, net = :net, mac = :mac, flags = :flags, mask = :mask, half = :half, embedding = :embedding where id = :id")]
 pub mod set_domained {}
+
+/// Arrays of each domain, read by their elements' base types.
+#[reylo::query("select addrs, nets, macs, flags, masks, halves, embeddings from domain_arrays where id = :id")]
+pub mod get_domain_arrays {}
+
+/// Arrays of each domain, bound as arrays of their base types: the cidr one declared a cidr[].
+#[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, masks = :masks, halves = :halves, embeddings = :embeddings where id = :id")]
+pub mod set_domain_arrays {}

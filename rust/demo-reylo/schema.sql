@@ -33,3 +33,6 @@ create domain half_embedding as halfvec(3);
 create domain embedding as vector(3);
 create table domained (id int primary key, addr address not null, net network not null, mac hardware not null, flags flag_bits not null, mask mask_bits not null, half half_embedding not null, embedding embedding not null);
 insert into domained values (1, '10.0.0.5/8', '10.0.0.0/8', '08:00:2b:01:02:03', B'101', B'11', '[1,2.5,-3]', '[1,2.5,-3]');
+-- Arrays of each domain, whose array type has an oid of its own.
+create table domain_arrays (id int primary key, addrs address[] not null, nets network[] not null, macs hardware[] not null, flags flag_bits[] not null, masks mask_bits[] not null, halves half_embedding[] not null, embeddings embedding[] not null);
+insert into domain_arrays values (1, '{10.0.0.5/8}', '{10.0.0.0/8,192.168.0.0/16}', '{08:00:2b:01:02:03}', '{101}', '{11,0}', '{"[1,2.5,-3]"}', '{"[1,2.5,-3]","[0,0,1]"}');
