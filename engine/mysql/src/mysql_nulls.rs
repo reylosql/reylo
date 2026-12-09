@@ -190,7 +190,7 @@ fn names(factor: &TableFactor) -> Vec<String> {
 pub fn tested(q: &Query) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     let Some(selection) = select.selection.as_ref() else { return Vec::new() };
-    if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
+    if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) || aggregates_alone(select) {
         return Vec::new();
     }
     let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none()).collect();
@@ -232,6 +232,15 @@ pub fn tested(q: &Query) -> Vec<usize> {
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Whether a SELECT aggregates with no GROUP BY, or may: it returns one row over no rows, which its
+/// WHERE never tested, and MySQL lets it read a column the WHERE holds to one value outside its
+/// aggregates (`select n, count(*) from t where n = 1` is `(NULL, 0)` over an empty `t`). Any
+/// aggregate's name in its select list or a HAVING counts, a subquery's included.
+fn aggregates_alone(select: &ast::Select) -> bool {
+    let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(e, modifiers) if e.is_empty() && modifiers.is_empty());
+    !grouped && (select.having.is_some() || select.projection.iter().any(|item| crate::mysql_shape::aggregates_in(&item.to_string()).0 > 0))
 }
 
 /// Whether an expression is one value wherever a row computes it: it reads columns and constants

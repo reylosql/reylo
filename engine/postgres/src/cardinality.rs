@@ -597,7 +597,9 @@ pub const COLUMNS_QUERY: &str = concat!(
 
 /// `$1` is `text[]` of function names: `(proname, has a set-returning overload, has a volatile
 /// overload, has a user's or an extension's `language sql` overload not labelled volatile, has an
-/// overload of a user's or an extension's, has an overload not immutable, has aggregates alone)`, an
+/// overload of a user's or an extension's, has an overload not immutable or one of a user's or an
+/// extension's with a default, which a call may run for an argument it leaves out and which may be
+/// volatile (`sample float8 DEFAULT random()`), has aggregates alone)`, an
 /// aggregate volatile where a function it runs is, whatever its own label, which Postgres writes as
 /// immutable for every aggregate. The label of a `language sql` function is only its author's word,
 /// which its body may belie ([`crate::bodies::belied_labels`]).
@@ -609,6 +611,7 @@ pub const FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog
       AND EXISTS (SELECT 1 FROM pg_catalog.pg_language l WHERE l.oid OPERATOR(pg_catalog.=) p.prolang AND l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name)), \
     pg_catalog.bool_or(p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid), \
     pg_catalog.bool_or(p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\" \
+      OR (p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.pronargdefaults OPERATOR(pg_catalog.>) '0'::pg_catalog.int2) \
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
         ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\")), \

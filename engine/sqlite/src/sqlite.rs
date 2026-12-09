@@ -1475,9 +1475,9 @@ fn same(a: &Node, b: &Node) -> bool {
 
 /// An expression as written, as SQLite resolved it, without where it is written: two writings of
 /// it give the same text. `None` for one that holds a subquery, which may read another row each
-/// time it runs.
+/// time it runs, or a COLLATE, whose collation the tree does not name.
 fn written(n: &Node) -> Option<String> {
-    if n.select.is_some() || n.filter_where.is_some() {
+    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
         return None;
     }
     let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
