@@ -7,7 +7,7 @@ import { descriptorJson } from './descriptor-view.ts';
 import { changes, type Marks } from './diff.ts';
 import { ADVANCED, HARD_EXAMPLES } from './hard-examples.ts';
 import type { Editor, SchemaEditor } from './editor.ts';
-import type { Token } from './highlight.ts';
+import type { Lang, Token } from './highlight.ts';
 import { decodeSchema, encodeSchema } from './schema-link.ts';
 import { isOn, toggle, type Edit } from './showcase.ts';
 
@@ -15,7 +15,8 @@ import { isOn, toggle, type Edit } from './showcase.ts';
  * The playground, on the docs' /play (components/play.tsx) and in `reylo play` (lib/live/standalone.tsx):
  * a bar with the database's state; on the docs, a strip of examples under it (lib/live/showcase.ts);
  * then three panes, as inference reads them: the schema, the query, and the types Reylo infers from
- * the two, as TypeScript (Params and Returns) or as JSON, the statement's descriptor in Reylo Type
+ * the two, as TypeScript (Params and Returns), as Rust while the docs show it (the `Query` struct and
+ * what `.run()` returns, lib/languages.ts), or as JSON, the statement's descriptor in Reylo Type
  * Defs. Under the query, its example's edits, each a click that changes the query or the schema; and
  * whatever an edit changes in the types flashes, as does the schema's changed line. The schema's
  * tables the query reads are drawn full, the rest dimmed. Narrower, the schema and the query share
@@ -386,7 +387,10 @@ function schemaDiagnostics(failure: SchemaFailure | undefined) {
 const SCHEMA_LINE = 20;
 
 /** What the types pane shows of a result, as text: what an edit's flash compares. */
-type Shown = { params: string; returns: string; json?: string };
+type Shown = { params: string; returns: string; json?: string; rust?: { params: string; returns: string } };
+
+/** The types pane's views. */
+type View = 'ts' | 'rust' | 'json';
 
 /** The two panes the left column holds where it is too narrow for three (play.css): the query, or the schema. */
 type Tab = 'query' | 'schema';
@@ -434,10 +438,10 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const [good, setGood] = useState<LiveResult>(first.result);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
   const [tab, setTab] = useState<Tab>('query');
-  const [view, setView] = useState<'ts' | 'json'>('ts');
+  const [view, setView] = useState<View>('ts');
   // Whether the reader has done anything yet: until then, once the engine is ready, the first edit is pointed out.
   const [touched, setTouched] = useState(false);
-  const [highlight, setHighlight] = useState<{ fn: (text: string, lang: 'sql' | 'ts') => Token[][] }>();
+  const [highlight, setHighlight] = useState<{ fn: (text: string, lang: Lang) => Token[][] }>();
   const [editing, setEditing] = useState(false);
   const editorElement = useRef<HTMLDivElement>(null);
   const editor = useRef<Editor>(undefined);
@@ -449,7 +453,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   // The flash: what the reader saw before their edit, whether the change came from one (a picked example flashes nothing), and what changed, by pane.
   const seen = useRef<Shown>(undefined);
   const armed = useRef(false);
-  const [marks, setMarks] = useState<{ params?: Marks; returns?: Marks; json?: Marks; n: number }>({ n: 0 });
+  const [marks, setMarks] = useState<{ params?: Marks; returns?: Marks; json?: Marks; rustParams?: Marks; rustReturns?: Marks; n: number }>({ n: 0 });
   // The schema's own, which only a change to the schema replaces: the types' answer to it comes after, and must not cut its flash short.
   const [schemaMarks, setSchemaMarks] = useState<{ marks?: Marks; n: number }>({ n: 0 });
   const schemaScroll = useRef<HTMLDivElement>(null);
@@ -760,6 +764,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const returns = typeLines(shown.returns, built?.returns);
   const json = useMemo(() => (shown.descriptor ? descriptorJson(shown.descriptor) : undefined), [shown]);
   const jsonLines = json === undefined ? undefined : highlight ? highlight.fn(json, 'ts') : plain(json);
+  const rust = shown.rust && 'params' in shown.rust ? shown.rust : undefined;
+  const rustLines = (text: string | undefined) => (text === undefined ? undefined : highlight ? highlight.fn(text, 'rust') : plain(text));
   const initialLines = data.examples.find((e) => e.sql === sql)?.sqlTokens ?? plain(sql);
   const schemaLines = schemaText === undefined ? (data.schema as Token[][]) : highlight ? highlight.fn(schemaText, 'sql') : plain(schemaText);
   const dim = useMemo(() => readLines(schemaNow, sql), [schemaNow, sql]);
@@ -767,7 +773,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   // What changed in the types since the reader's last look, flashed: on an edit or a chip, never on a picked example.
   useEffect(() => {
     if (failing || blank || !shown.returns) return;
-    const now: Shown = { params: shown.params ?? 'void', returns: shown.returns, json };
+    const now: Shown = { params: shown.params ?? 'void', returns: shown.returns, json, rust };
     const before = seen.current;
     seen.current = now;
     if (!armed.current || !before) return;
@@ -775,8 +781,10 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
       params: changes(before.params, now.params),
       returns: changes(before.returns, now.returns),
       json: before.json !== undefined && now.json !== undefined ? changes(before.json, now.json) : undefined,
+      rustParams: before.rust && now.rust ? changes(before.rust.params, now.rust.params) : undefined,
+      rustReturns: before.rust && now.rust ? changes(before.rust.returns, now.rust.returns) : undefined,
     };
-    if (next.params.size || next.returns.size || next.json?.size) setMarks((x) => ({ ...next, n: x.n + 1 }));
+    if (next.params.size || next.returns.size || next.json?.size || next.rustParams?.size || next.rustReturns?.size) setMarks((x) => ({ ...next, n: x.n + 1 }));
   }, [shown, json]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A picked example's tables in view in the schema: the first line the query reads, near the pane's top.
@@ -795,7 +803,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const report = () => reportUrl(github, sql, schemaEditable && !custom ? undefined : schemaText, shown, schemaEditable ? pageLink(sql) : undefined);
 
   // The other view of the types, with nothing flashing: what an edit changed was shown in the view it was made in.
-  const showAs = (next: 'ts' | 'json') => {
+  const showAs = (next: View) => {
     setView(next);
     setMarks((x) => ({ n: x.n + 1 }));
   };
@@ -808,6 +816,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const live = !built && shown.ms > 0 && !failing && !blank;
   // The JSON view where the answers carry a descriptor: the docs' worker and build, never `reylo play`'s server.
   const hasJson = data.examples.some((e) => e.result.descriptor !== undefined) || shown.descriptor !== undefined;
+  // The Rust view where the answers carry Rust types: the same, while the docs show Rust (lib/languages.ts), with an engine that prints them.
+  const hasRust = data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined;
 
   return (
     <div id="nd-page" className="play" data-tab={tab}>
@@ -964,6 +974,11 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
               <button type="button" className="play-tab" aria-pressed={view === 'ts'} onClick={() => showAs('ts')}>
                 <span className="play-ink">TypeScript</span>
               </button>
+              {hasRust && (
+                <button type="button" className="play-tab" aria-pressed={view === 'rust'} onClick={() => showAs('rust')}>
+                  <span className="play-ink">Rust</span>
+                </button>
+              )}
               <button type="button" className="play-tab" aria-pressed={view === 'json'} onClick={() => showAs('json')}>
                 <span className="play-ink">JSON</span>
               </button>
@@ -988,6 +1003,23 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
                   {blank ? <p className="play-none">—</p> : returns ? <Code key={`r${marks.n}`} lines={returns} marks={marks.returns} /> : <p className="play-none">…</p>}
                 </div>
               </>
+            ) : view === 'rust' ? (
+              shown.rust && 'error' in shown.rust && !blank ? (
+                <div className="play-row">
+                  <p className="play-rust-error">{shown.rust.error}</p>
+                </div>
+              ) : (
+                <>
+                  <div className="play-row">
+                    <span className="play-label">Params</span>
+                    {blank ? <p className="play-none">—</p> : rust ? <Code key={`rp${marks.n}`} lines={rustLines(rust.params)} marks={marks.rustParams} /> : <p className="play-none">…</p>}
+                  </div>
+                  <div className="play-row">
+                    <span className="play-label">Returns</span>
+                    {blank ? <p className="play-none">—</p> : rust ? <Code key={`rr${marks.n}`} lines={rustLines(rust.returns)} marks={marks.rustReturns} /> : <p className="play-none">…</p>}
+                  </div>
+                </>
+              )
             ) : (
               <div className="play-row">
                 {blank ? <p className="play-none">—</p> : jsonLines ? <Code key={`j${marks.n}`} lines={jsonLines} marks={marks.json} /> : <p className="play-none">…</p>}

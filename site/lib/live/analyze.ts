@@ -1,13 +1,19 @@
 // One statement as the playground shows it (src/play-result.ts), analyzed in the reader's tab by the
 // worker (lib/live/worker.ts), at build time by the page's loader (lib/live/play-data.ts) for the
 // examples, and on the server by the playground's API (lib/live/api.ts), so one function answers all three.
-import type { AnswerCache, EngineCore, EngineIo } from '../../../src/engine-core.ts';
+import type { AnswerCache, EngineIo } from '../../../src/engine-core.ts';
 import { descriptor } from '../../../src/descriptor.ts';
 import { playResult, type PlayResult } from '../../../src/play-result.ts';
 import type { StatementDescriptor } from '../../../spec/index.ts';
+import { SHOW_RUST } from '../languages.ts';
+import type { LiveEngine, RustTypes } from './engine.ts';
 
-/** A statement as the playground shows it, and where asked for, its descriptor in Reylo Type Defs, which the types pane's JSON view shows. */
-export type LiveResult = PlayResult & { descriptor?: StatementDescriptor };
+/**
+ * A statement as the playground shows it, and where asked for, its descriptor in Reylo Type Defs,
+ * which the types pane's JSON view shows, and while the docs show Rust (lib/languages.ts), its Rust
+ * types, which its Rust view shows.
+ */
+export type LiveResult = PlayResult & { descriptor?: StatementDescriptor; rust?: RustTypes };
 export type LiveDiagnostic = PlayResult['diagnostics'][number];
 
 /** The width a type is broken at: what the playground's column of types holds. */
@@ -29,18 +35,21 @@ function enumValuesAsObjects<T>(v: T): T {
   return v;
 }
 
-/** The statement's types; with `version`, the Postgres version it is analyzed on, its descriptor too. */
-export async function analyzeStatement(engine: EngineCore, io: EngineIo, cache: AnswerCache, sql: string, width = TYPE_WIDTH, version?: string): Promise<LiveResult> {
+/** The statement's types; with `version`, the Postgres version it is analyzed on, its descriptor and Rust types too. */
+export async function analyzeStatement(engine: LiveEngine, io: EngineIo, cache: AnswerCache, sql: string, width = TYPE_WIDTH, version?: string): Promise<LiveResult> {
   const t = performance.now();
   let lexed;
   try {
-    lexed = engine.lex(sql, 'postgres');
+    lexed = engine.core.lex(sql, 'postgres');
   } catch {}
   const options = { width };
   try {
-    const analysis = enumValuesAsObjects(await engine.analyze(sql, 'postgres', io, cache));
+    const analysis = enumValuesAsObjects(await engine.core.analyze(sql, 'postgres', io, cache));
     const result: LiveResult = playResult(sql, 'postgres', { analysis, lexed }, { ...options, ms: performance.now() - t });
-    if (version !== undefined && !result.diagnostics.length) result.descriptor = descriptor(sql, 'postgres', version, analysis);
+    if (version !== undefined && !result.diagnostics.length) {
+      result.descriptor = descriptor(sql, 'postgres', version, analysis);
+      if (SHOW_RUST && engine.rust) result.rust = engine.rust(analysis);
+    }
     return result;
   } catch (e) {
     return playResult(sql, 'postgres', { error: e as Error }, { ...options, ms: performance.now() - t });

@@ -161,6 +161,8 @@ export interface ComponentExports {
   call(request: string): string;
   /** The answer to a request on a connection the engine opens itself: `open`, `run`, `query`, `describe`, `forget`, `close`. */
   serve(request: string): string;
+  /** An analysis's Rust types, as the docs show them; it throws the message `#[reylo::query]` fails with. A build from before the export has none. */
+  rust?(analysis: string): { params: string; returns: string };
 }
 
 /** The transpiled component's `instantiate`, as `jco transpile --instantiation sync` writes it. */

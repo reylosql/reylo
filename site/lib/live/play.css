@@ -536,7 +536,8 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   }
 }
 
-#nd-page.play .play-json-note {
+#nd-page.play .play-json-note,
+#nd-page.play .play-rust-error {
   margin: 16px 0 0;
   font-size: 12px;
   line-height: 18px;
