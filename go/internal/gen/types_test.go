@@ -95,3 +95,43 @@ func TestInDocument(t *testing.T) {
 		}
 	}
 }
+
+// TestSchemaType types each JSON value by the JSON Schema the engine writes for it: a document's
+// values as their database writes them, a text's values as an enum.
+func TestSchemaType(t *testing.T) {
+	for _, c := range []struct {
+		target target
+		schema string
+		want   string
+	}{
+		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]}`, "JSONFloat"},
+		{pgx, `{"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}`, "pgtype.Numeric"},
+		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
+		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
+		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
+		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
+		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
+		{sqlLib, `{"type": "integer", "minimum": -170141183460469231731687303715884105728, "maximum": 170141183460469231731687303715884105727}`, "json.Number"},
+		{pgx, `{"type": "string", "format": "hex"}`, "JSONBytes"},
+		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
+		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
+		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},
+		{pgx, `{"type": "string", "enum": ["admin", "member"]}`, "QC"},
+		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},
+		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
+		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
+		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
+	} {
+		p := newPkg("db", c.target)
+		p.dialect = "postgres"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.goType(&Type{Kind: "json", Schema: []byte(c.schema)}, place{name: "c", where: `column "c"`})
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s %s: got %q, want %q", c.target, c.schema, got, c.want)
+		}
+	}
+}
