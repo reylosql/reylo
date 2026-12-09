@@ -12307,6 +12307,48 @@ async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
     forget(&url).await;
 }
 
+/// A history in a schema of the project's, as 0.11.0 made it and a `search_path` may: a reset drops it
+/// with the schema, and so does dev, rewinding the migration that made the schema, and the migrations
+/// make it again where a new database's goes. A push, which keeps the history, drops no such schema.
+#[tokio::test(flavor = "current_thread")]
+async fn a_history_in_a_schema_of_the_projects_goes_with_it() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    let v1 = "create schema brain; create table brain.notes (id integer primary key);";
+    p.schema(v1);
+    p.file("20261209100000_brain.sql", v1);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into brain.notes values (1); alter table __reylo_migrations set schema brain").await;
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"Dropped [^\n]*brain\.notes \(1 row\)[^\n]* and cleared the migration history");
+    assert_has!(&out, r"✓ 20261209100000_brain\.sql +applied");
+    assert_eq!(p.history().await, ["20261209100000_brain.sql"]);
+    assert!(p.rows("select 1 from brain.notes").await.is_empty());
+    // Dev, rewinding the migration that made the schema once it changed.
+    p.exec("alter table __reylo_migrations set schema brain").await;
+    let v2 = "create schema brain; create table brain.notes (id integer primary key, body text);";
+    p.schema(v2);
+    p.file("20261209100000_brain.sql", v2);
+    p.output();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"↺ 20261209100000_brain\.sql");
+    assert_has!(&out, r"✓ 20261209100000_brain\.sql +applied");
+    assert_eq!(p.history().await, ["20261209100000_brain.sql"]);
+    assert!(p.rows("select body from brain.notes").await.is_empty());
+    // A push that would drop it refuses, and changes nothing.
+    p.exec("alter table __reylo_migrations set schema brain").await;
+    p.schema("create schema other; create table other.notes (id integer primary key);");
+    p.output();
+    assert_eq!(p.db_push_with(&reylo_migrate::Push { force: true, ..Default::default() }).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"cannot drop schema brain because other objects depend on it");
+    assert_eq!(p.rows("select name from brain.__reylo_migrations").await.len(), 1);
+    assert!(p.try_rows("select 1 from other.notes").await.is_err());
+    forget(&url).await;
+}
+
 /// What of the project's uses a table in a schema the project file excludes, a type there (an
 /// extension's, which goes with the schema, or an array of a left-out table's rows), or a function it
 /// excludes: a view, a column, a domain, a trigger, a default.

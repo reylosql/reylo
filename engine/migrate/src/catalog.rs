@@ -334,7 +334,8 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
 
 /// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
 /// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
-/// them, and the migrations make it again, which it refuses while it stands.
+/// them, and the migrations make it again, which it refuses while it stands. Reylo's own history is
+/// none of them: a reset drops it with its schema, and the migrations make it again.
 #[cfg(feature = "cli")]
 pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres {
@@ -344,7 +345,7 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
     let rows = db
         .rows(&format!(
             "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
-              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {})
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')))
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
             not_extension("pg_namespace", "n"),
