@@ -1338,9 +1338,11 @@ impl Type {
                 format!("{}{{ {} }}", self.label.clone().unwrap_or_default(), fields.join(", "))
             }
             Kind::Table(t) => format!("{}{{ {} }}", t.cardinality.as_str(), t.columns.iter().map(field_short).collect::<Vec<_>>().join(", ")),
-            Kind::Json(j) => match (&j.content, self.schema()) {
-                (Some(content), _) => format!("{} {}", label(), slot_short(content)),
-                (None, Some(schema)) => format!("{} {}", label(), schema),
+            // A JSON value as its schema describes it, which an analysis writes; else, while the engine
+            // analyzes, its own reading of what a statement built.
+            Kind::Json(j) => match (self.schema(), &j.content) {
+                (Some(schema), _) => format!("{} {}", label(), crate::schema::short(&schema)),
+                (None, Some(content)) => format!("{} {}", label(), slot_short(content)),
                 (None, None) => label(),
             },
             Kind::Union(u) | Kind::Intersection(u) => {

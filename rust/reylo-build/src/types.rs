@@ -605,13 +605,12 @@ impl Types {
         reference
     }
 
-    /// A JSON column: the shape the statement built, field by field, or the values the JSON Schema
-    /// a CHECK holds it to admits, else any JSON.
+    /// A JSON column: the values its JSON Schema admits, the JSON a statement built as its database
+    /// writes it or what a CHECK holds it to, else any JSON.
     fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &str) -> syn::Result<TokenStream2> {
-        let ty = match (&j.content, &j.schema) {
-            (Some(content), _) => Some(self.json_value(&content.ty, content.nullable, label)?),
-            (None, Some(schema)) => self.schema_value(schema, label)?,
-            (None, None) => None,
+        let ty = match &j.schema {
+            Some(schema) => self.schema_value(schema, label)?,
+            None => None,
         };
         Ok(match ty {
             Some(ty) => quote!(::reylo::sqlx::types::Json<#ty>),
@@ -657,7 +656,11 @@ impl Types {
                 }
             }
             SchemaMember::Kind("string", _) => Some(quote!(::std::string::String)),
-            SchemaMember::Kind("integer", _) => Some(quote!(i64)),
+            SchemaMember::Kind("integer", m) => Some(integer_type(m)),
+            // serde_json reads a number with a fraction as an f64, which rounds a decimal.
+            SchemaMember::Kind("number", m) if m.get("format").and_then(|f| f.as_str()) == Some("decimal") => {
+                return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
+            }
             SchemaMember::Kind("number", _) => Some(quote!(f64)),
             SchemaMember::Kind("boolean", _) => Some(quote!(bool)),
             // A tuple has no one element type.
@@ -729,75 +732,6 @@ impl Types {
         Ok(Some(quote!(#ident)))
     }
 
-    /// A value inside a JSON document, typed by the SQL value the database wrote it from, as serde
-    /// reads the JSON: a number as the integer or float it is, and a date, a time, a uuid or bytes
-    /// as the text the database writes for it.
-    fn json_value(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<TokenStream2> {
-        // A value the database writes as its text inside a document, where its kind would say
-        // otherwise: on Postgres a geometric type, a bit string, a network address, an oid, a vector
-        // and each type with no cast to JSON (engine/core, `postgres_text_in_json`); on MySQL a BIT,
-        // whose bytes it writes as their base64, as any bytes.
-        let text = match self.dialect {
-            Dialect::Postgres => reylo_engine_core::schema::postgres_text_in_json(t),
-            Dialect::Mysql => matches!(t.kind, Kind::Array(_)) && t.label.as_deref().map(bare) == Some("bit"),
-            Dialect::Sqlite => false,
-        };
-        let ty = match &t.kind {
-            _ if text => quote!(::std::string::String),
-            Kind::Boolean(_) => quote!(bool),
-            Kind::Integer(i) => match (i.bits, i.unsigned) {
-                (b, false) if b <= 8 => quote!(i8),
-                (b, false) if b <= 16 => quote!(i16),
-                (b, false) if b <= 32 => quote!(i32),
-                (b, false) if b <= 64 => quote!(i64),
-                (b, true) if b <= 8 => quote!(u8),
-                (b, true) if b <= 16 => quote!(u16),
-                (b, true) if b <= 32 => quote!(u32),
-                (b, true) if b <= 64 => quote!(u64),
-                _ => quote!(::reylo::serde_json::Number),
-            },
-            Kind::Float(_) => quote!(f64),
-            // A SQLite INTEGER that may be a REAL, which SQLite keeps outside a STRICT table: the
-            // i64 its declared type names, as outside a document, where a REAL is an error when
-            // the row is read.
-            Kind::Union(_) if self.dialect == Dialect::Sqlite && t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Integer) => quote!(i64),
-            // serde_json reads a number with a fraction as an f64, which rounds a decimal.
-            Kind::Decimal(_) => return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`"))),
-            Kind::Text(_) | Kind::Uuid(_) | Kind::Bytes(_) | Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) => quote!(::std::string::String),
-            Kind::Enum(e) => return self.json_value(&e.ty, nullable, label),
-            Kind::Array(a) => {
-                let element = self.json_value(&a.element.ty, a.element.nullable, &format!("{label}_item"))?;
-                quote!(::std::vec::Vec<#element>)
-            }
-            Kind::Struct(r) => {
-                let base = names::type_name(label);
-                let ident = self.name(base.clone(), format!("{base}Object"));
-                let mut fields = Vec::new();
-                for f in &r.fields {
-                    let key = f.name.clone();
-                    let field = crate::field_ident(&key, self.span)?;
-                    let inner = self.json_value(&f.ty, f.nullable || f.optional, &format!("{label}_{key}"))?;
-                    // A key the object may leave out reads as None.
-                    let default = f.optional.then(|| quote!(#[serde(default)]));
-                    fields.push(quote!(#default #[serde(rename = #key)] pub #field: #inner));
-                }
-                self.items.push(quote!(
-                    #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::reylo::serde::Serialize, ::reylo::serde::Deserialize)]
-                    #[serde(crate = "::reylo::serde")]
-                    pub struct #ident { #(#fields,)* }
-                ));
-                quote!(#ident)
-            }
-            Kind::Json(inner) => match (&inner.content, &inner.schema) {
-                (Some(content), _) => self.json_value(&content.ty, content.nullable, label)?,
-                (None, Some(schema)) => self.schema_value(schema, label)?.unwrap_or_else(|| quote!(::reylo::serde_json::Value)),
-                (None, None) => quote!(::reylo::serde_json::Value),
-            },
-            _ => quote!(::reylo::serde_json::Value),
-        };
-        Ok(if nullable { quote!(::core::option::Option<#ty>) } else { ty })
-    }
-
     fn decimal(&self, label: &str) -> syn::Result<TokenStream2> {
         match self.options.decimals {
             Some(Decimals::RustDecimal) => Ok(quote!(::reylo::sqlx::types::Decimal)),
@@ -853,6 +787,28 @@ enum SchemaMember<'a> {
 
 /// The kinds `schema` admits, an `anyOf`'s and a `type` list's each one, into `members`, and
 /// whether it admits null into `null`.
+/// The Rust integer of the values an integer's JSON Schema admits: the narrowest that holds its
+/// bounds, which the engine writes for an integer inside a document; `i64` where it names none, as
+/// a CHECK's schema doesn't; and a JSON number past 64 bits.
+fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 {
+    let bound = |key: &str| m.get(key).and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+    let (Some(min), Some(max)) = (bound("minimum"), bound("maximum")) else {
+        return if m.contains_key("minimum") || m.contains_key("maximum") { quote!(::reylo::serde_json::Number) } else { quote!(i64) };
+    };
+    let fits = |lo: i128, hi: i128| lo <= min && max <= hi;
+    match () {
+        _ if fits(0, u8::MAX.into()) && min >= 0 && max > i8::MAX.into() => quote!(u8),
+        _ if fits(i8::MIN.into(), i8::MAX.into()) => quote!(i8),
+        _ if min >= 0 && fits(0, u16::MAX.into()) && max > i16::MAX.into() => quote!(u16),
+        _ if fits(i16::MIN.into(), i16::MAX.into()) => quote!(i16),
+        _ if min >= 0 && fits(0, u32::MAX.into()) && max > i32::MAX.into() => quote!(u32),
+        _ if fits(i32::MIN.into(), i32::MAX.into()) => quote!(i32),
+        _ if min >= 0 && fits(0, u64::MAX.into()) && max > i64::MAX.into() => quote!(u64),
+        _ if fits(i64::MIN.into(), i64::MAX.into()) => quote!(i64),
+        _ => quote!(::reylo::serde_json::Number),
+    }
+}
+
 fn schema_members<'a>(schema: &'a serde_json::Value, members: &mut Vec<SchemaMember<'a>>, null: &mut bool) {
     let serde_json::Value::Object(m) = schema else {
         // `false` admits nothing, and `true` anything.

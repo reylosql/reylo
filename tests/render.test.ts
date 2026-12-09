@@ -338,7 +338,7 @@ test("a JSON value nothing constrains is any JSON value, Json, and so is a value
   assert.equal(orNull("string"), "string | null");
   assert.equal(renderType(array(pg("jsonb"))), "Json[]");
   assert.equal(renderType(checked({ type: "array", items: {} })), "Json[]");
-  assert.equal(renderType(checked(object({ k: {}, n: {}, s: { type: ["string", "null"] }, mystery: { description: "pg type mystery" } }))), "{ k: Json; n: Json; s: string | null; mystery: Json }");
+  assert.equal(renderType(checked(object({ k: {}, n: {}, s: { type: ["string", "null"] }, mystery: { $comment: "pg type mystery" } }))), "{ k: Json; n: Json; s: string | null; mystery: Json }");
   // Outside JSON, a value nothing types may be any value: SQLite's json_extract, a column with no declared type.
   assert.equal(renderType({ kind: "unknown" }, "sqlite"), "unknown");
 });
