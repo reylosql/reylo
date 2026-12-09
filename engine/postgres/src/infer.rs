@@ -345,7 +345,8 @@ pub(crate) fn untested(s: &SelectStmt, trust: &Trust, level: Option<&Level>) -> 
     fn walk(v: &serde_json::Value, inside: bool, trust: &Trust, level: Option<&Level>) -> bool {
         match v {
             serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
-                "SubLink" => walk(child, true, trust, level),
+                // A sublink's test (`count(*) in (…)`) belongs to this query; only its subquery is nested.
+                "SubLink" => child.as_object().is_some_and(|sub| sub.iter().any(|(k, c)| walk(c, inside || k != "testexpr", trust, level))),
                 "FuncCall" => {
                     let windowed = child.get("over").is_some_and(|o| !o.is_null());
                     (!windowed && may_aggregate(child, trust) && (!inside || level.is_none_or(|l| l.may_read(child)))) || walk(child, inside, trust, level)

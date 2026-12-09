@@ -21,4 +21,5 @@ order_by_json_arrayagg.sql: many () -> { x: text(¬NUL)? }
 qualified_count.sql: many () -> { x: text(¬NUL)? }
 scalar_having.sql: many () -> { x: text(¬NUL)? }
 scalar_json_arrayagg.sql: many () -> { x: text(¬NUL)? }
+sublink_test_count.sql: many () -> { v: text(¬NUL)?, b: bool? }
 user_aggregate_lateral.sql: many () -> { x: text(¬NUL)? }
