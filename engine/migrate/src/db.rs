@@ -1917,10 +1917,13 @@ pub(crate) async fn mark_platform_names(db: &mut Db, settings: &[String]) {
     }
 }
 
-/// The target's privileges on `schemas`, as the grants that make them, its owner's own left out.
+/// The target's privileges on `schemas`, as the statements that make them the target's alone: what a
+/// new database grants PUBLIC on one (template0's `public` grants it USAGE, and CREATE before
+/// Postgres 15) taken back, then the target's grants, its owner's own left out.
 async fn schema_grants(target: &mut Db, schemas: &[String]) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     for schema in schemas {
+        out.push(format!("revoke all on schema {} from public", ident(schema)));
         let rows = target
             .rows(&format!(
                 "select format('grant %s on schema %I to %s%s', x.privilege_type, n.nspname, case when x.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(x.grantee)) end, case when x.is_grantable then ' with grant option' else '' end) as g
@@ -2494,11 +2497,6 @@ impl Server {
             }
             for (_, schema) in owned.extensions.iter().filter(|(e, s)| owned.role.is_some() && !leave.contains(&e.to_lowercase()) && !platform_schema(s) && s != "pg_catalog") {
                 let _ = db.exec(&format!("create schema if not exists {}", ident(schema))).await;
-            }
-            // `public` as the target has it: template0's grant to PUBLIC first taken back, since the
-            // target's may lack it (revoked in the template it was made from), then the target's grants.
-            if *copy_schema_grants {
-                let _ = db.exec("revoke all on schema public from public").await;
             }
             for statement in if *copy_schema_grants { schema_grants.iter() } else { platform_schema_grants.iter() } {
                 let _ = db.exec(statement).await;

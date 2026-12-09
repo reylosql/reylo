@@ -8360,9 +8360,9 @@ mod adversarial {
         assert_has!(out, r"✗ This database was changed outside its migrations\n    create table reylo_from_template1 \(");
     }
 
-    /// A database made from a template1 whose `public` grants nothing to PUBLIC, as hardening
-    /// revokes it, is no drift: each shadow, a copy of template0, takes back template0's grant before
-    /// it is given the target's.
+    /// A database whose `public` grants nothing to PUBLIC, as one made from a template1 hardened that
+    /// way has it (revoked here on the database itself, which is the same), is no drift: each shadow,
+    /// a copy of template0, takes back template0's grant before it is given the target's.
     pub async fn a_public_schema_that_grants_nothing_to_public_is_no_drift(mut p: P) {
         p.exec("revoke all on schema public from public").await;
         p.file("20261027100000_t.sql", "create table t (id int);");
