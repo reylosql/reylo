@@ -154,10 +154,31 @@ test("a MySQL SET is a Set of its members on mysql2 and mariadb, and a parameter
       // MySQL compares a SET with the text as it is written, so a parameter is written in the column's order.
       assert.deepEqual(await select.run(client, { tags: new Set(["c", "a"]) }), [{ id: 1, tags: new Set(["a", "c"]) }]);
       assert.deepEqual(await select.run(client, { tags: new Set() }), [{ id: 2, tags: new Set() }]);
+      // An array is refused before the statement runs: a comparison would match no row, and an insert store none.
+      const array = /Parameter "tags" is a SET, which takes a Set of its members, as `\.run\(\)` returns one; got an array/;
+      await assert.rejects(select.run(client, { tags: ["a", "c"] }), array);
+      await assert.rejects(insert.run(client, { id: 3, tags: ["a"] }), array);
     }
+    assert.deepEqual(await select.run(mysql2, { tags: new Set(["a"]) }), []);
   } finally {
     await mysql2.end();
     await mariadb.end();
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
+test("under js.codecs.set: Array, a SET parameter takes an array of its members", { skip: mysqlLive, timeout: 60_000 }, async () => {
+  const own = await mysqlDatabase("reylo_records_set_array", "create table tagged (id int primary key, tags set('a','b','c') not null)");
+  const root = project(own.url, "js:\n  codecs:\n    set: Array\n", ["mysql2"]);
+  const mysql2 = await driver("mysql2/promise").createConnection(own.url);
+  try {
+    const insert = await built(root, "insert_tagged", "insert into tagged (id, tags) values (:id, :tags)");
+    const select = await built(root, "get_tagged", "select id, tags from tagged where tags = :tags");
+    await insert.run(mysql2, { id: 1, tags: ["c", "a"] });
+    assert.deepEqual(await select.run(mysql2, { tags: ["c", "a"] }), [{ id: 1, tags: ["a", "c"] }]);
+  } finally {
+    await mysql2.end();
     for (const session of Session.opened()) await session.close();
     await own.drop();
   }
