@@ -2196,8 +2196,14 @@ impl Analyzer<'_> {
         let numbers = all_non_null && args.iter().all(|a| matches!(scalar_name(&a.ty), Some("integer" | "int8" | "real" | LAX | "number")));
         match name {
             // An argument after one that is never NULL is never reached: `coalesce((select
-            // json_group_array(…) …), '[]')` is the array.
-            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(args)).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) },
+            // json_group_array(…) …), '[]')` is the array. A parameter it reaches is bound as the
+            // type every other argument gives it, reached or not, so then the value is of any of
+            // them: `coalesce(NULL + 1.5, :p, cast(:q as numeric))` hands back :p as its NUMERIC.
+            "coalesce" | "ifnull" => {
+                let reached = reached(args);
+                let over = if n.args.iter().zip(reached).any(|(e, _)| e.op == "variable") { args } else { reached };
+                Fact { ty: values_type(&n.args.iter().zip(over).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) }
+            }
             "nullif" => Fact { ty: first.ty.clone(), non_null: false },
             // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
             // an even count of arguments.
@@ -5704,6 +5710,17 @@ mod tests {
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_parameter_coalesce_reaches_is_of_the_type_every_other_argument_gives_it() {
+        // `:p` is bound as the NUMERIC `cast(:q as numeric)` gives it, though no NULL lets
+        // coalesce reach that far: the value it hands back may be an INTEGER.
+        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        assert_eq!(a.columns[0].ty.label.as_deref(), Some("NUMERIC"), "{:?}", a.columns[0].ty);
+        // With no parameter, what comes after a value never NULL is never reached.
+        let b = analyzed("select coalesce(1.5 + null, 2.5, cast(:q as numeric)) as c from users");
+        assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
     }
 
     #[test]
