@@ -3808,6 +3808,8 @@ async fn init_on_an_empty_database_writes_an_empty_schema_and_lock(mut p: P) {
 
 async fn new_starts_the_lock_with_a_projects_first_migration(mut p: P) {
     let int = p.t.int;
+    // The commands alone write the lock, never the harness.
+    p.strict = true;
     let lock = p.dir.join(reylo_migrate::lock::LOCK);
     // A project begun from schema.sql: its first migration writes the lock, empty, and dev fills it.
     p.schema(&format!("create table a (id {int});"));
