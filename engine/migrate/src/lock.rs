@@ -169,9 +169,9 @@ pub fn schema_sum(last: &str, sql: &str) -> String {
 /// (`'…'`, `"…"`, `` `…` ``, and Postgres's `$tag$…$tag$`) and MySQL's `/*! … */` are kept as
 /// written, and so is everything after a string, a comment, a `--` or a `#` that the databases
 /// read differently, or a comment that never ends, so that text one of them runs is never dropped
-/// as a comment. A byte order mark that opens the text is no part of it ([`crate::commands::without_mark`]).
+/// as a comment.
 pub fn canonical(sql: &str) -> String {
-    let b: Vec<char> = crate::commands::without_mark(sql).chars().collect();
+    let b: Vec<char> = sql.chars().collect();
     let mut out = String::new();
     let mut space = false;
     let mut k = 0;

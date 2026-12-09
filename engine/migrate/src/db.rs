@@ -702,6 +702,13 @@ pub(crate) async fn open_mysql(url: &str) -> Result<mysql_async::Conn, Error> {
     reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(|failure| Error::new(failure.to_string()))
 }
 
+/// A script without the byte order mark an editor may open a file with, which is no part of its
+/// SQL: Postgres and MySQL read it as part of the first word, and refuse the statement. The file's
+/// text keeps it, as the lock's checksum and the history read it, so that a checksum never moves.
+fn unmarked(sql: &str) -> &str {
+    sql.strip_prefix('\u{feff}').unwrap_or(sql)
+}
+
 impl Db {
     #[cfg(feature = "cli")]
     pub async fn connect(url: &str, base: &Path) -> Result<Db, Error> {
@@ -895,6 +902,7 @@ impl Db {
 
     /// Runs `sql` as written: one statement or several.
     pub async fn exec(&mut self, sql: &str) -> Result<(), Error> {
+        let sql = unmarked(sql);
         match self {
             Db::Host(session) => session.exec(sql).await,
             #[cfg(feature = "cli")]
@@ -916,6 +924,7 @@ impl Db {
     /// one query reads them as one batch; on SQL Server one batch at a time, as its `GO` lines part
     /// them, and as many times as a `GO` line's count says; elsewhere as written.
     pub async fn script(&mut self, sql: &str) -> Result<(), Error> {
+        let sql = unmarked(sql);
         if self.dialect() == Dialect::Sqlserver {
             for (batch, count) in crate::sql::batch_runs(sql) {
                 for _ in 0..count {
@@ -1001,6 +1010,7 @@ impl Db {
     /// own reading ends each statement.
     #[cfg(feature = "cli")]
     pub async fn script_tables(&mut self, sql: &str, keep: usize) -> Result<Vec<Table>, Error> {
+        let sql = unmarked(sql);
         if let Db::Host(session) = self {
             // Each statement in turn, where the host says what each returns, as Turso's engine does.
             let mut tables = Vec::new();
@@ -1115,6 +1125,7 @@ impl Db {
     /// (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`, SQL Server's `lock_timeout`) from any
     /// other failure: it changed nothing, so the file can run again ([`failed`]).
     pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
+        let sql = unmarked(sql);
         match self {
             #[cfg(feature = "cli")]
             Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| failed(pg_error(e), Dialect::Postgres)),

@@ -47,11 +47,6 @@
       "why": "A `[...]` whose quotes close inside it reads as a subscript does.",
       "sql": "select data['key'],  arr[1] -- c\nfrom t",
       "canonical": "select data['key'], arr[1] from t"
-    },
-    {
-      "why": "A byte order mark that opens the text is no part of it, as the migrations read their files; one inside quotes is kept.",
-      "sql": "\ufeffcreate table t (id int, s text default '\ufeff'); -- x\n",
-      "canonical": "create table t (id int, s text default '\ufeff');"
     }
   ],
   "same": [
