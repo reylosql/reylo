@@ -26,7 +26,7 @@ import (
 
 // Version is the reylo release this module runs, which is reylo's own version: scripts/build.ts
 // refuses a checkout where it differs from package.json's.
-const Version = "0.11.0"
+const Version = "0.11.1"
 
 const releases = "https://github.com/reylosql/reylo/releases/download"
 
