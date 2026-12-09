@@ -15,3 +15,4 @@ other_path.sql: many () -> { n: text? }
 rollup.sql: many () -> { n: text?, c: bigint }
 sum.sql: many () -> { s: bigint }
 window_key_aggregate.sql: many () -> { s: bigint?, r: bigint }
+window_key_flag.sql: many () -> { z: boolean, r: bigint }
