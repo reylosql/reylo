@@ -4432,10 +4432,13 @@ impl Scope {
     /// USING or NATURAL join merges: the merged column is the left side's under a LEFT JOIN and
     /// `coalesce` of both under a FULL one, so a test of it proves nothing of a side's own. A test
     /// of a side's column does prove the merged one, which is NULL only where both sides are,
-    /// unless the merged column may be that side's converted through a user's cast function.
+    /// unless the merged column may be that side's converted through a user's cast function. A
+    /// column qualified by no item of this SELECT is a query's around it, which this WHERE tests
+    /// in no row a query that aggregates with no GROUP BY returns over no rows
+    /// ([`Reader::reads_this_from`]).
     fn same_column(&self, tested: &[String], read: &[String]) -> bool {
         if tested == read {
-            return true;
+            return tested.len() != 2 || self.names.contains(&tested[0]);
         }
         let (bare, qualified) = match (tested.len(), read.len()) {
             (1, 2) if self.natural || self.using.contains(&tested[0]) => return false,
@@ -4513,7 +4516,7 @@ impl Reader<'_> {
             // Another expression than a column, where it is one value wherever the row computes
             // it and the claim rests on built-ins alone.
             if let Some(expr) = &strict.expr {
-                let one_value = self.trust.immutable.as_ref().is_some_and(|immutable| immutable.holds(expr, group));
+                let one_value = self.trust.immutable.as_ref().is_some_and(|immutable| immutable.holds(expr, group)) && self.reads_this_from(expr);
                 if one_value && !strict.calls.iter().any(|c| self.trust.call_checked(c)) {
                     out.push(Narrowing { column: Vec::new(), expr: Some(written(expr)), checks: Vec::new() });
                 }
@@ -4539,6 +4542,34 @@ impl Reader<'_> {
             out.push(Narrowing { column: strict.column, expr: None, checks });
         }
         out
+    }
+
+    /// Whether an expression reads a column of the FROM the reader stands in: qualified by one of
+    /// its items, or bare and lacking from none for certain. A query that aggregates with no GROUP
+    /// BY returns its one row over no rows, which its WHERE never tested, and only its aggregates
+    /// may read its FROM: what reads it outside them is a row the WHERE passed, and what reads
+    /// only constants or a query around it is not.
+    fn reads_this_from(&self, expr: &Node) -> bool {
+        let Some(level) = self.scope.as_ref().and_then(|scope| scope.last()) else { return false };
+        fn walk(v: &serde_json::Value, level: &Level) -> bool {
+            match v {
+                serde_json::Value::Object(map) => map.iter().any(|(key, child)| match key.as_str() {
+                    "SubLink" => false,
+                    "ColumnRef" => {
+                        let fields: Vec<&str> = child.get("fields").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|f| f.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
+                        match fields.as_slice() {
+                            [column] => !level.lacks(column),
+                            [item, _] => level.names(item) == Some(true),
+                            _ => false,
+                        }
+                    }
+                    _ => walk(child, level),
+                }),
+                serde_json::Value::Array(items) => items.iter().any(|i| walk(i, level)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(expr).is_ok_and(|tree| walk(&tree, level))
     }
 
     /// An operand of a check that stands apart from any call the reader builds: what the SQL says

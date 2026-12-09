@@ -226,7 +226,7 @@ pub fn tested(q: &Query) -> Vec<usize> {
         .filter(|(_, item)| match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match column(e) {
                 Some(read) => strict.iter().any(|t| same_column(t, &read)),
-                None => one_value(e) && tested_exprs.iter().any(|t| strip(t) == strip(e)),
+                None => one_value(e) && reads_column(e) && tested_exprs.iter().any(|t| strip(t) == strip(e)),
             },
             _ => false,
         })
@@ -251,6 +251,24 @@ fn one_value(e: &Expr) -> bool {
         Expr::Between { expr, low, high, .. } => one_value(expr) && one_value(low) && one_value(high),
         Expr::Case { operand, conditions, else_result, .. } => {
             operand.as_deref().is_none_or(one_value) && conditions.iter().all(|c| one_value(&c.condition) && one_value(&c.result)) && else_result.as_deref().is_none_or(one_value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression [`one_value`] reads reads a column. A query that aggregates with no GROUP
+/// BY returns its one row over no rows, which the WHERE never tested, and only its aggregates may
+/// read its FROM: an expression of constants alone is no value of a row the WHERE passed.
+fn reads_column(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) | Expr::Cast { expr: inner, .. } | Expr::Collate { expr: inner, .. } => reads_column(inner),
+        Expr::BinaryOp { left, right, .. } => reads_column(left) || reads_column(right),
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => reads_column(expr) || reads_column(pattern),
+        Expr::InList { expr, list, .. } => reads_column(expr) || list.iter().any(reads_column),
+        Expr::Between { expr, low, high, .. } => reads_column(expr) || reads_column(low) || reads_column(high),
+        Expr::Case { operand, conditions, else_result, .. } => {
+            operand.as_deref().is_some_and(reads_column) || conditions.iter().any(|c| reads_column(&c.condition) || reads_column(&c.result)) || else_result.as_deref().is_some_and(reads_column)
         }
         _ => false,
     }

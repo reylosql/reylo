@@ -2727,7 +2727,8 @@ impl Analyzer<'_> {
     }
 
     /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
-    /// ([`written`]), that read the arm's own FROM items alone, as [`level_of`] narrows columns,
+    /// ([`written`]), that read the arm's own FROM items, and nothing else, as [`level_of`] narrows
+    /// columns: one that reads only constants is no value of a row the WHERE passed,
     /// and call nothing that may give one row two values ([`Self::calls_volatile`]). An arm around
     /// this one reads the expression in rows the WHERE never tested, as an aggregate's one row
     /// over none. An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after
@@ -2739,7 +2740,7 @@ impl Analyzer<'_> {
             .into_iter()
             .filter(|t| !t.outer_on && !(t.inner_on && extended))
             .flat_map(|t| strict_all(t, self.extras))
-            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| read.iter().all(|c| own.contains(c))))
+            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| !read.is_empty() && read.iter().all(|c| own.contains(c))))
             .filter_map(written)
             .collect()
     }
