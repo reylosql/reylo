@@ -57,6 +57,18 @@ export function reyloImport(...types: string[]): string {
   return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";`;
 }
 
+/**
+ * A module's parameters, row and cardinality, read back from the text `queryModuleAt` writes, which
+ * the docs site shows beside a statement: here beside the writer, so the two change together.
+ * Undefined where the text is no such module.
+ */
+export function readQueryModule(text: string): { params: string; row: string; cardinality: string } | undefined {
+  const params = /^export type Params = (.*);$/m.exec(text)?.[1];
+  const row = /^export type Row = (.*);$/m.exec(text)?.[1];
+  const cardinality = /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", [\s\S]*?> & QueryColumns<Row>/m.exec(text)?.[1];
+  return params === undefined || row === undefined || cardinality === undefined ? undefined : { params, row, cardinality };
+}
+
 export type QueryModule = {
   /** The `.sql` file's path or name, whose stem names the query (`queryName`). */
   fileName: string;
