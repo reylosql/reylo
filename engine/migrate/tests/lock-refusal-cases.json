@@ -110,7 +110,7 @@
       },
       "refusal": [
         "A newer Reylo wrote reylo/reylo.lock",
-        "  Its format is version 99, and Reylo {reylo} reads up to version 1.",
+        "  Its format is version 99, and Reylo {reylo} reads up to version 2.",
         "  Upgrade Reylo to read it."
       ]
     },

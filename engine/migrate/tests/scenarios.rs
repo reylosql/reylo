@@ -5183,11 +5183,11 @@ async fn a_lock_a_newer_reylo_wrote_is_refused_and_kept() {
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.file("20261027110000_b.sql", "create table b (id integer);");
     let lock = p.dir.join(reylo_migrate::lock::LOCK);
-    let newer = "version: 2\nmigrations:\n  - name: 20261027100000_a.sql\n    checksum: 0123abcd\n  - name: 20261027110000_b.sql\n    checksum: 4567cdef\n    after: 20261027100000_a.sql\n";
+    let newer = "version: 3\nmigrations:\n  - name: 20261027100000_a.sql\n    checksum: 0123abcd\n  - name: 20261027110000_b.sql\n    checksum: 4567cdef\n    after: 20261027100000_a.sql\n";
     std::fs::write(&lock, newer).unwrap();
     p.output();
     assert_eq!(p.migrate().await, 1);
-    assert_has!(p.output(), r"✗ A newer Reylo wrote \S*reylo\.lock[\s\S]*Its format is version 2, and Reylo \S+ reads up to version 1\.[\s\S]*Upgrade Reylo to read it\.");
+    assert_has!(p.output(), r"✗ A newer Reylo wrote \S*reylo\.lock[\s\S]*Its format is version 3, and Reylo \S+ reads up to version 2\.[\s\S]*Upgrade Reylo to read it\.");
     assert_eq!(p.status().await, 1);
     assert_has!(p.output(), r"✗ A newer Reylo wrote");
     assert_eq!(p.dev().await, 1);
@@ -11468,7 +11468,8 @@ create trigger kids_note after insert on kids begin update parents set name = na
         assert_has!(refused.clone(), r"This database holds 2 of Reylo's history tables");
         assert_has!(refused.clone(), r"In public\.__reylo_migrations, 1 migration ran, at [^\n,]+\n");
         assert_has!(refused.clone(), r"In private\.__reylo_migrations, 1 migration ran, at [^\n]+, and 1 started");
-        assert_has!(refused, r"Keep one table holding each migration's row from any of them, its run over its start, and drop the others");
+        assert_has!(refused.clone(), r"Where another project keeps one of them, give each project a database of its own");
+        assert_has!(refused, r"Else keep one table holding each migration's row from any of them, its run over its start, and drop the others");
         p.exec("insert into public.__reylo_migrations select * from private.__reylo_migrations on conflict (name) do update set applied_at = coalesce(__reylo_migrations.applied_at, excluded.applied_at); drop table private.__reylo_migrations").await;
         assert_eq!(p.status().await, 0, "{}", p.peek());
         assert_eq!(p.dev().await, 0, "{}", p.peek());
@@ -12679,3 +12680,48 @@ for_each_dialect!(
     a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses,
     a_first_deploys_sqlite_file_is_left_to_the_command,
 );
+
+/// On Postgres, a project 0.11.0 deployed scoped to the schemas its migrations used deploys again
+/// owning the whole database: its history is found where 0.11.0 made it, the fingerprint that
+/// version took in those schemas alone is stored again rather than compared, and the next lock
+/// development writes is version 1.
+#[tokio::test(flavor = "current_thread")]
+async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let Some(prod) = P::new(Dialect::Postgres).await else { return };
+    let dev = p.url.clone();
+    p.linear();
+    let app = "create schema app;\ncreate table app.t (id integer primary key);";
+    p.schema(app);
+    p.file("20261201000000_app.sql", app);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    // As 0.11.0 left it: the history in the project's schema, with the schemas each run kept and a
+    // fingerprint taken in them alone, an extension outside them, and a lock of version 2.
+    prod.exec("alter table __reylo_migrations set schema app; alter table app.__reylo_migrations add column schemas text; update app.__reylo_migrations set schemas = '[\"app\"]', fingerprint = 'reader23:18:0123'; create schema extensions; create extension pgcrypto with schema extensions;").await;
+    let path = p.dir.join(reylo_migrate::lock::LOCK);
+    let lock = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, lock.replace("version: 1\n", "version: 2\nschemas: [app]\n")).unwrap();
+    p.output();
+    p.status().await;
+    let out = p.output();
+    assert!(!out.contains("A newer Reylo wrote"), "{out}");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"Couldn't check whether this database still matches its migrations");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"(?m)^✓ Up to date$");
+    assert_eq!(prod.rows("select name from app.__reylo_migrations where applied_at is not null").await.len(), 1);
+    p.url = dev.clone();
+    let more = "create table app.u (id integer primary key);";
+    p.schema(&format!("{app}\n{more}"));
+    p.file("20261202000000_u.sql", more);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let lock = std::fs::read_to_string(&path).unwrap();
+    assert!(lock.contains("version: 1\n") && !lock.contains("schemas:"), "{lock}");
+    p.url = prod.url.clone();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(prod.rows("select name from app.__reylo_migrations where applied_at is not null").await.len(), 2);
+    forget(&dev).await;
+    forget(&prod.url).await;
+}

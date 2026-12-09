@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 23;
+const READER: u32 = 24;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {

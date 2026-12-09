@@ -28,8 +28,14 @@ const HEADER: &str = "# On a conflict, keep main's and run reylo migrate dev\n";
 /// checked by them, and a Reylo that reads an older version refuses a newer lock rather than read
 /// its checksums by the wrong rules, which would show every migration as edited. A correction
 /// where the old rules took two texts a database runs differently for the same moves none: a lock
-/// still checked by them would keep letting the edit through.
+/// still checked by them would keep letting the edit through. The next version is 3, since 2 is
+/// taken (`READS`).
 pub const VERSION: u64 = 1;
+
+/// The newest version this reads. 0.11.0 wrote version 2, which differs from 1 only by a `schemas:`
+/// line, the schemas a project's migrations used on Postgres: its checksums are version 1's, so it is
+/// read as one, the line passed over, and written again as version 1.
+pub const READS: u64 = 2;
 
 /// The lock: its migrations in order, and schema.sql's checksum where one was proven.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,7 +66,7 @@ pub enum State {
     /// It holds a merge's conflict markers ([`conflicted`]).
     Conflicted,
     Invalid(String),
-    /// A newer Reylo wrote it: its version, above `VERSION`.
+    /// A newer Reylo wrote it: its version, above `READS`.
     Newer(u64),
     Lock(Lock),
 }
@@ -350,7 +356,7 @@ pub fn of_text(text: &str) -> State {
     match serde_yaml::from_str::<Versioned>(text).map(|v| v.version) {
         Err(e) => return State::Invalid(e.to_string()),
         Ok(Some(v)) if !VERSION_TEXT.is_match(&v) => return State::Invalid(format!("`version: {v}` isn't a lock's version")),
-        Ok(Some(v)) if v.parse::<u64>().is_ok_and(|v| v > VERSION) => return State::Newer(v.parse().unwrap_or_default()),
+        Ok(Some(v)) if v.parse::<u64>().is_ok_and(|v| v > READS) => return State::Newer(v.parse().unwrap_or_default()),
         Ok(_) => {}
     }
     match parse(text) {
@@ -470,7 +476,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_lock_a_newer_reylo_wrote_is_refused_by_its_version() {
-        assert_eq!(of_text("version: 2\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(2));
+        assert_eq!(of_text("version: 3\nmigrations:\n  - name: a.sql\n    checksum: c86e9de4\n    transaction: false\n"), State::Newer(3));
         for version in ["0", "01", "+1", "0x2", "1.0", "one"] {
             let text = format!("version: {version}\nmigrations:\n");
             assert!(matches!(of_text(&text), State::Invalid(ref e) if e.contains(&format!("`version: {version}` isn't a lock's version"))), "{text}: {:?}", of_text(&text));
@@ -479,7 +485,15 @@ pub(crate) mod tests {
             assert_eq!(of_text(text), State::Lock(Lock::default()), "{text}");
         }
         assert!(matches!(of_text("version: 'null'\nmigrations:\n"), State::Invalid(e) if e.contains("`version: null` isn't a lock's version")));
-        assert_eq!(of_text("version: \"2\" # upgraded\nmigrations:\n"), State::Newer(2));
+        assert_eq!(of_text("version: \"3\" # upgraded\nmigrations:\n"), State::Newer(3));
+    }
+
+    #[test]
+    fn a_lock_0_11_wrote_with_its_schemas_is_read_and_written_as_version_1() {
+        let text = format!("{HEADER}version: 2\nschema: 0ded6b8b\nschemas: [app, 'Billing']\nmigrations:\n  - name: init.sql\n    checksum: bf6448ff\n");
+        let State::Lock(lock) = of_text(&text) else { panic!("{:?}", of_text(&text)) };
+        assert_eq!(lock, Lock { schema: Some("0ded6b8b".into()), entries: vec![Entry { name: "init.sql".into(), sum: "bf6448ff".into() }] });
+        assert_eq!(render(&lock), format!("{HEADER}version: 1\nschema: 0ded6b8b\nmigrations:\n  - name: init.sql\n    checksum: bf6448ff\n"));
     }
 
     #[test]

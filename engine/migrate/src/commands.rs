@@ -617,7 +617,9 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
                 };
                 lines.push(format!("  In {table}, {ran}{started}"));
             }
-            lines.push("  Keep one table holding each migration's row from any of them, its run over its start, and drop the others".to_string());
+            // 0.11.0 kept one in each project's own schemas, so two projects could share a database.
+            lines.push("  Where another project keeps one of them, give each project a database of its own: Reylo's migrations own the whole database".to_string());
+            lines.push("  Else keep one table holding each migration's row from any of them, its run over its start, and drop the others".to_string());
             lines.push("  Then see what it ran:".to_string());
             lines.push("    reylo migrate status".to_string());
             Err(Error::new(lines.join("\n")))
@@ -3350,7 +3352,7 @@ fn read_lock(opts: &Options) -> Result<lock::Lock, Problem> {
 /// look edited, and written again, it would lose what the newer version keeps.
 fn newer_lock_problem(opts: &Options, version: u64) -> Problem {
     Problem::new("lock-newer", format!("A newer Reylo wrote {}", shown(&opts.lock)))
-        .note(format!("Its format is version {version}, and Reylo {} reads up to version {}.", env!("CARGO_PKG_VERSION"), lock::VERSION))
+        .note(format!("Its format is version {version}, and Reylo {} reads up to version {}.", env!("CARGO_PKG_VERSION"), lock::READS))
         .note("Upgrade Reylo to read it.")
 }
 
