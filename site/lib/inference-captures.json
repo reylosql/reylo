@@ -8288,6 +8288,100 @@
         }
       }
     },
+    "ss_param_insert.sql": {
+      "033e4d2ae7833aa8": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            },
+            {
+              "name": "total",
+              "type": {
+                "kind": "decimal",
+                "precision": 12,
+                "min_scale": 2,
+                "max_scale": 2,
+                "label": "decimal"
+              }
+            },
+            {
+              "name": "ships_on",
+              "type": {
+                "kind": "date",
+                "label": "date"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
+    "ss_param_nullable.sql": {
+      "52ccb768eea8f7ac": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 255
+                },
+                "label": "nvarchar"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "name",
+                "type": {
+                  "kind": "text",
+                  "encoding": "UTF-16",
+                  "ill_formed": true,
+                  "size": {
+                    "unit": "code_unit",
+                    "max": 100
+                  },
+                  "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
     "user_stats.sql": {
       "bc864e60941b0bc8": {
         "descriptor": {
