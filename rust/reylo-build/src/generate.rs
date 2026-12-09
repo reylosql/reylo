@@ -265,7 +265,9 @@ fn file_words(stem: &str) -> Option<Vec<String>> {
 fn diagnostic(shown: &str, sql: &str, d: &Value) -> String {
     let message = d["message"].as_str().unwrap_or("the statement cannot be analyzed");
     let start = d["start"].as_u64().unwrap_or(0) as usize;
+    // A byte order mark that opens the file is the encoding's, and no column an editor shows.
     let before = &sql[..start.min(sql.len())];
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     format!("{shown}:{line}:{column}: {message}")

@@ -320,7 +320,7 @@ pub(crate) fn analyze<D: Database>(sql: &str, answers: &Answers<D::Describe>) ->
 
 /// The text of a `.sql` file saved as UTF-8 with a byte order mark, which opens it and is no part of
 /// the statement, with the mark read as blank space: three spaces in its three bytes, so that every
-/// offset into the text is still one into the file.
+/// offset into the text is still one into the file. An analysis and a lex read it so alike.
 fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
     match sql.strip_prefix('\u{feff}') {
         Some(rest) => format!("   {rest}").into(),
@@ -332,6 +332,10 @@ fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
 /// ([`crate::comment::leading`], to which MySQL's `/*!` and `/*+` are code): a file that holds no
 /// statement, which would otherwise be typed as a query of no columns.
 fn holds_no_statement(sql: &str, dialect: Dialect) -> bool {
+    // A text the lexer refuses, as one whose comment nothing closes, is told why by the lexer.
+    if lex::lex(sql, dialect).is_err() {
+        return false;
+    }
     let rules = crate::lexical::Rules::of(dialect);
     let mut i = 0;
     loop {
@@ -448,7 +452,7 @@ fn call_here<D: Database>(request: &str) -> String {
         }
         _ => match serde_json::from_str::<Request<D::Describe>>(request) {
             Ok(Request::Ping) => Response::Ok { version: env!("CARGO_PKG_VERSION").to_string(), fingerprint: D::FINGERPRINT.to_string(), database: Some(D::DIALECT) },
-            Ok(Request::Lex { sql, dialect }) => match lex::lex(&sql, dialect) {
+            Ok(Request::Lex { sql, dialect }) => match lex::lex(&unmarked(&sql), dialect) {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
             },
@@ -495,5 +499,9 @@ mod tests {
         assert!(!holds_no_statement("/*! select 1 */", Dialect::Mysql));
         // Postgres ends a `--` comment at a carriage return, so what follows it is the statement.
         assert!(!holds_no_statement("-- note\rselect 1", Dialect::Postgres));
+        // A comment nothing closes is the lexer's to refuse, where it refuses one: Postgres nests
+        // them, so `db/*` opens a second; SQLite reads one to the end of the text.
+        assert!(!holds_no_statement("/* every file under db/* */\nselect 1", Dialect::Postgres));
+        assert!(holds_no_statement("/* later", Dialect::Sqlite));
     }
 }
