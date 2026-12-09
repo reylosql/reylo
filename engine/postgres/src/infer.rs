@@ -3584,6 +3584,8 @@ fn reads_here(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
             Some(NodeEnum::AIndirection(i)) if i.indirection.iter().any(|n| matches!(n.node, Some(NodeEnum::AStar(_)))) => ItemRead::Star { items: None },
             Some(NodeEnum::ColumnRef(c)) => match c.fields.split_last() {
                 Some((last, qualifier)) if matches!(last.node, Some(NodeEnum::AStar(_))) => match strings(qualifier)?.as_slice() {
+                    // A MERGE's RETURNING shows its source's columns before its target's, an order of its own.
+                    [] if matches!(top, NodeEnum::MergeStmt(_)) => ItemRead::Star { items: None },
                     [] => ItemRead::Star { items: items.all() },
                     [name] => ItemRead::Star { items: items.find(|n| n == Some(name.as_str())).map(|item| vec![(name.clone(), item)]) },
                     _ => ItemRead::Star { items: None },
