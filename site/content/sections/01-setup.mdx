@@ -233,6 +233,15 @@ await esbuild.build({
 });
 ```
 
+If you bundle a CommonJS driver like `pg` or `mysql2` as ESM, provide `require` in a banner:
+
+```js
+// fixes: Dynamic require of "events" is not supported
+banner: {
+  js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+},
+```
+
 See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/main/examples/esbuild).
 
 </Tab>
@@ -289,11 +298,11 @@ export default {
 };
 ```
 
-Run Jest with ES modules enabled:
+Run Jest with ES modules enabled and `.env` loaded:
 
 ```sh
-# Jest runs ES modules only behind this Node flag
-NODE_OPTIONS=--experimental-vm-modules npx jest
+# Jest needs --experimental-vm-modules for ESM and doesn't load .env
+node --env-file-if-exists=.env --experimental-vm-modules node_modules/jest/bin/jest.js
 ```
 
 See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/main/examples/jest).

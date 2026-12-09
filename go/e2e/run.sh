@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Generates Go code for each dialect's statements in ../internal/gen/testdata, on a database made
+# from its schema, and runs the checks on the drivers people use. A dialect whose URL is unset
+# (REYLO_TEST_PG, REYLO_TEST_MYSQL, REYLO_TEST_SQLSERVER) is skipped, and so is a check of it;
+# REYLO_GO_E2E_ALL=1 refuses a skip, as CI runs it. SQLite always runs.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
+  for v in REYLO_TEST_PG REYLO_TEST_MYSQL REYLO_TEST_SQLSERVER; do
+    [ -n "${!v:-}" ] || { echo "run.sh: $v is unset" >&2; exit 1; }
+  done
+fi
+# The checkout's own engine, as the loader's tests run it, where one is built and none is named.
+if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
+rm -rf pgdb mysqldb sqlitedb mssqldb
+(cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
+go run ./setup > setup.env
+set -a; . ./setup.env; set +a
+gen() { # gen <generator> <dir> <testdata dialect> <url>
+  rm -rf "$2" && mkdir -p "$2"
+  for f in ../internal/gen/testdata/"$3"/*.sql; do [ "$(basename "$f")" = schema.sql ] || cp "$f" "$2/"; done
+  .bin/reylo generate "$1" "./$2" --url "$4"
+}
+gen go-sql sqlitedb sqlite "$SQLITE_URL"
+skip=()
+if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; else skip+=(./pgcheck); fi
+if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
+if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck); fi
+packages=(./sqlitedb ./moderncsql ./mattnsql ./ncrucessql)
+for d in pgdb mysqldb mssqldb; do [ -d "$d" ] && packages+=("./$d"); done
+for p in ./pgcheck ./mysqlcheck ./mssqlcheck; do
+  [ -d "$p" ] || continue
+  [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")
+done
+go vet "${packages[@]}"
+go test -count=1 "${packages[@]}"

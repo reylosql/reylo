@@ -2,14 +2,14 @@ import { ogSize } from '@/lib/og';
 import { siteUrl } from '@/lib/layout.shared';
 
 /** The blog's and each post's metadata: the title, the description, and the link previews, whose image and its text the route gives (the homepage's card for the blog, each post's own for a post). */
-export function blogMeta({ title, description, path, image, alt, type }: { title: string; description: string; path: string; image: string; alt: string; type: 'website' | 'article' }) {
+export function blogMeta({ title, description, path, image, alt, type, noindex }: { title: string; description: string; path: string; image: string; alt: string; type: 'website' | 'article'; noindex?: boolean }) {
   const url = `${siteUrl}${path}`;
   return [
     { title },
     { name: 'description', content: description },
     { name: 'application-name', content: 'Reylo' },
     { name: 'author', content: 'Colin McDonnell' },
-    { name: 'robots', content: 'index, follow' },
+    { name: 'robots', content: noindex ? 'noindex, nofollow' : 'index, follow' },
     { tagName: 'link', rel: 'canonical', href: url },
     { tagName: 'link', rel: 'alternate', type: 'text/markdown', href: `${url}.md` },
     { property: 'og:title', content: title },

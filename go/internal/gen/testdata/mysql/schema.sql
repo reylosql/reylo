@@ -1,0 +1,31 @@
+create table users (
+  id bigint unsigned auto_increment primary key,
+  email varchar(255) not null unique,
+  name varchar(100) not null,
+  bio text comment 'Shown on the profile page',
+  role enum('admin', 'member') not null default 'member',
+  tags set('a', 'b', 'c'),
+  balance decimal(12, 2) not null default 0,
+  score double,
+  ratio float,
+  active boolean not null default true,
+  avatar blob,
+  born date,
+  created_at datetime(6) not null default current_timestamp(6),
+  seen_at timestamp(3) null,
+  wake time,
+  prefs json,
+  flags bit(8),
+  joined year,
+  tiny tinyint,
+  small smallint unsigned,
+  medium mediumint,
+  big_un bigint unsigned
+);
+create table posts (
+  id bigint unsigned auto_increment primary key,
+  user_id bigint unsigned not null,
+  title varchar(200) not null,
+  body text not null,
+  foreign key (user_id) references users (id)
+);

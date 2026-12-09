@@ -193,6 +193,18 @@
   user-select: none;
 }
 
+.bl-post-draft {
+  display: inline-block;
+  padding: 0.1875rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, var(--dk-accent) 45%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--dk-accent) 12%, transparent);
+  font: 500 0.6875rem/1 var(--font-code);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-fd-foreground);
+}
+
 .bl-release-link {
   display: inline-flex;
   align-items: center;
