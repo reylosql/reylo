@@ -700,6 +700,7 @@ for_each_dialect!(
     deploy_refuses_any_schema_with_no_history,
     init_on_an_empty_database_writes_an_empty_schema_and_lock,
     new_starts_the_lock_with_a_projects_first_migration,
+    files_saved_with_a_byte_order_mark_run_as_their_sql,
     a_broken_draft_keeps_what_sync_made,
     a_migrations_directory_that_isnt_there_is_refused,
     a_run_cut_off_goes_on_where_its_schema_is_unchanged,
@@ -3827,6 +3828,26 @@ async fn new_starts_the_lock_with_a_projects_first_migration(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "b", &Default::default(), log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert!(!lock.exists(), "a deleted lock stays deleted");
+}
+
+async fn files_saved_with_a_byte_order_mark_run_as_their_sql(mut p: P) {
+    let int = p.t.int;
+    // An editor's mark before the first word, which Postgres and MySQL would read as part of it.
+    p.schema(&format!("\u{feff}create table t (id {int});"));
+    p.file("20261027100000_t.sql", &format!("\u{feff}create table t (id {int});"));
+    // Locked as a release before this one wrote it: the checksum reads the file's text, mark and all.
+    p.strict = true;
+    p.lock(&["20261027100000_t.sql"]);
+    let entries = |p: &P| match reylo_migrate::lock::read(&p.dir.join(reylo_migrate::lock::LOCK)) {
+        reylo_migrate::lock::State::Lock(l) => l.entries,
+        other => panic!("the lock reads {other:?}"),
+    };
+    let before = entries(&p);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql"]);
+    assert_eq!(entries(&p), before, "the checksum doesn't move");
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"The migration files match \S*reylo\.lock");
 }
 
 async fn deploy_refuses_any_schema_with_no_history(mut p: P) {
