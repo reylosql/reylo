@@ -31,7 +31,7 @@ export interface Column<K extends string = string, V = unknown> {
 }
 
 /** A fragment of SQL from the `sql` tag: its text, and between each piece a column, a value it binds, or another fragment. */
-export interface Fragment<Need = unknown> {
+export interface Fragment<Need = any> {
   readonly [FRAGMENT]: { readonly strings: readonly string[]; readonly values: readonly unknown[] };
   /** The columns the fragment names, for the type check alone: a query whose rows lack one takes no clause of it. */
   readonly "~need"?: (row: Need) => void;
@@ -48,10 +48,10 @@ export type Assemble = <D extends Dialect>(module: QueryModule<D>, clauses: read
 
 /**
  * A clause a query takes with `.extend(...)`: `where`, `orderBy`, `limit`, `offset`, `count`. `Need` is
- * the columns it names, which the query's rows must hold; `Out` is `count` for a clause whose query
- * returns one number.
+ * the columns it names, which the query's rows must hold (any, for an annotation that takes every
+ * clause); `Out` is `count` for a clause whose query returns one number.
  */
-export interface Clause<Need = unknown, Out extends "rows" | "count" = "rows"> {
+export interface Clause<Need = any, Out extends "rows" | "count" = "rows"> {
   readonly [CLAUSE]: ClauseBody;
   readonly "~need"?: (row: Need) => void;
   readonly "~out"?: Out;
@@ -62,8 +62,11 @@ type Intersection<U> = (U extends unknown ? (u: U) => void : never) extends (i: 
 // A fragment that names no column needs nothing, which a union would take for everything.
 type Named<N> = unknown extends N ? never : N;
 
-/** The columns a fragment's values name: each column's `{ name: type }`, and a nested fragment's own, or each of a union of fragments chosen at run time. */
-type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T } : V extends Fragment<infer N> ? Named<N> : never>;
+/** The columns one value names: a column's `{ name: type }`, a nested fragment's own (each of a union of fragments chosen at run time), and none for any other value, one typed `any` included. */
+type NeedOne<V> = 0 extends 1 & V ? never : V extends Column<infer K, infer T> ? { [k in K]: T } : V extends Fragment<infer N> ? Named<N> : never;
+
+/** The columns a fragment's values name, each value read on its own, so that one typed `any` hides none of the others'. */
+type NeedOf<Vs extends readonly unknown[]> = Intersection<{ [I in keyof Vs]: NeedOne<Vs[I]> }[number]>;
 
 /**
  * A fragment of the app's own SQL, to keep or choose at run time and write inside a filter or a
@@ -72,7 +75,7 @@ type NeedOf<V> = Intersection<V extends Column<infer K, infer T> ? { [k in K]: T
  *
  * @preview A new release may change it.
  */
-export function sql<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Fragment<NeedOf<Vs[number]>> {
+export function sql<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Fragment<NeedOf<Vs>> {
   if (!Array.isArray(strings)) throw new TypeError("sql, where and orderBy are tags: write where`${posts.$points} > ${7}`, and a fragment from sql inside one, as where`${fragment}`.");
   return { [FRAGMENT]: { strings: [...strings], values } };
 }
@@ -83,7 +86,7 @@ export function sql<const Vs extends readonly unknown[]>(strings: TemplateString
  *
  * @preview A new release may change it.
  */
-export function where<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs[number]>> {
+export function where<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs>> {
   return { [CLAUSE]: { stage: "where", fragment: sql(strings, ...values) as Fragment, assemble } };
 }
 
@@ -93,7 +96,7 @@ export function where<const Vs extends readonly unknown[]>(strings: TemplateStri
  *
  * @preview A new release may change it.
  */
-export function orderBy<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs[number]>> {
+export function orderBy<const Vs extends readonly unknown[]>(strings: TemplateStringsArray, ...values: Vs): Clause<NeedOf<Vs>> {
   return { [CLAUSE]: { stage: "order", fragment: sql(strings, ...values) as Fragment, assemble } };
 }
 
@@ -133,6 +136,8 @@ const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "ob
 /** A query's columns, each as `$` and its name, which a query object takes as its own properties. */
 export function columnsOf(module: QueryModule): Record<`$${string}`, Column> {
   const columns: Record<`$${string}`, Column> = {};
+  // A query that returns one value per row, a count's among them, has no columns to name.
+  if (module.value) return columns;
   for (const [name] of module.columns ?? []) columns[`$${name}`] = Object.freeze({ [COLUMN]: name });
   return columns;
 }
@@ -252,11 +257,17 @@ function assemble<D extends Dialect>(module: QueryModule<D>, given: readonly Cla
         out += `reylo_query.${quote(v[COLUMN])}`;
       } else if (isFragment(v)) out += closed(write(v, stage), stage);
       else if (v === undefined) reject(`A ${stage} binds undefined at its value ${i + 1}: give the clause only where its value is defined.`);
-      // A fragment's value has no SQL type of its own, so a value of a class (a Date, a decimal, a
-      // Temporal) reaches each driver as one of its own choosing, a Date on SQLite as no value at
-      // all: the app writes the text it means.
-      else if (!plain(v)) reject(`A ${stage} binds ${v instanceof Date ? "a Date" : "an object of a class"} at its value ${i + 1}, which a clause can't say the SQL type of: bind its text, as date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
-      else out += bind(v, "unknown", `${stage}.${i + 1}`);
+      // A clause or a query is no value: a condition or a sort nests as a sql fragment, and a subquery is SQL the fragment writes.
+      else if (isClause(v)) reject(`A ${stage} holds a clause at its value ${i + 1}: nest a condition or a sort as a sql fragment, sql\`…\`, rather than as a where or an orderBy.`);
+      else if (v !== null && typeof v === "object" && Symbol.for("reylo.module") in v) reject(`A ${stage} holds a query at its value ${i + 1}: a clause binds values, so write a subquery as SQL in the fragment.`);
+      // A fragment's value has no SQL type of its own, so it goes to the driver as it is: a Date,
+      // a decimal or an object reaches each driver as one of its own choosing (node:sqlite reads an
+      // object as its named parameters), so the app writes the text it means.
+      else {
+        const what = unbindable(v, dialect);
+        if (what) reject(`A ${stage} binds ${what} at its value ${i + 1}: a clause binds a string, a number, a bigint, a boolean, null or bytes${dialect === "postgres" ? ", or an array of them," : ""} as one value. Bind its text, as JSON.stringify(value), date.toISOString() or decimal.toString(), and cast it in the fragment where the database needs a type.`);
+        out += bind(v, "unknown", `${stage}.${i + 1}`);
+      }
       out += strings[i + 1] ?? "";
     });
     return out;
@@ -321,15 +332,19 @@ function beforeSemicolons(text: string): string {
 // What a bound value's SQL is until the text is whole: a character no statement's text holds.
 const STAND_IN = "\u0000";
 
-/** A value a clause binds as it is: a string, a number, a bigint, a boolean or null, bytes, an array of these, or a plain object, which drivers write as JSON. Any other object is of a class, each driver's to write as it chooses. */
-function plain(v: unknown): boolean {
-  if (v === null || typeof v !== "object") return typeof v !== "symbol" && typeof v !== "function";
-  // Read by their tags and prototypes rather than by `instanceof`, so that bytes and objects made in
-  // another realm (Jest's environment, a vm context) are what they are: a Buffer's tag is Uint8Array's.
-  if (Object.prototype.toString.call(v) === "[object Uint8Array]") return true;
-  if (Array.isArray(v)) return v.every(plain);
-  const proto = Object.getPrototypeOf(v);
-  return proto === null || Object.getPrototypeOf(proto) === null;
+/**
+ * What a clause can't bind as one value, named for its error, or undefined for one it can: a string,
+ * a number, a bigint, a boolean, null or bytes on every dialect, and on Postgres an array of them,
+ * which its drivers write as an array. Bytes are read by their tag rather than by `instanceof`, so
+ * that bytes made in another realm (Jest's environment, a vm context) are bytes: a Buffer's tag is
+ * Uint8Array's.
+ */
+function unbindable(v: unknown, dialect: "postgres" | "mysql" | "sqlite"): string | undefined {
+  if (v === null || ["string", "number", "bigint", "boolean"].includes(typeof v)) return undefined;
+  if (typeof v !== "object") return typeof v === "undefined" ? "undefined" : `a ${typeof v}`;
+  if (Object.prototype.toString.call(v) === "[object Uint8Array]") return undefined;
+  if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => Array.isArray(e) || unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
+  return v instanceof Date ? "a Date" : "an object";
 }
 
 /** What a reading of SQL text found: which characters are code, the comments, and whether it ends in code, in a line comment, or inside a string, a quoted name or a block comment. */

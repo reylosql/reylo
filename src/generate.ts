@@ -175,7 +175,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
-    `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
+    `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & QueryColumns<${name}.Row> & {`,
     `  readonly source: string;`,
     ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,

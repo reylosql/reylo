@@ -99,7 +99,7 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
@@ -174,7 +174,7 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = $1";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,
@@ -294,7 +294,7 @@ test("Postgres: a statement that runs only the server's own code declares its Qu
     ].join("\n"));
     assert.equal(queryError("insert_audited.sql"), `import("reylo").QueryError<"postgres">`);
     assert.equal(queryError("list_users.sql"), `import("reylo").PostgresQueryError<{}>`);
-    assert.match(declared["insert_user.sql"]!, /^declare const insertUser: Query<.*, "none", "postgres", QueryError> & \{$/m);
+    assert.match(declared["insert_user.sql"]!, /^declare const insertUser: Query<.*, "none", "postgres", QueryError> & QueryColumns<Row> & \{$/m);
   } finally {
     await closeSessions();
     await own.drop();
@@ -325,7 +325,7 @@ test("MySQL: `sql` has `?` placeholders and writes a typed JSON parameter's cast
     assert.deepEqual(texts(declared["get_user.sql"]!), [
       `export declare const sql: "select id, name, email from users where id = ?";`,
       `export declare const raw: "select id, name, email from users where id = :id\\n";`,
-      `declare const getUser: Query<…> & {`,
+      `declare const getUser: Query<…> & QueryColumns<Row> & {`,
       `  readonly sql: string;`,
       `  readonly raw: typeof raw;`,
       `  readonly source: string;`,

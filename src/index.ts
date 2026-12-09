@@ -103,13 +103,11 @@ export type TryResult<Value, E> = { readonly value: Value; readonly error?: unde
 
 /**
  * A query: its statement, its parameters and result types (`Params`, `Row`), and the error its
- * database may raise (`E`), with each column of its rows as `$` and the column's name, for a filter
- * or a sort: `where\`${posts.$title} ilike ${pattern}\``.
+ * database may raise (`E`). Its members are plain names, so none is a column's: an imported query,
+ * and one `defineQuery` returns, also has each column of its rows as `$` and the column's name
+ * (`QueryColumns`), for a filter or a sort: `where\`${posts.$title} ilike ${pattern}\``.
  */
-export type Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>> = QueryBase<Params, Row, C, D, E> & QueryColumns<Row>;
-
-/** A query's own properties and methods, each a plain name, so that no column's (`$` and its name) is one of them. */
-interface QueryBase<Params, Row, C extends Cardinality, D extends Dialect, E>
+export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E = QueryError<D>>
   extends StandardTypedV1<Params, Materialize<Row, C>>, StandardQueryV1<Params, Materialize<Row, C>, D> {
   readonly dialect: D;
   // `sql` and `raw` carry no doc comment: each module declares `raw` as its own text, which a
@@ -216,11 +214,21 @@ export function batch<const T extends readonly BoundQuery<any, any, Cardinality,
 type Counted<Last, Count, Rows> = Last extends Clause<never, "count"> ? Count : Rows;
 
 /**
- * A query's columns, each as `$` and its name, for a filter or a sort.
+ * A query's columns, each as `$` and its name, for a filter or a sort: those of a row of named
+ * columns, and none of a query that returns no rows, one value per row (an array, a number) or rows
+ * whose names aren't known (a row typed with an index signature, or `any`).
  *
  * @preview A new release may change it.
  */
-export type QueryColumns<Row> = [Row] extends [never] ? {} : [Row] extends [object] ? { readonly [K in keyof Row & string as `$${K}`]: Column<K, Row[K]> } : {};
+export type QueryColumns<Row> = [Row] extends [never]
+  ? {}
+  : [Row] extends [readonly unknown[]]
+    ? {}
+    : [Row] extends [object]
+      ? string extends keyof Row
+        ? {}
+        : { readonly [K in keyof Row & string as `$${K}`]: Column<K, Row[K]> }
+      : {};
 
 /** The parameters argument, always an object: required when the statement takes any, optional when it takes none. */
 export type ParamsArg<Params> = {} extends Params ? [params?: Params] : [params: Params];
@@ -324,7 +332,7 @@ const RUNTIMES: { readonly [D in Dialect]: Runtime<D> } = { postgres, mysql, sql
  * `defineSqliteQuery`, `defineSqlserverQuery`), which alone names that dialect's half of the run time,
  * so that a bundle holds no other dialect's drivers and error codes.
  */
-export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> {
+export function defineQuery<Params, Row, C extends Cardinality, D extends Dialect>(def: QueryDefinition & { dialect: D; cardinality?: C }): Query<Params, Row, C, D> & QueryColumns<Row> {
   // A query defined by hand may name no columns, whose created types the catalog says.
   if (def.dialect === "postgres") installPostgresCatalog(postgresCatalog);
   const drivers = def.drivers ?? DRIVERS[def.dialect];
@@ -335,7 +343,7 @@ export function defineQuery<Params, Row, C extends Cardinality, D extends Dialec
 }
 
 /** A Postgres query, as a module a build step writes defines one (`defineQuery`). */
-export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> {
+export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "postgres"> & QueryColumns<Row> {
   checkReaders(def.columns, def.readers, def.source);
   // An array column is held to its dimensions after the statement answers, so a module without the
   // hold is refused here, before a write it returns from could commit.
@@ -344,26 +352,26 @@ export function definePostgresQuery<Params, Row, C extends Cardinality>(def: Omi
 }
 
 /** A MySQL query, as a module a build step writes defines one (`defineQuery`). */
-export function defineMysqlQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "mysql"> {
+export function defineMysqlQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "mysql"> & QueryColumns<Row> {
   return define(mysql, def);
 }
 
 /** A SQLite query, as a module a build step writes defines one (`defineQuery`). */
-export function defineSqliteQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlite"> {
+export function defineSqliteQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlite"> & QueryColumns<Row> {
   return define(sqlite, def);
 }
 
 /** A SQL Server query, as a module a build step writes defines one (`defineQuery`). */
-export function defineSqlserverQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlserver"> {
+export function defineSqlserverQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "sqlserver"> & QueryColumns<Row> {
   return define(sqlserver, def);
 }
 
 /** A ClickHouse query, as a module a build step writes defines one (`defineQuery`). */
-export function defineClickhouseQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "clickhouse"> {
+export function defineClickhouseQuery<Params, Row, C extends Cardinality>(def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, "clickhouse"> & QueryColumns<Row> {
   return define(clickhouse, def);
 }
 
-function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: Runtime<D>, def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, D> {
+function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: Runtime<D>, def: Omit<QueryDefinition, "dialect"> & { cardinality?: C }): Query<Params, Row, C, D> & QueryColumns<Row> {
   const dialect = runtime.dialect;
   if (def.postgresTypes) installPostgresTypes(def.postgresTypes);
   const cardinality = (def.cardinality ?? "many") as C;
@@ -408,13 +416,13 @@ function define<Params, Row, C extends Cardinality, D extends Dialect>(runtime: 
 const MODULE: unique symbol = Symbol.for("reylo.module") as never;
 
 /** The query object of a module: `define`'s, and one with clauses. */
-function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>, readOnly: boolean): Query<Params, Row, C, D> {
+function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: QueryModule<D>, readOnly: boolean): Query<Params, Row, C, D> & QueryColumns<Row> {
   const { dialect, runtime } = module;
   const cardinality = (module.cardinality ?? "many") as C;
   // Reylo's own errors about the query start with its file.
   const where = module.source ? `${module.source}: ` : "";
   const def = { sql: module.sql, params: module.params, source: module.source, readOnly, value: module.value };
-  const query: QueryBase<Params, Row, C, D, QueryError<D>> = {
+  const query: Query<Params, Row, C, D> = {
     dialect,
     sql: compile(module).text,
     raw: def.sql,
@@ -605,5 +613,5 @@ function queryOf<Params, Row, C extends Cardinality, D extends Dialect>(module: 
     }
   }
   Object.defineProperty(query, MODULE, { value: module });
-  return query as Query<Params, Row, C, D>;
+  return query as Query<Params, Row, C, D> & QueryColumns<Row>;
 }

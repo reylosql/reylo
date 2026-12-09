@@ -54,7 +54,7 @@ export function queryName(fileName: string): string {
 export function reyloImport(...types: string[]): string {
   const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
   const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
+  return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";`;
 }
 
 export type QueryModule = {
@@ -130,13 +130,14 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
         ]),
   ];
   const tail = [
+    // The query's columns, each as `$` and its name, for a filter or a sort (`.extend`).
     ...(m.texts === undefined
-      ? [`${query};`]
+      ? [`${query} & QueryColumns<Row>;`]
       : [
           // The query's `raw` goes in by `typeof`, so a hover over the query names it. Its `sql` is a
           // string, since a query with clauses (`.extend`) sends other SQL, with the statement this
           // one sends in its doc comment.
-          `${query} & {`,
+          `${query} & QueryColumns<Row> & {`,
           `${m.texts.sqlDoc ?? ""}  readonly sql: string;`,
           `  readonly raw: typeof raw;`,
           // Every build step writes the file's path into the module, so an import's source is never

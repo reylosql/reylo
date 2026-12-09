@@ -6,10 +6,13 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { count, defineQuery, limit, offset, orderBy, sql, where, type Query } from "../src/index.ts";
+import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
 import { readMode } from "../src/clauses.ts";
 import { sqlModule } from "../src/loader.ts";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
+
+/** A query with its `$` columns, as an import or `defineQuery` gives one. */
+type Queried<P, R, C extends "many" | "one" | "maybeOne" | "none", D extends "postgres" | "mysql" | "sqlite" | "sqlserver" | "clickhouse"> = Query<P, R, C, D> & QueryColumns<R>;
 
 type Post = { id: number; title: string; points: number; author: string | null };
 
@@ -19,7 +22,7 @@ const SETUP = [
 ];
 
 // The query a build step writes for `select id, title, points, author from posts where team_id = :team_id`.
-function posts<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Query<{ team_id: number }, Post, "many", D> {
+function posts<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Queried<{ team_id: number }, Post, "many", D> {
   const statement = "select id, title, points, author from posts where team_id = :team_id";
   const placeholder = dialect === "postgres" ? "$1" : "?";
   const text = statement.replace(":team_id", placeholder);
@@ -40,9 +43,9 @@ function posts<D extends "postgres" | "mysql" | "sqlite">(dialect: D): Query<{ t
 }
 
 const ids = (rows: readonly Post[]) => rows.map((r) => r.id).sort((a, b) => a - b);
-type Posts = Query<{ team_id: number }, Post, "many", any>;
+type Posts = Queried<{ team_id: number }, Post, "many", any>;
 
-async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Query<{ team_id: number }, number, "one", any>) => Promise<number>) {
+async function checks(q: Posts, run: (q: Posts) => Promise<Post[]>, total: (q: Queried<{ team_id: number }, number, "one", any>) => Promise<number>) {
   const { $id: id, $title: title, $points: points, $author: author } = q;
   // A count counts the rows the filters keep, and a sort leaves it as it is.
   assert.equal(await total(q.extend(count())), 4);
@@ -115,12 +118,18 @@ function refusals(q: Posts) {
   assert.throws(() => q.extend(orderBy`${"title"} desc`), /A sort binds a value as a whole sort key, which is the same for every row and sorts nothing/);
   assert.throws(() => q.extend(orderBy`${points}, ${1} nulls last`), /as a whole sort key/);
   q.extend(orderBy`abs(${points} - ${5}), ${id}`);
-  // A value of a class has no SQL type a clause can say; a plain object is JSON.
+  // A value of a class, an object, a clause or a query has no SQL type a clause can say; an array is one only on Postgres.
   class Money {
     text = "1.50";
   }
-  assert.throws(() => q.extend(where`${points} > ${new Money()}`), /A filter binds an object of a class at its value 2, which a clause can't say the SQL type of/);
-  q.extend(where`${points} > ${{ at: 1 }}`);
+  assert.throws(() => q.extend(where`${points} > ${new Money()}`), /A filter binds an object at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes/);
+  assert.throws(() => q.extend(where`${points} > ${{ at: 1 }}`), /A filter binds an object at its value 2/);
+  assert.throws(() => q.extend(where`${where`${points} > 1`} or ${points} = 2`), /A filter holds a clause at its value 1: nest a condition or a sort as a sql fragment/);
+  assert.throws(() => q.extend(where`${points} = ${q}`), /A filter holds a query at its value 2: a clause binds values, so write a subquery as SQL in the fragment\./);
+  if (q.dialect === "postgres") {
+    q.extend(where`${points} = any(${[1, 2]}::int[])`);
+    assert.throws(() => q.extend(where`${points} = any(${[1, undefined]}::int[])`), /binds an array holding a value it can't bind at its value 2/);
+  } else assert.throws(() => q.extend(where`${points} in (${[1, 2]})`), /A filter binds an array at its value 2/);
   // -0 rows is 0 rows.
   const fixedOf = (query: object) => (query as Record<symbol, { fixed: Record<string, unknown> }>)[Symbol.for("reylo.module")]!.fixed;
   assert.ok(Object.is(fixedOf(q.extend(limit(-0)))["with.limit"], 0));
@@ -219,7 +228,7 @@ async function builtRefusals(url: string, extra: Record<string, string | undefin
     const { code } = await sqlModule(file, raw);
     const out = join(root, `q${n}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const q = ((await import(pathToFileURL(out).href)) as { default: Query<{}, { id: number }, "many", any> }).default;
+    const q = ((await import(pathToFileURL(out).href)) as { default: Queried<{}, { id: number }, "many", any> }).default;
     const filter = where`${q.$id} = ${1}`;
     if (refused === undefined) {
       const v = q.extend(filter, limit(2), offset(1));
@@ -253,7 +262,7 @@ test("Postgres: clauses refuse a statement that sorts or pages its own rows, or 
     writeFileSync(join(root, "tags.sql"), raw);
     const { code } = await sqlModule(join(root, "tags.sql"), raw);
     writeFileSync(join(root, "tags.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const tags = ((await import(pathToFileURL(join(root, "tags.mjs")).href)) as { default: Query<{}, { id: number; name: string }, "many", "postgres"> }).default;
+    const tags = ((await import(pathToFileURL(join(root, "tags.mjs")).href)) as { default: Queried<{}, { id: number; name: string }, "many", "postgres"> }).default;
     assert.deepEqual(plain(await tags.extend(where`${tags.$name} = ${"alpha"}`).run(db)), [{ id: 1, name: "ALPHA" }]);
     await builtRefusals(url, {
       "(select id, title from posts limit 3)": "its own limit",
@@ -297,7 +306,7 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
     const { code } = await sqlModule(join(root, "posts.sql"), raw);
     writeFileSync(join(root, "posts.mjs"), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     type Row = { id: number; title: string; published_at: string | null; data: Uint8Array | null };
-    const q = ((await import(pathToFileURL(join(root, "posts.mjs")).href)) as { default: Query<{}, Row, "many", "sqlite"> }).default;
+    const q = ((await import(pathToFileURL(join(root, "posts.mjs")).href)) as { default: Queried<{}, Row, "many", "sqlite"> }).default;
     const { $id: id, $published_at: published_at, $data: data } = q;
     const byId = orderBy`${id}`;
     assert.deepEqual((await q.extend(where`${published_at} >= ${"2026-02-01"}`, byId).run(db)).map((r) => r.id), [2, 4]);
@@ -310,7 +319,7 @@ test("SQLite: clauses on a built module bind a date and binary data, and page wi
   assert.deepEqual((await q.extend(where`${id} > ${1} -- after the first`, orderBy`${id} desc -- newest`, limit(2)).run(db)).map((r) => r.id), [4, 3]);
   assert.deepEqual((await q.extend(where`${sql`${id} > ${1} -- lower bound`} and ${id} < ${3}`).run(db)).map((r) => r.id), [2]);
   // A Date's SQL type is the app's to write, so a fragment takes its text.
-    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2, which a clause can't say the SQL type of: bind its text, as date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
+    assert.throws(() => q.extend(where`${published_at} >= ${new Date(0)}`), /A filter binds a Date at its value 2: a clause binds a string, a number, a bigint, a boolean, null or bytes as one value\. Bind its text, as JSON\.stringify\(value\), date\.toISOString\(\) or decimal\.toString\(\), and cast it in the fragment where the database needs a type\./);
   } finally {
     db.close();
     await closeSessions();
@@ -367,9 +376,9 @@ test("clauses' placeholders are marked where they are written, not inside a colu
 });
 
 // What `.with` takes and returns, which only the type check runs.
-async function types(q: Query<{ team_id: number }, Post, "many", "sqlite">, one: Query<{ id: number }, Post, "maybeOne", "sqlite">, other: Query<{}, { id: number; missing: string }, "many", "sqlite">, db: DatabaseSync) {
+async function types(q: Queried<{ team_id: number }, Post, "many", "sqlite">, one: Queried<{ id: number }, Post, "maybeOne", "sqlite">, other: Queried<{}, { id: number; missing: string }, "many", "sqlite">, db: DatabaseSync) {
   const { $id: id, $title: title, $points: points } = q;
-  const same: Query<{ team_id: number }, Post, "many", "sqlite"> = q.extend(where`${points} > ${1} and ${title} like ${"a%"}`, orderBy`${id} desc`, limit(10), offset(0));
+  const same: Queried<{ team_id: number }, Post, "many", "sqlite"> = q.extend(where`${points} > ${1} and ${title} like ${"a%"}`, orderBy`${id} desc`, limit(10), offset(0));
   const total: number = await q.extend(where`${points} > ${1}`, count()).run(db, { team_id: 1 });
   // A fragment that names no column takes any query.
   q.extend(where`1 = ${1}`);
