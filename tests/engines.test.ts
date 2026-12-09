@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, MissingEngine, Unreachable } from "../src/engine.ts";
 import { nativeBinary, PLATFORM_PACKAGES, platformPackage } from "../src/native.ts";
 import { resolveProject } from "../src/project.ts";
+import { UNTYPED_CODES } from "../src/engine-core.ts";
 import { pgLive, postgresDatabase } from "./helpers.ts";
 
 // The engine is one executable for every database, `reylo engine <database>` (src/native.ts),
@@ -99,7 +100,14 @@ test("an answer that is not a whole answer to its request, or no answer at all, 
 });
 
 test("each diagnostic code keeps its number, which the type check shows as TS<code>", () => {
-  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, mapperOption: 104 });
+  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, cannotHold: 10, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, mapperOption: 104 });
+});
+
+test("the reylo command's TypeScript leaves a statement untyped by the same diagnostics as the type check", () => {
+  const rust = readFileSync(join(import.meta.dirname, "..", "engine", "cli", "src", "typescript.rs"), "utf8");
+  const list = /const UNTYPED: \[u64; \d+\] = \[([\d, ]*)\];/.exec(rust)?.[1];
+  assert.ok(list !== undefined, "engine/cli/src/typescript.rs declares no UNTYPED list");
+  assert.deepEqual(list.split(",").map(Number), [...UNTYPED_CODES]);
 });
 
 test("each database's engine names its database, and refuses another database's statement by name", async () => {

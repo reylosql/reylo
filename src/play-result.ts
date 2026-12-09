@@ -39,11 +39,13 @@ export function playResult(
   if ("error" in outcome) return { sql, params: "unknown", returns: "unknown", diagnostics: [placed({ message: outcome.error.message, start: 0, length: 1, code: outcome.error.code ?? 5 })], ms };
   try {
     const types = moduleTypes(sql, outcome.analysis, dialect, outcome.lexed, options.strictParams ?? true, undefined, undefined, options.allowNestedArrays ?? false);
+    // A statement nothing typed shows as one that failed to analyze, whose types the module leaves `any`.
+    if (types.cardinality === undefined) return { sql, params: "unknown", returns: "unknown", diagnostics: types.diagnostics.map(placed), ms };
     return {
       sql,
       ...(types.params === "Record<never, never>" ? {} : { params: formatType(types.params, width) }),
-      // Only a statement the engine could not analyze has Params of `unknown`, and resolves to `unknown`; an analyzed Row of `unknown`, a column of no name and no type, is the element of the cardinality.
-      returns: formatType(types.params === "unknown" ? "unknown" : resultType(types.row, types.cardinality), width),
+      // An analyzed Row of `unknown`, a column of no name and no type, is the element of the cardinality.
+      returns: formatType(resultType(types.row, types.cardinality), width),
       element: formatType(types.row, width),
       cardinality: types.cardinality,
       diagnostics: types.diagnostics.map(placed),
