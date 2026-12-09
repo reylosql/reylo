@@ -81,7 +81,7 @@ $ reylo migrate init
     reylo migrate new <name>
 ```
 
-It reads every schema. Pass `--schema` to read only the schemas you name and any they refer to. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
+It reads every schema. Where its own SQL can't reproduce your schema exactly, it falls back to the database's dump. On Postgres, that needs `pg_dump` matching your server's version or newer.
 
 It leaves out the history tables of other migration tools, as it leaves out its own:
 
@@ -247,7 +247,7 @@ On Postgres, `deploy` runs `analyze <table> (<columns>)` after any migration tha
 It needs no shadow database. It refuses to run:
 
 - **On an edited schema file.** A `schema.sql` that doesn't match the lock's checksum.
-- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index. On Postgres, only [the schemas your migrations own](/docs/migrate/usage#sharing-a-database) count.
+- **On a database changed by hand.** Each deploy stores a fingerprint of the schema it leaves. A database that no longer matches it is refused, even for a hand-added index.
 
 The refusal shows the change:
 
@@ -653,6 +653,7 @@ Where it can't check the schema, it prints the database's own dump instead, and 
 
 - Reylo's SQL can't make all of your schema
 - your role can't create a database, and `shadow_url` is unset
+- `--schema` names only some of your schemas
 
 On Postgres, the dump needs `pg_dump` of your server's version or newer. Where it checks the schema, a `shadow_url` whose server can't make a shadow database fails the run.
 

@@ -227,15 +227,8 @@ impl Cache {
         let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
-        // A replay read with another list of what the project leaves out, or of the schemas it owns,
-        // reads another schema.
+        // A replay read with another list of what the project leaves out reads another schema.
         h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
-        if let Some(owned) = &crate::exclude::owned().check {
-            h.part(b"owned");
-            for s in owned {
-                h.part(s.as_bytes());
-            }
-        }
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
@@ -897,7 +890,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "e026b89bfafc";
+    const READER_CODE: &str = "4a6bc016fd00";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

@@ -44,7 +44,7 @@ export function schemaChecksum(last: string, sql: string): string {
 }
 
 /** The version of the lock's format this reads, and older (`VERSION` in engine/migrate/src/lock.rs). */
-const LOCK_VERSION = 2;
+const LOCK_VERSION = 1;
 
 /** A lock's entry: a migration's name and its checksum. */
 type LockEntry = { name: string; sum: string };

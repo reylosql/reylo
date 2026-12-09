@@ -383,8 +383,6 @@ migrate:
     triggers: [public.orders.audit_*]
 ```
 
-With a lockfile on Postgres, Reylo Migrate already leaves [other apps' schemas](/docs/migrate/usage#sharing-a-database) alone on deployed databases. Use `migrate.exclude` for another tool's objects inside your own schemas or in development.
-
 On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
 
 | Key | Postgres | MySQL | SQLite |

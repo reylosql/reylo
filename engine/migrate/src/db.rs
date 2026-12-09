@@ -1618,16 +1618,13 @@ fn without_password(url: &str) -> (String, Option<String>) {
 /// where there is none, the rest, and the note that says what every shadow leaves out.
 #[cfg(feature = "cli")]
 async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[String]) -> Result<(Vec<String>, Option<String>), Error> {
-    // None of the platform's schemas is the project's, and a command that owns only some of a
-    // database's reads those alone ([`crate::exclude::Owned`]): they are read as the whole database's.
     let read = async {
         let unread = crate::diff::postgres::platform_unread(target, schemas).await?;
         let platform = crate::diff::postgres::read_platform(target, schemas).await?;
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let read = crate::exclude::owning(Default::default(), Box::pin(read)).await;
-    let (unread, plan) = read.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
+    let (unread, plan) = read.await.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;
