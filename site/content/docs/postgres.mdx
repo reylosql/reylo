@@ -965,6 +965,8 @@ await db.transaction(async (tx) => {
 
 Reylo's queries get their own values, whatever type parsers the pool has. This needs Slonik 49.12.0 or later. Reylo loads the app's own `slonik` at run time, so a bundled server keeps `slonik` external. An interceptor that rewrites rows, with `transformRow`, isn't supported.
 
+Statements that repeat a parameter throw before sending, because Slonik's `sql` tag binds each placeholder separately. Select the value once in a `with` clause instead.
+
 ### `Bun.sql`
 
 Pass the client, or a transaction, savepoint or reserved connection taken from it:

@@ -180,11 +180,17 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, each: Analy
             let p = &lexed.placeholders[k];
             let written = &sql[p.start..p.end];
             if !same(ty, &first_ty) {
-                // A cast to this use's type makes them agree where its name says it; two
-                // types of one name differ in what the name leaves out, as a size.
-                let label = if first_ty.label != ty.label { ty.label.as_ref().or(first_ty.label.as_ref()) } else { None };
-                let example = label.map_or(String::new(), |label| format!(", as in {written}::{label}"));
-                differ.push(diag(format!("The parameter {written} is {} here and {} at its first use: cast each use to one type{example}.", ty.short(), first_ty.short()), p.start, p.end - p.start, CODE));
+                // A cast to this use's type makes them agree where its name tells them apart. Two
+                // types of one kind and name differ in what the name leaves out, as a size, which a
+                // cast may not carry (MySQL's text casts are the bare placeholder), so the value is
+                // read once in a `with`.
+                let fix = if std::mem::discriminant(&ty.kind) == std::mem::discriminant(&first_ty.kind) && ty.label == first_ty.label {
+                    "select it once in a with and read it from there".to_string()
+                } else {
+                    let label = if first_ty.label != ty.label { ty.label.as_ref().or(first_ty.label.as_ref()) } else { None };
+                    format!("cast each use to one type{}", label.map_or(String::new(), |label| format!(", as in {written}::{label}")))
+                };
+                differ.push(diag(format!("The parameter {written} is {} here and {} at its first use: {fix}.", ty.short(), first_ty.short()), p.start, p.end - p.start, CODE));
             } else if *null != first_null {
                 // Either way makes them agree, unless the use made nullable is written to a column
                 // that refuses null, which only the other way avoids.

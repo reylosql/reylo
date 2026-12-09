@@ -71,6 +71,7 @@ Each field of the result:
 | `$schema` | The format's version, as the URL of its JSON Schema |
 | `dialect` | The database, and its server's version |
 | `sql` | The statement as the database runs it, with the database's own placeholders |
+| `binds` | Parameter name for each `?` in `sql`, in text order; present only when a MySQL or SQLite parameter repeats |
 | `kind` | What the statement does: `select`, `insert`, `update`, `delete`, `merge` or `other` |
 | `comment` | The comment before the statement |
 | `params` | Each parameter's name and [type](/docs/typedefs) |
