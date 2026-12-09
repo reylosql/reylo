@@ -100,7 +100,7 @@ reylo migrate init
 Migrations on Prisma Postgres:
 
 - Both `reylo migrate` and `migrate(client)` refuse `pooled.db.prisma.io` before running and point to `db.prisma.io`. From code, pass a `pg` pool or postgres.js client on the direct host ([Programmatic API](/docs/migrate/postgres#programmatic-api)).
-- Reylo Migrate leaves Prisma Postgres's built-in `prisma_postgres` extension to the platform. Running `reylo migrate init` omits it, migrations never drop it, and `shadow_url` works against another Postgres server. If a project initialized earlier has `create extension if not exists prisma_postgres with schema public;` in `schema.sql`, you can delete that line.
+- Reylo Migrate leaves Prisma Postgres's built-in `prisma_postgres` extension to the platform. Running `reylo migrate init` omits it, migrations never drop it, and `shadow_url` works against another Postgres server. A project an earlier `reylo migrate init` started has `create extension if not exists prisma_postgres with schema public;` in `schema.sql` and in its `init.sql`. Delete the line from `schema.sql`, and keep its shadow databases on Prisma Postgres, where `init.sql` still runs.
 - Your role can create databases, so [shadow databases](/docs/migrate/postgres#shadow-databases) run on the same server with no `shadow_url`. Reylo caches shadows beside your database as `reylo_cache_…`.
 
 ## Roles and grants
