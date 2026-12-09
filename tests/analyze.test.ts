@@ -1455,7 +1455,7 @@ test("the type check names the dialect of the project a kept session recovers to
     const after = await transform();
     assert.deepEqual(after.diagnostics.map((d) => d.code), [5]);
     assert.match(after.text, /QueryError<"mysql">/);
-    assert.match(after.text, /"many", "mysql", QueryError>/);
+    assert.match(after.text, /Cardinality, "mysql", QueryError>/);
   } finally {
     await mapper.closeProject!({ projectHandle });
     await server.close();

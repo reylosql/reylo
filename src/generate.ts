@@ -11,7 +11,7 @@ import { Session } from "./analyze.ts";
 import { leadingComment, statementAfter, docComment } from "./doc-comment.ts";
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
-import { exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
+import { cardinalityType, exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
 import { geojsonTypesProblem, libraryProblem, PROJECT_FILE } from "./project.ts";
 import type { Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
@@ -175,7 +175,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   // The literal types go in the Query type directly rather than through the namespace's aliases,
   // so a hover shows the row's shape, as the content mapper declares it.
   const queryType = [
-    `Query<${types.params}, ${types.row}, ${JSON.stringify(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
+    `Query<${types.params}, ${types.row}, ${cardinalityType(types.cardinality)}, ${JSON.stringify(input.dialect)}, ${types.queryError}> & {`,
     `  readonly source: string;`,
     ...(standard === undefined ? [] : [`  readonly "~standard": ${name}.StandardQuery;`]),
     `}`,
@@ -195,7 +195,7 @@ async function queryOf(name: string, file: string, base: string, out: string): P
   // column's database comment writes, read in one pass with the strings as reyloImport reads them.
   const code = (t: string) => t.replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? m : ""));
   const geojson = project.codecs.geometry !== undefined && [types.params, types.row, types.columns ?? ""].some((t) => code(t).includes(`import("geojson")`));
-  return { text, types: [types.params, types.row, types.columns ?? ""], imports, libraries: [...moduleLibraries(input)], geojson };
+  return { text, types: [types.params, types.row, types.columns ?? "", cardinalityType(types.cardinality)], imports, libraries: [...moduleLibraries(input)], geojson };
 }
 
 /** `type` indented to sit inside the namespace, its first line where it starts. */
