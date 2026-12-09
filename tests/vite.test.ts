@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import reylo from "../src/vite.ts";
@@ -74,7 +74,7 @@ test("reylo/rollup and reylo/rolldown are reylo/vite's plugin", async () => {
 
 // Every module the plugin makes changes with more than its file, so Vitest's module cache keeps
 // none; and the placeholder lists the migrations directory, so a migration added or removed, which
-// the dev server's watcher reports as that file alone, is reported as a change to the directory.
+// the dev server's watcher reports as that file alone, is reported as a change to the placeholder.
 test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuilds the placeholder when an entry of the migrations directory is added or removed", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-vite-watch-"));
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
@@ -99,7 +99,26 @@ test("reylo/vite leaves every module it makes out of Vitest's cache, and rebuild
   listeners.unlink!(join(migrations, "20260102000000_name.sql"));
   listeners.addDir!(join(migrations, "stray"));
   listeners.unlinkDir!(join(migrations, "stray"));
+  // The same directory named another way, as a watcher on Windows may name it by its short 8.3 name.
+  const alias = `${root}-alias`;
+  symlinkSync(root, alias, "junction");
+  listeners.add!(join(alias, "reylo", "migrations", "20260102000000_name.sql"));
   listeners.add!(join(root, "get_user.sql"));
   listeners.addDir!(join(root, "src"));
-  assert.deepEqual(changed, [migrations, migrations, migrations, migrations]);
+  assert.deepEqual(changed, [placeholder, placeholder, placeholder, placeholder, placeholder]);
+  // A project with no migrations directory yet, reached through another name: its first migration,
+  // which makes the directory, is still one of the placeholder's.
+  const fresh = mkdtempSync(join(tmpdir(), "reylo-vite-first-"));
+  writeFileSync(join(fresh, ".reylo.yaml"), "direct_url: file:./dev.sqlite\n");
+  const freshAlias = `${fresh}-alias`;
+  symlinkSync(fresh, freshAlias, "junction");
+  const first = reylo();
+  first.configResolved({ root: freshAlias });
+  const firstListeners: Record<string, (file: string) => void> = {};
+  const firstChanged: string[] = [];
+  first.configureServer({ watcher: { on: (event, listener) => (firstListeners[event] = listener), emit: (_, file) => firstChanged.push(file) > 0 } });
+  await first.load.handler.call({ addWatchFile: () => {}, warn: (message: string) => assert.fail(message) }, placeholder);
+  mkdirSync(join(fresh, "reylo", "migrations"), { recursive: true });
+  firstListeners.add!(join(freshAlias, "reylo", "migrations", "20260101000000_users.sql"));
+  assert.deepEqual(firstChanged, [placeholder]);
 });

@@ -154,7 +154,7 @@ enum Round {
     Needs(Vec<Need>),
 }
 
-/// One round over the answers so far, on the engine's stack.
+/// One round over the answers so far, its analysis finished, on the engine's stack ([`crate::api::round`]).
 fn round<Db: Database>(sql: &str, answers: &mut Answers<Db::Describe>) -> Result<Round, String> {
     Db::unbundle(answers);
     let answers: &Answers<Db::Describe> = answers;
