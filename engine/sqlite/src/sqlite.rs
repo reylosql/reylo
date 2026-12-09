@@ -330,7 +330,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -369,6 +369,21 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         };
         return SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys: HashMap::new(), booleans: vec![false; t.columns.len()] };
     }
+    // The parameters first: a column that hands one back is the type it is bound as, which may be
+    // what another place gives it (`coalesce(name, :d), coalesce(score, :d)` binds :d as text). The
+    // columns are then typed afresh, with no answer kept from typing the parameters.
+    let (params, refused, bound) = a.params(lexed);
+    let a = Analyzer {
+        bound: std::cell::RefCell::new(bound),
+        written: std::cell::RefCell::new(HashSet::new()),
+        level: std::cell::RefCell::new(Level::default()),
+        shapes: std::cell::RefCell::new(HashMap::new()),
+        recursion: std::cell::RefCell::new(Vec::new()),
+        settled: std::cell::RefCell::new(HashMap::new()),
+        proofs: std::cell::RefCell::new(HashMap::new()),
+        keys: std::cell::RefCell::new(HashMap::new()),
+        ..a
+    };
     let (facts, kind) = a.columns();
     let booleans = a.booleans();
     let literals = a.literals();
@@ -392,7 +407,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             Column::new(name, ty, !fact.non_null)
         })
         .collect();
-    let (params, refused) = a.params(lexed);
     // A parameter cast to `nullable(…)` and written whole to a column that refuses null would be
     // refused at run time for the null its type allows: an error at the parameter.
     for (numbered, table, column) in refused {
@@ -992,7 +1006,7 @@ fn lax(t: Ty) -> Ty {
 /// The type a parameter is bound as where the statement gives it `ty`: one compared with built JSON
 /// as the text it is compared with, one where an INTEGER or a REAL serves (`coalesce(:n, 1.5)`) as
 /// a REAL's number, and one beside a [`LAX`] or [`WIDE`] value as an INTEGER's.
-fn bound(ty: &Ty) -> Ty {
+fn bound_as(ty: &Ty) -> Ty {
     if scalar_name(ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(ty)) }
 }
 
@@ -1011,7 +1025,7 @@ fn handed(n: &Node, args: &[Fact]) -> Vec<Fact> {
     args.iter()
         .enumerate()
         .map(|(i, a)| match others_type(args, i) {
-            ty if matches!(a.ty, Ty::Unknown) && n.args.get(i).is_some_and(|x| x.op == "variable") && !matches!(ty, Ty::Unknown) && scalar_name(&ty) != Some("int8") => Fact { ty: bound(&ty), non_null: a.non_null },
+            ty if matches!(a.ty, Ty::Unknown) && n.args.get(i).is_some_and(|x| x.op == "variable") && !matches!(ty, Ty::Unknown) && scalar_name(&ty) != Some("int8") => Fact { ty: bound_as(&ty), non_null: a.non_null },
             _ => a.clone(),
         })
         .collect()
@@ -1318,6 +1332,9 @@ struct Analyzer<'a> {
     proofs: std::cell::RefCell<HashMap<(usize, bool), Result<(), String>>>,
     /// Each SELECT's [`Analyzer::output_keys`], by its node.
     keys: std::cell::RefCell<HashMap<usize, Vec<Vec<i64>>>>,
+    /// Each parameter's (`?n`) type as it is bound ([`Analyzer::params`]), which is what its value
+    /// is wherever the statement hands it back; empty while the parameters are being typed.
+    bound: std::cell::RefCell<HashMap<String, Ty>>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -2101,7 +2118,7 @@ impl Analyzer<'_> {
             "blob" => Fact::new("blob", true),
             "null" => Fact::unknown(),
             // A parameter is a non-null value unless the statement means to take NULL for it.
-            "variable" => Fact { ty: Ty::Unknown, non_null: n.name.as_ref().is_some_and(|name| !self.nullable_values.contains(name)) },
+            "variable" => Fact { ty: n.name.as_ref().and_then(|name| self.bound.borrow().get(name).cloned()).unwrap_or(Ty::Unknown), non_null: n.name.as_ref().is_some_and(|name| !self.nullable_values.contains(name)) },
             "function" => {
                 self.aggregated(n, || self.call(n, scope))
             }
@@ -2891,8 +2908,8 @@ impl Analyzer<'_> {
 
     /// Every parameter, typed by the context SQLite placed it in; the first typed context wins.
     /// Beside them, each parameter cast to `nullable(…)` that is written whole to a column refusing
-    /// NULL, as `(?n, table, column)`.
-    fn params(&self, lexed: &Lexed) -> (Vec<Param>, Vec<(String, String, String)>) {
+    /// NULL, as `(?n, table, column)`, and each parameter's type as it is bound, by its `?n`.
+    fn params(&self, lexed: &Lexed) -> (Vec<Param>, Vec<(String, String, String)>, HashMap<String, Ty>) {
         let mut found: Vec<(String, Fact)> = Vec::new();
         let t = self.tree;
         let checked = |c: Option<&str>| t.dml.as_ref().zip(c).is_some_and(|(dml, c)| self.checked_not_null(&dml.table, c));
@@ -2979,6 +2996,7 @@ impl Analyzer<'_> {
         for (name, fact) in found.iter().filter(|(_, f)| !matches!(f.ty, Ty::Unknown)) {
             typed.entry(name.as_str()).or_insert(fact);
         }
+        let mut bound = HashMap::new();
         let params = lexed
             .params
             .iter()
@@ -2986,13 +3004,16 @@ impl Analyzer<'_> {
             .map(|(k, name)| {
                 let numbered = format!("?{}", k + 1);
                 let fact = typed.get(numbered.as_str()).map(|f| (*f).clone()).unwrap_or_else(Fact::unknown);
-                let fact = Fact { ty: bound(&fact.ty), ..fact };
+                // As it is bound ([`bound_as`]), which is what its value is wherever the statement hands it back.
+                let ty = bound_as(&fact.ty);
+                bound.insert(numbered.clone(), ty.clone());
+                let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
                 let ty = if scalar_name(&fact.ty) == Some("int8") { int64().named("BIGINT") } else { descriptor(&fact.ty, None, false, false) };
                 Param { nullable, ..Param::new(name.clone(), ty) }
             })
             .collect();
-        (params, refused)
+        (params, refused, bound)
     }
 
     /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`). A view
@@ -5778,6 +5799,17 @@ mod tests {
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_parameter_coalesce_reaches_is_of_the_type_every_other_argument_gives_it() {
+        // `:p` is bound as the NUMERIC `cast(:q as numeric)` gives it, though no NULL lets
+        // coalesce reach that far: the value it hands back may be an INTEGER.
+        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        assert_eq!(a.columns[0].ty.label.as_deref(), Some("NUMERIC"), "{:?}", a.columns[0].ty);
+        // With no parameter, what comes after a value never NULL is never reached.
+        let b = analyzed("select coalesce(1.5 + null, 2.5, cast(:q as numeric)) as c from users");
+        assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
     }
 
     #[test]
