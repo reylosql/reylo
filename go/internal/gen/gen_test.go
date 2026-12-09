@@ -17,7 +17,7 @@ func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
-	}{{"postgres", pgx}, {"mysql", sqlLib}, {"sqlite", sqlLib}} {
+	}{{"postgres", pgx}, {"mysql", sqlLib}, {"sqlite", sqlLib}, {"sqlserver", sqlLib}} {
 		t.Run(c.dir, func(t *testing.T) {
 			dir := filepath.Join("testdata", c.dir)
 			out, err := os.ReadFile(filepath.Join(dir, "descriptors.jsonl"))
