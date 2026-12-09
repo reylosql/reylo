@@ -32,7 +32,7 @@ pub mod schema_fingerprint;
 pub mod stack;
 pub mod types;
 
-use reylo_engine_core::{analysis, dialect, lex, schema_type, structured};
+use reylo_engine_core::{analysis, dialect, lex, schema_type, structured, uses};
 
 pub use api::Postgres;
 

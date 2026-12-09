@@ -1,0 +1,16 @@
+cast_differs.sql: many (action: unknown) -> {  } !! reylo3: The parameter :action is public.audit_action('create' | 'delete') here and text(¬NUL) at its first use: cast each use to one type, as in :action::public.audit_action.
+coalesce_twice.sql: many (age: int4?) -> { id: int4 } key (id)
+coalesce_with.sql: many (age: int4?) -> { id: int4 } key (id)
+guard_bare.sql: many (min: int4) -> { id: int4 } key (id)
+guard_nullable.sql: many (min: int4?) -> { id: int4 } key (id)
+guard_with.sql: many (min: int4?) -> { id: int4 } key (id)
+guard_with_alias.sql: many (min: int4) -> { id: int4 } key (id)
+key_with.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
+pattern_twice.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
+pattern_with.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
+positional_repeated.sql: many (1: int4) -> { id: int4 } key (id)
+server_refuses.sql: many (q: unknown) -> {  } !! reylo6: operator does not exist: text = integer (42883)
+written_and_cast_nullable.sql: none (email: text(¬NUL)?, id: int4) -> {  }
+written_and_compared.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email takes null at its first use and not here: cast it here to nullable(…), as in :email::nullable(text), or its first use to its type alone.
+written_to_two_columns.sql: many (id: unknown, name: unknown) -> {  } !! reylo3: The parameter :name takes null here and not at its first use: cast it here to its type alone, as in :name::text, or its first use to nullable(…).
+written_twice_cast.sql: one (id: int4, name: text(¬NUL)) -> { email: text(¬NUL) }

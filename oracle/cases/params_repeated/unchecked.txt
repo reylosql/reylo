@@ -1,0 +1,1 @@
+server_refuses.sql: the server does not prepare it: operator does not exist: text = integer (42883)

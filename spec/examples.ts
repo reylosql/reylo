@@ -257,6 +257,17 @@ export const range_over_array: Example = {
   },
 };
 
+/** SQLite: a parameter written twice is a `?` at each use, so `binds` names the parameter each `?` of `sql` binds. */
+export const repeated_parameter: Example = {
+  database: "sqlite",
+  setup: "create table t (id integer primary key, parent integer) strict",
+  statement: "select id from t where (id = :n or parent = :n) and id > :after",
+  descriptor: {
+    sql: "select id from t where (id = ? or parent = ?) and id > ?",
+    binds: ["n", "n", "after"],
+  },
+};
+
 /**
  * SQLite. A NUMERIC column stores `'0012'` as 12, `'abc'` as text and a blob as a blob; a TEXT column stores 12 as `'12'`. A type is named as SQLite reports the column's declared type: one of its own words (`INT`, `INTEGER`, `REAL`, `TEXT`, `BLOB`) in capitals, any other as written. The engine leaves `x`, declared with no type, `unknown`, though it holds what a NUMERIC column does. In the STRICT table, `n` is an integer alone.
  */

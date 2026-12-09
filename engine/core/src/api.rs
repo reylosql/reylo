@@ -333,6 +333,8 @@ impl Analysis {
             schema: types::SCHEMA.to_string(),
             dialect,
             sql: self.rewritten.sql.clone(),
+            // A name the binding order holds twice is a `?` at each use of a parameter.
+            binds: self.rewritten.order.iter().enumerate().any(|(k, n)| self.rewritten.order[..k].contains(n)).then(|| self.rewritten.order.clone()),
             kind: self.kind,
             comment: self.comment.clone(),
             params: self.params.iter().map(Param::descriptor).collect(),

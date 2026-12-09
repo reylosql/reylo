@@ -110,7 +110,10 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 /// placeholder by default and one without escapes; `"email"` is a string or a column), the mode
 /// decides, asked of the session, and both the placeholders and the parser's tree are read by it.
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    // MySQL types each `?` on its own.
+    crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
@@ -147,10 +150,6 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
         let first = lexed.placeholders.iter().find(|p| lex::is_positional(&p.name)).expect("a mixed statement has a positional placeholder");
         let d = Diagnostic { message: "Named and positional parameters cannot be mixed in one statement.".into(), start: first.start, length: (first.end - first.start).max(1), code: 2, server_code: None };
         return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, vec![d]));
-    }
-    let repeated = crate::analysis::repeated(sql, &lexed);
-    if !repeated.is_empty() {
-        return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, repeated));
     }
     analyze(sql, &lexed, text, host, marked, written).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
 }

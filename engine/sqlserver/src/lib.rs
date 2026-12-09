@@ -21,7 +21,7 @@ pub mod schema_fingerprint;
 pub mod sqlserver;
 pub mod types;
 
-use reylo_engine_core::{analysis, dialect, lex};
+use reylo_engine_core::{analysis, dialect, lex, uses};
 
 pub use api::Sqlserver;
 

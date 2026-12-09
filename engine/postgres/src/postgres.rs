@@ -567,7 +567,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 }
 
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+    // Postgres types every use of `$1` as one parameter.
+    let typing = crate::uses::Typing::Shared(&analyze::cast_params);
+    crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+    })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
@@ -596,8 +600,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let Some((text, order)) = crate::bodies::renumbered(&expanded.sql) else { return Some(analysis) };
     // An argument the body reads as a parameter of its own may be null.
     let inner_marked: Vec<String> = order.iter().enumerate().filter(|(_, old)| nullable.contains(*old) || expanded.fresh.contains(*old)).map(|(i, _)| (i + 1).to_string()).collect();
-    // An argument a body reads twice is one value, written twice here: this statement is prepared
-    // and never run, and the rule against a repeated parameter is for what an author writes.
+    // An argument a body reads twice is one value, written twice here.
     let Ok(inner_lexed) = lex::lex(&text, Dialect::Postgres) else { return Some(analysis) };
     let inner = Engine::new(host);
     let read = inner.run(&text, &inner_lexed, &inner_marked)?;
@@ -5684,20 +5687,16 @@ mod tests {
     }
 
     #[test]
-    fn each_parameter_appears_once() {
-        // Every later use is an error at its place, before the server is asked anything, and the
-        // parameters stay listed, each once, untyped.
-        let sql = "select id, name from users where name like :q or email like :q or nick like :q";
+    fn a_repeated_parameter_is_described_as_written_and_with_each_use_apart() {
+        // Both in the first round: the statement as the server runs it, and the one whose uses
+        // the server types each on its own ([`crate::uses`]).
+        let sql = "select id, name from users where name like :q or email like :q";
         let none = HashMap::new();
         let host = Host::new(&none);
-        let a = analyze(sql, &host).expect("refused without a round trip");
-        assert!(host.needs().is_empty());
-        let second = sql.find(":q or nick").unwrap();
-        assert_eq!(a.diagnostics.iter().map(|d| (d.code, d.start, d.length)).collect::<Vec<_>>(), [(3, second, 2), (3, sql.rfind(":q").unwrap(), 2)]);
-        assert!(a.diagnostics[0].message.starts_with("The parameter :q appears more than once; use each parameter once"));
-        assert_eq!(a.params.iter().map(|p| (p.name.as_str(), &p.ty)).collect::<Vec<_>>(), [("q", &Type::unknown())]);
-        let a = analyze("select $1::int + $1", &host).unwrap();
-        assert_eq!(a.diagnostics.iter().map(|d| (d.code, d.start)).collect::<Vec<_>>(), [(3, 17)]);
+        assert!(analyze(sql, &host).is_none());
+        let needs = format!("{:?}", host.needs());
+        assert!(needs.contains("select id, name from users where name like $1 or email like $1"), "{needs}");
+        assert!(needs.contains("select id, name from users where name like $1 or email like $2"), "{needs}");
     }
 
     #[test]

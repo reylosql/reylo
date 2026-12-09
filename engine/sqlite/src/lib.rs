@@ -15,7 +15,7 @@ pub mod schema_fingerprint;
 pub mod sqlite;
 pub mod sqlite_tree;
 
-use reylo_engine_core::{analysis, dialect, fresh, lex, stack, structured, types};
+use reylo_engine_core::{analysis, dialect, fresh, lex, stack, structured, types, uses};
 
 pub use api::Sqlite;
 

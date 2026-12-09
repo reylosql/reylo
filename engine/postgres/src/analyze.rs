@@ -580,6 +580,24 @@ fn params_at_position_here(sql: &str, position: usize) -> Vec<i32> {
     out
 }
 
+/// The numbers of the parameters that stand directly under a cast (`$1::int`, `cast($1 as int)`),
+/// each of which the server types as the cast's type where it is the parameter's only use.
+pub fn cast_params(sql: &str) -> Vec<usize> {
+    crate::stack::run(|| {
+        let Ok(parsed) = crate::stack::parse(sql) else { return Vec::new() };
+        let Ok(tree) = serde_json::to_value(&parsed.protobuf) else { return Vec::new() };
+        let mut out = Vec::new();
+        visit(&tree, &mut |key, node| {
+            if key == "TypeCast" {
+                if let Some(n) = node.get("arg").and_then(bare_param_number) {
+                    out.push(n as usize);
+                }
+            }
+        });
+        out
+    })
+}
+
 /// Every table name referenced below a node.
 /// The name each FROM item goes by → the relation it is, for the plain tables of a FROM.
 fn alias_map(from: &[protobuf::Node]) -> HashMap<String, String> {
