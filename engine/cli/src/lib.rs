@@ -689,7 +689,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;
-        items.push((f.clone(), sql));
+        items.push((f.clone(), analyze::unmarked(sql)));
     }
     if items.is_empty() {
         println!("{RUN_USAGE}");

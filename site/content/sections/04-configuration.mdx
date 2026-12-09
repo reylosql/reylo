@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo uses the nearest `package.json` at or above the directory it runs in. One in your home directory doesn't count.
+For a `.sql` file, Reylo uses the nearest `package.json` at or above that file. Workspace packages keep their own `.reylo.yaml` even when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A `package.json` in your home directory doesn't count.
 
 ## `direct_url`
 

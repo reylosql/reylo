@@ -91,17 +91,17 @@ pub fn sqlite_engines(from: &Path, env: &HashMap<String, String>) -> SqliteEngin
     }
 }
 
-/// The project file for the working directory: `REYLO_CONFIG`, else the one beside the package's
-/// `package.json`, else, outside any package, the nearest one at or above it, below the home
-/// directory.
-pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+/// The project file for the directory `from`: `REYLO_CONFIG`, from the working directory `cwd`,
+/// else the one beside the package's `package.json`, else, outside any package, the nearest one at
+/// or above it, below the home directory.
+pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(file) = env.get("REYLO_CONFIG").filter(|f| !f.is_empty()) {
         return Some(cwd.join(file));
     }
     let beside = |d: &Path| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists());
-    match package_dir(cwd, env) {
+    match package_dir(from, env) {
         Some(dir) => beside(&dir),
-        None => ancestors(cwd, env).find_map(beside),
+        None => ancestors(from, env).find_map(beside),
     }
 }
 
@@ -269,9 +269,17 @@ fn place(text: &str, offset: usize) -> String {
 }
 
 impl Project {
+    /// The project of the working directory `cwd`.
     pub fn resolve(cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
-        let file = find(cwd, &env);
-        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(cwd, &env)).unwrap_or_else(|| cwd.to_path_buf());
+        Project::resolve_from(cwd, cwd, env)
+    }
+
+    /// The project of the directory `from`, as the type check finds a `.sql` file's from the
+    /// file's own directory, with `REYLO_CONFIG` and every path a message names read from the
+    /// working directory `cwd`.
+    pub fn resolve_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
+        let file = find(from, cwd, &env);
+        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(from, &env)).unwrap_or_else(|| from.to_path_buf());
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
         // REYLO_CONFIG names no file, as `find` reads it.
@@ -736,15 +744,19 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         // Outside any package, the nearest project file at or above.
         std::fs::write(root.join(".reylo.yaml"), "").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
+        assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
         // Inside one, the file beside its package.json alone, as src/project.ts finds it.
         std::fs::write(root.join("app/package.json"), "{}").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), None);
+        assert_eq!(find(&sub, &sub, &HashMap::new()), None);
         std::fs::write(root.join("app/.reylo.yml"), "").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), Some(root.join("app/.reylo.yml")));
+        assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join("app/.reylo.yml")));
         assert_eq!(Project::resolve(&sub, HashMap::new()).unwrap().root, root.join("app"));
         // REYLO_CONFIG names it outright, from the working directory.
-        assert_eq!(find(&sub, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(sub.join("x.yaml")));
+        assert_eq!(find(&sub, &sub, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(sub.join("x.yaml")));
+        assert_eq!(find(&sub, &root, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(root.join("x.yaml")));
+        // A directory's project is found from that directory, and its paths are said from the working one.
+        let from_root = Project::resolve_from(&sub, &root, HashMap::new()).unwrap();
+        assert_eq!((from_root.root, from_root.shown_file()), (root.join("app"), "app/.reylo.yml".to_string()));
         // Both names beside one package.json are one too many.
         std::fs::write(root.join("app/.reylo.yaml"), "").unwrap();
         assert!(Project::resolve(&sub, HashMap::new()).err().unwrap().ends_with("are both project files; keep one."));

@@ -3,7 +3,7 @@
 //! of each statement ([`reylo_engine::scans`]), with an exit of 1 when there is one, for CI; and
 //! with `--watch`, again on each save.
 
-use crate::analyze::{check, failed, reported, Session, Target};
+use crate::analyze::{check, failed, reported, Sessions, Target};
 use reylo_engine::Failure;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -69,18 +69,24 @@ pub fn run(args: &[String]) -> i32 {
         Ok(target) => target,
         Err(message) => return fail(&message),
     };
-    if let Some(why) = unplanned(target.dialect) {
+    let mut dialects: Vec<Dialect> = Vec::new();
+    for dialect in target.databases.iter().map(|d| d.dialect) {
+        if !dialects.contains(&dialect) {
+            dialects.push(dialect);
+        }
+    }
+    for why in dialects.iter().filter_map(|&d| unplanned(d)) {
         eprintln!("reylo lint: {why}");
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     // ClickHouse's client waits on each request in the thread the watch runs on, where a handler
     // couldn't run until it returned, so Ctrl-C ends that watch at once, as usual; its session holds
     // nothing to remove.
-    if watch && target.dialect == Dialect::Clickhouse {
+    if watch && dialects.contains(&Dialect::Clickhouse) {
         return runtime.block_on(watch_all(target, &paths, url));
     }
     if watch {
-        // Ctrl-C ends the watch by dropping it, so that its session closes and removes what it made,
+        // Ctrl-C ends the watch by dropping it, so that its sessions close and remove what they made,
         // as a SQLite file's copy. Where the handler can't be set, Ctrl-C ends the process as usual.
         return runtime.block_on(async {
             tokio::select! {
@@ -90,11 +96,7 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
     runtime.block_on(async {
-        let mut session = match target.open().await {
-            Ok(session) => session,
-            Err(message) => return fail(&message),
-        };
-        match lint_all(&target, &mut session, &mut |line: String| println!("{line}")).await {
+        match lint_all(&target, &mut Sessions::default(), &mut |line: String| println!("{line}")).await {
             Ok(code) => code,
             Err(message) => fail(&message),
         }
@@ -115,13 +117,19 @@ fn unplanned(dialect: Dialect) -> Option<&'static str> {
 /// Checks every statement, writing each line to `out` as it is found, and returns the exit code;
 /// or a failure no later statement can be read past, which exits with 2, after the lines of the
 /// statements before it.
-async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(String)) -> Result<i32, String> {
-    let (dialect, total) = (target.dialect, target.inputs.len());
-    let plans = unplanned(dialect).is_none();
-    let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
+async fn lint_all(target: &Target, sessions: &mut Sessions, out: &mut dyn FnMut(String)) -> Result<i32, String> {
+    let total = target.inputs.len();
+    // Whether every statement was read with a database whose plans are read, which a run with no
+    // errors says it checked the indexes of.
+    let every_plan = target.inputs.iter().all(|input| unplanned(target.database(input).dialect).is_none());
     let (mut scanning, mut erring, mut partial) = (0, 0, 0);
     for input in &target.inputs {
-        let (descriptor, analysis) = check(session, &input.sql, &version, dialect, &target.project).await.map_err(|failure| failed(input, &failure))?;
+        let database = target.database(input);
+        let dialect = database.dialect;
+        let plans = unplanned(dialect).is_none();
+        let session = sessions.of(target, input.database).await?;
+        let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
+        let (descriptor, analysis) = check(session, &input.sql, &version, dialect, &database.project).await.map_err(|failure| failed(input, &failure))?;
         // A statement the database refuses has no plan to read.
         if !descriptor.diagnostics.is_empty() {
             erring += 1;
@@ -161,7 +169,7 @@ async fn lint_all(target: &Target, session: &mut Session, out: &mut dyn FnMut(St
         out(format!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total)));
     }
     if scanning + erring == 0 {
-        if !plans {
+        if !every_plan {
             out(format!("{} No errors in {}", paint("green", "✓"), statements(total)));
         } else if total > partial {
             // A statement MySQL planned only in part is no statement every filter of which an index serves.
@@ -187,13 +195,13 @@ const PATIENCE: Duration = Duration::from_secs(10);
 async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) -> i32 {
     println!("{}", paint("dim", &format!("Watching {} (checks on save, Ctrl-C to stop)", listed(paths))));
     let cwd = target.cwd.clone();
-    let mut session: Option<Session> = None;
-    // Why the project can't be read, kept until it reads again; and why a path can't, each.
+    let mut sessions: Option<Sessions> = None;
+    // Why a project can't be read, kept until it reads again; and why a path can't, each.
     let mut unreadable: Option<String> = None;
     let mut unread: Vec<String> = Vec::new();
-    // The project file and the env files, from the last project that resolved, even where its
+    // Each project's file and env files, from the last projects that resolved, even where a
     // database couldn't be read, so that writing the env file it names is seen.
-    let mut tracked = project_files(&target.project);
+    let mut tracked = project_files(&target);
     let mut files = watched(paths, &cwd, &tracked);
     let (mut before, mut project) = (stamps(&files), stamps(&tracked));
     loop {
@@ -203,18 +211,14 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
             println!("{} {message}", paint("red", "✗"));
         }
         if unreadable.is_none() && !target.inputs.is_empty() {
-            if session.is_none() {
-                match tokio::time::timeout(PATIENCE, target.open()).await {
-                    Ok(Ok(opened)) => session = Some(opened),
-                    Ok(Err(message)) => println!("{} {message}", paint("red", "✗")),
-                    Err(_) => println!("{} The database took more than {} seconds to connect", paint("red", "✗"), PATIENCE.as_secs()),
-                }
+            if sessions.is_none() {
+                sessions = opened(&target).await;
             }
-            if let Some(open) = session.as_mut() {
+            if let Some(open) = sessions.as_mut() {
                 open.forget();
                 if let Err(message) = lint_all(&target, open, &mut |line: String| println!("{line}")).await {
                     println!("{} {message}", paint("red", "✗"));
-                    session = None;
+                    sessions = None;
                 }
             }
         }
@@ -232,23 +236,9 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
             }
             tokio::time::sleep(LOOK).await;
         }
-        // The project file or an env file may name another database or change a setting: the
-        // project is read again, and the session opened again.
-        let now = stamps(&tracked);
-        if now != project || unreadable.is_some() {
-            session = None;
-            // The statements are read below, path by path, so a path gone doesn't hide the rest.
-            unreadable = match crate::analyze::project(&cwd).and_then(|resolved| {
-                tracked = project_files(&resolved);
-                Target::of(resolved, Vec::new(), url.clone(), cwd.clone())
-            }) {
-                Ok(read) => {
-                    target = read;
-                    None
-                }
-                Err(message) => Some(message),
-            };
-        }
+        // A project file or an env file may name another database or change a setting: the
+        // projects are read again, and the sessions opened again.
+        let fresh = stamps(&tracked) != project || unreadable.is_some();
         // Stamped before they are read, so a save while they are read is checked on the next pass.
         files = watched(paths, &cwd, &tracked);
         (before, project) = (stamps(&files), stamps(&tracked));
@@ -263,7 +253,22 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
                 Err(message) => unread.push(message),
             }
         }
-        target.inputs = inputs;
+        // Otherwise only a file in a directory no statement was read from before, as a new
+        // package's, has its project read.
+        let mut read = if fresh { Target::new(url.clone(), cwd.clone()) } else { target.emptied() };
+        let known = read.databases.len();
+        unreadable = read.add(inputs).err();
+        target = read;
+        if fresh || target.databases.len() > known {
+            sessions = None;
+        }
+        // A project read for the first time has its files watched from now.
+        let now = project_files(&target);
+        if now != tracked {
+            tracked = now;
+            files = watched(paths, &cwd, &tracked);
+            (before, project) = (stamps(&files), stamps(&tracked));
+        }
     }
 }
 
@@ -279,13 +284,37 @@ fn watched(paths: &[String], cwd: &std::path::Path, tracked: &[PathBuf]) -> Vec<
     files
 }
 
-/// The project file, or where one would be made, and the env files the project reads.
-fn project_files(project: &reylo_engine::project::Project) -> Vec<PathBuf> {
-    let file = match &project.file {
-        Some(file) => vec![file.clone()],
-        None => vec![project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")],
-    };
-    file.into_iter().chain(project.env_files().iter().cloned()).collect()
+/// Each project's file, or where one would be made, and the env files it reads.
+fn project_files(target: &Target) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for project in target.databases.iter().map(|d| &d.project) {
+        match &project.file {
+            Some(file) => files.push(file.clone()),
+            None => files.extend([project.root.join(".reylo.yaml"), project.root.join(".reylo.yml")]),
+        }
+        files.extend(project.env_files().iter().cloned());
+    }
+    files
+}
+
+/// A session on each database a statement is read from, or none where one can't be opened, which
+/// is said.
+async fn opened(target: &Target) -> Option<Sessions> {
+    let mut sessions = Sessions::default();
+    for at in 0..target.databases.len() {
+        match tokio::time::timeout(PATIENCE, sessions.of(target, at)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(message)) => {
+                println!("{} {message}", paint("red", "✗"));
+                return None;
+            }
+            Err(_) => {
+                println!("{} The database took more than {} seconds to connect", paint("red", "✗"), PATIENCE.as_secs());
+                return None;
+            }
+        }
+    }
+    Some(sessions)
 }
 
 /// When each file was last written, and its length; nothing for a file that isn't there.

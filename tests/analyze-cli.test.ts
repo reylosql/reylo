@@ -171,6 +171,51 @@ test("analyze reads a statement from --sql or standard input, and a file from a 
   assert.deepEqual(nested.lines.map((l) => l.result.cardinality), ["at_most_one"]);
 });
 
+test("analyze reads a file saved with a byte order mark as the statement after it, at the places an editor shows", () => {
+  const statement = "-- Every user.\nselect id, name from users\n";
+  const root = project({ "q/marked.sql": `\uFEFF${statement}`, "q/plain.sql": statement, "q/misspelled.sql": "\uFEFFselect nope from users\n" });
+  const both = analyzeIn(root, ["q/marked.sql", "q/plain.sql"]);
+  assert.equal(both.status, 0, both.stderr);
+  const [marked, plain] = both.lines as [Line, Line];
+  assert.deepEqual({ ...marked, file: "" }, { ...plain, file: "" });
+  assert.equal(marked.comment, "Every user.");
+  const misspelled = analyzeIn(root, ["q/misspelled.sql"]);
+  assert.equal(misspelled.status, 1);
+  assert.equal(misspelled.stderr, "q/misspelled.sql:1:8: no such column: nope\n  select nope from users\n         ^^^^\n");
+});
+
+test("analyze refuses a file that holds no statement, only comments and semicolons, as it refuses one of several", () => {
+  const root = project({ "q/empty.sql": "", "q/later.sql": "-- Every user, later.\n", "q/semicolons.sql": "/* later */ ;\n;\n", "q/one.sql": "-- Every user.\nselect id from users;\n" });
+  const { status, lines, stderr } = analyzeIn(root, ["q"]);
+  assert.equal(status, 1);
+  const none = "A typed .sql file holds one statement and this one holds none: it is empty, or only comments and semicolons.";
+  assert.deepEqual(lines.map((l) => [l.file, l.diagnostics.map((d) => d.message), l.result.columns.length]), [["q/empty.sql", [none], 0], ["q/later.sql", [none], 0], ["q/one.sql", [], 1], ["q/semicolons.sql", [none], 0]]);
+  assert.match(stderr, new RegExp(`^q/empty\\.sql:1:1: ${none.replaceAll(".", "\\.")}\n`));
+});
+
+test("analyze reads a workspace package's file with that package's project, as the type check does, from the workspace's root", () => {
+  const root = project({ "q/get_user.sql": "select name from users where id = :id\n", "packages/app/q/members.sql": "select id, joined from members\n" });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ private: true, workspaces: ["packages/*"] }));
+  writeFileSync(join(root, ".reylo.yaml"), "");
+  const app = join(root, "packages/app");
+  writeFileSync(join(app, "package.json"), "{}");
+  writeFileSync(join(app, ".reylo.yaml"), "direct_url: sqlite:./members.db\njs:\n  codecs:\n    datetime: Temporal.PlainDateTime\n");
+  const db = new DatabaseSync(join(app, "members.db"));
+  db.exec("create table members (id integer primary key, joined datetime not null)");
+  db.close();
+  const typed = (args: string[], env: Record<string, string> = {}) => spawnSync(nativeBinary(), ["analyze", "--format", "typescript", ...args], { cwd: root, env: { ...inherited(), ...env }, encoding: "utf8" });
+  const fromRoot = typed(["packages", "q"]);
+  assert.equal(fromRoot.status, 0, fromRoot.stderr);
+  assert.equal(fromRoot.stdout, "// packages/app/q/members.sql\ntype Returns = { id: number; joined: Temporal.PlainDateTime }[];\n\n// q/get_user.sql\ntype Params = { id: number };\ntype Returns = { name: string } | null;\n");
+  assert.equal(spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "q/members.sql"], { cwd: app, env: inherited(), encoding: "utf8" }).stdout, "type Returns = { id: number; joined: Temporal.PlainDateTime }[];\n");
+  // A statement of no file takes the working directory's project, and REYLO_CONFIG names one for every statement.
+  assert.match(typed(["--sql", "select id from members"]).stderr, /no such table: members/);
+  assert.match(typed(["packages/app/q/members.sql"], { REYLO_CONFIG: ".reylo.yaml" }).stderr, /no such table: members/);
+  const lint = spawnSync(nativeBinary(), ["lint", "q", "packages"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+  assert.match(lint.stdout, /No errors or missing indexes in 2 statements/);
+});
+
 test("analyze names each statement's file only when it reads several", () => {
   const root = project({ "q/a.sql": "select name from users\n", "q/b.sql": "select nope from users\n", "one/c.sql": "select email from users\n" });
   // One file, named or the only one under a directory, prints its descriptor alone.
@@ -315,6 +360,17 @@ test("analyze reads a Postgres statement over its own connection, the server's v
     assert.deepEqual(line.params, [{ name: "id", type: { kind: "integer", bits: 32, label: "int4" } }]);
     assert.deepEqual(line.result.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false]), [["id", "integer", false], ["name", "text", false]]);
     assert.equal(line.result.cardinality, "at_most_one");
+  } finally {
+    await own.drop();
+  }
+});
+
+test("Postgres: analyze reads a file saved with a byte order mark, and refuses one that holds no statement", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_analyze_cli_marked", "create table users (id int4 primary key, name text not null)");
+  try {
+    const root = project({ "q/marked.sql": "\uFEFFselect id, name from users where id = :id\n", "q/later.sql": "-- Every user, later.\n;\n" });
+    const { lines } = analyzeIn(root, ["--url", own.url, "q"]);
+    assert.deepEqual(lines.map((l) => [l.file, l.diagnostics.map((d) => d.message), l.result.columns.map((c) => c.name)]), [["q/later.sql", ["A typed .sql file holds one statement and this one holds none: it is empty, or only comments and semicolons."], []], ["q/marked.sql", [], ["id", "name"]]]);
   } finally {
     await own.drop();
   }
