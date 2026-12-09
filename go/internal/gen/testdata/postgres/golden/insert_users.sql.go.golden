@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar" FROM ROWS FROM (json_to_recordset($1::json) AS ("email" text, "name" text, "bio" text, "avatar" bytea)) WITH ORDINALITY AS "users"("email", "name", "bio", "avatar", "reylo.n") ORDER BY "users"."reylo.n"
+const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role) ORDER BY "reylo.e"."reylo.n"
 returning id`
 
 // InsertUsersQuery is the statement in insert_users.sql, with its parameters.
@@ -26,8 +26,9 @@ type InsertUsersRow struct {
 type InsertUsersUser struct {
 	Email  string     `json:"email"`
 	Name   string     `json:"name"`
-	Bio    *string    `json:"bio,omitempty"`
-	Avatar *JSONBytes `json:"avatar,omitempty"`
+	Bio    *string    `json:"bio"`
+	Avatar *JSONBytes `json:"avatar"`
+	Role   *UserRole  `json:"role,omitempty"`
 }
 
 // Run runs the statement and returns every row.

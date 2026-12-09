@@ -24,7 +24,7 @@ type InsertUsersRowsRow struct {
 type InsertUsersRowsUser struct {
 	Email string  `json:"email"`
 	Name  string  `json:"name"`
-	Bio   *string `json:"bio,omitempty"`
+	Bio   *string `json:"bio"`
 }
 
 // Run runs the statement and returns every row.

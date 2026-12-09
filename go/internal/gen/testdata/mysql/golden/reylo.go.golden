@@ -100,23 +100,6 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 	}
 }
 
-// Role is one of the values its column allows.
-type Role string
-
-const (
-	RoleAdmin  Role = "admin"
-	RoleMember Role = "member"
-)
-
-// Tag is one of the values its column allows.
-type Tag string
-
-const (
-	TagA Tag = "a"
-	TagB Tag = "b"
-	TagC Tag = "c"
-)
-
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
 
@@ -198,7 +181,7 @@ func reyloParseSet[S ~[]E, E ~string](src any) (S, error) {
 }
 
 // reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
-// its DSN sets reyloParseTime. Text with no offset is read as UTC.
+// its DSN sets parseTime. Text with no offset is read as UTC.
 func reyloParseTime(src any) (time.Time, error) {
 	if t, ok := src.(time.Time); ok {
 		return t, nil

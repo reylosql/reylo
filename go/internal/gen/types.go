@@ -244,8 +244,10 @@ func docForm(dialect string, t *Type) string {
 	case "sqlite":
 		// A value as its storage class: a number, text, or a NUMERIC's either. A BOOLEAN holds 0 and 1.
 		switch t.Kind {
-		case "integer", "float", "decimal", "boolean":
+		case "integer", "float", "decimal":
 			return "number"
+		case "boolean":
+			return "boolean"
 		case "text":
 			return "string"
 		case "enum", "array", "tuple", "struct", "json", "table", "intersection", "tagged_union", "null", "unknown":
@@ -258,7 +260,7 @@ func docForm(dialect string, t *Type) string {
 			if postgresText(t) {
 				return "string"
 			}
-			if t.Label == "hstore" || strings.HasSuffix(t.Label, ".hstore") || t.Kind == "union" {
+			if t.Kind == "union" {
 				return "any"
 			}
 			return ""
@@ -324,9 +326,6 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 		case t.Kind == "decimal":
 			m.file.imports["encoding/json"] = true
 			return "json.Number", true
-		case t.Kind == "boolean":
-			// SQLite's 0 or 1.
-			return "int64", true
 		}
 		return "", false
 	case "boolean":
@@ -383,7 +382,8 @@ func valueKind(t *Type) *Type {
 // structured says whether t is a row parameter's, `::row(…)` or `::rows(…)`: a row, or an array of
 // rows, which the statement reads from the JSON it is bound as.
 func structured(t *Type) bool {
-	return t.Kind == "struct" || t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "struct"
+	row := func(t *Type) bool { return t != nil && t.Kind == "struct" && t.Label == "" }
+	return row(t) || t.Kind == "array" && t.Element != nil && row(t.Element.Type)
 }
 
 // isSet says whether t is MySQL's SET, which its label names: a distinct array of its members.
@@ -449,8 +449,12 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 			return "", err
 		}
 		tag := f.Name
-		if at.param && f.Optional && strings.HasPrefix(ft, "*") {
-			// Left out, the key takes its column's default; a slice's nil stays apart from empty only as null.
+		if at.param && f.Optional && !f.Nullable {
+			// A `?` member, not null with a default: nil leaves the key out, so the default applies. A
+			// member that may be null is nil for NULL.
+			if m.pkg.dialect == "mysql" {
+				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
+			}
 			tag += ",omitempty"
 		}
 		if f.Comment != "" {
@@ -477,9 +481,10 @@ func (m *mapper) fresh(name string) string {
 	return name
 }
 
-// enumType is the Go type of an enum, declared once per package in reylo.go: a Postgres enum type
-// named after it, else the values a column allows (a MySQL ENUM, a CHECK's list, a constant) named
-// after the column, and shared by every statement whose column of that name allows the same values.
+// enumType is the Go type of an enum: a Postgres enum type, declared once per package in reylo.go and
+// named after it, or the values one column allows (a MySQL ENUM, a CHECK's list, a constant),
+// declared beside its statement and named after the statement and the column, which no other
+// statement's names or the package's own code can take.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
 		label := strings.TrimPrefix(t.Label, "public.")
@@ -496,37 +501,9 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	base := exported(name)
-	for i := 1; ; i++ {
-		goName := base
-		if i > 1 {
-			goName = fmt.Sprintf("%s%d", base, i)
-		}
-		if e, ok := m.pkg.enums[goName]; ok {
-			if e.label == "" && sameValues(e.values, t.Values) {
-				return goName, nil
-			}
-			continue
-		}
-		if _, taken := m.pkg.names[goName]; taken {
-			continue
-		}
-		m.pkg.names[goName] = "an enum"
-		m.pkg.enums[goName] = &enum{name: goName, values: t.Values}
-		return goName, nil
-	}
-}
-
-func sameValues(a, b []EnumValue) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Value != b[i].Value {
-			return false
-		}
-	}
-	return true
+	goName := m.fresh(m.query + exported(name))
+	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
+	return goName, nil
 }
 
 func enumDecl(e *enum) string {

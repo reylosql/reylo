@@ -317,7 +317,7 @@ func (m *mapper) reader(t *Type, goType string) string {
 	case "date", "datetime":
 		return "reyloParseWallClock"
 	case "instant", "zoned_datetime":
-		// MySQL's driver gives text unless the DSN asks for reyloParseTime.
+		// MySQL's driver gives text unless the DSN asks for parseTime.
 		return "reyloParseTime"
 	case "duration":
 		return "reyloParseMySQLTime"

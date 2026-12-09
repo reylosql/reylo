@@ -86,7 +86,7 @@ func reyloText(src any) (string, error) {
 }
 `},
 	"reyloParseTime": {imports: []string{"fmt", "time"}, needs: []string{"reyloText"}, src: `// reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
-// its DSN sets reyloParseTime. Text with no offset is read as UTC.
+// its DSN sets parseTime. Text with no offset is read as UTC.
 func reyloParseTime(src any) (time.Time, error) {
 	if t, ok := src.(time.Time); ok {
 		return t, nil

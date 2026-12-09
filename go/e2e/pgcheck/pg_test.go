@@ -26,7 +26,8 @@ func TestPgx(t *testing.T) {
 	}
 	bio := "hi"
 	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	admin := pgdb.UserRoleAdmin
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -48,8 +49,12 @@ func TestPgx(t *testing.T) {
 	if _, err := pool.Exec(ctx, `insert into posts (user_id, title, status, published_at) values ($1, 'P1', 'published', now())`, ids[0].ID); err != nil {
 		t.Fatal(err)
 	}
+	// A `?` member a row leaves out takes its column's default.
+	if b, err := (pgdb.GetUserQuery{ID: ids[1].ID}).Run(ctx, pool); err != nil || b.Role != pgdb.UserRoleMember {
+		t.Fatalf("default role %v %v", b, err)
+	}
 	u, err := pgdb.GetUserQuery{ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleMember {
+	if err != nil || u == nil || *u.Bio != "hi" || u.Role != pgdb.UserRoleAdmin {
 		t.Fatalf("get %v %v", u, err)
 	}
 	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {

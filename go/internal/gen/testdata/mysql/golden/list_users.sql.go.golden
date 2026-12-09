@@ -15,10 +15,18 @@ type ListUsersQuery struct{}
 
 // ListUsersRow is one row of ListUsersQuery.
 type ListUsersRow struct {
-	ID    uint64 `json:"id"`
-	Email string `json:"email"`
-	Role  Role   `json:"role"`
+	ID    uint64        `json:"id"`
+	Email string        `json:"email"`
+	Role  ListUsersRole `json:"role"`
 }
+
+// ListUsersRole is one of the values its column allows.
+type ListUsersRole string
+
+const (
+	ListUsersRoleAdmin  ListUsersRole = "admin"
+	ListUsersRoleMember ListUsersRole = "member"
+)
 
 // Run runs the statement and returns every row.
 func (q ListUsersQuery) Run(ctx context.Context, db DBTX) ([]ListUsersRow, error) {
