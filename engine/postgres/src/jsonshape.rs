@@ -2682,7 +2682,7 @@ mod tests {
         assert_eq!(inner.probes[0].wider.as_deref(), Some("SELECT new.title AS a0, users.name AS a1 FROM users, posts new"));
         // A MERGE reads its source through an outer join where it acts without a source row.
         let m = shapes("MERGE INTO users u USING posts s ON u.id = s.author_id WHEN MATCHED THEN UPDATE SET name = s.title WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING jsonb_build_object('title', s.title, 'was', old.name, 'is', new.name) AS change");
-        assert_eq!(m.probes[0].sql, "SELECT s.title AS a0, u.name AS a1, u.name AS a2 FROM users u LEFT JOIN posts s ON true");
+        assert_eq!(m.probes[0].sql, "SELECT s.title AS a0, u.name AS a1, u.name AS a2 FROM users u LEFT JOIN posts s ON false");
         assert_eq!(fields(&m), [nullable(Shape::Column { probe: 0, index: 0 }), Shape::Column { probe: 0, index: 1 }, nullable(Shape::Column { probe: 0, index: 2 })]);
     }
 

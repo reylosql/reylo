@@ -765,6 +765,14 @@ fn exactly_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
     if limited && (s.limit_count.is_some() || s.limit_offset.is_some()) && limit_keeps_a_row(s) {
         return exactly_one_read(s, Reading::Unlimited, dialect, trust, catalog);
     }
+    // A VALUES list of one row is that row, where no set-returning call in it makes more or none,
+    // and no LIMIT or OFFSET drops it ([`limit_keeps_a_row`] read past those that keep it).
+    if s.values_lists.len() == 1 && s.larg.is_none() && s.into_clause.is_none() && (!limited || (s.limit_count.is_none() && s.limit_offset.is_none())) {
+        return match calls_at_this_level(s.values_lists.iter()).set_returning(catalog) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        };
+    }
     if !(if limited { infer::single_row(s) } else { infer::single_row_unlimited(s) }) {
         return Err(not_one_row_shaped(s).to_string());
     }
@@ -5453,13 +5461,19 @@ mod tests {
             ("SELECT count(*) AS n FROM pg_class HAVING count(*) > 1", "HAVING"),
             ("SELECT true AS authorized UNION SELECT false", "set operation"),
             ("SELECT 1 AS x EXCEPT SELECT 1", "set operation"),
-            ("VALUES (true)", "VALUES"),
+            ("VALUES (true), (false)", "VALUES"),
             ("INSERT INTO todos (title) VALUES ($1) RETURNING id", "only a SELECT"),
             ("SELECT 1; SELECT 2", "not exactly one statement"),
         ] {
             refused(pg(sql), fragment, sql);
             refused(lite(&sql.replace('$', "?")), fragment, sql);
         }
+        // A VALUES list of one row is that row.
+        assert_eq!(pg("VALUES (true)"), Ok(()));
+        assert_eq!(pg("VALUES (true) LIMIT 1"), Ok(()));
+        assert_eq!(pg("VALUES (true) OFFSET 0"), Ok(()));
+        assert!(pg("VALUES (true) LIMIT 0").is_err());
+        assert_eq!(lite("VALUES (true)"), Ok(()));
         // A window call is not an aggregate: a row per input row.
         refused(pg("SELECT count(*) OVER () AS n FROM pg_class"), "a FROM returns a row per row", "window");
         refused(pg("SELECT role FROM org_members WHERE user_id = $1"), "a FROM returns a row per row", "plain read");

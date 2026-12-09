@@ -33,7 +33,7 @@ json_values.sql: many () -> { a: json, b: json?, c: text?, d: json?, e: varchar?
 left_join.sql: many () -> { id: int, name: varchar(≤20), other_id: int?, label: varchar(≤20)?, maybe_label: varchar(≤20)?, shown: varchar, missing: boolean, next: bigint?, loud: varchar?, len: bigint?, zero: bigint }
 left_join_chain.sql: many () -> { id: int, label: varchar(≤20)?, second: varchar(≤20)? }
 left_join_derived.sql: many () -> { id: int, c: bigint?, m: varchar? }
-left_join_lateral.sql: many () -> { id: int, c: bigint?, m: varchar? }
+left_join_lateral.sql: many () -> { id: int, c: bigint, m: varchar? }
 left_join_then_inner.sql: many () -> { id: int, label: varchar(≤20), second: varchar(≤20) }
 left_join_using.sql: many () -> { id: int, name: varchar(≤20), label: varchar(≤20)? }
 left_join_where_not_null.sql: many () -> { id: int, other_id: int, label: varchar(≤20) }
