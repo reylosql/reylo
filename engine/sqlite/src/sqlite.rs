@@ -2039,17 +2039,7 @@ impl Analyzer<'_> {
         if level.tested.is_empty() {
             return false;
         }
-        fn cursors(n: &Node, out: &mut Vec<i64>) {
-            if n.op == "column" {
-                out.push(n.cursor);
-            }
-            for x in n.left.iter().chain(n.right.iter()).map(|x| &**x).chain(&n.args).chain(&n.list) {
-                cursors(x, out);
-            }
-        }
-        let mut read = Vec::new();
-        cursors(n, &mut read);
-        let unseen = read.iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
+        let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.foreign == 0 && level.around.contains(c)));
         !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
     }
 
@@ -2737,15 +2727,19 @@ impl Analyzer<'_> {
     }
 
     /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
-    /// ([`written`]), that call nothing that may give one row two values ([`Self::calls_volatile`]).
-    /// An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after it.
+    /// ([`written`]), that read the arm's own FROM items alone, as [`level_of`] narrows columns,
+    /// and call nothing that may give one row two values ([`Self::calls_volatile`]). An arm around
+    /// this one reads the expression in rows the WHERE never tested, as an aggregate's one row
+    /// over none. An inner join's ON narrows nothing where a RIGHT or FULL JOIN null-extends after
+    /// it.
     fn tested(&self, sel: &Sel) -> HashSet<String> {
         let extended = sel.from.iter().any(|f| f.left_of_right);
+        let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
         conjuncts(sel.where_.as_ref())
             .into_iter()
             .filter(|t| !t.outer_on && !(t.inner_on && extended))
             .flat_map(|t| strict_all(t, self.extras))
-            .filter(|n| n.op != "column" && !self.calls_volatile(n))
+            .filter(|n| n.op != "column" && !self.calls_volatile(n) && cursors(n).is_some_and(|read| read.iter().all(|c| own.contains(c))))
             .filter_map(written)
             .collect()
     }
