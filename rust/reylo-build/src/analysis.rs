@@ -159,8 +159,14 @@ impl Dialect {
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
 pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
+    analyze_on(dir, sql, None)
+}
+
+/// [`analyze`], on the database `url` names in place of the project's, whose own is then never read:
+/// `reylo generate rust-sqlx --url`.
+pub fn analyze_on(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let (dialect, mut analysis) = recorded(dir, sql)?;
+    let (dialect, mut analysis) = recorded(dir, sql, url)?;
     #[cfg(feature = "postgres")]
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(|d| d["code"].as_u64() != Some(reylo_engine::postgres::DATE_STYLE.into()));
@@ -169,8 +175,8 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
-    let located = locate(dir)?;
+fn recorded(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+    let located = locate(dir, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
         // No URL: whichever database the cache holds an analysis of the statement for.
@@ -227,15 +233,23 @@ static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new())
 /// The project of the crate at `manifest`: `.reylo.yaml` where the crate has one above it, its
 /// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
 /// (`reylo_engine::project`).
-fn locate(manifest: &Path) -> Result<Located, String> {
+fn locate(manifest: &Path, given: Option<&str>) -> Result<Located, String> {
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| m == manifest && at.elapsed() < URL_TTL) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| m == manifest && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
         return Ok(located.clone());
     }
     let project = reylo_engine::project::Project::resolve(manifest, std::env::vars().collect())?;
-    let (url, source) = project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source));
+    // A URL the caller names stands in for the project's, which is left unread, so that neither a
+    // command in `direct_url` nor a variable it names can fail.
+    let (url, source) = match given {
+        Some(url) => (Some(url.to_string()), "--url".to_string()),
+        None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
+    };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
     let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url() };
+    if given.is_some() {
+        return Ok(located);
+    }
     held.retain(|(m, _, _)| m != manifest);
     held.push((manifest.to_path_buf(), Instant::now(), located.clone()));
     Ok(located)

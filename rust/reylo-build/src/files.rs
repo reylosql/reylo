@@ -16,15 +16,33 @@ pub struct Found {
     pub ignored: Vec<PathBuf>,
 }
 
+/// Whether a directory is the Reylo directory of the project its parent belongs to (`reylo/`, or the
+/// one the project file's `dir` names, [`crate::analysis::home`]): it holds the schema, the
+/// migrations, the lock and the cache, none of them a query, so a search leaves it out as it does
+/// [`SKIPPED`]. Each parent's project is resolved once.
+#[derive(Default)]
+struct Homes(std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>);
+
+impl Homes {
+    fn is_home(&self, dir: &Path) -> bool {
+        let Some(parent) = dir.parent() else { return false };
+        let mut of = self.0.borrow_mut();
+        let home = of.entry(parent.to_path_buf()).or_insert_with(|| crate::analysis::home(parent).ok().map(|(_, home)| normal(&home)));
+        home.as_deref() == Some(dir)
+    }
+}
+
 /// The `.sql` files `path` names, from `cwd`, sorted: the file itself, every `.sql` file under a
-/// directory (leaving out [`SKIPPED`], hidden directories and what git ignores below it), or what a
-/// glob matches, each directory it matches searched the same way. A path that exists is itself,
-/// whatever characters it holds, as a directory named `[slug]` is.
+/// directory (leaving out [`SKIPPED`], hidden directories, the project's Reylo directory and what
+/// git ignores below it), or what a glob matches, each directory it matches searched the same way.
+/// A path that exists is itself, whatever characters it holds, as a directory named `[slug]` is,
+/// and so is a directory below one a search leaves out.
 pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
     let mut found = Found::default();
+    let homes = Homes::default();
     let full = normal(&cwd.join(path));
     if full.is_dir() {
-        search(&full, &mut found);
+        search(&full, &mut found, &homes);
     } else if full.exists() {
         found.files.push(full);
     } else if is_glob(path) {
@@ -45,14 +63,15 @@ pub fn sql_files(path: &str, cwd: &Path) -> Result<Found, String> {
         let root_text = root.to_string_lossy().into_owned();
         // A link to a directory is passed over, as a directory's search passes over one, so that a
         // directory reached by a link too is read once.
-        let linked = |entry: &Path| entry.ancestors().take_while(|at| at.starts_with(&root) && *at != root.as_path()).any(|at| at.is_symlink() && at.is_dir());
+        let below = |entry: &Path| entry.ancestors().take_while(|at| at.starts_with(&root) && *at != root.as_path()).map(Path::to_path_buf).collect::<Vec<_>>();
+        let linked = |entry: &Path| below(entry).iter().any(|at| at.is_symlink() && at.is_dir());
         let left_out = |entry: &Path| {
             let text = entry.to_string_lossy();
-            text.strip_prefix(root_text.as_str()).is_some_and(|rest| rest.split(std::path::is_separator).any(|part| part == "." || part == ".." || SKIPPED.contains(&part))) || linked(entry)
+            text.strip_prefix(root_text.as_str()).is_some_and(|rest| rest.split(std::path::is_separator).any(|part| part == "." || part == ".." || SKIPPED.contains(&part))) || linked(entry) || below(entry).iter().any(|at| homes.is_home(&normal(at)))
         };
         for entry in matches.flatten().filter(|entry| !left_out(entry)) {
             if entry.is_dir() {
-                search(&entry, &mut found);
+                search(&entry, &mut found, &homes);
             } else if is_sql(&entry) {
                 found.files.push(entry);
             }
@@ -167,9 +186,9 @@ fn is_sql(path: &Path) -> bool {
 /// `found.ignored`. Where git ignores `dir` itself it ignores everything under it, so a directory a
 /// command names is read whole, as a file it names is. A repository inside it, a submodule or a
 /// clone, is searched by its own rules, since git answers for no path inside a submodule.
-fn search(dir: &Path, found: &mut Found) {
+fn search(dir: &Path, found: &mut Found, homes: &Homes) {
     let (mut files, mut nested) = (Vec::new(), Vec::new());
-    walk(dir, &mut files, &mut nested);
+    walk(dir, &mut files, &mut nested, homes);
     let asked: Vec<PathBuf> = files.iter().chain(&nested).cloned().collect();
     let mut ignored: std::collections::HashSet<PathBuf> = git_ignored(dir, &asked, false).into_iter().collect();
     // Git ignores a directory that holds a tracked file only without its index.
@@ -181,40 +200,40 @@ fn search(dir: &Path, found: &mut Found) {
     }
     for repository in nested {
         if ignored.contains(&repository) {
-            found.ignored.extend(every_file(&repository));
+            found.ignored.extend(every_file(&repository, homes));
         } else {
-            search(&repository, found);
+            search(&repository, found, homes);
         }
     }
 }
 
 /// Every `.sql` file under `dir`, the repositories inside it included, as [`walk`] reads one.
-fn every_file(dir: &Path) -> Vec<PathBuf> {
+fn every_file(dir: &Path, homes: &Homes) -> Vec<PathBuf> {
     let (mut files, mut nested) = (Vec::new(), Vec::new());
-    walk(dir, &mut files, &mut nested);
+    walk(dir, &mut files, &mut nested, homes);
     for repository in nested {
-        files.extend(every_file(&repository));
+        files.extend(every_file(&repository, homes));
     }
     files
 }
 
-/// Every `.sql` file under `dir` into `out`, leaving out the directories [`SKIPPED`] names and hidden
-/// ones but `.server`, whose queries a framework keeps there; and each directory below it that is a
-/// repository of its own into `nested`, unread.
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, nested: &mut Vec<PathBuf>) {
+/// Every `.sql` file under `dir` into `out`, leaving out the directories [`SKIPPED`] names, hidden
+/// ones but `.server`, whose queries a framework keeps there, and each project's Reylo directory;
+/// and each directory below it that is a repository of its own into `nested`, unread.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, nested: &mut Vec<PathBuf>, homes: &Homes) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
-            if SKIPPED.contains(&name.as_str()) || (name.starts_with('.') && name != ".server") {
+            if SKIPPED.contains(&name.as_str()) || (name.starts_with('.') && name != ".server") || homes.is_home(&normal(&path)) {
                 continue;
             }
             if path.join(".git").exists() {
                 nested.push(path);
             } else {
-                walk(&path, out, nested);
+                walk(&path, out, nested, homes);
             }
         } else if kind.is_file() && is_sql(&path) {
             out.push(path);
@@ -307,9 +326,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reylo-file-cases-[x]-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for file in table["tree"].as_array().unwrap() {
-            let path = dir.join(file.as_str().unwrap());
+            let file = file.as_str().unwrap();
+            let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "select 1").unwrap();
+            std::fs::write(path, table["texts"][file].as_str().unwrap_or("select 1")).unwrap();
         }
         let git = |at: &Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(at).args(args).status().unwrap().success(), "git {args:?}");
         let strings = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect::<Vec<_>>();
