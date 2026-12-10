@@ -159,14 +159,15 @@ impl Dialect {
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
 pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
-    analyze_on(dir, sql, None)
+    analyze_on(dir, dir, sql, None)
 }
 
-/// [`analyze`], on the database `url` names in place of the project's, whose own is then never read:
+/// [`analyze`], with a relative `REYLO_CONFIG` and every path a message names read from `cwd`, on the
+/// database `url` names in place of the project's, whose own is then never read:
 /// `reylo generate rust-sqlx --url`.
-pub fn analyze_on(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let (dialect, mut analysis) = recorded(dir, sql, url)?;
+    let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
     #[cfg(feature = "postgres")]
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(|d| d["code"].as_u64() != Some(reylo_engine::postgres::DATE_STYLE.into()));
@@ -175,8 +176,8 @@ pub fn analyze_on(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, 
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
-    let located = locate(dir, url)?;
+fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+    let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
         // No URL: whichever database the cache holds an analysis of the statement for.
@@ -235,10 +236,10 @@ static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new())
 /// The project of the directory `dir`: `.reylo.yaml` where the project has one beside its manifest, its
 /// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
 /// (`reylo_engine::project`).
-fn locate(dir: &Path, given: Option<&str>) -> Result<Located, String> {
+fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String> {
     // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
     // per project, so every directory of one project shares it.
-    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
+    let project = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect())?;
     let key = project.root.clone();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((_, _, located)) = held.iter().find(|(m, at, _)| *m == key && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
@@ -319,8 +320,8 @@ fn shell_word(path: &str) -> String {
 /// The files a statement's analysis depends on beside the statement, which a build script names
 /// to Cargo so that a change to one runs it again: the project file, the `.env` files, and the
 /// schema and migrations in the project's `reylo/` directory, each where it exists.
-pub fn watched(dir: &Path) -> Vec<PathBuf> {
-    let Ok(project) = reylo_engine::project::Project::resolve(dir, std::env::vars().collect()) else { return Vec::new() };
+pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let Ok(project) = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect()) else { return Vec::new() };
     let home = home_of(&project);
     let own = [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")];
     project.file.iter().cloned().chain(project.env_files().iter().cloned()).chain(own).filter(|p| p.exists()).collect()
