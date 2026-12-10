@@ -79,11 +79,11 @@ Each field of the result:
 | `capabilities` | The tables the statement reads or writes |
 | `diagnostics` | What the database reports where it refuses the statement |
 
-All type information follows the [Reylo Type Defs](/docs/typedefs) format.
+Statement descriptors and value types follow [Reylo Type Defs](/docs/typedefs), and CLI stream rules are documented in [Protocol](/docs/protocol#reylo-analyze).
 
 <Callout title="Preview">
 
-[Reylo Type Defs](/docs/typedefs) is in preview until 1.0.0, so fields may still change. It's designed for building custom code generators and tooling on top of Reylo.
+[Reylo Type Defs](/docs/typedefs) and the [Protocol](/docs/protocol) are in preview until 1.0.0, so fields may still change.
 
 </Callout>
 
@@ -348,49 +348,19 @@ The `reylo/generator` entry point also exports `runGenerator()` for stream tests
 
 ### Generator protocol
 
-Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo spawns configured commands from your project root (and ad-hoc `--` commands from the current directory) with your resolved `.env` environment, and forwards stderr to the terminal.
-
-Reylo writes one JSON-RPC request line to stdin and closes stdin:
+Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo writes one request line to stdin and closes stdin:
 
 ```jsonc
 {"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"preview","reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
-Each field of `params`:
-
-| Field | What it holds |
-| --- | --- |
-| `version` | Protocol version (`"preview"` while in preview) |
-| `reylo_version` | Reylo CLI version |
-| `dialect` | Database name and server version |
-| `root` | Absolute path to your project root |
-| `scoped` | `true` when path or glob arguments filtered `queries` |
-| `schema` | Structured `SchemaDescriptor` for the whole database |
-| `queries` | Sorted array of `{ file, raw, text, bind, sql_mode?, descriptor }` entries |
-
-Each field of `schema`:
-
-| Field | What it holds |
-| --- | --- |
-| `dialect` | Database name and server version |
-| `default_schema` | Active default schema, such as `public` or `main` |
-| `tables` | Tables, views, materialized views, and foreign tables |
-| `types` | Named Postgres enums, domains (with their resolved `base` type), composites, and ranges |
-| `routines` | Stored functions and procedures (Postgres, MySQL) |
-| `schemas` | Application schemas (Postgres, SQL Server), alongside `extensions`, `charset`, and `collation` where applicable |
-
-Inside `tables` and `queries`:
-
-- **Tables and columns.** Each table carries its `columns` with [Reylo Type Defs](/docs/typedefs) types, `declared_type`, nullability, defaults, generated kinds and expressions, readonly flags, and comments. Tables expose primary keys, foreign keys, unique constraints, indexes, checks, `triggers`, `policies`, and storage flags (`rls`, `partition_of`, `engine`, `strict`, `without_rowid`, `sorting_key`). Migration history tables are excluded.
-- **Queries.** Entries are sorted by their project-relative `file` path with forward slashes. Each holds the `raw` SQL text, exact-token `text` (`strings` alternating with `slots` carrying `index`, driver `token`, and dialect `key` or `native_type`), `bind` (`{ by: "position", order }` or `{ by: "name" }`), MySQL's active `sql_mode` flags when relevant, and its full `StatementDescriptor`.
-
-Your generator writes its own files directly, then prints one JSON-RPC response line on stdout:
+Each request carries the full [`SchemaDescriptor`](/docs/protocol#schemadescriptor) and sorted [`QueryEntry`](/docs/protocol#queryentry-and-parameter-binding) payloads ([Protocol](/docs/protocol#reylo-generate-protocol)). Write your output files directly, then print one JSON-RPC response line on stdout:
 
 ```json
 {"jsonrpc":"2.0","id":1,"result":{"files":["src/zod.ts"],"warnings":[]}}
 ```
 
-Both `files` and `warnings` are optional, and `"result": null` is also valid. Return a JSON-RPC `error` object or exit non-zero to fail the run.
+Both `files` and `warnings` are optional, and `"result": null` is also valid. Return a JSON-RPC `error` object or exit non-zero to fail the run. Configured commands spawn in your project root, and ad-hoc `--` commands spawn in the current directory. Child processes inherit resolved `.env` values and forward stderr.
 
 ## `reylo run`
 
