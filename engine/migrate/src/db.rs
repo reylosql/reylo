@@ -1402,25 +1402,36 @@ pub fn shown_url(url: &str) -> String {
         return url.to_string();
     }
     let Some((scheme, rest)) = url.split_once("://") else { return url[..url.find('?').unwrap_or(url.len())].to_string() };
-    let query_at = rest.find('?').unwrap_or(rest.len());
-    let (user, rest) = match rest[..query_at].rfind('@').or_else(|| rest.find('@')) {
+    let before_query = &rest[..rest.find('?').unwrap_or(rest.len())];
+    let (user, rest) = match before_query.rfind('@') {
         Some(at) => {
             let login = &rest[..at];
             let user = login.split(':').next().unwrap_or_default();
-            (if login.contains(['/', '?']) || user.contains('#') { "" } else { user }, &rest[at + 1..])
+            (if login.contains('/') || user.contains('#') { "" } else { user }, &rest[at + 1..])
         }
+        // A login whose password holds a `?` reads as a host whose port is no number, and nothing after
+        // it can be told from the password: such a URL connects nowhere, and shows nothing past its scheme.
+        None if rest.contains('@') && looks_like_login(before_query) => return format!("{scheme}://…"),
+        // An `@` in the query is a value's, as in `user=me@tenant`.
         None => ("", rest),
     };
-    let end = rest.find('?').unwrap_or(rest.len());
-    let place = &rest[..end];
-    // A Postgres URL's query runs to its end, as libpq reads it; another's stops at a fragment.
-    let query = rest[end..].strip_prefix('?').unwrap_or_default();
-    let query = if crate::postgres_scheme(url) { query } else { &query[..query.find('#').unwrap_or(query.len())] };
-    let place = &place[..if crate::postgres_scheme(url) { place.len() } else { place.find('#').unwrap_or(place.len()) }];
+    // A Postgres URL's query runs to its end, a `#` included, as libpq reads it; another's ends at its fragment.
+    let rest = if crate::postgres_scheme(url) { rest } else { &rest[..rest.find('#').unwrap_or(rest.len())] };
+    let (place, query) = rest.split_once('?').unwrap_or((rest, ""));
     let kept: Vec<&str> = query.split('&').filter(|pair| ROUTING.contains(&crate::percent_decode(pair.split('=').next().unwrap_or_default()).to_ascii_lowercase().as_str())).collect();
     let user = if user.is_empty() { String::new() } else { format!("{user}@") };
     let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
     format!("{scheme}://{user}{place}{query}")
+}
+
+/// Whether what a URL holds before its path reads as `user:password`, a port that is no number
+/// (an IPv6 address's brackets aside), rather than hosts and ports.
+fn looks_like_login(before_query: &str) -> bool {
+    let authority = &before_query[..before_query.find('/').unwrap_or(before_query.len())];
+    authority.split(',').any(|host| {
+        let host = host.strip_prefix('[').and_then(|h| h.split_once(']')).map_or(host, |(_, after)| after);
+        host.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The database a URL names.
@@ -1753,12 +1764,12 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
         .rows(&format!(
-            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o from pg_namespace n
+            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, null::text as v from pg_namespace n
               where {} and n.nspname <> 'public' and n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema' and {}
             union all
-            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0 from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
+            select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
             union all
-            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
               where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
             theirs("n.nspowner"),
@@ -1806,8 +1817,8 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
 }
 
 /// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
-/// target: its schemas (`s`), extensions (`x`, with their schema) and routines outside the system's
-/// schemas (`f`). Read from a database made on the shadows' server as a shadow is, then dropped;
+/// target: its schemas (`s`), extensions (`x`, with their schema and version) and the routines outside
+/// the system's schemas that no extension made (`f`). Read from a database made on the shadows' server as a shadow is, then dropped;
 /// none where none can be made.
 #[cfg(feature = "cli")]
 async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Vec<Row> {
@@ -1822,12 +1833,15 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
         if let Ok(client) = crate::db::open_postgres(&with_database(server_url, &name)).await {
             rows = pg_rows(
                 &client,
-                "select 's' as k, nspname::text as a, null::text as b from pg_namespace
+                &format!(
+                "select 's' as k, nspname::text as a, null::text as b, null::text as v from pg_namespace
                 union all
-                select 'x', x.extname, n.nspname from pg_extension x join pg_namespace n on n.oid = x.extnamespace
+                select 'x', x.extname, n.nspname, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace
                 union all
-                select 'f', pg_get_functiondef(p.oid), null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                  where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema'",
+                select 'f', pg_get_functiondef(p.oid), null, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                  where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema' and {}",
+                crate::catalog::not_extension("pg_proc", "p")
+                ),
             )
             .await
             .unwrap_or_default();
@@ -1838,12 +1852,12 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
     rows
 }
 
-/// The rows of what the target's platform owns (`k`, `a`, `b`, as [`owned_by_platform`] reads them)
-/// that a new shadow doesn't already hold (`fresh`): an extension in the same schema, a schema of
-/// the same name or a routine of the same definition is there already.
+/// The rows of what the target's platform owns (`k`, `a`, `b`, `v`, as [`owned_by_platform`] reads them)
+/// that a new shadow doesn't already hold (`fresh`): an extension at the same version in the same
+/// schema (`v`), a schema of the same name or a routine of the same definition is there already.
 #[cfg(feature = "cli")]
 fn not_in_fresh(owned: Vec<Row>, fresh: &[Row]) -> Vec<Row> {
-    owned.into_iter().filter(|r| !fresh.iter().any(|f| f.text("k") == r.text("k") && f.text("a") == r.text("a") && f.get("b") == r.get("b"))).collect()
+    owned.into_iter().filter(|r| !fresh.iter().any(|f| f.text("k") == r.text("k") && f.text("a") == r.text("a") && f.get("b") == r.get("b") && f.get("v") == r.get("v"))).collect()
 }
 
 /// A privilege one of Supabase's Data API roles may have by default on what `postgres` makes in
@@ -3197,13 +3211,26 @@ mod url_tests {
     #[cfg(feature = "cli")]
     #[test]
     fn what_a_new_shadow_holds_is_not_left_out() {
-        let row = |k: &str, a: &str, b: Option<&str>| Row::new(["k", "a", "b", "owner"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into())]);
-        let owned = vec![row("x", "kyber", Some("kyber")), row("s", "kyber", None), row("x", "timescaledb", Some("public")), row("s", "timescale_functions", None), row("f", "create function public.f() …", None)];
-        let fresh = vec![row("x", "kyber", Some("kyber")), row("s", "kyber", None), row("s", "public", None), row("x", "timescaledb", Some("other")), row("f", "create function public.g() …", None)];
+        let row = |k: &str, a: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into()), v.map(String::from)]);
+        let owned = vec![
+            row("x", "kyber", Some("kyber"), Some("1.0")),
+            row("s", "kyber", None, None),
+            row("x", "timescaledb", Some("public"), Some("2.18")),
+            row("x", "pgaadauth", Some("public"), Some("1.9")),
+            row("s", "timescale_functions", None, None),
+            row("f", "create function public.f() …", None, None),
+        ];
+        let fresh = vec![
+            row("x", "kyber", Some("kyber"), Some("1.0")),
+            row("s", "kyber", None, None),
+            row("s", "public", None, None),
+            row("x", "timescaledb", Some("other"), Some("2.18")),
+            row("x", "pgaadauth", Some("public"), Some("2.0")),
+            row("f", "create function public.g() …", None, None),
+        ];
         let left: Vec<(String, String)> = not_in_fresh(owned, &fresh).iter().map(|r| (r.text("k").to_string(), r.text("a").to_string())).collect();
-        // The same extension in another schema is no copy of it.
-        assert_eq!(left, [("x", "timescaledb"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
-        assert!(not_in_fresh(vec![row("x", "kyber", Some("kyber"))], &[row("x", "kyber", Some("kyber"))]).is_empty());
+        // The same extension in another schema, or at another version, is no copy of it.
+        assert_eq!(left, [("x", "timescaledb"), ("x", "pgaadauth"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
     }
 
     #[test]
@@ -3229,8 +3256,16 @@ mod url_tests {
         // that could be part of it.
         assert_eq!(shown_url("postgres://u:p@ss@host/app"), "postgres://u@host/app");
         assert_eq!(shown_url("postgres://u:pa/ss@host/app"), "postgres://host/app");
-        assert_eq!(shown_url("postgres://u:pa?ss@host/app?options=x"), "postgres://host/app?options=x");
-        for url in ["postgres://u:pa/ss@host/app", "postgres://u:pa?ss@host/app", "postgres://u:p@ss@host/app", "mysql://u:pa#ss@host/app", "postgres://h/app?password=pass"] {
+        assert_eq!(shown_url("postgres://u:pa?ss@host/app?options=x"), "postgres://…");
+        assert_eq!(shown_url("postgres://u:pa?s=s@host/app"), "postgres://…");
+        // An @ in the query is a value's, which neither hides the host nor shows what follows it.
+        assert_eq!(shown_url("postgres://host/db?user=me@tenant&password=S3cret"), "postgres://host/db?user=me@tenant");
+        assert_eq!(shown_url("postgres://host/db?password=p@ssw0rd"), "postgres://host/db");
+        assert_eq!(shown_url("mysql://host/db?user=a@b&password=x"), "mysql://host/db?user=a@b");
+        assert_eq!(shown_url("postgres://prod.example.com/app?sslcert=/certs/deploy@prod.crt"), "postgres://prod.example.com/app");
+        assert_eq!(shown_url("postgres://[::1]:5432/app?application_name=ci@main"), "postgres://[::1]:5432/app");
+        assert_eq!(shown_url("postgres://h1:5432,h2:5433/app?options=a@b"), "postgres://h1:5432,h2:5433/app?options=a@b");
+        for url in ["postgres://u:pa/ss@host/app", "postgres://u:pa?ss@host/app", "postgres://u:p@ss@host/app", "mysql://u:pa#ss@host/app", "postgres://h/app?password=pass", "postgres://h/app?user=x@y&password=pass", "postgres://u:pa?s=s@host/app?x=y@z"] {
             let shown = shown_url(url);
             assert!(!shown.contains("ss") && !shown.contains(":p"), "{url}: {shown}");
         }
@@ -3247,7 +3282,7 @@ mod url_tests {
     fn a_transaction_pooler_is_refused_with_the_direct_connection() {
         let neon = transaction_pooler("postgresql://neondb_owner:secret@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "direct_url").expect("Neon's pooled host");
         assert!(neon.ends_with("host ep-late-darkness-bb241gty.c-15.us-east-1.aws.neon.tech, in direct_url in .reylo.yaml or with --url"), "{neon}");
-        assert!(neon.starts_with("postgresql://ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
+        assert!(neon.starts_with("postgresql://neondb_owner@ep-late-darkness-bb241gty-pooler.c-15.us-east-1.aws.neon.tech/neondb is Neon's"), "{neon}");
         assert!(!neon.contains("secret"), "{neon}");
         let supabase = transaction_pooler("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:6543/postgres", "shadow_url").expect("Supabase's transaction pooler");
         assert!(supabase.contains("port 5432") && supabase.ends_with("in shadow_url in .reylo.yaml") && !supabase.contains("secret"), "{supabase}");
