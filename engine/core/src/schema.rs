@@ -12,7 +12,7 @@
 //! blob, which it reads as JSONB) refuses the statement ([`refused`]).
 
 use crate::dialect::Dialect;
-use crate::types::{Field, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
+use crate::types::{Field, GeometrySubtype, GeometryType, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
 use serde_json::{json, Map, Value};
 
 /// Where a value stands and how the caller encodes what it decodes itself.
@@ -242,7 +242,14 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             _ if postgres_text_in_json(ty) => Written(text_of(ty)),
             // An hstore is an object of its keys, each value text or null.
             Kind::Map(_) if bare_name(ty) == "hstore" => Written(json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}})),
-            // PostGIS writes a geometry through its cast to JSON, as GeoJSON.
+            // A curve or a polyhedral surface, which GeoJSON has no form for: PostGIS's cast to JSON
+            // fails on every row that holds one.
+            Kind::Geometry(GeometryType { subtype: Some(subtype), .. }) if bare_name(ty) == "geometry" && no_geojson(*subtype).is_some() => Refused(format!(
+                "PostGIS writes no GeoJSON for a {} and fails as the statement runs: write ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text",
+                no_geojson(*subtype).unwrap_or_default()
+            )),
+            // PostGIS writes a geometry through its cast to JSON, as GeoJSON: a TIN as a
+            // GeometryCollection and a triangle as a Polygon.
             Kind::Geometry(_) if bare_name(ty) == "geometry" => Written(geojson()),
             // A row whose columns were not read (a subquery's): an object of them.
             Kind::Opaque if bare_name(ty) == "record" => Written(json!({"type": "object"})),
@@ -330,6 +337,21 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::Null => Parts,
             _ => Written(json!({})),
         },
+    }
+}
+
+/// PostGIS's name for a geometry of `subtype` that has no GeoJSON form, a curve or a polyhedral
+/// surface; none for every other.
+fn no_geojson(subtype: GeometrySubtype) -> Option<&'static str> {
+    use GeometrySubtype::*;
+    match subtype {
+        Circularstring => Some("CircularString"),
+        Compoundcurve => Some("CompoundCurve"),
+        Curvepolygon => Some("CurvePolygon"),
+        Multicurve => Some("MultiCurve"),
+        Multisurface => Some("MultiSurface"),
+        Polyhedralsurface => Some("PolyhedralSurface"),
+        Point | Linestring | Polygon | Multipoint | Multilinestring | Multipolygon | Geometrycollection | Triangle | Tin => None,
     }
 }
 
@@ -1062,6 +1084,13 @@ mod tests {
             assert!(refused(&inside(Type::opaque(name)), Dialect::Sqlserver, &none).unwrap().contains(fix), "{name}");
         }
         assert_eq!(refused(&inside(Type::opaque("sql_variant")), Dialect::Sqlserver, &none), None);
+        // PostGIS writes no GeoJSON for a curve or a polyhedral surface, and writes a TIN and a triangle.
+        let geometry = |subtype| Type::new(Kind::Geometry(GeometryType { subtype: Some(subtype), ..GeometryType::default() })).named("public.geometry");
+        assert!(refused(&inside(geometry(GeometrySubtype::Circularstring)), Dialect::Postgres, &none).unwrap().contains("CircularString"));
+        assert!(refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres, &none).is_some());
+        for subtype in [GeometrySubtype::Point, GeometrySubtype::Tin, GeometrySubtype::Triangle] {
+            assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres, &none), None, "{subtype:?}");
+        }
         // A domain is read as its base.
         assert!(refused(&inside(Type::opaque("public.place")), Dialect::Sqlserver, &|n: &str| (n == "public.place").then(|| "geometry".to_string())).is_some());
     }

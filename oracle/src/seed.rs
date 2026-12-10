@@ -1143,8 +1143,8 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
     let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
     let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
     let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
-    // A shape the format names, or None for one it does not, as PostGIS's curves and surfaces,
-    // which only a type that claims no shape holds.
+    // A shape the format names, by its EWKB type: PostGIS writes a polyhedral surface, a TIN and
+    // a triangle as 15, 16 and 17, where its type modifiers number them 13 to 15.
     let shape = match base {
         1 => Some(GeometrySubtype::Point),
         2 => Some(GeometrySubtype::Linestring),
@@ -1153,6 +1153,14 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
         5 => Some(GeometrySubtype::Multilinestring),
         6 => Some(GeometrySubtype::Multipolygon),
         7 => Some(GeometrySubtype::Geometrycollection),
+        8 => Some(GeometrySubtype::Circularstring),
+        9 => Some(GeometrySubtype::Compoundcurve),
+        10 => Some(GeometrySubtype::Curvepolygon),
+        11 => Some(GeometrySubtype::Multicurve),
+        12 => Some(GeometrySubtype::Multisurface),
+        15 => Some(GeometrySubtype::Polyhedralsurface),
+        16 => Some(GeometrySubtype::Tin),
+        17 => Some(GeometrySubtype::Triangle),
         _ => None,
     };
     if let Some(subtype) = geometry.subtype.filter(|subtype| shape != Some(*subtype)) {
@@ -2413,7 +2421,7 @@ mod tests {
         // An empty CIRCULARSTRING, a curve: a geometry that claims no shape holds it, and a point's does not.
         let curve = "010800000000000000";
         assert_eq!(contradiction(&json!({ "kind": "geometry", "label": "public.geometry" }), curve, false, ','), None);
-        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a geometry of WKB type 8"));
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a Circularstring"));
     }
 
     fn column(category: &str, base: &str) -> Column {

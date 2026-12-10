@@ -821,6 +821,8 @@ fn geometries(geometry: &GeometryType) -> Vec<Js> {
         Some(GeometrySubtype::Multilinestring) => vec![wkb(5, [count(1), wkb(2, line())].concat())],
         Some(GeometrySubtype::Multipolygon) => vec![wkb(6, [count(1), wkb(3, ring())].concat())],
         Some(GeometrySubtype::Geometrycollection) => vec![wkb(7, [count(1), wkb(1, point(1.0, 1.0))].concat())],
+        // A curve, a surface or a triangle, which no MySQL column holds.
+        Some(_) => Vec::new(),
     };
     let srid = u32::try_from(geometry.srid.unwrap_or(0)).unwrap_or(0).to_le_bytes();
     shapes.into_iter().map(|shape| Js::Geometry([srid.to_vec(), shape].concat())).collect()
