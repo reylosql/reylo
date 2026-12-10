@@ -153,8 +153,8 @@ impl Dialect {
 }
 
 /// The analysis of `sql` and the database it is for, or the message a build shows for it. The
-/// project is the one `dir` is in: the crate's directory for the macro and a build script, the
-/// `.sql` file's for the generator. An entry holds the error the type check gives a Postgres
+/// project is the one `dir` is in: the crate's directory for the macro's inline SQL, and a `.sql`
+/// file's own directory for the generator and a build script. An entry holds the error the type check gives a Postgres
 /// session whose DateStyle is not ISO's, for `.run()` in TypeScript, which reads a date as the
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
@@ -213,7 +213,7 @@ fn recorded(dir: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value)
 /// provider's short-lived token) runs once in that while, not once per statement.
 const URL_TTL: Duration = Duration::from_secs(300);
 
-/// A crate's project, as the CLI and the loader read it.
+/// A project, as the CLI and the loader read it.
 #[derive(Clone)]
 struct Located {
     /// The directory a relative path resolves against: the project file's, else the crate's.
@@ -232,15 +232,18 @@ struct Located {
 
 static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new());
 
-/// The project of the crate at `manifest`: `.reylo.yaml` where the crate has one above it, its
+/// The project of the directory `dir`: `.reylo.yaml` where the project has one beside its manifest, its
 /// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
 /// (`reylo_engine::project`).
-fn locate(manifest: &Path, given: Option<&str>) -> Result<Located, String> {
+fn locate(dir: &Path, given: Option<&str>) -> Result<Located, String> {
+    // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
+    // per project, so every directory of one project shares it.
+    let project = reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?;
+    let key = project.root.clone();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| m == manifest && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| *m == key && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
         return Ok(located.clone());
     }
-    let project = reylo_engine::project::Project::resolve(manifest, std::env::vars().collect())?;
     // A URL the caller names stands in for the project's, which is left unread, so that neither a
     // command in `direct_url` nor a variable it names can fail.
     let (url, source) = match given {
@@ -252,8 +255,8 @@ fn locate(manifest: &Path, given: Option<&str>) -> Result<Located, String> {
     if given.is_some() {
         return Ok(located);
     }
-    held.retain(|(m, _, _)| m != manifest);
-    held.push((manifest.to_path_buf(), Instant::now(), located.clone()));
+    held.retain(|(m, _, _)| *m != key);
+    held.push((key, Instant::now(), located.clone()));
     Ok(located)
 }
 

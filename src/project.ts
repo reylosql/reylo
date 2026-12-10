@@ -445,9 +445,11 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
- * is the project's, its source named in messages as `url.source` names it.
+ * is the project's, its source named in messages as `url.source` names it. `from`, the directory of
+ * the `.sql` file the project is for when a caller resolves it from the file's package (default
+ * `projectDir`), is where a project file below the manifest is looked for.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string } } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
   const file = findProjectFile(projectDir, env);
   const root = file ? dirname(file) : packageDir(projectDir, env);
@@ -478,7 +480,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const both = PROJECT_FILES.map((name) => join(root, name));
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
   // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
-  const below = env.REYLO_CONFIG ? undefined : misplaced(projectDir, env);
+  const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
   if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));

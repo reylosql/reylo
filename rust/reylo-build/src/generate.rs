@@ -165,7 +165,7 @@ impl Generator {
             for module in &modules {
                 println!("cargo:rerun-if-changed={}", module.file.display());
             }
-            let mut watched: Vec<PathBuf> = modules.iter().flat_map(|m| analysis::watched(&package_dir(&m.file))).collect();
+            let mut watched: Vec<PathBuf> = modules.iter().flat_map(|m| analysis::watched(project_dir(&m.file))).collect();
             watched.sort();
             watched.dedup();
             for file in watched {
@@ -225,8 +225,8 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// schema modules'.
 fn module(file: &Path, shown: &str, options: &mut BTreeMap<PathBuf, Options>, url: Option<&str>) -> Result<crate::Generated, String> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
+    let (dialect, analysis) = analysis::analyze_on(project_dir(file), &sql, url).map_err(|message| format!("{shown}: {message}"))?;
     let package = package_dir(file);
-    let (dialect, analysis) = analysis::analyze_on(&package, &sql, url).map_err(|message| format!("{shown}: {message}"))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n"));
     }
@@ -288,8 +288,15 @@ fn diagnostic(shown: &str, sql: &str, d: &Value) -> String {
     format!("{shown}:{line}:{column}: {message}")
 }
 
-/// The crate a file belongs to: the nearest directory above it with a `Cargo.toml`, whose project
-/// file and `.env` files name the database, as for the macro.
+/// The directory a `.sql` file's project is resolved from: its own, as `reylo analyze` and the type
+/// check resolve it, so that a file under a nested `package.json` or `go.mod` reads that project's
+/// file and `.env` files, and a project file below the manifest is refused rather than passed over.
+fn project_dir(file: &Path) -> &Path {
+    file.parent().unwrap_or(file)
+}
+
+/// The crate a file belongs to: the nearest directory above it with a `Cargo.toml`, whose features
+/// name the crates the modules may use.
 fn package_dir(file: &Path) -> PathBuf {
     let parent = file.parent().unwrap_or(file);
     parent.ancestors().find(|d| d.join("Cargo.toml").is_file()).unwrap_or(parent).to_path_buf()
