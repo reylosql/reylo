@@ -6,7 +6,7 @@
 // cannot reach the database runs on what an earlier type check or build wrote.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
 import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
@@ -167,10 +167,14 @@ export class Session {
     return session;
   }
 
-  /** A session of its own, for a caller that must not share one (the type check, a test); it keeps its connection until closed. */
-  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity): Promise<Session> {
-    const { project, engine } = await openProject(from, env);
-    return new Session(engine, project, idle, from, env);
+  /**
+   * A session of its own, for a caller that must not share one (the type check, a test); it keeps its
+   * connection until closed. The project is resolved from `dir`, and a project file below its manifest
+   * is refused from `from`, as `for` resolves a file's project from its package's directory and its own.
+   */
+  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
+    const { project, engine } = await openProject(dir, env, undefined, from);
+    return new Session(engine, project, idle, dir, env, undefined, from);
   }
 
   /** Every build-step session this process opened, for a caller that ends them (a test). */
@@ -761,13 +765,17 @@ function readEntry(file: string): Entry | undefined {
 // `reylo/` directory whose other files are committed. The cache is only for speed, so a directory
 // that cannot be written (a read-only checkout) is not an error.
 function writeEntry(cache: string, file: string, entry: Entry): void {
-  const dir = cache;
+  writeCache(cache, file, JSON.stringify(entry) + "\n");
+}
+
+/** Writes `text` to `file` in the cache at `cache`, whole or not at all, as `writeEntry` writes an entry. */
+export function writeCache(cache: string, file: string, text: string): void {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    mkdirSync(join(dir, "queries"), { recursive: true });
-    const ignore = join(dir, ".gitignore");
+    mkdirSync(dirname(file), { recursive: true });
+    const ignore = join(cache, ".gitignore");
     if (!existsSync(ignore)) writeFileSync(ignore, "# reylo's cache: written by the type check, the build steps and the migrations; never committed.\n*\n");
-    writeFileSync(tmp, JSON.stringify(entry) + "\n");
+    writeFileSync(tmp, text);
     renameSync(tmp, file);
   } catch {
     rmSync(tmp, { force: true });

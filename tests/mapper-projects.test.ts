@@ -1,0 +1,131 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { mapperHandlers } from "../src/mapper-server.ts";
+import { languageServer, ROOT } from "./helpers.ts";
+
+// The type check types each .sql file with the project of its own directory, as every build step
+// does (src/mapper-server.ts), whatever tsconfig imports it: here a SQLite package at the root, whose
+// database types `users.id` as an integer, holds a Go module whose own .env names a database that
+// types it as text.
+
+const MAIN = [
+  `import getUser, { type Row } from "./q/get_user.sql";`,
+  `import getSvcUser, { type Row as SvcRow } from "./svc/q/get_user.sql";`,
+  `declare const own: Row;`,
+  `declare const svc: SvcRow;`,
+  `export const a: number = own.id;`,
+  `export const b: string = svc.id;`,
+  `export const queries = [getUser, getSvcUser];`,
+  ``,
+].join("\n");
+
+function tree(): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-projects-")));
+  const files: Record<string, string> = {
+    "package.json": `{ "type": "module" }`,
+    ".env": "DATABASE_URL=file:./app.db\n",
+    "q/get_user.sql": "select id from users where id = :id\n",
+    "svc/go.mod": "module example.com/svc\n",
+    "svc/.env": "DATABASE_URL=file:./svc.db\n",
+    "svc/q/get_user.sql": "select id from users where id = :id\n",
+    "main.ts": MAIN,
+  };
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(join(root, name, ".."), { recursive: true });
+    writeFileSync(join(root, name), text);
+  }
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(ROOT, join(root, "node_modules", "reylo"));
+  const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
+  for (const [db, type] of [["app.db", "integer"], ["svc/svc.db", "text"], ["svc/other.db", "integer"]]) {
+    const handle = new DatabaseSync(join(root, db!));
+    handle.exec(`create table users (id ${type} primary key)`);
+    handle.close();
+  }
+  return root;
+}
+
+function tsc(root: string): string[] {
+  const r = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false"], { cwd: root, encoding: "utf8" });
+  return (r.stdout + r.stderr).trim().split("\n").filter(Boolean).sort();
+}
+
+test("tsc types a .sql file another package holds with that package's project, and refuses a project file below its manifest there", () => {
+  const root = tree();
+  assert.deepEqual(tsc(root), []);
+  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
+  const refused = tsc(root);
+  assert.equal(refused.length, 1, refused.join("\n"));
+  assert.match(refused[0]!, /^svc\/q\/get_user\.sql\(1,1\): error reylo\d+: q\/\.reylo\.yaml is not read: Reylo reads the project file beside go\.mod; move it there, or name it in REYLO_CONFIG\.$/);
+});
+
+test("a file found to belong to another project is recorded, and the tsconfig opened again watches that project's files", async () => {
+  const root = tree();
+  const configFileName = join(root, "tsconfig.json");
+  const mapper = mapperHandlers();
+  type Opened = { configIdentity: string; watchedFiles: string[] };
+  const open = async (projectHandle: string) => (await mapper.openProject!({ projectHandle, configFileName })) as Opened;
+  const first = await open("first");
+  const [record] = first.watchedFiles.filter((file) => file.startsWith(join(root, "reylo", ".cache", "type-check")));
+  assert.ok(record, first.watchedFiles.join("\n"));
+  assert.ok(first.watchedFiles.includes(join(root, ".env")));
+  assert.ok(!first.watchedFiles.includes(join(root, "svc", ".env")));
+  // The tsconfig's own files record nothing.
+  await mapper.transform!({ projectHandle: "first", fileName: join(root, "q/get_user.sql"), content: "select id from users where id = :id\n" });
+  assert.ok(!existsSync(record));
+  const typed = (await mapper.transform!({ projectHandle: "first", fileName: join(root, "svc/q/get_user.sql"), content: "select id from users where id = :id\n" })) as { text: string };
+  assert.match(typed.text, /type Row = \{\s*id: string;?\s*\}/);
+  assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), [join(root, "svc", "q")]);
+  await mapper.closeProject!({ projectHandle: "first" });
+  const again = await open("again");
+  assert.ok(again.watchedFiles.includes(record));
+  for (const file of [join(root, "svc", ".env"), join(root, "svc", ".reylo.yaml")]) assert.ok(again.watchedFiles.includes(file), file);
+  assert.notEqual(again.configIdentity, first.configIdentity);
+  // The record is in the cache, which git never sees.
+  assert.deepEqual(readdirSync(join(root, "reylo", ".cache")).sort(), [".gitignore", "queries", "type-check"]);
+  // Opened again with nothing new, the identity holds.
+  await mapper.closeProject!({ projectHandle: "again" });
+  assert.equal((await open("third")).configIdentity, again.configIdentity);
+  await mapper.closeProject!({ projectHandle: "third" });
+});
+
+test("the language server types another package's .sql file with its project, and follows an edit to that project's .env once the file is recorded", async () => {
+  const root = tree();
+  const main = join(root, "main.ts");
+  const uri = pathToFileURL(main).href;
+  const lsp = languageServer(root);
+  const changed = (...files: string[]) => lsp.notify("workspace/didChangeWatchedFiles", { changes: files.map((file) => ({ uri: pathToFileURL(file).href, type: 2 })) });
+  // The diagnostics of main.ts, once they settle on what `done` accepts.
+  const diagnostics = async (done: (messages: string[]) => boolean): Promise<string[]> => {
+    let messages: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 200));
+      const report = await lsp.request("textDocument/diagnostic", { textDocument: { uri } });
+      messages = (report?.items ?? []).map((d: { message: string }) => d.message);
+      if (done(messages)) break;
+    }
+    return messages;
+  };
+  try {
+    await lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(root).href, capabilities: { textDocument: { diagnostic: {} } }, initializationOptions: { runExternalCode: true } });
+    lsp.notify("initialized", {});
+    lsp.notify("textDocument/didOpen", { textDocument: { uri, languageId: "typescript", version: 1, text: MAIN } });
+    assert.deepEqual(await diagnostics((m) => m.length === 0), []);
+    const [record] = readdirSync(join(root, "reylo", ".cache", "type-check")).map((name) => join(root, "reylo", ".cache", "type-check", name));
+    // The editor's watcher reports the record the type check wrote, as it reports any watched file.
+    changed(record!);
+    assert.deepEqual(await diagnostics(() => true), []);
+    writeFileSync(join(root, "svc/.env"), "DATABASE_URL=file:./other.db\n");
+    changed(join(root, "svc/.env"));
+    assert.deepEqual(await diagnostics((m) => m.length > 0), ["Type 'number' is not assignable to type 'string'."]);
+  } finally {
+    await lsp.close();
+  }
+});
