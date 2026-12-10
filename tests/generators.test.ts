@@ -512,7 +512,7 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     assert.equal(reqRows.status, 0, reqRows.err + reqRows.out);
 
     // MySQL `::rows` insert with an optional column rewrites SQL per call and is refused for custom generators.
-    writeFileSync(join(root, "queries", "bulk_optional.sql"), "insert into users :rows::rows(email varchar(255) not null, active? tinyint not null)\n");
+    writeFileSync(join(root, "queries", "bulk_optional.sql"), "insert into users :rows::rows(email varchar(255) not null, active? tinyint(1) not null)\n");
     const optRows = reylo(root, ["generate", "queries/bulk_optional.sql"]);
     assert.equal(optRows.status, 1);
     assert.match(optRows.err, /MySQL ::row\/::rows insert with optional columns/);
