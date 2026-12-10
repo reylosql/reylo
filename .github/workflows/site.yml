@@ -1,0 +1,59 @@
+# .github/workflows/site.yml
+
+name: site
+
+# The docs site's dev server held to a memory budget (site/scripts/check-dev-memory.ts): it draws a fixed set of pages
+# and fails when the heap it keeps afterwards is over budget. It runs on a pull request that changes the site and on
+# each push to main, since a docs change can land on main without one. The runner has no Twoslash cache, so the
+# server checks every block as a new checkout's does, and the check also holds it to letting TypeScript go.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - site/**
+      - .github/workflows/site.yml
+  push:
+    branches:
+      - main
+    paths:
+      - site/**
+      - .github/workflows/site.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  dev-memory:
+    if: ${{ !github.event.repository.private }}
+    name: The dev server's memory
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
+      # The site's code imports the run time's from src/, which resolves the root's packages.
+      - run: nub install --frozen-lockfile
+      - run: nub install --frozen-lockfile
+        working-directory: site
+      - name: Fetch the playground's engine
+        working-directory: site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: nub run playground-engine
+      - name: Draw the pages and hold the heap to its budget
+        working-directory: site
+        run: nub run check-dev-memory

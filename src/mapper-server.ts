@@ -7,11 +7,11 @@ import { dirname, relative, sep } from "node:path";
 import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
 import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
-import { queryModule, queryModuleAt } from "./query-module.ts";
+import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
 import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, PROJECT_FILE, PROJECT_FILES, resolveProject } from "./project.ts";
 import type { Codecs } from "./codecs.ts";
 import { Session } from "./analyze.ts";
-import { docComment, leadingComment, statementAfter } from "./doc-comment.ts";
+import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
 import { trimmedStatement } from "./loader.ts";
 import { rowKeys, type Key } from "./intellisense.ts";
@@ -129,9 +129,9 @@ export function mapperHandlers(): MapperHandlers {
         // A transform for a project this process never opened: answer, never throw, so the file
         // keeps its default export instead of becoming an empty module.
         diagnostics.push(diag(size, `The content mapper has no project for this file; restart the TypeScript server.`, 0, 1, DIAGNOSTIC.noProject));
-        const leading = leadingComment(sql);
-        const doc = docComment(leading.prose, statementAfter(sql, leading));
-        const text = queryModule({ fileName: p.fileName, params: "unknown", row: "unknown", cardinality: "many", dialect: "postgres", queryError: `import("reylo").QueryError`, queryErrorOfQuery: `import("reylo").QueryError<"postgres">`, doc });
+        const leading = leadingComment(withoutMark(sql));
+        const doc = docComment(leading.prose, statementAfter(withoutMark(sql), leading));
+        const text = queryModule({ fileName: p.fileName, ...UNTYPED, dialect: "postgres", queryError: `import("reylo").QueryError`, queryErrorOfQuery: `import("reylo").QueryError<"postgres">`, doc });
         return { extension: ".ts" as const, ...reportDiagnostics(diagnostics), text, mappings: mapToStatement(text, sql) };
       }
       // The analysis first, and the dialect from the session after it: a session whose `direct_url`
@@ -141,7 +141,7 @@ export function mapperHandlers(): MapperHandlers {
       const { dialect } = session.project;
       // The engine's lexer names the parameters. A statement it cannot read (a placeholder form the
       // dialect would misread, named and positional mixed) comes back from the analysis as an error
-      // at its place; until then nothing is proved, so the row count is `many`.
+      // at its place, and its query is untyped (`UNTYPED`).
       let lexed: Lexed | undefined;
       try {
         lexed = await session.lex(sql);
@@ -152,9 +152,9 @@ export function mapperHandlers(): MapperHandlers {
       // statement as written. The module's `sql` and `raw` exports are declared as their own texts,
       // which a hover over either shows once, with no doc comment to repeat it; the query's `raw`
       // is its text too, and its `sql` a string with the statement in its doc comment.
-      const leading = leadingComment(sql, dialect);
-      const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
-        const written = statementAfter(sql, leading);
+      const leading = leadingComment(withoutMark(sql), dialect);
+      const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string | undefined, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
+        const written = statementAfter(withoutMark(sql), leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
         const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
@@ -165,7 +165,7 @@ export function mapperHandlers(): MapperHandlers {
 
       if (!outcome.ok) {
         diagnostics.push(diag(size, outcome.message, 0, 1, outcome.code));
-        return emit(undefined, "unknown", "unknown", "many", lexed?.params ?? []);
+        return emit(undefined, UNTYPED.params, UNTYPED.row, UNTYPED.cardinality, lexed?.params ?? []);
       }
       const { analysis } = outcome;
       // The types, the diagnostics the analysis gives and the untyped parameters' are one function

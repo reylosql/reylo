@@ -170,7 +170,8 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   align-items: center;
   gap: 12px;
   flex: none;
-  height: 52px;
+  /* 52px under its 1px border, so each 30px pill sits a whole 11px down: on a half pixel, Chrome snaps the label's text and its centring moves. */
+  height: 53px;
   padding: 0 var(--play-pad);
   border-bottom: 1px solid var(--color-fd-border);
 }
@@ -223,24 +224,14 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   color: var(--color-fd-headings);
 }
 
-/* The panes: schema, query, types. */
+/* The panes: the query, and its types, over which the schema's card slides. */
 #nd-page.play .play-main {
   position: relative;
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) clamp(21rem, 28%, 32rem);
+  grid-template-columns: minmax(0, 1fr) clamp(22rem, 40%, 36rem);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
-}
-
-#nd-page.play .play-schema-pane {
-  border-right: 1px solid var(--color-fd-border);
-}
-
-/* The left pane's tabs, Query and Schema, only where the two share it; else each pane's label. */
-#nd-page.play :is(.play-schema-pane, .play-query) > .play-pane-head > .play-tabs {
-  display: none;
-  margin-left: -4px;
 }
 
 #nd-page.play .play-tabs {
@@ -344,22 +335,18 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   padding: 0 8px 0 12px;
 }
 
-/* Each label centred by eye in its pill, chip or switch, by a translate, since Chrome lays flex
-   text on whole pixels. The labels are mostly lowercase, so the eye centres them between the cap
-   band and the x-height band, not on the cap band, whose lowercase sits 1.3px below it in IBM Plex
-   Sans. Centred so, the pills' labels also share a baseline with the strip's all-caps EXAMPLES. Centred by its line box, the label sat 0.69px high in a 30px pill at
-   13px, 0.56px low in a 28px chip at 12.5px and 0.19px low in a 26px switch at 12px; each translate
-   moves it from there (measured from the pixels, 2026-12-08). */
+/* Each label centred by eye in its pill or switch, by a translate, since Chrome lays flex text on
+   whole pixels. The labels are mostly lowercase, so the eye centres them between the cap band and
+   the x-height band, not on the cap band, whose lowercase sits 1.3px below it in IBM Plex Sans.
+   Centred so, the pills' labels also share a baseline with the strip's all-caps EXAMPLES. Centred by
+   its line box, the label sat 0.63px high in a 30px pill at 13px and 0.29px high in a 26px switch at
+   12px; each translate moves it from there (measured from the pixels, 2026-12-09). */
 #nd-page.play .play-pill .play-ink {
   translate: 0 0;
 }
 
-#nd-page.play .play-chip :is(.play-ink, svg) {
-  translate: 0 -1px;
-}
-
 #nd-page.play .play-tab .play-ink {
-  translate: 0 -0.6px;
+  translate: 0 -0.3px;
 }
 
 #nd-page.play .play-picker-label {
@@ -519,21 +506,57 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   color: var(--color-fd-error);
 }
 
-/* The types' head: TypeScript or JSON, and how long the analysis took, which fades in with each answer. */
+/* The types' head: TypeScript or JSON, at its right. */
 #nd-page.play .play-types-head {
   gap: 8px;
 }
 
-#nd-page.play .play-ms {
-  font: 12px / 20px var(--font-code);
-  color: var(--color-fd-muted-foreground);
-  animation: play-fade 400ms ease-out;
+/* The schema: a card that slides in from the right over the types pane, and back out, with no fade. */
+#nd-page.play .play-schema {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--color-fd-border);
+  background: var(--color-fd-secondary);
+  transform: translateX(100%);
+  visibility: hidden;
+  transition:
+    transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    visibility 0s linear 240ms;
 }
 
-@keyframes play-fade {
-  from {
-    opacity: 0;
-  }
+#nd-page.play .play-schema[data-open] {
+  transform: none;
+  visibility: visible;
+  transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Its × on the gutter, by its glyph. */
+#nd-page.play .play-schema .play-pane-head {
+  padding-left: calc(var(--play-pad) - 8px);
+}
+
+/* A table's statement over its name in the query: the page's popover, the schema's size. */
+#nd-page.play .cm-tooltip.cm-tooltip-hover {
+  max-width: min(36rem, calc(100vw - 32px));
+}
+
+#nd-page.play .play-table-tip pre {
+  margin: 0;
+  padding: 10px 14px;
+  font: 12px / 20px var(--font-code);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+#nd-page.play .play-table-tip pre span {
+  color: var(--shiki-light);
+}
+
+.dark #nd-page.play .play-table-tip pre span {
+  color: var(--shiki-dark);
 }
 
 #nd-page.play .play-json-note,
@@ -581,12 +604,12 @@ html:not(.dark) #nd-page.play .play-theme-dark {
 }
 
 /* The schema, at 12px on 20px lines; the tables the query doesn't read faint. */
-#nd-page.play .play-schema-pane figure.shiki {
+#nd-page.play .play-schema figure.shiki {
   --dk-code-size: 12px;
 }
 
-#nd-page.play .play-schema-pane figure.shiki pre,
-#nd-page.play .play-schema-pane figure.shiki pre code {
+#nd-page.play .play-schema figure.shiki pre,
+#nd-page.play .play-schema figure.shiki pre code {
   line-height: 20px;
 }
 
@@ -598,91 +621,12 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   padding-top: 0;
 }
 
-#nd-page.play .play-schema-scroll .line {
-  transition: opacity 240ms;
-}
-
-#nd-page.play .play-schema-scroll .line[data-dim] {
-  opacity: 0.38;
-}
-
 #nd-page.play .play-schema-scroll[data-applying] {
   opacity: 0.6;
 }
 
-#nd-page.play .play-schema-pane .play-pane-head {
+#nd-page.play .play-schema .play-pane-head {
   gap: 8px;
-}
-
-/* The edits under the query: a row of chips, wrapping. */
-#nd-page.play .play-edits {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding: 12px var(--play-pad) 16px;
-  border-top: 1px solid var(--color-fd-border);
-}
-
-#nd-page.play .play-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px dashed var(--play-hover-border);
-  border-radius: var(--play-radius);
-  background: transparent;
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  color: var(--color-fd-foreground);
-  cursor: pointer;
-  transition:
-    background-color 120ms,
-    border-color 120ms,
-    color 120ms;
-}
-
-#nd-page.play .play-chip svg {
-  color: var(--color-fd-muted-foreground);
-}
-
-#nd-page.play .play-chip:hover:not(:disabled) {
-  background: var(--play-hover);
-  border-color: var(--color-fd-muted-foreground);
-  color: var(--color-fd-headings);
-}
-
-#nd-page.play .play-chip[aria-pressed='true'] {
-  border-style: solid;
-  border-color: color-mix(in srgb, var(--dk-accent) 60%, transparent);
-  background: color-mix(in srgb, var(--dk-accent) 16%, transparent);
-  color: var(--color-fd-headings);
-}
-
-#nd-page.play .play-chip:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* Until the reader does anything, the first edit says it can be clicked, twice, once the engine is ready. */
-#nd-page.play .play-chip[data-nudge] {
-  animation: play-nudge 1600ms ease-in-out 600ms 2;
-}
-
-@keyframes play-nudge {
-  50% {
-    border-color: var(--dk-accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--dk-accent) 25%, transparent);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #nd-page.play .play-chip[data-nudge] {
-    animation: none;
-  }
 }
 
 /* A dialog's ×. */
@@ -730,6 +674,11 @@ html:not(.dark) #nd-page.play .play-theme-dark {
 
 #nd-page.play .play-button-plain:disabled {
   border-color: transparent;
+}
+
+/* A quiet button last in a pane's head sets its text, not its box, on the gutter. */
+#nd-page.play .play-pane-head > .play-button-plain:last-child {
+  margin-right: -10px;
 }
 
 #nd-page.play .play-schema-tag {
@@ -1001,33 +950,12 @@ html[data-play-schema] #nd-page.play .play-types[data-built] .play-row::after {
   color: color-mix(in srgb, var(--color-fd-muted-foreground) 70%, transparent);
 }
 
-/* Too narrow for three panes: the schema and the query share the left one, as two tabs. */
+/* Where the strip is too narrow for every pill. */
 @media (width < 74rem) {
-  #nd-page.play .play-main {
-    grid-template-columns: minmax(0, 1fr) clamp(20rem, 40%, 34rem);
-  }
-
-  #nd-page.play :is(.play-schema-pane, .play-query) > .play-pane-head > .play-tabs {
-    display: inline-flex;
-  }
-
-  #nd-page.play .play-pane-label {
-    display: none;
-  }
-
-  #nd-page.play .play-schema-pane {
-    border-right: 0;
-  }
-
   /* Where the pills run past the strip, their edge fades, so the strip reads as one that scrolls. */
   #nd-page.play .play-pills {
     mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
     padding-right: 24px;
-  }
-
-  #nd-page.play[data-tab='query'] .play-schema-pane,
-  #nd-page.play[data-tab='schema'] .play-query {
-    display: none;
   }
 }
 

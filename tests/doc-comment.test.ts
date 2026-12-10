@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { docComment, leadingComment, statementAfter } from "../src/doc-comment.ts";
+import { docComment, leadingComment, statementAfter, withoutMark } from "../src/doc-comment.ts";
 import type { Dialect } from "../src/engine.ts";
 
 const read = (sql: string, dialect?: Dialect) => {
@@ -79,4 +79,12 @@ test("the statement after its comment keeps a no-break space it ends with, which
   assert.deepEqual(read("\u00a0-- One.\nSELECT 1", "clickhouse"), ["One.", "SELECT 1"]);
   // A block comment's lines end at a bare carriage return too.
   assert.deepEqual(read("/**\r * One user.\r * By id.\r */\rselect 1", "sqlite"), ["One user.\nBy id.", "select 1"]);
+});
+
+test("a file's byte order mark is no part of its statement, so the prose after it is read on every dialect", () => {
+  for (const dialect of ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] as const) {
+    assert.deepEqual(read(withoutMark("\uFEFF-- One user.\nselect 1"), dialect), ["One user.", "select 1"], dialect);
+  }
+  // Only the mark that opens the file is the encoding's.
+  assert.equal(withoutMark("select '\uFEFF'"), "select '\uFEFF'");
 });

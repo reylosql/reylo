@@ -1,0 +1,180 @@
+package gen
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+
+	"github.com/reylosql/reylo/go/internal/engine"
+)
+
+// manifests are the files that make a directory a package's, a JavaScript package's or a Rust
+// crate's, as package_dir in engine/native/src/project.rs reads them.
+var manifests = []string{"package.json", "Cargo.toml"}
+
+var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
+
+// projects finds the project a directory belongs to as the engine does (engine/native/src/project.rs),
+// to tell its Reylo directory: reylo/, or the one the project file's dir names, which holds the
+// schema, the migrations, the lock and the cache, none of them a query, so a search leaves it out
+// (Homes in rust/reylo-build/src/files.rs; both are held to its file-cases.json).
+type projects struct {
+	config string            // REYLO_CONFIG, from the working directory
+	stops  []string          // the home directory, as written and with its links resolved
+	of     map[string]string // a project file or package directory, and its Reylo directory ("" for none)
+	// dir reads a project file's text as the engine does: its dir, nil where it names none, and
+	// whether the file is one the engine reads.
+	dir func(text string) (*string, bool, error)
+}
+
+func newProjects() *projects {
+	p := &projects{of: map[string]string{}, dir: engineDir}
+	if c := os.Getenv("REYLO_CONFIG"); c != "" {
+		p.config, _ = filepath.Abs(c)
+	}
+	name := "HOME"
+	if runtime.GOOS == "windows" {
+		name = "USERPROFILE"
+	}
+	if h := os.Getenv(name); h != "" {
+		p.stops = append(p.stops, filepath.Clean(h))
+		if r, err := filepath.EvalSymlinks(h); err == nil {
+			p.stops = append(p.stops, r)
+		}
+	}
+	return p
+}
+
+// ancestors are from and the directories above it, up to the home directory and not including it,
+// which is no project's though a stray package.json can sit there.
+func (p *projects) ancestors(from string) []string {
+	var out []string
+	for d := from; ; d = filepath.Dir(d) {
+		for _, s := range p.stops {
+			if d == s {
+				return out
+			}
+		}
+		out = append(out, d)
+		if filepath.Dir(d) == d {
+			return out
+		}
+	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// packageDir is the nearest directory at or above from that holds one of manifests, or "".
+func (p *projects) packageDir(from string) string {
+	for _, d := range p.ancestors(from) {
+		for _, m := range manifests {
+			if exists(filepath.Join(d, m)) {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+// beside is the project file in d, or "".
+func beside(d string) string {
+	for _, name := range projectFiles {
+		if f := filepath.Join(d, name); exists(f) {
+			return f
+		}
+	}
+	return ""
+}
+
+// find is the project file for the directory from: REYLO_CONFIG, else the one beside its package's
+// manifest, else, outside any package, the nearest one at or above it.
+func (p *projects) find(from string) string {
+	if p.config != "" {
+		return p.config
+	}
+	if d := p.packageDir(from); d != "" {
+		return beside(d)
+	}
+	for _, d := range p.ancestors(from) {
+		if f := beside(d); f != "" {
+			return f
+		}
+	}
+	return ""
+}
+
+// isReyloDir says whether dir, an absolute path, is the Reylo directory of its parent's project. A
+// directory is a project's only where a project file or a manifest names one, so a folder named
+// reylo in a tree with neither is read.
+func (p *projects) isReyloDir(dir string) (bool, error) {
+	parent := filepath.Dir(dir)
+	file := p.find(parent)
+	key := file
+	if key == "" {
+		key = p.packageDir(parent)
+	}
+	if key == "" {
+		return false, nil
+	}
+	home, ok := p.of[key]
+	if !ok {
+		var err error
+		if home, err = p.reyloDir(file, parent); err != nil {
+			return false, err
+		}
+		p.of[key] = home
+	}
+	return home == dir, nil
+}
+
+// reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
+// beside the project file, else the package's manifest, named by the file's dir, else reylo. A
+// project file the engine doesn't read, one that can't be read, or one beside another of the other
+// name, names none, as its project then has no files of its own to leave out.
+func (p *projects) reyloDir(file, from string) (string, error) {
+	root, name := p.packageDir(from), "reylo"
+	if file != "" {
+		root = filepath.Dir(file)
+		if p.config == "" && exists(filepath.Join(root, projectFiles[0])) && exists(filepath.Join(root, projectFiles[1])) {
+			return "", nil
+		}
+		text, err := os.ReadFile(file)
+		if err != nil {
+			return "", nil
+		}
+		dir, read, err := p.dir(string(text))
+		if err != nil || !read {
+			return "", err
+		}
+		if dir != nil {
+			name = *dir
+		}
+	}
+	if filepath.IsAbs(name) {
+		return filepath.Clean(name), nil
+	}
+	return filepath.Join(root, name), nil
+}
+
+// engineDir reads a project file's dir through the engine's config request.
+func engineDir(text string) (*string, bool, error) {
+	out, err := engine.Call("sqlite", map[string]string{"op": "config", "text": text})
+	if err != nil {
+		return nil, false, err
+	}
+	var answer struct {
+		Status string `json:"status"`
+		Config struct {
+			Dir *string `json:"dir"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(out, &answer); err != nil {
+		return nil, false, fmt.Errorf("reading the engine's answer to a project file: %w", err)
+	}
+	return answer.Config.Dir, answer.Status == "config", nil
+}

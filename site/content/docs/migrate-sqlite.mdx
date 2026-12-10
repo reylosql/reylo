@@ -223,7 +223,7 @@ $ reylo migrate new numeric_code
 Nothing was changed.
 ```
 
-Column drops, table drops, and ambiguous renames follow the standard [disambiguation flags](/docs/migrate/usage#disambiguation). SQLite never asks for `--blocking`.
+Column drops, table drops, and ambiguous renames follow the standard [`--drop`](/docs/migrate/usage#drops) and [`--rename`](/docs/migrate/usage#column-renames) flags. SQLite never asks for `--blocking`.
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 

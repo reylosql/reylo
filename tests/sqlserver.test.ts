@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
+import { sqlserver } from "../src/decode-sqlserver.ts";
 import { DRIVERS, INDEX, ROOT, declarations, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 
 // SQL Server end to end, on the throwaway server REYLO_TEST_SQLSERVER names, each test in a database
@@ -125,6 +126,16 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
   }
 });
 
+test("SQL Server: an int, smallint or tinyint parameter takes a whole number or a bigint, which tedious binds as it is, and refuses what it would truncate", () => {
+  const int = (label: string) => ({ kind: "integer", bits: 32, label }) as never;
+  for (const label of ["int", "smallint", "tinyint"]) {
+    for (const v of [3, -0, 3n]) assert.equal(sqlserver.encode(int(label), "int4", v, "id"), v);
+    for (const v of [3.5, "3", "", true, Number.NaN]) assert.throws(() => sqlserver.encode(int(label), "int4", v, "id"), { name: "TypeError", message: `Parameter "id" is a SQL Server ${label}, which takes a whole number; got ${typeof v === "string" ? JSON.stringify(v) : String(v)}.` });
+  }
+  // A bigint's own BigInt() refuses a fraction, and every other type binds as before.
+  assert.equal(sqlserver.encode(int("bigint"), "int8", 3.5, "id"), 3.5);
+});
+
 test("SQL Server: each parameter is bound as the server typed it, and comes back as written", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_params", SCHEMA, { decimalAsString: true });
   try {
@@ -166,6 +177,13 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     await assert.rejects(q.run(db.pool, { ...values, id: 5, label: values.label + "y" }), (e: any) => e.number === 2628);
     await assert.rejects(q.run(db.pool, { ...values, id: 6, title: values.title + "😀" }), (e: any) => e.number === 2628);
     await assert.rejects(q.run(db.pool, { ...values, id: 7, raw: new Uint8Array(9).fill(1) }), (e: any) => e.number === 2628);
+    // A value tedious would truncate for an integer is refused: a fraction would match the row it is not, and "" the row 0.
+    const byId = await built(root, "by_id", "select id from t where id = :id");
+    assert.deepEqual(plain(await byId.run(db.pool, { id: 3 })), { id: 3 });
+    await assert.rejects(byId.run(db.pool, { id: 3.5 }), /Parameter "id" is a SQL Server int, which takes a whole number; got 3\.5\./);
+    await assert.rejects(byId.run(db.pool, { id: "" as never }), /Parameter "id" is a SQL Server int, which takes a whole number; got ""\./);
+    const bySmall = await built(root, "by_small", "select id from t where small = :small");
+    await assert.rejects(bySmall.run(db.pool, { small: -1.5 }), /Parameter "small" is a SQL Server smallint, which takes a whole number; got -1\.5\./);
     // A time's text that is none is refused before anything is sent.
     await assert.rejects(q.run(db.pool, { ...values, id: 4, day: "tomorrow" }), /Parameter "day" is a SQL Server date, and "tomorrow" is not its text/);
   } finally {
@@ -211,6 +229,27 @@ test("SQL Server: a batch is typed by its result statement, with its own variabl
     assert.deepEqual(plain(await b.run(db.pool, { start: 0 })), { id: 1, flag: true });
     const e = await built(root, "proc", "exec dbo.flags @min = @min");
     assert.deepEqual(plain(await e.run(db.pool, { min: 2 })), [{ id: 2, flag: false }]);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a parameter cast to nullable(…) and read into a variable takes null, which an optional filter reads as no filter", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_optional", "create table users (id int not null primary key, email nvarchar(255) null);\ninsert into users values (1, N'ada@example.com'), (2, N'grace@example.com'), (3, null);");
+  try {
+    const root = project(db.url);
+    const filter = "declare @e nvarchar(255) = @email::nullable(nvarchar(255));\nselect id from users where @e is null or email = @e order by id";
+    // A null test of the variable alone makes the parameter take no null, as on every database.
+    const bare = "declare @e nvarchar(255) = @email;\nselect id from users where @e is null or email = @e order by id";
+    const out = await declarations(root, { "filter.sql": filter, "bare.sql": bare });
+    assert.equal(types(out["filter.sql"]!).params, "{ email?: string | null }");
+    assert.equal(types(out["bare.sql"]!).params, "{ email: string }");
+    const q = await built(root, "filter", filter);
+    assert.deepEqual(plain(await q.run(db.pool, { email: "ada@example.com" })), [{ id: 1 }]);
+    assert.deepEqual(plain(await q.run(db.pool, { email: null })), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    assert.deepEqual(plain(await q.run(db.pool, {})), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    const b = await built(root, "bare", bare);
+    await assert.rejects(b.run(db.pool, { email: null }), /Parameter "email" is null/);
   } finally {
     await db.drop();
   }

@@ -125,6 +125,10 @@ fn lex_on(sql: &str, dialect: Dialect, server: Option<u64>) -> (Vec<Token>, Vec<
     let mut executable = false;
     let mut i = 0;
     let push = |kind: TokenKind, start: usize, end: usize, out: &mut Vec<Token>| out.push(Token { kind, text: sql[start..end].to_string(), start, end });
+    // A byte order mark that opens a file is no part of its SQL, and is read as spacing, in place.
+    if sql.starts_with('\u{feff}') {
+        i = '\u{feff}'.len_utf8();
+    }
     while i < n {
         let ch = b[i];
         let next = b.get(i + 1).copied();
