@@ -443,3 +443,4 @@ TypeScript can't catch these runtime differences, so audit converted code for ea
 | Sorting an enum column | An enum sorts by declaration order, while `::text` sorts alphabetically. Keep or add `::text` intentionally |
 | Truthy check on array results | Writing `if (!rows)` on `Row[]` compiles and is always false. Check `rows.length === 0` or enable `no-unnecessary-condition` |
 | `Promise.all()` in a transaction | Where Prisma queued parallel calls, `pg` warns on concurrent queries on one client (`pg` 9 refuses them). Combine into one statement or `await` in turn |
+| Catching database errors | Prisma throws `PrismaClientKnownRequestError` with codes like `"P2002"`, while `.run()` throws the driver's own error (such as `"23505"` on `pg`). Checks for `PrismaClientKnownRequestError` or `"P2002"` stop matching; inspect the driver error directly or use [`.try()`](/docs/typescript#try) for uniform error fields |
