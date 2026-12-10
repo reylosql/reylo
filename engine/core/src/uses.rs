@@ -244,8 +244,19 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there."), p.start, p.end - p.start, CODE));
             continue;
         }
+        // A cast the run time checks the value against is one per parameter: two uses cast to
+        // different types are an error.
+        let mut casts = typed.iter().filter_map(|(k, p)| Some((*k, p.cast.as_ref()?)));
+        if let Some((_, first)) = casts.next() {
+            if let Some((k, other)) = casts.find(|(_, c)| c != &first) {
+                let p = &lexed.placeholders[k];
+                let written = &sql[p.start..p.end];
+                differ.push(diag(format!("The parameter {written} is cast to {other} here and to {first} at another use: cast each use to one type, or select it once in a with and read it from there."), p.start, p.end - p.start, CODE));
+                continue;
+            }
+        }
         // The narrowest use's parameter, with what any use adds: the comment of a column it is
-        // written to, and a cast the run time checks the value against.
+        // written to, and the cast.
         let mut taken = narrowest.clone();
         taken.nullable = typed.iter().all(|(_, p)| p.nullable);
         for (_, p) in &typed {
@@ -296,9 +307,10 @@ fn same(a: &Type, b: &Type) -> bool {
     a.kind == b.kind && a.label == b.label
 }
 
-/// Whether every value of `a` is a value of `b`: the same type, or one whose limits fall inside
-/// the other's, as a `varchar(10)` inside `text`, an `int4` inside an `int8` or an unbounded
-/// `numeric`, an enum's labels inside text, or anything inside an untyped use. A pair it cannot
+/// Whether every value of `a` is a value of `b`, taken as it is: the same type, or one whose limits
+/// fall inside the other's, as a `varchar(10)` inside `text`, an `int4` inside an `int8`, an enum's
+/// labels inside text or another enum, or anything inside an untyped use. A pair whose values one
+/// converts (an integer read as a decimal, which an integer column rounds back) or that it cannot
 /// tell apart that way is not.
 fn within(a: &Type, b: &Type) -> bool {
     // A use the database leaves untyped takes any value.
@@ -311,18 +323,13 @@ fn within(a: &Type, b: &Type) -> bool {
             (Some((alo, ahi)), Some((blo, bhi))) => alo >= blo && ahi <= bhi && (b.multiple_of.is_none() || a.multiple_of == b.multiple_of),
             _ => false,
         },
-        // A decimal of precision p and scale s holds every integer of up to p - s digits.
-        (Kind::Integer(a), Kind::Decimal(b)) => {
-            let digits = integer_range(a, false).map(|(lo, hi)| lo.unsigned_abs().max(hi.unsigned_abs()).to_string().len() as i64);
-            let room = b.precision.map(|p| i64::from(p) - i64::from(b.max_scale.unwrap_or(0).max(0)));
-            // The decimal's bounds hold the integer's range: a bound read as a float, one that
-            // reads as none fitting nothing.
-            let range = integer_range(a, false);
-            let bound = |text: &Option<String>, holds: &dyn Fn(f64, f64) -> bool| text.as_deref().is_none_or(|t| t.parse::<f64>().is_ok_and(|bound| range.is_some_and(|(lo, hi)| holds(lo as f64, bound) && holds(hi as f64, bound))));
-            let bounded = bound(&b.bounds.min, &|v, b| v >= b) && bound(&b.bounds.exclusive_min, &|v, b| v > b) && bound(&b.bounds.max, &|v, b| v <= b) && bound(&b.bounds.exclusive_max, &|v, b| v < b);
-            bounded && b.multiple_of.is_none() && digits.is_some_and(|digits| room.is_none_or(|room| digits <= room))
+        // An enum's labels: among another enum's, or text that only a size or the code points
+        // limit, which each label is held to.
+        (Kind::Enum(e), Kind::Enum(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
+        (Kind::Enum(e), Kind::Text(t)) => {
+            let plain = t.pattern.is_none() && t.media_type.is_none() && t.encoding.is_none() && t.size.as_ref().is_none_or(|s| s.unit.is_none() && s.exact.is_none());
+            matches!(e.ty.kind, Kind::Text(_)) && plain && e.values.iter().all(|v| b.holds(&v.value))
         }
-        (Kind::Enum(e), _) => e.values.iter().all(|v| b.holds(&v.value)),
         _ => false,
     }
 }
@@ -337,7 +344,10 @@ fn text_within(a: &TextType, b: &TextType) -> bool {
         (None, Some(_)) => false,
     };
     let size = match (&a.size, &b.size) {
-        (_, None) => true,
+        // A fixed length pads a shorter value, so it holds only the same fixed length's values.
+        (Some(a), None) => a.exact.is_none(),
+        (None, None) => true,
+        (Some(a), Some(b)) if a.exact.is_some() || b.exact.is_some() => a.exact == b.exact && a.unit == b.unit,
         (Some(a), Some(b)) => {
             let (amin, amax) = (a.exact.or(a.min).unwrap_or(0), a.exact.or(a.max));
             let (bmin, bmax) = (b.exact.or(b.min).unwrap_or(0), b.exact.or(b.max));
@@ -367,9 +377,9 @@ fn integer_range(i: &IntegerType, strict: bool) -> Option<(i128, i128)> {
             continue;
         };
         if low {
-            lo = lo.max(if exclusive { n + 1 } else { n });
+            lo = lo.max(if exclusive { n.saturating_add(1) } else { n });
         } else {
-            hi = hi.min(if exclusive { n - 1 } else { n });
+            hi = hi.min(if exclusive { n.saturating_sub(1) } else { n });
         }
     }
     Some((lo, hi))
@@ -413,13 +423,18 @@ mod tests {
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
-        assert!(within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
-        let decimal = |precision: u32, scale: i32| Type::from(Kind::Decimal(crate::types::DecimalType { precision: Some(precision), max_scale: Some(scale), ..Default::default() }));
-        assert!(within(&int(32), &decimal(12, 2)) && !within(&int(32), &decimal(10, 2)));
-        let unsized_numeric = Type::from(Kind::Decimal(crate::types::DecimalType { max_scale: Some(16383), bounds: crate::types::Bounds { exclusive_min: Some("-1e131072".into()), exclusive_max: Some("1e131072".into()), ..Default::default() }, ..Default::default() }));
-        assert!(within(&int(64), &unsized_numeric));
+        // An integer read as a decimal is rounded where it is written to an integer column.
+        assert!(!within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
+        // A fixed length pads a shorter value.
+        let fixed = |n: u64| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: Some(Size::exact(n)), ..TextType::default() }));
+        assert!(within(&fixed(10), &fixed(10)) && !within(&fixed(10), &text(Some(50))) && !within(&fixed(10), &text(None)));
         let mood = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("happy".to_string())] }));
         assert!(within(&mood, &text(None)) && !within(&mood, &text(Some(3))) && !within(&text(None), &mood));
+        // Another enum holds it only with every label; patterned or JSON text never.
+        let action = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string())] }));
+        assert!(within(&action, &mood) && !within(&mood, &action));
+        let slug = Type::from(Kind::Text(TextType { pattern: Some("^[a-z]+$".into()), ..TextType::default() }));
+        assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
         assert!(!within(&int(32), &text(None)) && !within(&text(None), &int(32)));
         assert!(within(&int(32), &Type::unknown()) && !within(&Type::unknown(), &int(32)));
     }

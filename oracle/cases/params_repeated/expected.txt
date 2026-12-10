@@ -10,14 +10,14 @@ guard_with.sql: many (min: int4?) -> { id: int4 } key (id)
 guard_with_alias.sql: many (min: int4) -> { id: int4 } key (id)
 json_defaults_differ.sql: many (p: unknown) -> {  } !! reylo3: The parameter :p is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there.
 key_with.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
-merge_converts.sql: none (n: int4) -> {  }
+merge_converts.sql: many (n: unknown) -> {  } !! reylo3: The parameter :n is int4 here and numeric at its first use: cast each use to one type, as in :n::int4 or :n::numeric, or select it once in a with and read it from there.
 pattern_twice.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
 pattern_with.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
 positional_repeated.sql: many (1: int4) -> { id: int4 } key (id)
 server_refuses.sql: many (q: unknown) -> {  } !! reylo6: operator does not exist: text = integer (42883)
 set_and_compare.sql: none (n: int4, id: int4) -> {  }
 set_and_compare_varchar.sql: none (n: varchar(≤20, ¬NUL)) -> {  }
-set_converts.sql: none (q: int4, id: int4) -> {  }
+set_converts.sql: many (q: unknown, id: unknown) -> {  } !! reylo3: The parameter :q is numeric here and int4 at its first use: cast each use to one type, as in :q::numeric or :q::int4, or select it once in a with and read it from there.
 written_and_cast_nullable.sql: none (email: text(¬NUL)?, id: int4) -> {  }
 written_and_compared.sql: none (email: text(¬NUL), id: int4) -> {  }
 written_to_two_columns.sql: none (id: int4, name: text(¬NUL)) -> {  }
