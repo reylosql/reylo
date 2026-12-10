@@ -318,6 +318,12 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
   assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
+  // A document that is a lone number is that JSON number, whose text no reader keeps (`to_jsonb(x.*)` of a one-column relation, a jsonb[] of numbers).
+  const lone = checked(nonFinite);
+  assert.equal(renderType(lone), 'number | "NaN" | "Infinity" | "-Infinity"');
+  assert.equal(jsonNumbers(lone), undefined);
+  assert.equal(jsonNumbers(array(lone)), undefined);
+  assert.equal(renderType(checked({ type: "array", items: decimal })), "string[]");
   // A decimal whose values are listed stays the JSON numbers it lists, which its text may write otherwise.
   const listed = checked(object({ n: { type: "number", format: "decimal", enum: [1.5, 2] } }));
   assert.equal(renderType(listed, "mysql"), "{ n: 1.5 | 2 }");

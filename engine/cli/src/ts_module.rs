@@ -260,14 +260,15 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
 }
 
 /// Where JSON a schema describes holds what the run time reads (src/render.ts, `schemaNumbers`):
-/// an integer that may pass 2^53 - 1, a decimal, read as `decimal` says (`json_decimal`), and on
-/// Postgres an array whose items hold no array.
-fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {
+/// an integer that may pass 2^53 - 1, a decimal, read as `decimal` says (`json_decimal`) where it
+/// stands inside an array or an object (not at the `root`, a lone number), and on Postgres an array
+/// whose items hold no array.
+fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         let mut read: Vec<Option<Value>> = Vec::new();
         for s in any_of {
-            if let Some(at) = schema_numbers(s, dialect, decimal) {
+            if let Some(at) = schema_numbers(s, dialect, decimal, root) {
                 read.push(Some(at));
             } else if !admits_number(s) || integer_only(s) || (dialect == Dialect::Sqlite && float_only(s)) {
                 // Compatible alternative without its own reading.
@@ -279,7 +280,7 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Op
         let first_text = first.to_string();
         return read.iter().all(|at| at.as_ref().is_some_and(|v| v.to_string() == first_text)).then(|| first.clone());
     }
-    if let Some(decimal) = decimal.filter(|_| is_decimal_schema(schema)) {
+    if let Some(decimal) = decimal.filter(|_| !root && is_decimal_schema(schema)) {
         return Some(Value::String(decimal.into()));
     }
     let kinds = kinds_of(m);
@@ -302,9 +303,9 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Op
         let elements: Vec<Value> = m
             .get("prefixItems")
             .and_then(Value::as_array)
-            .map(|p| p.iter().map(|s| schema_numbers(s, dialect, decimal).unwrap_or(Value::Null)).collect())
+            .map(|p| p.iter().map(|s| schema_numbers(s, dialect, decimal, false).unwrap_or(Value::Null)).collect())
             .unwrap_or_default();
-        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal));
+        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false));
         let nests = schema_nests(m);
         let flat = dialect == Dialect::Postgres && !nests && !m.contains_key("prefixItems") && m.get("items").is_some_and(|it| !admits_array(it));
         let has_elements = elements.iter().any(|at| !at.is_null());
@@ -328,12 +329,12 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Op
         let mut keys: Vec<Value> = Vec::new();
         if let Some(props) = m.get("properties").and_then(Value::as_object) {
             for (k, s) in js_entries(props) {
-                if let Some(at) = schema_numbers(s, dialect, decimal) {
+                if let Some(at) = schema_numbers(s, dialect, decimal, false) {
                     keys.push(json!([k, at]));
                 }
             }
         }
-        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal));
+        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal, false));
         if keys.is_empty() && others.is_none() {
             return None;
         }
@@ -365,7 +366,7 @@ fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Va
             if dialect == Dialect::Clickhouse || t.get("schema").is_none() {
                 None
             } else {
-                schema_numbers(&schema_of(t), dialect, decimal)
+                schema_numbers(&schema_of(t), dialect, decimal, true)
             }
         }
         _ => None,

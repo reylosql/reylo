@@ -223,7 +223,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly inputs?: Inputs | undefined;
   /** Each output column's name and kind (src/values.ts), in order: what the run time gives each value (every build step puts it in the module). */
   readonly columns?: Columns | undefined;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, whose number past 2^53 - 1 the run time refuses, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds none. */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, whose number past 2^53 - 1 the run time refuses, a decimal, which it reads as its digits, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds none. */
   readonly nonFinite?: readonly (JsonNumbers | null)[] | undefined;
   /** The reading of `nonFinite`'s plans (src/values.ts, `numbersInJson`), which a build step passes where a column has one. */
   readonly jsonNumbers?: typeof numbersInJson | undefined;
@@ -657,8 +657,8 @@ function refuseBatch(query: QueryModule): TypeError {
 
 /**
  * Each JSON column's plan of what the run time reads inside its document, by name: inside JSON a
- * statement builds, Postgres writes a non-finite float or decimal as text, and JSON.parse rounds an
- * integer past 2^53 - 1, whichever driver reads it.
+ * statement builds, JSON.parse rounds an integer past 2^53 - 1, whichever driver reads it, and a
+ * decimal, whose every digit only the document's text keeps.
  */
 function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers])[] {
   return query.nonFinite !== undefined && query.columns !== undefined ? rowMasks(query.columns, query.nonFinite) : [];

@@ -257,7 +257,7 @@ export type QueryDefinition = {
   inputs?: Inputs;
   /** Each output column's name and kind (src/values.ts), in order: every build step puts them in the module, and the run time gives each value its kind by them. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer or, on Postgres, an array written from a Postgres array, `null` for one that holds neither: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type (src/values.ts, `JsonNumbers`). */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none: a build step puts it in the module, and the run time refuses such an integer past 2^53 - 1 and such an array deeper than its type, and reads such a decimal as its digits or by its codec (`decimal:<library>`, whose class `libraries` passes) (src/values.ts, `JsonNumbers`). */
   nonFinite?: readonly (JsonNumbers | null)[];
   /** Each row as an object of the columns' names, one shape for every row (src/row.ts): every build step writes it beside `columns`; a query defined by hand without it builds the same object in a loop. */
   row?: RowBuilder;
