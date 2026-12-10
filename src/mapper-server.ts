@@ -78,7 +78,8 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
     let shared = tsconfig.projects.get(key);
     if (!shared) {
       tsconfig.projects.set(key, (shared = Promise.resolve({ key, watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
-      if (tsconfig.answered) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...new Set([...recorded(tsconfig.record), from])].sort()) + "\n");
+      const dirs = recorded(tsconfig.record);
+      if (tsconfig.answered && !dirs.includes(from)) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...dirs, from].sort()) + "\n");
     }
     return shared;
   })();
