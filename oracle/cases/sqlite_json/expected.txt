@@ -1,5 +1,9 @@
 aggregates.sql: many () -> { id: INTEGER, posts: json ({ id: int64?, title: string? })[], titles: json string?[], ids: json { *: int64? } }
-arrays.sql: many () -> { a: json [int64, string, string?, number(double)?, never[], {}], keyed: json { *: int64 }, twice: json { k: string }, bodies: json string?[], by_title: json { *: int64 }, pairs: json ([int64, string])[] } !! reylo14: Column 3 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
+arrays.sql: many () -> { a: json [int64, string, string?, number?, never[], {}], keyed: json { *: int64 }, twice: json { k: string }, bodies: json string?[], by_title: json { *: int64 }, pairs: json ([int64, string])[] } !! reylo14: Column 3 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
+blob_as_hex.sql: many () -> { doc: json { id: int64, cover: string, meta: { n: int64 } } }
+blob_in_array.sql: many () -> { doc: json [int64, never?] } !! reylo25: Column "doc": SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a JSONB document
+blob_in_group_object.sql: one () -> { covers: json { *: never? } } !! reylo25: Column "covers": SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a JSONB document
+blob_in_object.sql: many () -> { doc: json { id: int64, cover: never? } } !! reylo25: Column "doc": SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a JSONB document
 dropped.sql: many () -> { o: json { from_subquery: any, from_view: any, sorted: any, compound: any, lagged: any, cast: any, doc: any, extract: any, quoted: any, mixed: any } }
 generated.sql: many () -> { v: json [any, string?, any, string?], o: json { j: any, label: string? } }
 generated_through.sql: one () -> { v: json { j: any }, g: json any[] }

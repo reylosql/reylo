@@ -3403,6 +3403,11 @@ fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashS
         }
     };
     let own = crate::mysql_params::traced_from(statement).unwrap_or_default();
+    let encoding = |charset: &str| crate::mysql_types::character_set(charset).map(|(encoding, ..)| encoding);
+    // A string column whose own set the engine cannot see, where the probe reads a table that holds
+    // a column of such a set, or one whose name no catalog query can write: it may be one, so it is
+    // marked as the first such set the tables hold.
+    let unseen = charsets.iter().flat_map(|(_, columns)| columns.iter().flat_map(HashMap::values)).find(|c| wide(c)).and_then(|c| encoding(c)).or_else(|| charsets.iter().any(|(name, _)| name.contains('?')).then_some("UTF-16"));
     Some(
         raw.columns
             .iter()
@@ -3410,12 +3415,12 @@ fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashS
             .map(|(i, c)| {
                 let Some(table) = c.org_table.as_deref().filter(|_| strings[i]) else { return Unconverted::default() };
                 if !own.iter().any(|t| t.eq_ignore_ascii_case(table)) {
-                    return Unconverted { sized: sized(i), wide: None };
+                    return Unconverted { sized: sized(i), wide: unseen };
                 }
                 match c.org_name.as_deref().and_then(|name| named(table)?.get(&name.to_ascii_lowercase())) {
-                    Some(charset) if wide(charset) => Unconverted { sized: sized(i), wide: crate::mysql_types::character_set(charset).map(|(encoding, ..)| encoding) },
+                    Some(charset) if wide(charset) => Unconverted { sized: sized(i), wide: encoding(charset) },
                     Some(_) => Unconverted::default(),
-                    None => Unconverted { sized: sized(i), wide: None },
+                    None => Unconverted { sized: sized(i), wide: unseen },
                 }
             })
             .collect(),
@@ -3428,7 +3433,8 @@ struct Unconverted {
     /// A CHAR or VARCHAR column that may store its values in such a set, whose length then
     /// bounds no document's text.
     sized: bool,
-    /// The encoding of such a set a string column is known to store its values in.
+    /// The encoding of such a set a string column stores its values in, or may, where the engine
+    /// cannot see its own set beside a table that holds one.
     wide: Option<&'static str>,
 }
 
