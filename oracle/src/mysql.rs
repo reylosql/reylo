@@ -1169,7 +1169,11 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                 // unless it is one of them.
                                 Some(value) if col["type"]["kind"] == "boolean" && !matches!(value, My::NULL) && !is_truth(value) => found.push(format!("{file}: column {name} typed bool holds {value:?} with ({shown})")),
                                 Some(My::Bytes(bytes)) if returned.get(i).is_some_and(|c| c.code == 245) => {
-                                    if let Some(why) = serde_json::from_slice::<Value>(bytes).ok().and_then(|document| json_contradiction(&col["type"], &document, col["nullable"].as_bool().unwrap_or(false), "")) {
+                                    let why = match crate::seed::document(bytes) {
+                                        Ok(document) => document.and_then(|document| json_contradiction(&col["type"], &document, col["nullable"].as_bool().unwrap_or(false), "")),
+                                        Err(why) => Some(format!("typed as JSON holds {why}")),
+                                    };
+                                    if let Some(why) = why {
                                         found.push(format!("{file}: column {name} {why} with ({shown})"));
                                     }
                                 }
