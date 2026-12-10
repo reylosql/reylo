@@ -210,13 +210,12 @@ pub fn check(case: &Path, lines: &[String], bless: bool, on: &crate::On) -> bool
     if !path.is_file() {
         return true;
     }
-    let actual = lines.join("\n") + "\n";
     if bless {
-        fs::write(&path, &actual).expect("errors.txt is writable");
+        fs::write(&path, crate::text_of(lines)).expect("errors.txt is writable");
         return true;
     }
     let expected = on.read(case, "errors").unwrap_or_default();
-    if expected == actual {
+    if crate::holds(&expected, lines) {
         return true;
     }
     println!("{}: MISMATCH (errors.txt)", case.display());
