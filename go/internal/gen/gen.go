@@ -243,10 +243,10 @@ func inputs(args []string) ([]*dir, error) {
 			if p == a {
 				return add(p)
 			}
-			// What go help packages leaves out of ./..., and the project's Reylo directory, which holds
-			// its schema and migrations; either is read when named.
+			// What go help packages leaves out of ./..., a nested module among it, and the project's
+			// Reylo directory, which holds its schema and migrations; each is read when named.
 			base := e.Name()
-			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules" {
+			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules" || exists(filepath.Join(p, "go.mod")) {
 				return filepath.SkipDir
 			}
 			abs, err := filepath.Abs(p)
