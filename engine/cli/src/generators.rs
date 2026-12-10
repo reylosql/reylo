@@ -115,21 +115,24 @@ pub fn run(args: &[String]) -> i32 {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
-    let project = match Project::resolve(&cwd, env) {
-        Ok(project) => project,
-        Err(message) => {
+    // The working directory's project names the configured generators and is searched when no
+    // path is named. A command and the paths it names need none: each file's project is its own.
+    let here = Project::resolve(&cwd, env.clone());
+    let cwd_project = match (&here, adhoc_cmd.is_some() && !positional.is_empty()) {
+        (Ok(project), _) => Some(project),
+        (Err(_), true) => None,
+        (Err(message), false) => {
             eprintln!("reylo generate: {message}");
             return 2;
         }
     };
-    if let Some(notice) = project.notice() {
-        eprintln!("reylo generate: {notice}");
-    }
 
     // Resolve which generators to run and which positional args are query paths/globs.
     let (selected, paths): (Vec<Target<'_>>, &[String]) = if let Some(cmd) = adhoc_cmd {
         (vec![Target { name: None, command: cmd, options: None, work_dir: &cwd }], &positional)
-    } else if let Some((first, tail)) = positional.split_first() {
+    } else {
+        let project = cwd_project.expect("a run without a command resolved the working directory's project");
+        if let Some((first, tail)) = positional.split_first() {
         if let Some(gen) = project.config.generators.get(first.as_str()) {
             (vec![Target { name: Some(first.as_str()), command: gen.command(), options: gen.options(), work_dir: &project.root }], tail)
         } else if matches!(first.as_str(), "typescript" | "rust-sqlx") {
@@ -170,7 +173,54 @@ pub fn run(args: &[String]) -> i32 {
                 .collect(),
             &[],
         )
+        }
     };
+
+    // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
+    // (a search, which leaves out the project's Reylo directory and build and dependency folders).
+    let scoped = !paths.is_empty();
+    let sql_paths = match discover_queries(cwd_project, &cwd, paths) {
+        Ok(list) => list,
+        Err(errors) => {
+            for line in errors {
+                eprintln!("{} {line}", paint("bold red", "✗"));
+            }
+            return 1;
+        }
+    };
+
+    // Named files are typed by their own project, as `reylo analyze` and the type check read
+    // them, so a workspace package's queries take its database from the root as from inside it.
+    // One run gives the generator one project, so files of two are refused.
+    let owned;
+    let project = if scoped {
+        let mut found: Option<Project> = None;
+        for file in &sql_paths {
+            let dir = file.parent().unwrap_or(&cwd);
+            let resolved = match Project::resolve_from(dir, &cwd, env.clone()) {
+                Ok(resolved) => resolved,
+                Err(message) => {
+                    eprintln!("reylo generate: {message}");
+                    return 2;
+                }
+            };
+            match &found {
+                Some(first) if first.root != resolved.root => {
+                    eprintln!("reylo generate: the queries belong to two projects, {} and {}: generate each project's queries in a run of its own", shown(&cwd, &first.root), shown(&cwd, &resolved.root));
+                    return 2;
+                }
+                Some(_) => {}
+                None => found = Some(resolved),
+            }
+        }
+        owned = found;
+        owned.as_ref().expect("a named path matched at least one file")
+    } else {
+        cwd_project.expect("a search resolved the working directory's project")
+    };
+    if let Some(notice) = project.notice() {
+        eprintln!("reylo generate: {notice}");
+    }
 
     // Resolve the database URL and dialect.
     let given = url.is_some();
@@ -197,21 +247,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
-    // (a search, which leaves out the project's Reylo directory and build and dependency folders).
-    let scoped = !paths.is_empty();
-    let sql_paths = match discover_queries(&project, &cwd, paths) {
-        Ok(list) => list,
-        Err(errors) => {
-            for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
-            }
-            return 1;
-        }
-    };
-
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
-    rt.block_on(run_all(&project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected))
+    rt.block_on(run_all(project, &cwd, dialect, &url, given, &base, &sql_paths, scoped, &selected))
 }
 
 async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
@@ -361,11 +398,12 @@ async fn run_all(
 
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
 /// `.sql` file a search of `project.root` finds, which leaves out the project's Reylo directory.
-fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
+fn discover_queries(project: Option<&Project>, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
     if !paths.is_empty() {
         return reylo_build::files::gather(paths, cwd);
     }
     // The search leaves out the project's Reylo directory, which holds its schema and migrations.
+    let project = project.expect("a search resolved the working directory's project");
     Ok(reylo_build::files::sql_files(".", &project.root).map_err(|e| vec![e])?.files)
 }
 
