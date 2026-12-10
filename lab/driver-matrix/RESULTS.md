@@ -6,7 +6,7 @@ The `postgres@4.2.0` rows are from a later filtered run, `DM_PG_URL=<Postgres 18
 
 The `@electric-sql/pglite@0.6.3` rows are from the job run by itself on 2026-12-08 at 152ec4e, `node drivers/pglite.ts --pkg <0.6.3> --version 0.6.3` on Node 26.13.1, with the change that added the job; every scenario's result and detail matched 0.5.8's, and the counts below add them.
 
-6767 rows: 6630 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 11 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
+6767 rows: 6638 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 3 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
 
 ## Per job
 
@@ -26,7 +26,7 @@ The `@electric-sql/pglite@0.6.3` rows are from the job run by itself on 2026-12-
 | @neondatabase/serverless@0.10.4 | node 26.11.1 | Postgres 14 via local Neon proxy | 191 | 0 | 0 | 0 | 0 |
 | @neondatabase/serverless@0.9.5 | node 26.11.1 | Postgres 14 via local Neon proxy | 191 | 0 | 0 | 0 | 0 |
 | pg-promise@12.7.1 | node 26.11.1 | Postgres 14 (local) | 134 | 0 | 0 | 0 | 0 |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | 126 | 0 | 0 | 8 | 0 |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | 134 | 0 | 0 | 0 | 0 |
 | knex (pg)@3.3.0 | node 26.11.1 | Postgres 14 (local) | 139 | 0 | 0 | 0 | 0 |
 | knex (pg)@2.5.1 | node 26.11.1 | Postgres 14 (local) | 139 | 0 | 0 | 0 | 0 |
 | @vercel/postgres@0.10.0 | node 26.11.1 | Postgres 14 via local Neon proxy | 160 | 0 | 0 | 0 | 0 |
@@ -1871,8 +1871,8 @@ Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is 
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S3 write without RETURNING (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S3n write without parameters (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S4 INSERT ... RETURNING | pass |  |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S5a repeated :id (runtime lexer) | SKIP | a parameter used twice is refused on Slonik |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S5b repeated :id (mapper text/order) | SKIP | a parameter used twice is refused on Slonik |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S5a repeated :id (runtime lexer) | pass |  |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S5b repeated :id (mapper text/order) | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S6a syntax error rejects with the driver's error | pass | InputSyntaxError: syntax error at or near "selec" [cause.code=42601] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S6b unique violation rejects with the driver's error | pass | UniqueIntegrityConstraintViolationError: Query violates a unique integrity constraint. [cause.code=23505] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
@@ -1902,8 +1902,8 @@ Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is 
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S3 write without RETURNING (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S3n write without parameters (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S4 INSERT ... RETURNING | pass |  |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S5a repeated :id (runtime lexer) | SKIP | a parameter used twice is refused on Slonik |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S5b repeated :id (mapper text/order) | SKIP | a parameter used twice is refused on Slonik |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S5a repeated :id (runtime lexer) | pass |  |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S5b repeated :id (mapper text/order) | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S6a syntax error rejects with the driver's error | pass | InputSyntaxError: syntax error at or near "selec" [cause.code=42601] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S6b unique violation rejects with the driver's error | pass | UniqueIntegrityConstraintViolationError: Query violates a unique integrity constraint. [cause.code=23505] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.connect(c) | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
@@ -1933,8 +1933,8 @@ Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is 
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S3 write without RETURNING (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S3n write without parameters (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S4 INSERT ... RETURNING | pass |  |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S5a repeated :id (runtime lexer) | SKIP | a parameter used twice is refused on Slonik |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S5b repeated :id (mapper text/order) | SKIP | a parameter used twice is refused on Slonik |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S5a repeated :id (runtime lexer) | pass |  |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S5b repeated :id (mapper text/order) | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S6a syntax error rejects with the driver's error | pass | InputSyntaxError: syntax error at or near "selec" [cause.code=42601] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S6b unique violation rejects with the driver's error | pass | UniqueIntegrityConstraintViolationError: Query violates a unique integrity constraint. [cause.code=23505] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | pool.transaction(tx) | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
@@ -1969,8 +1969,8 @@ Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is 
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S3 write without RETURNING (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S3n write without parameters (none), then a separate read | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S4 INSERT ... RETURNING | pass |  |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S5a repeated :id (runtime lexer) | SKIP | a parameter used twice is refused on Slonik |
-| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S5b repeated :id (mapper text/order) | SKIP | a parameter used twice is refused on Slonik |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S5a repeated :id (runtime lexer) | pass |  |
+| slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S5b repeated :id (mapper text/order) | pass |  |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S6a syntax error rejects with the driver's error | pass | InputSyntaxError: syntax error at or near "selec" [cause.code=42601] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S6b unique violation rejects with the driver's error | pass | UniqueIntegrityConstraintViolationError: Query violates a unique integrity constraint. [cause.code=23505] |
 | slonik@49.12.0 | node 26.11.1 | Postgres 14 (local) | tx.transaction(sp) (savepoint) | S6c try: a unique violation resolves to the database's error, read the same on every driver | pass | QueryError code=23505 schema=driver_matrix table=uniq constraint=uniq_pkey detail=Key (k)=(taken) already exists.: duplicate key value violates unique constraint "uniq_pkey" |
