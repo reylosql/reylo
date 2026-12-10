@@ -111,7 +111,6 @@ export class Session {
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
   #busy = 0;
-  #closed = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** What `reylo/.cache/queries` held when this session first looked. */
   #listing: string[] | undefined;
@@ -152,30 +151,28 @@ export class Session {
   }
 
   /**
-   * The build steps' session for the project a file or directory belongs to: one per project (and
-   * connection) and process. `url` names a database to read in place of the project's.
+   * The session for the project a file or directory belongs to: one per project (and connection),
+   * process and `idle`, the milliseconds it keeps an unused connection open, which a build step keeps
+   * briefly and the type check through an editor's pauses. `url` names a database to read in place of
+   * the project's.
    */
-  static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string): Promise<Session> {
+  static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string, idle = BUILD_IDLE): Promise<Session> {
     // From the package's directory, so that a message names a file as the project sees it, and from
     // the file's own, where a project file below the manifest is refused as every host refuses it.
     const dir = packageDir(from, env);
     const { project, engine } = await openProject(dir, env, url, from);
     // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
     // cache) is part of the key, so a change to it in the project file reaches a running watch process.
-    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null]);
+    const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null, idle]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
+    if (!session) sessions.set(key, (session = new Session(engine, project, idle, dir, env, url, from)));
     return session;
   }
 
-  /**
-   * A session of its own, for a caller that must not share one (the type check, a test); it keeps its
-   * connection until closed. The project is resolved from `dir`, and a project file below its manifest
-   * is refused from `from`, as `for` resolves a file's project from its package's directory and its own.
-   */
-  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
-    const { project, engine } = await openProject(dir, env, undefined, from);
-    return new Session(engine, project, idle, dir, env, undefined, from);
+  /** A session of its own, for a caller that must not share one (a test); it keeps its connection until closed. */
+  static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity): Promise<Session> {
+    const { project, engine } = await openProject(from, env);
+    return new Session(engine, project, idle, from, env);
   }
 
   /** Every build-step session this process opened, for a caller that ends them (a test). */
@@ -556,7 +553,6 @@ export class Session {
 
   async close(): Promise<void> {
     for (const [key, session] of sessions) if (session === this) sessions.delete(key);
-    this.#closed = true;
     await this.release();
   }
 
@@ -574,8 +570,6 @@ export class Session {
   }
 
   #connection(): Promise<Io> {
-    // A call still running when its owner closed the session, as a transform TypeScript has stopped waiting for, opens nothing: nothing would close it.
-    if (this.#closed) return Promise.reject(new Error("The session is closed."));
     this.#io ??= (async (): Promise<Io> => {
       let first: Io;
       try {

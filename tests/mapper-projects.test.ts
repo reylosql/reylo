@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { mapperHandlers } from "../src/mapper-server.ts";
-import { languageServer, ROOT } from "./helpers.ts";
+import { closeSessions, languageServer, ROOT } from "./helpers.ts";
 
 // The type check types each .sql file with the project of its own directory, as every build step
 // does (src/mapper-server.ts), whatever tsconfig imports it: here a SQLite package at the root, whose
@@ -76,9 +76,10 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   type Opened = { configIdentity: string; watchedFiles: string[] };
   const open = async (projectHandle: string) => (await mapper.openProject!({ projectHandle, configFileName })) as Opened;
   const first = await open("first");
-  const [record] = first.watchedFiles.filter((file) => file.startsWith(join(root, "reylo", ".cache", "type-check")));
+  // Watched as TypeScript names the tsconfig, so that an editor's events for them match.
+  const [record] = first.watchedFiles.filter((file) => file.startsWith(join(link, "reylo", ".cache", "type-check")));
   assert.ok(record, first.watchedFiles.join("\n"));
-  assert.ok(first.watchedFiles.includes(join(root, ".env")));
+  assert.ok(first.watchedFiles.includes(join(link, ".env")));
   assert.ok(!first.watchedFiles.includes(join(root, "svc", ".env")));
   // The tsconfig's own files record nothing.
   await mapper.transform!({ projectHandle: "first", fileName: join(root, "q/get_user.sql"), content: "select id from users where id = :id\n" });
@@ -104,6 +105,12 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   await mapper.closeProject!({ projectHandle: "lost" });
   assert.notEqual((await open("found")).configIdentity, lost.configIdentity);
   await mapper.closeProject!({ projectHandle: "found" });
+  // A directory the record names that no longer exists is no project's.
+  writeFileSync(record, JSON.stringify([join(root, "svc", "q"), join(root, "gone")]) + "\n");
+  const pruned = await open("pruned");
+  assert.ok(!pruned.watchedFiles.some((file) => file.startsWith(join(root, "gone"))), pruned.watchedFiles.join("\n"));
+  await mapper.closeProject!({ projectHandle: "pruned" });
+  await closeSessions();
 });
 
 test("the language server types another package's .sql file with its project, and follows an edit to that project's .env once the file is recorded", async () => {

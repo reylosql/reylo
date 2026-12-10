@@ -59,43 +59,45 @@ type Opened = {
 };
 const opened = new Map<string, Opened>();
 
-/** The directories a record names that still exist, or undefined where there is no record. */
+/** How long the type check keeps a project's unused connection open: through an editor's pauses, and then no longer, as for a project no file it types belongs to any more. */
+const IDLE = 60_000;
+
+/** The directories a record names that still exist, or undefined where there is none to read. */
 function recorded(record: string): string[] | undefined {
   try {
     const dirs = JSON.parse(readFileSync(record, "utf8")) as unknown;
-    return Array.isArray(dirs) ? dirs.filter((d): d is string => typeof d === "string" && existsSync(d)) : [];
+    return Array.isArray(dirs) ? dirs.filter((d): d is string => typeof d === "string" && existsSync(d)) : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** A directory as its links resolve, so that one reached two ways is one project's. */
-function real(dir: string): string {
+/** A path as its links resolve, so that a project reached two ways is one; a path that is not there is as written. */
+function real(path: string): string {
   try {
-    return realpathSync(dir);
+    return realpathSync(path);
   } catch {
-    return dir;
+    return path;
   }
 }
 
 /** The project of a `.sql` file's directory: resolved from its package's directory, and refusing a project file below the manifest from its own, as `Session.for` resolves it; opened once per key for the tsconfig. */
-function projectOf(tsconfig: Opened, written: string): Promise<Project> {
-  let project = tsconfig.dirs.get(written);
+function projectOf(tsconfig: Opened, from: string): Promise<Project> {
+  let project = tsconfig.dirs.get(from);
   if (project) return project;
   project = (async () => {
-    const from = real(written);
     const dir = packageDir(from);
     const resolved = resolveProject(await anyEngine(), dir, process.env, { from });
     const key = JSON.stringify(placeOf(resolved));
     let shared = tsconfig.projects.get(key);
     if (!shared) {
-      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
+      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.for(from, process.env, undefined, IDLE) })));
       const dirs = recorded(tsconfig.record) ?? [];
       if (tsconfig.answered && !dirs.includes(from)) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...dirs, from].sort()) + "\n");
     }
     return shared;
   })();
-  tsconfig.dirs.set(written, project);
+  tsconfig.dirs.set(from, project);
   return project;
 }
 
@@ -106,7 +108,7 @@ function projectOf(tsconfig: Opened, written: string): Promise<Project> {
  * succeeds is the session's to read again (`Session`), and never makes a second project.
  */
 function placeOf(resolved: ResolvedProject): unknown[] {
-  return [resolved.root, resolved.file ?? null, resolved.unread ?? null];
+  return [real(resolved.root), resolved.file ? real(resolved.file) : null, resolved.unread ?? null];
 }
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
@@ -187,7 +189,7 @@ export function mapperHandlers(): MapperHandlers {
     },
     async openProject(params) {
       const p = params as { projectHandle: string; options?: Record<string, unknown>; configFileName: string };
-      const dir = real(dirname(p.configFileName));
+      const dir = dirname(p.configFileName);
       // Every setting lives in the project file, which other hosts read too.
       const own = resolveProject(await anyEngine(), packageDir(dir), process.env, { from: dir });
       const projectFile = relative(dir, own.file ?? join(own.root, PROJECT_FILE)).split(sep).join("/");
@@ -289,10 +291,9 @@ export function mapperHandlers(): MapperHandlers {
       return emit(trimmedStatement(analysis.rewritten.sql), types.params, types.row, types.cardinality, types.names, types.queryError, types.columns, analysis.ordered === true, types.keys);
     },
     async closeProject(params) {
-      const handle = (params as { projectHandle: string }).projectHandle;
-      const tsconfig = opened.get(handle);
-      opened.delete(handle);
-      if (tsconfig) await Promise.all([...tsconfig.projects.values()].map(async (project) => (await (await project).session).close()));
+      // The sessions are the process's, one per project and settings, which the next opening takes up
+      // again and which let their connections go once unused; a transform still running uses its own.
+      opened.delete((params as { projectHandle: string }).projectHandle);
       return {};
     },
   };
