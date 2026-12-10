@@ -939,7 +939,7 @@ fn content(ty: &Ty) -> Type {
         Ty::Record { values } => {
             let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
-            Type::new(Kind::Struct(StructType { fields: Vec::new(), extra: Some(Box::new(rest)) }))
+            Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(rest)) }))
         }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
