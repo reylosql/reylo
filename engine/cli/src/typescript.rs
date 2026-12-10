@@ -2380,6 +2380,14 @@ mod tests {
         // A parameter's integer takes a BigInt, and holds the numbers beside it.
         assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": ["integer", "number", "null"] } }), false, true, None), "(number | bigint | null)[]");
         assert_eq!(schema_type(&json!({ "type": "integer" }), false, false, None), "number");
+        // A decimal is the type a decimal column is, its NaN and infinities' text included, where the run time reads its digits.
+        let decimal = json!({ "type": "object", "properties": { "n": { "anyOf": [{ "type": "number", "format": "decimal" }, { "enum": ["NaN", "Infinity", "-Infinity"] }] }, "d": { "type": ["number", "null"], "format": "decimal" } }, "required": ["n", "d"], "additionalProperties": false });
+        assert_eq!(schema_type(&decimal, false, false, Some("string")), "{ n: string; d: string | null }");
+        assert_eq!(schema_type(&decimal, false, false, Some("number")), "{ n: number; d: number | null }");
+        assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);
+        assert_eq!(json_decimal(Dialect::Postgres, &json!({ "decimal": "big.js" })).as_deref(), Some("decimal:big.js"));
+        assert_eq!(json_decimal(Dialect::Mysql, &json!({})).as_deref(), Some("decimal"));
+        assert_eq!(json_decimal(Dialect::Sqlite, &json!({})), None);
         assert_eq!(literal_type(&json!({ "b": 1, "1": 2 })), r#"{ "1": 2; b: 1 }"#);
     }
 
