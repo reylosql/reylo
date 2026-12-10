@@ -1,1 +1,2 @@
 repeated.sql: the engine refused it
+repeated_lengths.sql: the engine refused it

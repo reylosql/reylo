@@ -230,7 +230,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // client that binds by type names it (sqlx's argument types, SQL Server's declaration),
         // which can change what the statement does and returns. So it is that type, limited to
         // the narrowest's values.
-        let Some(ty) = bound_as(&narrowest.ty, &param.ty) else {
+        let Some(ty) = bound_as(&narrowest.ty, &param.ty, dialect) else {
             let p = &lexed.placeholders[*nk];
             let written = &sql[p.start..p.end];
             differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), param.ty.short(), fix(written, &narrowest.ty, &param.ty)), p.start, p.end - p.start, CODE));
@@ -291,20 +291,28 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
 
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
 /// a type within it: `narrowest` itself where it is `bound` or the database leaves the parameter
-/// untyped, else text under `bound`'s name, or `bound`'s integer within `narrowest`'s range. A
-/// type of another kind than `bound`'s, as an enum beside text, has no such form.
-fn bound_as(narrowest: &Type, bound: &Type) -> Option<Type> {
-    if bound.is_unknown() || (std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label) {
+/// untyped, else `bound`'s integer within `narrowest`'s range, or where the dialect binds a type by
+/// its name alone, text under `bound`'s name. SQL Server declares a parameter with its type's
+/// length, precision and scale, so there nothing but an integer's range narrows; and a type of
+/// another kind than `bound`'s, as an enum beside text, has no such form anywhere.
+fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
+    let declared = match dialect {
+        Dialect::Sqlserver => true,
+        Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite | Dialect::Clickhouse => false,
+    };
+    if bound.is_unknown() || narrowest == bound {
         return Some(narrowest.clone());
     }
     match (&narrowest.kind, &bound.kind) {
-        (Kind::Text(_), Kind::Text(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
         (Kind::Integer(n), Kind::Integer(b)) => {
             let (lo, hi) = integer_range(n, true)?;
             let bounds = crate::types::Bounds { min: Some(lo.to_string()), max: Some(hi.to_string()), ..Default::default() };
             let kind = Kind::Integer(IntegerType { bounds, multiple_of: n.multiple_of.clone().or_else(|| b.multiple_of.clone()), ..b.clone() });
             Some(Type { kind, ..bound.clone() })
         }
+        _ if declared => None,
+        _ if std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label => Some(narrowest.clone()),
+        (Kind::Text(_), Kind::Text(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
         _ => None,
     }
 }
@@ -472,12 +480,14 @@ mod tests {
         assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
         // Bound as the statement binds it, with the narrowest's values.
         let labeled = |t: Type, l: &str| Type { label: Some(l.into()), ..t };
-        assert_eq!(bound_as(&labeled(text(Some(20)), "varchar"), &labeled(text(None), "text")), Some(labeled(text(Some(20)), "text")));
-        let wide = bound_as(&labeled(int(32), "int4"), &labeled(int(64), "int8")).unwrap();
+        assert_eq!(bound_as(&labeled(text(Some(20)), "varchar"), &labeled(text(None), "text"), Dialect::Postgres), Some(labeled(text(Some(20)), "text")));
+        let wide = bound_as(&labeled(int(32), "int4"), &labeled(int(64), "int8"), Dialect::Sqlserver).unwrap();
         assert_eq!(wide.label.as_deref(), Some("int8"));
         assert!(matches!(&wide.kind, Kind::Integer(i) if i.bits == 64 && i.bounds.min.as_deref() == Some("-2147483648") && i.bounds.max.as_deref() == Some("2147483647")));
-        assert_eq!(bound_as(&mood, &labeled(text(None), "text")), None);
-        assert_eq!(bound_as(&mood, &Type::unknown()), Some(mood.clone()));
+        assert_eq!(bound_as(&mood, &labeled(text(None), "text"), Dialect::Postgres), None);
+        // SQL Server declares the length it binds.
+        assert_eq!(bound_as(&labeled(text(Some(20)), "nvarchar"), &labeled(text(None), "nvarchar"), Dialect::Sqlserver), None);
+        assert_eq!(bound_as(&mood, &Type::unknown(), Dialect::Postgres), Some(mood.clone()));
         assert!(!within(&int(32), &text(None)) && !within(&text(None), &int(32)));
         assert!(within(&int(32), &Type::unknown()) && !within(&Type::unknown(), &int(32)));
     }
