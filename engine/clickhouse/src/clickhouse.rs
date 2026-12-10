@@ -788,12 +788,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let settings = host.query(ROW_SETTINGS, Vec::new(), Scope::Session);
     let run = (!lexed.placeholders.is_empty()).then(|| (describe(&parameters, &first), describe(&parameters, &parameters.joint(1))));
     let (described, tree, parsed, ast, settings) = (described?, tree?, parsed?, ast?, settings?);
-    let (rows, tree, varying, typed_with, tree_text) = match run {
+    let (rows, tree, varying, typed_with, tree_text, values) = match run {
         // No parameter: the describe is the statement's.
         None => match described {
             Ok(rows) => {
                 let varying = vec![false; rows.len()];
-                (rows, tree, varying, parameters.columns(&first), asked.sql.clone())
+                (rows, tree, varying, parameters.columns(&first), asked.sql.clone(), None)
             }
             Err(e) => return refuse(vec![server_error(sql, &lexed, &parameters, &asked, DESCRIBE, &e)]),
         },
@@ -814,7 +814,7 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
             }
             let text = parameters.text(body, &lexed, &parameters.columns(&ran.base));
             let tree = if text.sql == asked.sql { tree } else { host.query(&format!("{TREE}{}", text.sql), Vec::new(), Scope::Statement)? };
-            (ran.rows, tree, ran.varying, ran.typed_with, text.sql)
+            (ran.rows, tree, ran.varying, ran.typed_with, text.sql, Some(parameters.text(body, &lexed, &ran.base).sql))
         }
     };
     // The types with no row in the tables the statement names. ClickHouse runs a scalar subquery
@@ -843,6 +843,10 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     // a choice drops where a table holds other rows: the tree before the passes still holds the
     // choice, and a row count both trees prove holds ([`crate::tree::Rows::and`]).
     let analyzed = host.query(&format!("{ANALYZED}{tree_text}"), Vec::new(), Scope::Statement);
+    // And the tree as the statement runs, each parameter the value it describes with: what a pass
+    // rewrites only once a parameter is one shows there, as a tuple compared with a parameter's
+    // tuple becomes an `and` of the comparisons of its parts.
+    let valued = values.map(|text| host.query(&format!("{TREE}{text}"), Vec::new(), Scope::Statement));
     let mut states: Vec<Rows> = Vec::new();
     if !tables.is_empty() {
         match emptied(&tables.iter().collect::<Vec<_>>())? {
@@ -917,7 +921,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     if let Some(message) = crate::tree::unread(&lines) {
         return refuse(vec![whole(sql, message, 10, None)]);
     }
+    // A tree the server doesn't show proves nothing.
     let proven = crate::tree::rows(&lines).and(analyzed?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows(&node_lines(&rows))));
+    let proven = match valued {
+        Some(valued) => proven.and(valued?.map_or_else(|_| crate::tree::Rows::default(), |rows| crate::tree::rows_with_values(&node_lines(&rows)))),
+        None => proven,
+    };
     // The session's settings, each by its name: one the server does not list is not at its default.
     let session = settings.ok().unwrap_or_default();
     let value = |name: &str| session.iter().find(|row| row.first().and_then(as_str) == Some(name)).and_then(|row| row.get(1).and_then(as_str));
@@ -3044,7 +3053,7 @@ mod tests {
         // An aggregate a CASE holds where a subquery decides it: the tree the statement runs as has
         // the branch the subquery's answer takes, the aggregate, and the tree before the server's
         // passes still has the choice, which another answer takes the other way.
-        let chosen = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8\n              EXPRESSION\n                FUNCTION id: 5, function_name: not, function_type: ordinary, result_type: UInt8\n            CONSTANT id: 6, constant_value: UInt64_0, constant_value_type: UInt8\n            FUNCTION id: 7, function_name: count, function_type: aggregate, result_type: UInt64\n  JOIN TREE\n    TABLE id: 8, table_name: app.users";
+        let chosen = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8\n              EXPRESSION\n                FUNCTION id: 5, function_name: not, function_type: ordinary, result_type: UInt8\n                  ARGUMENTS\n                    LIST id: 20, nodes: 1\n                      FUNCTION id: 21, function_name: exists, function_type: ordinary\n                        ARGUMENTS\n                          LIST id: 22, nodes: 1\n                            QUERY id: 23, is_subquery: 1\n                              PROJECTION COLUMNS\n                                1 UInt8\n                              PROJECTION\n                                LIST id: 24, nodes: 1\n                                  CONSTANT id: 25, constant_value: UInt64_1, constant_value_type: UInt8\n                              JOIN TREE\n                                TABLE id: 26, table_name: app.users\n            CONSTANT id: 6, constant_value: UInt64_0, constant_value_type: UInt8\n            FUNCTION id: 7, function_name: count, function_type: aggregate, result_type: UInt64\n  JOIN TREE\n    TABLE id: 8, table_name: app.users";
         let cased = run("SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM users) THEN 0 ELSE count() END AS n FROM users", &|sent| {
             if sent.starts_with(ANALYZED) {
                 Ok(chosen.lines().map(|line| vec![json!(line)]).collect())
@@ -3054,6 +3063,37 @@ mod tests {
         });
         assert!(cased.diagnostics.is_empty(), "{:?}", cased.diagnostics);
         assert_eq!(cased.cardinality, Cardinality::Many);
+        // What a pass rewrites only once a parameter is a value shows in the tree with each
+        // parameter one, which the statement as it runs folds to a constant here.
+        let folded = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_0, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 3, table_name: app.users";
+        let valued = run("SELECT count() = {p:UInt64} AS n FROM users", &|sent| {
+            if sent.starts_with(TREE) && sent.contains("CAST(") {
+                Ok(folded.lines().map(|line| vec![json!(line)]).collect())
+            } else {
+                server(&[("n", "UInt8")], aggregate)(sent)
+            }
+        });
+        assert!(valued.diagnostics.is_empty(), "{:?}", valued.diagnostics);
+        assert_eq!(valued.cardinality, Cardinality::Many);
+        // It is read with the values the statement describes with: the second where it fails with the first.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let second = run("SELECT count() = {p:UInt64} AS n FROM users", &|sent| {
+            asked.borrow_mut().push(sent.to_string());
+            match (sent.contains("CAST(1, 'UInt64 /*reylo 0*/')"), sent.contains("CAST(2, 'UInt64 /*reylo 0*/')")) {
+                (true, _) => Err(error("Code: 36. DB::Exception: Bad arguments. (BAD_ARGUMENTS) (version 26.9.23.15 (official build))", "36")),
+                (_, true) if sent.starts_with(TREE) => Ok(folded.lines().map(|line| vec![json!(line)]).collect()),
+                _ => server(&[("n", "UInt8")], aggregate)(sent),
+            }
+        });
+        assert!(second.diagnostics.is_empty(), "{:?}", second.diagnostics);
+        assert_eq!(second.cardinality, Cardinality::Many);
+        assert!(asked.borrow().iter().any(|sent| sent.starts_with(TREE) && sent.contains("CAST(2, 'UInt64 /*reylo 0*/')")));
+        // And a tree the server doesn't show proves nothing.
+        let unshown = run("SELECT count() = {p:UInt64} AS n FROM users", &|sent| match sent.starts_with(TREE) && sent.contains("CAST(") {
+            true => Err(error("Code: 36. DB::Exception: Bad arguments. (BAD_ARGUMENTS) (version 26.9.23.15 (official build))", "36")),
+            false => server(&[("n", "UInt8")], aggregate)(sent),
+        });
+        assert_eq!(unshown.cardinality, Cardinality::Many);
         let limited = format!("{}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64", aggregate.replace("function_type: aggregate", "function_type: ordinary"));
         assert_eq!(run("SELECT id AS n FROM users LIMIT 1", &server(&[("n", "UInt64")], &limited)).cardinality, Cardinality::AtMostOne);
         // A parameter as the limit is the caller's: the tree shows the value it was read with, and under it what that was folded from.

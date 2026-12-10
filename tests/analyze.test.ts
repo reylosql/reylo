@@ -11,13 +11,14 @@ import { fileURLToPath } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine, type Connection } from "../src/engine.ts";
 import { installedDrivers } from "../src/installed-drivers.ts";
-import { sqlModule } from "../src/loader.ts";
+import { compiledText, moduleInputOf, sqlModule } from "../src/loader.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
 import { reportedDiagnostics, type Reported } from "../src/mapper-diagnostics.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
 import { refusedLogin, Unreachable } from "../src/connection.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
+import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
@@ -812,6 +813,67 @@ test("a build fails on a statement the database refuses, at its line and column 
   }
 });
 
+test("a build fails on a file that holds no statement, as the type check reports it", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    await assert.rejects(sqlModule(join(root, "later.sql"), "-- Every user, later.\n"), /later\.sql:1:1: A typed \.sql file holds one statement and this one holds none: it is empty, or only comments and semicolons\.$/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("a build fails on a file of several statements, which a typed file cannot hold, and builds a typed statement whose error is the type check's to report", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    const several = "select id from users;\nselect name from users;\n";
+    writeFileSync(join(root, "two.sql"), several);
+    await assert.rejects(sqlModule(join(root, "two.sql"), several), /two\.sql:1:1: A typed \.sql file holds one statement and this one holds several/);
+    // Two columns of one name is an error of a statement the engine typed, as a TypeScript error is.
+    const named = "select id as a, name as a from users";
+    writeFileSync(join(root, "named.sql"), named);
+    assert.match((await sqlModule(join(root, "named.sql"), named)).code, /select id as a, name as a from users/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("Postgres: a build reads a file saved with a byte order mark as the statement after it, and runs the statement without it", { skip: live }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_marked", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-marked-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
+  try {
+    const { input } = await moduleInputOf(join(root, "user.sql"), "\uFEFF-- One user.\nselect name from users where id = :id\n");
+    assert.equal(compiledText(input).trimStart(), "-- One user.\nselect name from users where id = $1");
+    assert.equal(input.analysis.cardinality, "at_most_one");
+    await assert.rejects(sqlModule(join(root, "bad.sql"), "\uFEFFselect nmae from users"), /bad\.sql:1:8: column "nmae" does not exist/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await drop();
+  }
+});
+
+test("Postgres: a build fails on COPY ... TO STDOUT, which a typed file cannot hold, and the type check leaves its query untyped", { skip: live }, async () => {
+  const own = await postgresDatabase("reylo_cannot_hold", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-cannot-hold-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const copy = "copy users (name) to stdout\n";
+  try {
+    writeFileSync(join(root, "copy.sql"), copy);
+    await assert.rejects(sqlModule(join(root, "copy.sql"), copy), /copy\.sql:1:1: COPY \.\.\. FROM STDIN and COPY \.\.\. TO STDOUT/);
+    const outcome = await (await Session.for(root)).analyze(copy);
+    assert.ok(outcome.ok);
+    const types = moduleTypes(copy, outcome.analysis, "postgres", undefined, true);
+    assert.deepEqual([types.params, types.row, types.cardinality], ["any", "any", undefined]);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
 test("a parameter written more than once is one parameter, bound at each use; a use that differs from its first is an error at its place, which a build fails on", async () => {
   const { root, env } = project();
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
@@ -839,7 +901,7 @@ test("a parameter written more than once is one parameter, bound at each use; a 
     assert.deepEqual(refused.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, differs.lastIndexOf(":q"), 2]]);
     assert.match(refused.analysis.diagnostics[0]!.message, /^The parameter :q is .+ here and .+ at its first use: cast each use to one type/);
     writeFileSync(file, differs);
-    await assert.rejects(sqlModule(file, differs), /search\.sql: The parameter :q is /);
+    await assert.rejects(sqlModule(file, differs), /search\.sql:2:\d+: The parameter :q is /);
     // SQLite's own forms and its numbered placeholder are names too; a bare ? never repeats.
     for (const sql of ["select id from users where name = @q or name = @q", "select id from users where id = ?1 or id = ?1", "select id from users where id = ? or id = ?1"]) {
       const repeated = await session.analyze(sql);
@@ -1492,7 +1554,7 @@ test("the type check names the dialect of the project a kept session recovers to
     const after = await transform();
     assert.deepEqual(after.diagnostics.map((d) => d.code), [5]);
     assert.match(after.text, /QueryError<"mysql">/);
-    assert.match(after.text, /"many", "mysql", QueryError>/);
+    assert.match(after.text, /Cardinality, "mysql", QueryError>/);
   } finally {
     await mapper.closeProject!({ projectHandle });
     await server.close();

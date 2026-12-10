@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn is_false(b: &bool) -> bool {
@@ -198,7 +198,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
-    // (excluding the project's `reylo/` directory, migrations, and build/dependency folders).
+    // (a search, which leaves out the project's Reylo directory and build and dependency folders).
     let scoped = !paths.is_empty();
     let sql_paths = match discover_queries(&project, &cwd, paths) {
         Ok(list) => list,
@@ -359,32 +359,14 @@ async fn run_all(
     i32::from(failed)
 }
 
-/// Lexically normalizes `.` and `..` components so path prefix checks agree with `sql_files`.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component);
-                }
-            }
-            _ => out.push(component),
-        }
-    }
-    out
-}
-
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
-/// `.sql` file under `project.root` outside the project's `reylo/` directory (schema & migrations).
+/// `.sql` file a search of `project.root` finds, which leaves out the project's Reylo directory.
 fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {
     if !paths.is_empty() {
         return reylo_build::files::gather(paths, cwd);
     }
-    let found = reylo_build::files::sql_files(".", &project.root).map_err(|e| vec![e])?;
-    let reylo_dir = normalize_path(&project.root.join(project.config.dir.as_deref().unwrap_or("reylo")));
-    Ok(found.files.into_iter().filter(|p| !normalize_path(p).starts_with(&reylo_dir)).collect())
+    // The search leaves out the project's Reylo directory, which holds its schema and migrations.
+    Ok(reylo_build::files::sql_files(".", &project.root).map_err(|e| vec![e])?.files)
 }
 
 /// Builds a `Command` for `(program, args)`. On Windows, resolves `.cmd`/`.bat` shims (such as

@@ -1,0 +1,1 @@
+select 9007199254740993 as past, 9007199254740991 as safe, -9007199254740993 as below, -9007199254740991 as safe_below, 0x7fffffffffffffff as hex, 0xffffffffffffffff as hex_one, 9007199254740992 + 1 as folded, 9223372036854775807 as max, -9223372036854775808 as min

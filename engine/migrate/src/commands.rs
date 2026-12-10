@@ -1206,7 +1206,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
             let canonical = if crate::libsql::is_url(&opts.url) {
                 crate::libsql::identity(&opts.url).to_ascii_lowercase()
             } else {
-                let path = crate::db::sqlite_path(&opts.url, &opts.root);
+                let path = crate::db::sqlite_path(&opts.url, &opts.root)?;
                 if path == ":memory:" {
                     return Ok(Ok(Held::Session));
                 }
@@ -9168,7 +9168,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
     let (path, which) = match Dialect::of_url(url)? {
         // A libSQL server's database is there for as long as the server is.
         Dialect::Sqlite if crate::libsql::is_url(url) => return Ok(None),
-        Dialect::Sqlite => (crate::db::sqlite_path(url, root), "SQLite"),
+        Dialect::Sqlite => (crate::db::sqlite_path(url, root)?, "SQLite"),
         Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => return Ok(None),
     };
     Ok((path != ":memory:" && !Path::new(&path).exists()).then(|| (PathBuf::from(path), which)))
@@ -9779,6 +9779,12 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
         std::fs::write(&file, text)?;
         written.push(shown(&file));
     }
+    // A project's first migration starts its lock, empty, as init does on an empty database, for
+    // `migrate dev` to fill. Only a lock deleted later leaves a project lock-free.
+    let starts_lock = files.is_empty() && !written.is_empty() && lock_free(opts);
+    if starts_lock {
+        lock::write(&opts.lock, &lock::Lock::default())?;
+    }
     match written.as_slice() {
         // With schema.sql, any schema change goes there, so an empty migration is for data; with
         // none, it is as much for a schema change written by hand.
@@ -9806,6 +9812,9 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     for note in &drafted.notes {
         log(note);
+    }
+    if starts_lock {
+        log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));
     }
     Ok(drafted.code)
 }

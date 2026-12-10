@@ -290,7 +290,7 @@ reylo generate --url "$STAGING_DATABASE_URL"
 How `reylo generate` runs custom generators:
 
 - **Single pass.** Reylo analyzes your schema and queries once up front, then runs each selected generator sequentially by name.
-- **Query discovery.** Auto-discovery skips `node_modules`, build folders, and git-ignored files. It also skips Reylo's `dir` folder so migrations aren't treated as queries. Projects with zero `.sql` files still run with `queries: []`.
+- **Query discovery.** Auto-discovery and explicit paths skip `node_modules`, build folders, and git-ignored files. They also skip Reylo's `dir` folder so migrations aren't treated as queries, unless targeted directly. Projects with zero `.sql` files still run with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
 
 Run the built-in `typescript` generator to write every query into one [TypeScript file](/docs/typescript#codegen):

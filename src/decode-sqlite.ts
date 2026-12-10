@@ -41,6 +41,7 @@ import { lastOfEach, namesInResult, rowOf } from "./row.ts";
 import { bigInteger, DecodeError, toBytes, exactInteger, ParameterError, refuseTruth, truth, type Columns, type Kind } from "./values.ts";
 import { driversOf, EFFECT_SQL, executeSync, isDurableObjectSql, kindOf, knexDriver, type AnyClient as Client, type Batcher, type Bound, type DriverClient, type EffectSql, type QueryModule, type Runtime } from "./execute.ts";
 import { readSqliteError } from "./query-error.ts";
+import { withoutEmptyStatements } from "./empty-statements.ts";
 
 type AnyClient = Record<string, any>;
 type Statement = AnyClient;
@@ -178,10 +179,11 @@ export async function runTurso(db: AnyClient, text: string, values: unknown[], c
 /**
  * Runs `text` on a SQLite-backed Durable Object's SQL storage (`ctx.storage.sql`), whose exec()
  * answers at once with a cursor, and returns its normalized rows. Its integers are numbers, so one
- * past 2^53 in an INTEGER column can only be a rounded one, and is refused.
+ * past 2^53 in an INTEGER column can only be a rounded one, and is refused. A comment after the
+ * statement's `;`, which the storage refuses as an empty statement, is left out.
  */
 export function runDurableObject(sql: AnyClient, text: string, values: unknown[], columns: Columns | undefined): unknown[] {
-  return normalize(sql.exec(text, ...values).toArray(), columns);
+  return normalize(sql.exec(withoutEmptyStatements(text), ...values).toArray(), columns);
 }
 
 /**

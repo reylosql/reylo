@@ -3,6 +3,7 @@ import { hashOf, INFERENCE_CARD, nativeText, readModules, type Dialect, type Mod
 import { DIALECTS } from './dialects.ts';
 import { readQueryModule } from '../../src/query-module.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
+import { NO_PARAMS } from '../../src/query-module.ts';
 
 // The page's Markdown (lib/markdown.ts: /index.md and /llms.txt) and each heading's copy button
 // read a section from its source, where an inference card is its schema and statement blocks
@@ -44,7 +45,7 @@ function cardMarkdown(body: string, modules: Modules): string {
     if (read === undefined) throw new Error(`a module lib/inference-card-markdown.ts cannot read:\n${module}`);
     const { params, row, cardinality } = read;
     const types = [
-      `// Params\n${params && params !== 'Record<never, never>' ? formatType(params, 64) : 'void'}`,
+      `// Params\n${params && params !== NO_PARAMS ? formatType(params, 64) : 'void'}`,
       `// Returns\n${formatType(resultType(row, cardinality), 64)}`,
     ].join('\n');
     const text = `\`\`\`sql\n${statement.text}\n\`\`\`\n\n\`\`\`ts\n${types}\n\`\`\``;

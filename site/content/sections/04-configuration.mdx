@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo uses the nearest `package.json` at or above the directory it runs in. One in your home directory doesn't count.
+For a `.sql` file, Reylo uses the nearest `package.json` at or above that file. Workspace packages keep their own `.reylo.yaml` even when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A `package.json` in your home directory doesn't count.
 
 ## `direct_url`
 
@@ -197,6 +197,12 @@ Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/ad
 Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
 
 ## `js.codecs`
+
+<Callout title="Preview">
+
+Codecs are in preview, so their options and the types they give may still change.
+
+</Callout>
 
 The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/inference#primitives):
 

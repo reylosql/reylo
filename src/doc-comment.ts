@@ -21,6 +21,11 @@ const SPACES: Record<Dialect | "none", RegExp> = {
   none: /^[ \t\n\r\f\v]*/,
 };
 
+/** The text of a `.sql` file past a byte order mark that opens it, which is the encoding's and no part of the statement, as every analysis reads it (engine/core/src/api.rs). */
+export function withoutMark(sql: string): string {
+  return sql.startsWith("\uFEFF") ? sql.slice(1) : sql;
+}
+
 /**
  * The `--` lines and `/* … *\/` blocks before the statement's first token, markers stripped and
  * lines kept: a blank line between two comments, or a change from one form to the other, starts a

@@ -7,6 +7,7 @@ import { createProcessor } from '@mdx-js/mdx';
 import { VFile } from 'vfile';
 import { visit } from 'unist-util-visit';
 import { CORE_SCHEMA, load } from 'js-yaml';
+import { remarkSource } from "../comments/remark-source.js";
 import { flattenNode, mdxValueExport } from "./remark-heading.js";
 const FRONTMATTER = /^---\r?\n(.+?)\r?\n---\r?\n?/s;
 /** A file's YAML frontmatter and the content after it. */
@@ -41,7 +42,7 @@ function remarkFrontmatterExport() {
 /**
  * Compiles a collection's files, with one processor per collection and format, made on first use.
  *
- * The output is the build's under `vite dev` too: `jsx` and `jsxs` from `react/jsx-runtime`, never
+ * The JSX is the build's under `vite dev` too: `jsx` and `jsxs` from `react/jsx-runtime`, never
  * MDX's development output, which passes `jsxDEV` the file's absolute path, a line and a column for
  * every element. React 19 reads none of them (its owner stacks come from where an element is made, and
  * `jsx` and `jsxDEV` run the same checks in its development build), and they made the dev server's
@@ -49,7 +50,7 @@ function remarkFrontmatterExport() {
  * three or four copies, a dev server 1.7 GB where the same pages now take 0.9 GB (2026-12-09). A
  * missing component's error loses only where in the file it was used.
  */
-export function createCompiler({ root }) {
+export function createCompiler({ root, development, comments = true }) {
     const processors = new Map();
     const options = new Map();
     function processor(collection, format) {
@@ -63,7 +64,11 @@ export function createCompiler({ root }) {
                 outputFormat: 'program',
                 development: false,
                 ...mdx,
-                remarkPlugins: [...(mdx.remarkPlugins ?? []), remarkFrontmatterExport],
+                remarkPlugins: [
+                    ...(mdx.remarkPlugins ?? []),
+                    ...(development && comments ? [[remarkSource, root]] : []),
+                    remarkFrontmatterExport,
+                ],
                 format,
             }));
             processors.set(key, made);

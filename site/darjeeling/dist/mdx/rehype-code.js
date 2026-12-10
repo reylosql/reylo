@@ -159,6 +159,15 @@ export function rehypeCode(options = {}) {
             await Promise.all(postprocess.map((run) => run({ highlighter: shiki })));
         return fragment;
     }
+    const stampSource = (node, source) => {
+        if (node.type === 'element' && node.tagName === 'pre') {
+            node.properties ??= {};
+            node.properties['data-dk-source'] = source;
+            return;
+        }
+        for (const child of node.children ?? [])
+            stampSource(child, source);
+    };
     return async (tree) => {
         const shiki = await ready;
         const queue = [];
@@ -169,7 +178,14 @@ export function rehypeCode(options = {}) {
                 const parsed = parsePre(node);
                 if (!parsed)
                     return;
+                const head = node.children?.[0];
+                const source = node.properties?.['data-dk-source'] ??
+                    node.properties?.dataDkSource ??
+                    head?.properties?.['data-dk-source'] ??
+                    head?.properties?.dataDkSource;
                 queue.push(highlight(shiki, parsed).then((fragment) => {
+                    if (typeof source === 'string')
+                        stampSource(fragment, source);
                     parent.children[index] = fragment;
                 }));
             });
