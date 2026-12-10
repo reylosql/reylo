@@ -602,7 +602,10 @@ function shortest32(v: number): string {
 function daysOf(text: string): number | undefined {
   const m = DATE.exec(text);
   if (!m) return undefined;
-  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  // `Date.UTC` reads a year below 100 as one of the 1900s; setUTCFullYear reads it as written.
+  const day = new Date(0);
+  day.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const ms = day.getTime();
   return dateText(ms / 86_400_000) === text ? ms / 86_400_000 : undefined;
 }
 
@@ -688,9 +691,11 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
     case "Date32": {
       const days = typeof v === "string" ? daysOf(v) : undefined;
       if (days === undefined) fail("which takes a date's text (2026-01-02)");
+      // ClickHouse reads a date outside the range as another date, without an error. A Date32
+      // holds 0000-01-01 to 9999-12-31 from 26.8 and 1900-01-01 to 2299-12-31 before, and no
+      // parameter says which the server is: the range every release reads as written.
       const [min, max] = t.name === "Date" ? [0, 65535] : [-25567, 120529];
-      // ClickHouse reads a date outside the range as another date, without an error.
-      if (days! < min || days! > max) fail(`which holds ${dateText(min)} to ${dateText(max)}`);
+      if (days! < min || days! > max) fail(t.name === "Date" ? `which holds ${dateText(min)} to ${dateText(max)}` : `which every ClickHouse since 25.11 reads as written from ${dateText(min)} to ${dateText(max)}`);
       return quote(v as string);
     }
     case "DateTime":
