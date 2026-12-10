@@ -1488,9 +1488,11 @@ async fn analyze_retyped(db: &mut Db, before: &ColumnStats) {
 /// one run of several files on one session (a deploy, a reset, a shadow's replay, an app's own
 /// connection) would otherwise start each file with the settings the file before it set, where
 /// `migrate dev`, which runs a file a session, starts each with the session's own. A `set` still
-/// holds for the rest of its own file. On Postgres, the settings set on the session (`search_path`,
-/// `role`, any `set` or `set_config`); on MySQL, the session's variables (`sql_mode`,
-/// `foreign_key_checks`) and its user variables; elsewhere, none.
+/// holds for the rest of its own file. On Postgres, the built-in settings set on the session
+/// (`search_path`, any `set` or `set_config` of one) and the role, which `pg_settings` leaves out;
+/// a custom setting (`myapp.tenant`) is listed nowhere, so it isn't. On MySQL, the session's
+/// variables (`sql_mode`, `foreign_key_checks`), and its user variables where the account may list
+/// them. Elsewhere, and where the session's variables can't be listed, none.
 struct Settings(std::collections::BTreeMap<String, Option<String>>);
 
 /// MySQL session variables the server changes by itself as statements run, which no migration sets.
@@ -1498,18 +1500,24 @@ const MYSQL_MOVING: &[&str] = &["timestamp", "last_insert_id", "identity", "inse
 
 impl Settings {
     async fn read(db: &mut Db) -> Option<Settings> {
-        let queries: &[&str] = match db.dialect() {
-            Dialect::Postgres if !db.is_dsql() => &["select name, setting from pg_settings where source = 'session'"],
-            Dialect::Mysql => &[
-                "select lower(variable_name) as name, variable_value as setting from performance_schema.session_variables",
-                "select concat('@', variable_name) as name, cast(variable_value as char) as setting from performance_schema.user_variables_by_thread where thread_id = ps_current_thread_id()",
-            ],
+        // The settings, then those an account may not be allowed to list, which are left out alone.
+        let (needed, optional): (&[&str], &[&str]) = match db.dialect() {
+            Dialect::Postgres if !db.is_dsql() => (&["select name, setting from pg_settings where source = 'session' union all select 'role', current_setting('role')"], &[]),
+            Dialect::Mysql => (
+                &["select lower(variable_name) as name, variable_value as setting from performance_schema.session_variables"],
+                &["select concat('@', variable_name) as name, cast(variable_value as char) as setting from performance_schema.user_variables_by_thread where thread_id = ps_current_thread_id()"],
+            ),
             _ => return None,
         };
         let mut held = std::collections::BTreeMap::new();
-        for sql in queries {
-            // A server that can't list them (MySQL with performance_schema off) leaves them as they are.
-            for row in db.rows(sql).await.ok()? {
+        for (sql, required) in needed.iter().map(|s| (s, true)).chain(optional.iter().map(|s| (s, false))) {
+            let rows = match db.rows(sql).await {
+                Ok(rows) => rows,
+                // A server that can't list them (MySQL with performance_schema off) leaves them as they are.
+                Err(_) if required => return None,
+                Err(_) => continue,
+            };
+            for row in rows {
                 let name = row.text("name").to_string();
                 if !MYSQL_MOVING.contains(&name.as_str()) {
                     held.insert(name, row.get("setting").map(str::to_string));
@@ -1529,6 +1537,9 @@ impl Settings {
                 continue;
             }
             let sql = match (db.dialect(), was) {
+                (Dialect::Postgres, Some(Some(role))) if name == "role" => {
+                    if role == "none" { "reset role".to_string() } else { format!("set role \"{}\"", role.replace('"', "\"\"")) }
+                }
                 (Dialect::Postgres, Some(Some(value))) => format!("select set_config({}, {}, false)", crate::db::literal(name), crate::db::literal(value)),
                 (Dialect::Postgres, _) => format!("select set_config(name, reset_val, false) from pg_settings where name = {}", crate::db::literal(name)),
                 // A user variable can't be dropped, so one the migration made is NULL, as an unset one reads.

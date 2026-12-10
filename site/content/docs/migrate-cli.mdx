@@ -232,7 +232,7 @@ When nothing changed since its last run, it skips the shadow databases.
 
 ### `deploy`
 
-Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On Postgres and MySQL, session settings reset between files, so every migration starts with the session's own settings. On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
+Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On Postgres and MySQL, session settings reset between files, so every migration starts with the session's own settings, except a custom Postgres setting such as `myapp.tenant`. On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
 
 ```terminal
 $ reylo migrate deploy

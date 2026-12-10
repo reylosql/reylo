@@ -12930,9 +12930,13 @@ async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next(
         let Some(mut p) = P::new(d).await else { continue };
         let url = p.url.clone();
         p.linear();
+        if d == Dialect::Postgres {
+            p.exec("do $$ begin if not exists (select from pg_roles where rolname = 'reylo_settings_role') then create role reylo_settings_role superuser; end if; end $$").await;
+        }
         // MySQL commits each DDL statement on its own, so a table is a file of its own there.
         let (setting, files): (&str, &[&str]) = match d {
-            Dialect::Postgres => ("search_path", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\ninsert into public.inside select current_setting('search_path');", "insert into seen select current_setting('search_path');"]),
+            // The role too, which `pg_settings` leaves out.
+            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nset role reylo_settings_role;\ninsert into public.inside select current_setting('search_path') || ' as ' || current_user;", "insert into seen select current_setting('search_path') || ' as ' || current_user;"]),
             _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
         };
         p.schema("create table inside (v text);\ncreate table seen (v text);");
