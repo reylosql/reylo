@@ -192,29 +192,40 @@ pub fn run(args: &[String]) -> i32 {
     // Named files are typed by their own project, as `reylo analyze` and the type check read
     // them, so a workspace package's queries take its database from the root as from inside it.
     // One run gives the generator one project, so files of two are refused.
-    let owned;
+    let mut owned: Option<Project> = None;
     let project = if scoped {
-        let mut found: Option<Project> = None;
+        // The project the files so far belong to: the working directory's (`None` here) or one of
+        // their own (`owned`).
+        let mut first: Option<PathBuf> = None;
         for file in &sql_paths {
             let dir = file.parent().unwrap_or(&cwd);
-            let resolved = match Project::resolve_from(dir, &cwd, env.clone()) {
-                Ok(resolved) => resolved,
-                Err(message) => {
-                    eprintln!("reylo generate: {message}");
-                    return 2;
-                }
+            // A directory with no project file and no package of its own is the working
+            // directory's project's, as it is with no path named.
+            let own = project::find(dir, &cwd, &env).is_some() || project::package_dir(dir, &env).is_some();
+            let resolved = match (own, cwd_project) {
+                (false, Some(_)) => None,
+                _ => match Project::resolve_from(dir, &cwd, env.clone()) {
+                    Ok(resolved) => Some(resolved),
+                    Err(message) => {
+                        eprintln!("reylo generate: {message}");
+                        return 2;
+                    }
+                },
             };
-            match &found {
-                Some(first) if first.root != resolved.root => {
-                    eprintln!("reylo generate: the queries belong to two projects, {} and {}: generate each project's queries in a run of its own", shown(&cwd, &first.root), shown(&cwd, &resolved.root));
+            let root = resolved.as_ref().or(cwd_project).map(|p| p.root.clone()).expect("a project for each file");
+            match &first {
+                Some(seen) if *seen != root => {
+                    eprintln!("reylo generate: the queries belong to two projects, {} and {}: generate each project's queries in a run of its own", shown(&cwd, seen), shown(&cwd, &root));
                     return 2;
                 }
                 Some(_) => {}
-                None => found = Some(resolved),
+                None => {
+                    first = Some(root);
+                    owned = resolved;
+                }
             }
         }
-        owned = found;
-        owned.as_ref().expect("a named path matched at least one file")
+        owned.as_ref().or(cwd_project).expect("a project for the named files")
     } else {
         cwd_project.expect("a search resolved the working directory's project")
     };

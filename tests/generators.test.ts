@@ -666,12 +666,12 @@ test("reylo generate types named files by their own package's project, from the 
   writeFileSync(join(root, "r.sql"), "select id from root_t\n");
   writeDumpGenerator(root, "gen.ts", join(root, "out.json"));
 
-  const fromRoot = reylo(root, ["generate", "--", process.execPath, "gen.ts", "packages/app/q.sql"]);
+  const fromRoot = reylo(root, ["generate", "packages/app/q.sql", "--", process.execPath, "gen.ts"]);
   assert.equal(fromRoot.status, 0, fromRoot.err + fromRoot.out);
   const params = JSON.parse(readFileSync(join(root, "out.json"), "utf8")) as GenerateParams;
   assert.equal(params.schema.tables.map((t) => t.name).join(","), "app_t");
 
-  const mixed = reylo(root, ["generate", "--", process.execPath, "gen.ts", "packages/app/q.sql", "r.sql"]);
+  const mixed = reylo(root, ["generate", "packages/app/q.sql", "r.sql", "--", process.execPath, "gen.ts"]);
   assert.equal(mixed.status, 2, mixed.err + mixed.out);
   assert.match(mixed.err, /the queries belong to two projects/);
 });
