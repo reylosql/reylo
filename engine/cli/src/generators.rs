@@ -461,13 +461,10 @@ fn has_dynamic_mysql_rows_insert(dialect: Dialect, analysis: &Analysis) -> bool 
             if p.name != s.name {
                 return false;
             }
-            let Kind::Json { content: Some(content), .. } = &p.ty.kind else {
-                return false;
-            };
-            let fields = match &content.ty.kind {
-                Kind::Struct { fields } => fields,
-                Kind::Array { element } => match &element.ty.kind {
-                    Kind::Struct { fields } => fields,
+            let fields = match &p.ty.kind {
+                Kind::Struct(st) => &st.fields,
+                Kind::Array(arr) => match &arr.element.ty.kind {
+                    Kind::Struct(st) => &st.fields,
                     _ => return false,
                 },
                 _ => return false,

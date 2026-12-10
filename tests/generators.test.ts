@@ -51,6 +51,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     "[]",
     JSON.stringify({ id: 3, method: "generate", params: { version: 1 } }),
     JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 2 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 5, method: "generate", params: { version: 1, queries: [{ file: "q.sql", raw: "select 1", descriptor: {} }] } }),
   ].join("\n") + "\n";
 
   const chunks: string[] = [];
@@ -69,7 +70,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     output,
   );
   const responses = chunks.join("").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
-  assert.equal(responses.length, 8);
+  assert.equal(responses.length, 9);
   assert.deepEqual(responses[0], { jsonrpc: "2.0", id: 1, result: { files: ["out.ts"], warnings: ["note"] } });
   assert.equal(responses[1]!.id, 2);
   assert.equal(responses[1]!.error.code, -32601);
@@ -83,6 +84,9 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   assert.equal(responses[6]!.error.code, -32600);
   assert.equal(responses[7]!.id, 4);
   assert.equal(responses[7]!.error.code, -32602);
+  assert.equal(responses[8]!.id, 5);
+  assert.equal(responses[8]!.error.code, -32602);
+  assert.match(responses[8]!.error.message, /text.*bind/);
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];

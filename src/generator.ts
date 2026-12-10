@@ -323,7 +323,7 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
       continue;
     }
     if (request.method === "generate") {
-      const params = request.params as { version?: unknown } | null | undefined;
+      const params = request.params as { version?: unknown; queries?: unknown } | null | undefined;
       if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== 1) {
         if (id !== undefined) {
           await writeLine(output, {
@@ -332,6 +332,22 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
             error: {
               code: -32602,
               message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected 1)`,
+            },
+          });
+        }
+        continue;
+      }
+      if (
+        Array.isArray(params.queries) &&
+        params.queries.some((q) => !q || typeof q !== "object" || !("text" in q) || !("bind" in q))
+      ) {
+        if (id !== undefined) {
+          await writeLine(output, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Incompatible generator payload: query entries must include `text` and `bind` (upgrade the reylo CLI)",
             },
           });
         }
