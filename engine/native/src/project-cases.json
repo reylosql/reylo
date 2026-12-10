@@ -50,6 +50,22 @@
       "file": "mod/.reylo.yaml",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, ../config/.env or ../.env, or \"direct_url\" in ../.reylo.yaml."
+    },
+    {
+      "case": "a project file below its project's manifest is refused, since it would never be read",
+      "tree": { "mod/go.mod": "module example.com/mod\n", "mod/db/.reylo.yaml": "direct_url: postgres://h/db\n", "mod/db/q.sql": "select 1" },
+      "from": "mod/db",
+      "package": "mod",
+      "file": null,
+      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../go.mod; move it there."
+    },
+    {
+      "case": "outside any manifest, the nearest project file at or above",
+      "tree": { "x/.reylo.yaml": "direct_url: postgres://h/x\n", "x/db/q.sql": "select 1" },
+      "from": "x/db",
+      "package": null,
+      "file": "x/.reylo.yaml",
+      "source": "\"direct_url\" in ../.reylo.yaml"
     }
   ]
 }

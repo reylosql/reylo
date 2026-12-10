@@ -64,7 +64,7 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
 
 test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
   // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
-  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; source: string | null; missing?: string };
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; source?: string | null; missing?: string; error?: string };
   const table: { manifests: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
   assert.deepEqual([...MANIFESTS], table.manifests);
   // Each manifest makes the directory holding it a project's root.
@@ -80,6 +80,8 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
     assert.equal(packageDir(from, {}), c.package === null ? from : join(root, c.package), c.case);
     assert.equal(findProjectFile(from, {}), c.file === null ? undefined : join(root, c.file), c.case);
     const project = resolveProject(e, from, {});
+    assert.equal(project.error, c.error, c.case);
+    if (c.error !== undefined) continue;
     assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
     if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }

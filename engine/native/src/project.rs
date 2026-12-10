@@ -115,6 +115,15 @@ pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
     }
 }
 
+/// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
+/// manifest: the project's file sits beside its manifest, so one below it would otherwise be
+/// passed over without a word.
+fn misplaced(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, PathBuf)> {
+    let dir = package_dir(from, env)?;
+    let file = ancestors(from, env).take_while(|d| *d != dir).find_map(|d| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists()))?;
+    Some((file, MANIFESTS.iter().map(|m| dir.join(m)).find(|m| m.exists())?))
+}
+
 /// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
 /// both are held to url-dialect-cases.json).
 pub fn dialect_of(url: &str) -> Option<Dialect> {
@@ -223,6 +232,11 @@ impl Project {
     /// working directory `cwd`.
     pub fn resolve_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
         let file = find(from, cwd, &env);
+        if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
+            if let Some((unread, manifest)) = misplaced(from, &env) {
+                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there.", shown(cwd, &unread), shown(cwd, &manifest)));
+            }
+        }
         let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(from, &env)).unwrap_or_else(|| from.to_path_buf());
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
@@ -906,7 +920,13 @@ mod tests {
             let from = root.join(case["from"].as_str().unwrap());
             assert_eq!(package_dir(&from, &HashMap::new()), case["package"].as_str().map(|p| root.join(p)), "{name}");
             assert_eq!(find(&from, &from, &HashMap::new()), case["file"].as_str().map(|f| root.join(f)), "{name}");
-            let project = Project::resolve(&from, HashMap::new()).unwrap();
+            let project = match (Project::resolve(&from, HashMap::new()), case["error"].as_str()) {
+                (Err(error), Some(expected)) => {
+                    assert_eq!(error, expected, "{name}");
+                    continue;
+                }
+                (project, _) => project.unwrap(),
+            };
             let found = project.type_check_url().unwrap();
             assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
             if let Some(missing) = case["missing"].as_str() {

@@ -100,16 +100,43 @@ export function isPackage(dir: string): boolean {
   return MANIFESTS.some((name) => existsSync(join(dir, name)));
 }
 
-/** The package directory: the nearest one at or above `from`, below the home directory (`HOME`, or `USERPROFILE` on Windows, in `env`), that holds one of `MANIFESTS`, so that a crate or a Go module inside a JavaScript repository is a project of its own, else `from`. A home directory is no project's, though a stray `package.json` can sit there, and taking it would make every directory below it one project (engine/native/src/project.rs). */
-export function packageDir(from: string, env: Record<string, string | undefined> = process.env): string {
+/** `from` and the directories above it, up to the home directory (`HOME`, or `USERPROFILE` on Windows, in `env`) and not including it. A home directory is no project's, though a stray `package.json` can sit there, and taking it would make every directory below it one project (engine/native/src/project.rs). */
+function* ancestors(from: string, env: Record<string, string | undefined>): Generator<string> {
   const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
   // As written, or with its links resolved, as a working directory has them.
   const stops = home ? [resolve(home), realOr(home)] : [];
   for (let dir = resolve(from); !stops.includes(dir); dir = dirname(dir)) {
-    if (isPackage(dir)) return dir;
+    yield dir;
     if (dirname(dir) === dir) break;
   }
-  return resolve(from);
+}
+
+/** The nearest directory at or above `from`, below the home directory, that holds one of `MANIFESTS`, so that a crate or a Go module inside a JavaScript repository is a project of its own. */
+function manifestDir(from: string, env: Record<string, string | undefined>): string | undefined {
+  for (const dir of ancestors(from, env)) if (isPackage(dir)) return dir;
+  return undefined;
+}
+
+/** The package directory: the nearest one at or above `from`, below the home directory, that holds one of `MANIFESTS`, else `from`. */
+export function packageDir(from: string, env: Record<string, string | undefined> = process.env): string {
+  return manifestDir(from, env) ?? resolve(from);
+}
+
+/** The project file in `dir`, if any. */
+function besideIn(dir: string): string | undefined {
+  return PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path));
+}
+
+/** A project file nearer `from` than the nearest manifest, which `findProjectFile` never reads, and that manifest: the project's file sits beside its manifest, so one below it would otherwise be passed over without a word. */
+function misplaced(from: string, env: Record<string, string | undefined>): { file: string; manifest: string } | undefined {
+  const dir = manifestDir(from, env);
+  if (dir === undefined) return undefined;
+  for (const d of ancestors(from, env)) {
+    if (d === dir) return undefined;
+    const file = besideIn(d);
+    if (file) return { file, manifest: MANIFESTS.map((name) => join(dir, name)).find((path) => existsSync(path))! };
+  }
+  return undefined;
 }
 
 function realOr(path: string): string {
@@ -130,11 +157,16 @@ export function sourceName(path: string, env: Record<string, string | undefined>
   return relative(file ? dirname(file) : packageDir(dir, env), path).split(sep).join("/");
 }
 
-/** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the nearest manifest (`packageDir`). */
+/** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the nearest manifest (`packageDir`), else, outside any package, the nearest one at or above it, below the home directory, as the engine finds it (`find` in engine/native/src/project.rs). */
 export function findProjectFile(from: string, env: Record<string, string | undefined> = process.env): string | undefined {
   if (env.REYLO_CONFIG) return resolve(env.REYLO_CONFIG);
-  const dir = packageDir(from, env);
-  return PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path));
+  const dir = manifestDir(from, env);
+  if (dir !== undefined) return besideIn(dir);
+  for (const d of ancestors(from, env)) {
+    const file = besideIn(d);
+    if (file) return file;
+  }
+  return undefined;
 }
 
 /** How many of the cache's entries are read for the dialect where no URL names one. */
@@ -445,6 +477,9 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // Both names beside one package.json: whichever were read, edits to the other would do nothing.
   const both = PROJECT_FILES.map((name) => join(root, name));
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
+  // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
+  const below = env.REYLO_CONFIG ? undefined : misplaced(projectDir, env);
+  if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.

@@ -2,7 +2,7 @@
 title: "Configuration"
 ---
 
-Configure Reylo in a `.reylo.yaml` (or `.reylo.yml`) file beside `package.json`. Every key is optional:
+Configure Reylo in `.reylo.yaml` or `.reylo.yml` beside `package.json`, `Cargo.toml`, or `go.mod`. Every key is optional:
 
 ```yaml title=".reylo.yaml"
 # the dev database Reylo reads your schema from (the default)
@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-For a `.sql` file, Reylo uses the nearest `package.json` at or above that file. Workspace packages keep their own `.reylo.yaml` even when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A `package.json` in your home directory doesn't count.
+Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. Workspace packages, crates, and Go modules keep their own `.reylo.yaml` and `.env` when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
 
 ## `direct_url`
 

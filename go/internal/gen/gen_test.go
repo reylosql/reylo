@@ -336,3 +336,31 @@ func TestProjectCases(t *testing.T) {
 		}
 	}
 }
+
+// TestNestedModule leaves a nested module out of ./..., as go does, since it is a project of its
+// own; it is read when named.
+func TestNestedModule(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{"a/go.mod", "a/db/q.sql", "a/sub/go.mod", "a/sub/db/r.sql"} {
+		p := filepath.Join(root, filepath.FromSlash(f))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("select 1"), 0o644)
+	}
+	t.Chdir(root)
+	t.Setenv("REYLO_CONFIG", "")
+	for arg, want := range map[string]string{"a/...": "a/db/q.sql", "a/sub/...": "a/sub/db/r.sql"} {
+		dirs, err := inputs([]string{arg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, d := range dirs {
+			for _, f := range d.files {
+				got = append(got, filepath.ToSlash(f))
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s read %v, want %s", arg, got, want)
+		}
+	}
+}
