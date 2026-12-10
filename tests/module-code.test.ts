@@ -91,6 +91,12 @@ test("a module's plan names each decimal inside a document, read as a decimal co
   assert.match(coded.code, /nonFinite: \[\{"keys":\[\["n","decimal:decimal\.js"\]\]\}\]/);
   assert.deepEqual([coded.coded, coded.libraries], [true, ["decimal.js"]]);
   assert.match(coded.code, /libraries: \{ decimal: ReyloDecimal \}, codecRuntime/);
+  // A document that is a lone number, alone or as a jsonb[]'s element, is that JSON number: nothing to read.
+  const lone = { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } } as EngineType;
+  for (const type of [lone, array(lone)]) {
+    const emitted = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns: [{ name: "doc", type }], params: [] } as ModuleInput["analysis"] });
+    assert.doesNotMatch(emitted.code, /nonFinite: \[/);
+  }
   // A SQLite decimal is a number, inside a document too.
   assert.doesNotMatch((await emit("sqlite", { decimal: "decimal.js" })).code, /nonFinite: \[/);
 });
