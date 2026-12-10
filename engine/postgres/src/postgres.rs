@@ -1871,13 +1871,15 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for (probe, ((text, one), present)) in plan.probes.iter().zip(described.into_iter().zip(present)) {
+        for ((text, one), present) in described.into_iter().zip(present) {
             let Some(Some(d)) = one else {
                 outcomes.push(None);
                 continue;
             };
             let present = present.filter(|p| p.columns.len() == d.columns.len()).map(|p| p.columns.iter().map(|c| c.nullable).collect());
-            let outer_join = analyze::analyze(&probe.sql).map(|a| a.has_outer_join).unwrap_or(true);
+            // The probe described, which may be the wider one: its FROMs around hold the outer joins
+            // that can null a row the narrow one reads.
+            let outer_join = analyze::analyze(text).map(|a| a.has_outer_join).unwrap_or(true);
             let built = match self.built(text, &d.columns, trust, columns, params, depth) {
                 Some(built) => built,
                 None => {

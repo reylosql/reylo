@@ -1,0 +1,1 @@
+select jsonb_build_object('xs', jsonb_agg(jsonb_build_object('d', p.d, 'ys', (select jsonb_agg(e.a) filter (where e.a is not null) from other e where e.id = p.id))) filter (where p.d is not null)) as j from docs p

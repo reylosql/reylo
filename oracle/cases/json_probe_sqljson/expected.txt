@@ -1,0 +1,6 @@
+lateral_arrayagg_beside.sql: many () -> { j: json { x: string?, n: any } }
+lateral_arrayagg_in_leaf.sql: many () -> { j: json { x: string? } }
+lateral_concat.sql: many () -> { j: json { x: string? } }
+lateral_json_array.sql: many () -> { j: json [string?, int64] }
+lateral_objectagg_filter_outer.sql: many () -> { j: json { x: string?, m: any } }
+top_concat.sql: many () -> { j: json { v: string? } }

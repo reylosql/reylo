@@ -1,0 +1,1 @@
+select o.j from docs p cross join lateral (select jsonb_build_object('x', jsonb_extract_path_text('{}', 'a') || count(*)::text) as j from other e join other f on jsonb_extract_path_text('{}', 'a') is not null) o

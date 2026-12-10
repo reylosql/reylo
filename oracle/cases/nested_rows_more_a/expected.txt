@@ -8,7 +8,7 @@ a07_aggregates_correlated.sql: many () -> { id: int8, arr: (record{ s: numeric?,
 a08_windows_correlated.sql: many () -> { id: int8, arr: (record{ id: int8, prev: int8?, nxt: numeric?, second: int8? })[] } key (id)
 a09_functions_correlated.sql: many () -> { id: int8, arr: (record{ sub: text(¬NUL)?, nul: int8?, rm: text(¬NUL)?, sub2: int8?, j: jsonb?, anynull: bool?, cs: int8?, dv: int8?, rs: text(¬NUL)?, ap: int4? })[] } key (id)
 a10_scalar_subquery_correlated.sql: many () -> { id: int8, arr: (record{ id: int8, rid: int8?, more: int8? })[] } key (id)
-a11_outer_padded_expression.sql: many () -> { id: int8, arr: (record{ n: int8?, t: text(¬NUL)?, up: text(¬NUL)? })[] }
+a11_outer_padded_expression.sql: many () -> { id: int8, arr: (record{ n: int8?, t: text(¬NUL)?, up: text(¬NUL)? }?)[] }
 a12_lateral_aggregates.sql: many () -> { id: int8, s: numeric?, more: int8? } key (id)
 a13_lateral_left.sql: many () -> { more: int8?, id: int8? }
 a14_lateral_window.sql: many () -> { prev: int8?, nxt: int8? }
