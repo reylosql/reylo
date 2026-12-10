@@ -576,7 +576,7 @@ impl Builder<'_> {
                     // which says nothing of its rows, and the windows are the top statement's.
                     let has_a_row = match f.over.as_deref() {
                         Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
-                        None => self.plain_group(),
+                        None => self.plain_group(f),
                     };
                     let grouped = self.dialect == Dialect::Postgres && has_a_row && f.agg_filter.is_none();
                     let non_null = TOTAL_AGG_FNS.contains(&name.as_str()) || grouped;
@@ -828,7 +828,7 @@ impl Builder<'_> {
                 // groups ([`Builder::plain_group`]); anywhere else it may be NULL.
                 let has_a_row = match inner.over.as_deref() {
                     Some(over) => self.stack.len() == 1 && crate::infer::frame_holds_current_row(over, &self.windows),
-                    None => self.plain_group(),
+                    None => self.plain_group(inner),
                 };
                 let non_null = has_a_row && inner.agg_filter.is_none();
                 let outer = self.under_aggregate;
@@ -978,8 +978,8 @@ impl Builder<'_> {
         let level = Level::of(&l.body.from_clause, &withs, self.columns);
         self.enter(&l.body, &level);
         // Its own expressions outside its aggregates go in a probe under its GROUP BY, as a scalar
-        // subquery's do; every aggregate in it is its own.
-        if let Some(group) = self.group_of(&l.body, &level) {
+        // subquery's do.
+        if let Some(group) = self.subquery_group(&l.body, &l.target, &level) {
             self.groups.insert(self.next_ctx, group);
         }
         self.stack.push(Frame { from_item: true, ..Frame::new(self.next_ctx, l.body.from_clause.clone(), l.body.where_clause.as_deref().cloned()) });
@@ -1109,13 +1109,16 @@ impl Builder<'_> {
     }
 
     /// Whether an aggregate where the walk stands is one of a query with a plain GROUP BY, where
-    /// every group has a row: the top statement's, or a scalar subquery's whose every call is its
-    /// own ([`Builder::subquery_group`]).
-    fn plain_group(&self) -> bool {
-        match self.stack.len() {
-            1 => self.grouped,
-            depth => self.groups.get(&self.stack[depth - 1].ctx).is_some_and(|g| !g.is_empty()),
-        }
+    /// every group has a row: the top statement's, or a subquery's whose every call is its own
+    /// ([`Builder::subquery_group`]), and the aggregate that query's own. One owned by a query
+    /// around it reads that query's rows, which may be none whatever groups this one has.
+    fn plain_group(&self, f: &protobuf::FuncCall) -> bool {
+        let depth = self.stack.len() - 1;
+        let grouped = match depth {
+            0 => self.grouped,
+            _ => self.groups.get(&self.stack[depth].ctx).is_some_and(|g| !g.is_empty()),
+        };
+        grouped && serde_json::to_value(f).ok().and_then(|call| self.owner(&call)) == Some(depth)
     }
 
     /// The GROUP BY the probe of a scalar subquery's own expressions carries, as the top

@@ -19,6 +19,7 @@ left_on_outer_untested.sql: many () -> { j: jsonb { x: string? } }
 nested_lateral_agg.sql: many () -> { j: jsonb { xs: ({ x: any })[]?, y: string? } }
 nested_lateral_agg_filter.sql: many () -> { j: jsonb { xs: ({ x: any })[]?, y: string? } }
 orderby_agg.sql: many () -> { j: jsonb { x: string? } }
+outer_owned_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: string?[]? } }? }
 own_array_leaf.sql: many () -> { j: jsonb { x: int32?[]? } }
 own_build_array.sql: many () -> { j: jsonb [string?] }
 own_case_on.sql: many () -> { j: jsonb { x: string? } }
@@ -27,6 +28,7 @@ own_concat_on.sql: many () -> { j: jsonb { x: string? } }
 own_concat_where.sql: many () -> { j: jsonb { x: any } }
 own_const_corr_on.sql: many () -> { j: jsonb { x: string? } }
 own_const_on.sql: many () -> { j: jsonb { x: string? } }
+own_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: int32[] } }? }
 own_window_leaf.sql: many () -> { j: jsonb { x: string? } }
 right_on_outer.sql: many () -> { j: jsonb { x: string? } }
 scalar_in_agg.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]? } }

@@ -11,7 +11,7 @@ grouped_lateral_max.sql: many () -> { j: jsonb { m: string } }
 grouped_lateral_max_outer.sql: many () -> { j: jsonb { m: string } }
 grouped_lateral_nested.sql: many () -> { j: jsonb { ys: string?[][] } }
 grouped_lateral_object.sql: many () -> { j: jsonb { xs: string[], k: string } }
-grouped_lateral_outer_expr.sql: many () -> { j: jsonb { x: any, n: int64 } }
+grouped_lateral_outer_expr.sql: many () -> { j: jsonb { x: string, n: int64 } }
 grouped_lateral_outer_key.sql: many () -> { j: jsonb string?[] }
 grouped_lateral_sublink_agg.sql: many () -> { j: jsonb { xs: string?[]? } }
 grouped_lateral_window.sql: many () -> { j: jsonb string[]? }

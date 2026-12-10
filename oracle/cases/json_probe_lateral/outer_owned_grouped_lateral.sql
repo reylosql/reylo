@@ -1,0 +1,1 @@
+select (select jsonb_build_object('wrapped', o.j) from (values (1)) g(id) cross join lateral (select jsonb_build_object('xs', jsonb_agg(p.a)) as j from (values (1)) e(id) group by e.id) o) as j from docs p where false
