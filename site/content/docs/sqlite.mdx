@@ -743,7 +743,7 @@ const sameUser = db.transaction(() =>
 );
 ```
 
-An integer past 2^53 comes back exact. SQLite Wasm binds a whole number as a 64-bit integer, which wraps past 2^63. So Reylo rejects a parameter such as `1e20`.
+An integer past 2^53 comes back exact. Before SQLite Wasm 3.55.0, whole numbers bound as 64-bit integers and wrapped past ±2^63. So Reylo rejects parameters such as `1e20` on older versions.
 
 ### sql.js
 
