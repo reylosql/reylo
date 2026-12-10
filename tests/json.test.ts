@@ -174,7 +174,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
   }
 });
 
-test("Postgres: a float or a numeric inside JSON is the number Postgres writes there, or its text for NaN and the infinities, on every driver", { skip: pgLive }, async () => {
+test("Postgres: a float inside JSON is the number Postgres writes there, a numeric its digits, and either the text Postgres writes for NaN and the infinities, on every driver", { skip: pgLive }, async () => {
   // `ratio` and `score` can hold neither NaN nor an infinity: their CHECKs keep them out. A sized
   // `total` holds NaN and no infinity.
   const setup = `create domain unit_score as float8 check (value >= 0 and value <= 1);
@@ -190,17 +190,17 @@ test("Postgres: a float or a numeric inside JSON is the number Postgres writes t
   try {
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
-    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
-    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null }[] | null };`]);
+    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
+    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
-    // The module converts nothing, and holds the Postgres array inside the document to one level.
+    // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
     const { code } = await sqlModule(join(root, "built.sql"), built_);
-    assert.match(code, /nonFinite: \[null,\{"keys":\[\["pair",\{"items":false,"flat":true\}\]\]\}\]/);
+    assert.match(code, /nonFinite: \[null,\{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\]/);
     const read = await built(root, "built", built_);
     const expected = [
       { id: 1, doc: { rate: "NaN", amount: "Infinity", total: "NaN", ratio: 0.5, score: 1, pair: ["NaN", "NaN"] } },
-      { id: 2, doc: { rate: "-Infinity", amount: "NaN", total: 12.5, ratio: 0, score: 0, pair: ["-Infinity", "-Infinity"] } },
-      { id: 3, doc: { rate: 1.5, amount: 2, total: 3.25, ratio: null, score: null, pair: [1.5, 1.5] } },
+      { id: 2, doc: { rate: "-Infinity", amount: "NaN", total: "12.50", ratio: 0, score: 0, pair: ["-Infinity", "-Infinity"] } },
+      { id: 3, doc: { rate: 1.5, amount: "2", total: "3.25", ratio: null, score: null, pair: [1.5, 1.5] } },
     ];
     for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
     const rows = await built(root, "whole", whole);
