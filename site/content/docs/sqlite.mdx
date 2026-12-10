@@ -376,7 +376,7 @@ Before SQLite 3.53.0, a `REAL` is written with 15 significant digits. The larges
 
 **Blobs inside built JSON**
 
-SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'` become `true`, `x'0c'` becomes `{}`, and other bytes write invalid JSON. Reylo refuses a `BLOB` inside built JSON at type check, naming the column that holds the document. Use `hex(col)` for raw bytes or `json(col)` for a JSONB column:
+SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'` become `true`, `x'0c'` becomes `{}`, and other bytes write invalid JSON. Reylo refuses a `BLOB` handed to any JSON function at type check. Use `hex(col)` for raw bytes or `json(col)` for a JSONB column:
 
 <Pairs>
 

@@ -177,7 +177,7 @@ FROM orders
 WHERE placed_at >= {since:DateTime64(3, 'UTC')}
 ```
 
-Fractional seconds match the column's scale. On ClickHouse 26.8 and later, `Date32` results can hold years `0000` to `9999`. From 26.7, `DateTime64` holds `0000` to `9999` at precision 8 or less, and `1677-09-21` to `2262-04-11` at precision 9. Calling `.run()` returns those dates as stored. Pass timestamp parameters in the same format with `Z` or an offset, since Reylo rejects zoneless timestamps.
+Fractional seconds match the column's scale. On ClickHouse 26.8 and later, `Date32` results can hold years `0000` to `9999`. From 26.7, `DateTime64` holds `0000` to `9999` at precision 7 or less, `0000` to `4892-10-07` at precision 8, and `1677-09-21` to `2262-04-11` at precision 9. Calling `.run()` returns those dates as stored. Pass timestamp parameters in the same format with `Z` or an offset, since Reylo rejects zoneless timestamps.
 
 ### Unsupported types [#unread-types]
 
