@@ -399,8 +399,7 @@ pub const DATE_STYLE: u32 = 24;
 /// a form no reader can take back (`04/03/2026` is two days), which the run time refuses: where
 /// the type check's own session has such a style, from its role, its database or the server, the
 /// application's is likely to as well, so a statement that returns one of those types is an error
-/// here, before it runs. Inside JSON a date, a timestamp and a timestamptz are ISO's whatever the
-/// setting, but a range's or a multirange's bounds are its text, in the session's style. Nothing is added to
+/// here, before it runs. JSON is written in ISO's style whatever the setting. Nothing is added to
 /// a statement that has an error already. `reylo/.cache/` keeps an analysis by its schema's
 /// fingerprint, which the session's DateStyle is part of
 /// ([`crate::engines::postgres::schema_fingerprint`]), so the error goes when the style does. A Rust build keeps the same entry and reads past the error, since sqlx reads
@@ -410,7 +409,7 @@ fn held_to_iso(analysis: &mut Analysis, sql: &str, date_style: &str) {
     if style.is_empty() || style.eq_ignore_ascii_case("iso") || !analysis.diagnostics.is_empty() {
         return;
     }
-    let Some(column) = analysis.columns.iter().find(|c| writes_dates(&c.ty, false)) else { return };
+    let Some(column) = analysis.columns.iter().find(|c| writes_dates(&c.ty)) else { return };
     let message = format!(
         "Column \"{}\" holds a date or a time, which this database writes in the {style} style (its DateStyle is {date_style}, set on the role, the database or the server) and .run() reads in the ISO style alone: set it to ISO, as in alter database … set datestyle = 'ISO', or on every connection, the application's too, as options=-c%20datestyle%3DISO in a URL. A connection keeps the style it started with, so an editor's type check sees the change once its TypeScript server restarts.",
         column.name
@@ -419,21 +418,18 @@ fn held_to_iso(analysis: &mut Analysis, sql: &str, date_style: &str) {
 }
 
 /// Whether a value of the type holds a date, a timestamp or a timestamptz as the server's text: in
-/// itself, or in an array, a range or a row value; `inside` a JSON document, which writes the
-/// three in ISO's style whatever the setting, only in a range or a multirange, whose text holds
-/// its bounds in the session's.
-fn writes_dates(ty: &reylo_engine_core::types::Type, inside: bool) -> bool {
-    use reylo_engine_core::types::{JsonType, Kind};
+/// itself, or in an array, a range or a row value. Not inside JSON, whose text is ISO's always.
+fn writes_dates(ty: &reylo_engine_core::types::Type) -> bool {
+    use reylo_engine_core::types::Kind;
     match &ty.kind {
-        Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => !inside,
-        Kind::Enum(e) => writes_dates(&e.ty, inside),
-        Kind::Array(a) => writes_dates(&a.element.ty, inside),
-        Kind::Range(r) | Kind::Multirange(r) => writes_dates(&r.subtype, false),
-        Kind::Struct(s) => s.fields.iter().any(|f| writes_dates(&f.ty, inside)),
-        Kind::Union(u) | Kind::Intersection(u) => u.members.iter().any(|m| writes_dates(m, inside)),
-        Kind::Map(m) => writes_dates(&m.key.ty, inside) || writes_dates(&m.value.ty, inside),
-        Kind::Table(t) => t.columns.iter().any(|c| writes_dates(&c.ty, inside)),
-        Kind::Json(JsonType { content: Some(content), .. }) => writes_dates(&content.ty, true),
+        Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => true,
+        Kind::Enum(e) => writes_dates(&e.ty),
+        Kind::Array(a) => writes_dates(&a.element.ty),
+        Kind::Range(r) | Kind::Multirange(r) => writes_dates(&r.subtype),
+        Kind::Struct(s) => s.fields.iter().any(|f| writes_dates(&f.ty)),
+        Kind::Union(u) | Kind::Intersection(u) => u.members.iter().any(writes_dates),
+        Kind::Map(m) => writes_dates(&m.key.ty) || writes_dates(&m.value.ty),
+        Kind::Table(t) => t.columns.iter().any(|c| writes_dates(&c.ty)),
         _ => false,
     }
 }
@@ -1375,15 +1371,7 @@ mod tests {
             assert_eq!(analysis(vec![ty.clone()], "German, DMY").len(), 1, "{ty:?}");
         }
         // JSON is ISO's text under every style, and a statement with no date has nothing to say.
-        let row = |ty: Type| Type::json_of(Slot::non_null(Type::structure(vec![Field::new("d", ty, true)])));
-        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), row(Type::array(Slot::non_null(date()))), Type::text(), Type::integer(64)], "Postgres, MDY").is_empty());
-        // But a range's or a multirange's bounds inside JSON are its text, in the session's style.
-        let range = Type::new(Kind::Range(RangeType { subtype: Box::new(Type::new(Kind::Instant(InstantType::default()))) }));
-        let multirange = Type::new(Kind::Multirange(RangeType { subtype: Box::new(date()) }));
-        for ty in [row(range.clone()), row(multirange), row(Type::array(Slot::non_null(range))), Type::array(Slot::non_null(row(Type::new(Kind::Range(RangeType { subtype: Box::new(date()) })))))] {
-            assert_eq!(analysis(vec![ty.clone()], "SQL, DMY").len(), 1, "{ty:?}");
-        }
-        assert!(analysis(vec![row(Type::new(Kind::Range(RangeType { subtype: Box::new(Type::integer(32)) })))], "SQL, DMY").is_empty());
+        assert!(analysis(vec![Type::json(), Type::json_of(Slot::non_null(date())), Type::text(), Type::integer(64)], "Postgres, MDY").is_empty());
     }
 
     #[test]

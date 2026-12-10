@@ -334,7 +334,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -382,6 +382,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         written: std::cell::RefCell::new(HashSet::new()),
         level: std::cell::RefCell::new(Level::default()),
         shapes: std::cell::RefCell::new(HashMap::new()),
+        unwritable: std::cell::RefCell::new(None),
         recursion: std::cell::RefCell::new(Vec::new()),
         settled: std::cell::RefCell::new(HashMap::new()),
         proofs: std::cell::RefCell::new(HashMap::new()),
@@ -389,6 +390,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         ..a
     };
     let (facts, kind) = a.columns();
+    // A value a JSON function writes that no type states, wherever its document's type goes.
+    if let (true, Some(why)) = (diagnostics.is_empty(), a.unwritable.borrow_mut().take()) {
+        diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
+    }
     let booleans = a.booleans();
     let literals = a.literals();
     // A truth value SQLite computes is a boolean, which the oracle holds to 0 and 1; a column
@@ -1284,6 +1289,9 @@ struct Analyzer<'a> {
     level: std::cell::RefCell<Level>,
     /// The JSON each constructor builds, by its node ([`Analyzer::shape`]).
     shapes: std::cell::RefCell<HashMap<usize, Option<Ty>>>,
+    /// Why the first value a JSON function writes that core's table of JSON writers refuses
+    /// cannot be written ([`Analyzer::refuse_unwritten`]).
+    unwritable: std::cell::RefCell<Option<String>>,
     /// The recursive WITH queries being settled, innermost last: each one's name and what its reads
     /// of itself are taken to be ([`Analyzer::recursive_column`]).
     recursion: std::cell::RefCell<Vec<(String, Vec<Fact>)>>,
@@ -2028,6 +2036,7 @@ impl Analyzer<'_> {
     /// A function call's type: the JSON a constructor builds, or what the function returns for
     /// its arguments' types.
     fn call(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        self.refuse_unwritten(n, scope);
         // The JSON a `json_*` constructor builds, which SQLite returns as its text.
         if let Some(ty) = self.built_text(n, scope) {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
@@ -2038,6 +2047,32 @@ impl Analyzer<'_> {
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
         Fact { non_null: fact.non_null && !nullable_strict, ..fact }
+    }
+
+    /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
+    /// ([`reylo_engine_core::schema::refused`]): a blob, which SQLite reads as JSONB, is refused
+    /// where it is handed to the function, whatever type the document then takes (a `CASE` of
+    /// two shapes is any JSON, and `json_set`'s document is), the first one found kept.
+    fn refuse_unwritten(&self, n: &Node, scope: &ScopeStack) {
+        if self.unwritable.borrow().is_some() {
+            return;
+        }
+        let Some(name) = self.builtin_name(n) else { return };
+        let values: Vec<usize> = match name {
+            "json_object" | "jsonb_object" => (1..n.args.len()).step_by(2).collect(),
+            "json_array" | "jsonb_array" => (0..n.args.len()).collect(),
+            "json_group_array" | "jsonb_group_array" | "json_quote" => vec![0],
+            "json_group_object" | "jsonb_group_object" => vec![1],
+            "json_insert" | "jsonb_insert" | "json_replace" | "jsonb_replace" | "json_set" | "jsonb_set" | "json_array_insert" | "jsonb_array_insert" => (2..n.args.len()).step_by(2).collect(),
+            _ => return,
+        };
+        for arg in values.into_iter().filter_map(|i| n.args.get(i)) {
+            let written = Type::json_of(crate::types::Slot::non_null(content(&self.json_fact(arg, scope).ty)));
+            if let Some(why) = reylo_engine_core::schema::refused(&written, Dialect::Sqlite, &|_| None) {
+                *self.unwritable.borrow_mut() = Some(why);
+                return;
+            }
+        }
     }
 
     /// Whether JSON a constructor builds ([`Analyzer::shape`]) is never NULL. Every constructor
@@ -6640,6 +6675,13 @@ mod tests {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert!(reylo_engine_core::schema::refused(&a.columns[0].ty, Dialect::Sqlite, &|_| None).is_some_and(|why| why.contains("hex(value)")), "{sql}");
         }
+        // Refused where it is handed to the writer, whatever type the document then takes.
+        for sql in ["select json_object('o', case when id > 1 then json_object('b', avatar) else json_object('b', name) end) as o from users", "select json_set('{}', '$.b', avatar) as o from users", "select json_quote(avatar) as q from users", "select coalesce(json_array(avatar), '[]') as a from users"] {
+            let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
+            assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
+        }
+        // A JSONB document a jsonb_*() function built nests as the JSON it is.
+        assert!(analyze_ddl("select json_object('j', jsonb_object('n', id), 'k', jsonb('[1]')) as o from users", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         let hex = analyze_ddl("select json_object('b', hex(avatar)) as o from users", &json_ddl(), &Extras::default()).analysis;
         assert_eq!(reylo_engine_core::schema::refused(&hex.columns[0].ty, Dialect::Sqlite, &|_| None), None);
         // A JSON array of these values is a tuple; an object with a key the statement computes
