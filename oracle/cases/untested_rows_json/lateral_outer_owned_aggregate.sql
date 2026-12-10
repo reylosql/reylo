@@ -1,1 +1,1 @@
-select p.id, (select o.j from lateral (select jsonb_agg((select jsonb_build_object('a', p.a, 'v', jsonb_extract_path_text('{}', 'a')))) as j from docs d join other e on jsonb_extract_path_text('{}', 'a') is not null having true) o) as j from docs p group by p.id
+select p.id, (select jsonb_build_object('j', o.j) from lateral (select jsonb_agg((select jsonb_build_object('a', p.a, 'v', jsonb_extract_path_text('{}', 'a')))) as j from docs d join other e on jsonb_extract_path_text('{}', 'a') is not null having true) o) as j from docs p group by p.id
