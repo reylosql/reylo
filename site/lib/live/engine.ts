@@ -26,8 +26,10 @@ export function instantiateEngine(modules: Record<string, WebAssembly.Module>): 
         const { params, returns } = print(JSON.stringify(analysis));
         return { params, returns };
       } catch (e) {
-        // jco throws a `result`'s error as a ComponentError whose message is the string itself.
-        return { error: String((e as Error)?.message ?? e) };
+        // jco throws a `result`'s error as a ComponentError, whose `payload` is the string itself;
+        // anything else is the component failing, which the statement's analysis reports.
+        if (e instanceof Error && 'payload' in e) return { error: String(e.payload) };
+        throw e;
       }
     },
   };

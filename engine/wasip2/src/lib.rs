@@ -94,7 +94,9 @@ impl Guest for Engine {
     }
 
     fn rust(analysis: String) -> Result<RustTypes, String> {
-        let analysis = serde_json::from_str(&analysis).map_err(|e| format!("the analysis is not JSON: {e}"))?;
+        // The engine's own JSON, which serde_json reads to its default depth, so that no statement
+        // the engine reads can recurse past the stack here: one nested deeper is refused.
+        let analysis = serde_json::from_str(&analysis).map_err(|e| format!("the statement nests too deeply to print its Rust types ({e})"))?;
         let shown = reylo_build::shown::shown(DIALECT, &analysis)?;
         Ok(RustTypes { params: shown.params, returns: shown.returns })
     }
