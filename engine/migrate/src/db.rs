@@ -1906,13 +1906,15 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
 
 /// What the schema `n` (a `pg_namespace` row) holds, as one text to compare with another database's:
 /// the name and kind of each relation, routine and type in it, so that a schema of the same name
-/// with other contents is no copy of it.
+/// with other contents is no copy of it. A routine's argument types are named with their schemas,
+/// as no session's `search_path` changes them.
 #[cfg(feature = "cli")]
 fn schema_contents(n: &str) -> String {
     format!(
         "(select coalesce(string_agg(o, ',' order by o), '') from (
             select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid
-            union all select 'f ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' from pg_proc p where p.pronamespace = {n}.oid
+            union all select 'f ' || p.proname || '(' || coalesce((select string_agg(quote_ident(tn.nspname) || '.' || quote_ident(t.typname), ',' order by a.i)
+                from unnest(p.proargtypes::oid[]) with ordinality a(t, i) join pg_type t on t.oid = a.t join pg_namespace tn on tn.oid = t.typnamespace), '') || ')' from pg_proc p where p.pronamespace = {n}.oid
             union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid) m)"
     )
 }
