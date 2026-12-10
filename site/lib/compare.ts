@@ -85,7 +85,6 @@ export const migrateTools = [
 
 /** The rows of the migration table, each with what it asks of a tool. */
 export const migrateRows: { id: string; label: string; asks?: string }[] = [
-  { id: 'sql-schema', label: 'Schema in SQL', asks: 'Your schema is plain SQL files, and a change to them becomes a migration.' },
   { id: 'check', label: 'Check constraints', asks: 'A new or changed check constraint becomes a migration.' },
   { id: 'expression-indexes', label: 'Expression indexes', asks: 'An index on an expression, such as `lower(email)`, becomes a migration.' },
   { id: 'partial-indexes', label: 'Partial indexes', asks: 'An index with a `where` clause becomes a migration.' },

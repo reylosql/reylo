@@ -5,9 +5,6 @@
       "name": "Reylo Migrate",
       "version": "0.8.2",
       "cells": {
-        "sql-schema": {
-          "state": "y"
-        },
         "check": {
           "state": "y"
         },
@@ -68,10 +65,6 @@
       "name": "Prisma 7",
       "version": "7.10.1",
       "cells": {
-        "sql-schema": {
-          "state": "n",
-          "note": "The schema is Prisma's own schema language, and `prisma migrate dev --schema schema.sql` rejects SQL as invalid schema lines."
-        },
         "check": {
           "state": "n",
           "note": "Prisma's schema has no check constraint: `prisma db pull` leaves it out with a warning, and `prisma migrate dev` writes an empty migration."
@@ -149,10 +142,6 @@
       "name": "Prisma 8",
       "version": "8.0.0-rc.36",
       "cells": {
-        "sql-schema": {
-          "state": "n",
-          "note": "The schema is Prisma's own contract language, and `prisma contract emit` refuses a `.sql` contract, rejecting each SQL line as an invalid declaration."
-        },
         "check": {
           "state": "y"
         },
@@ -223,10 +212,6 @@
       "name": "Drizzle Kit",
       "version": "1.0.0-rc.6",
       "cells": {
-        "sql-schema": {
-          "state": "n",
-          "note": "The schema is TypeScript: `drizzle-kit generate` finds no schema in a `.sql` file."
-        },
         "check": {
           "state": "y"
         },
@@ -297,9 +282,6 @@
       "name": "Atlas Pro",
       "version": "Pro, from its documentation on 2026-11-24",
       "cells": {
-        "sql-schema": {
-          "state": "y"
-        },
         "check": {
           "state": "y"
         },
@@ -379,9 +361,6 @@
       "name": "pg-delta",
       "version": "1.0.0-alpha.61",
       "cells": {
-        "sql-schema": {
-          "state": "y"
-        },
         "check": {
           "state": "y"
         },
@@ -446,10 +425,6 @@
       "name": "Liquibase",
       "version": "5.0.4",
       "cells": {
-        "sql-schema": {
-          "state": "n",
-          "note": "Liquibase's `diff-changelog` compares two live databases, so the target schema has to be built into a second database first."
-        },
         "check": {
           "state": "n",
           "note": "For a new or changed check constraint, `liquibase diff-changelog` writes nothing."
@@ -527,10 +502,6 @@
       "name": "Flyway",
       "version": "13.13.0",
       "cells": {
-        "sql-schema": {
-          "state": "n",
-          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
-        },
         "check": {
           "state": "n",
           "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
