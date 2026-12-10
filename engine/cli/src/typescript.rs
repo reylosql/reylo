@@ -2419,7 +2419,7 @@ mod tests {
         let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "integer", "format": "int32" }] } });
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
         let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
-        assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | { p: number } | string)[]");
+        assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | string)[]");
         let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });
         assert_eq!(schema_type(&alone, false, false, digits), "(string | null)[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);
