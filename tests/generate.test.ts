@@ -121,7 +121,7 @@ test("reylo generate typescript writes one module that type-checks with no conte
     },
     { sqlite: SQLITE },
   );
-  const r = reylo(root, ["generate", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]);
+  const r = reylo(root, ["generate", "-g", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]);
   assert.equal(r.status, 0, r.err);
   assert.equal(r.out, "✓ Wrote src/queries.ts\n");
   const text = readFileSync(join(root, "src", "queries.ts"), "utf8");
@@ -137,14 +137,14 @@ test("reylo generate typescript writes one module that type-checks with no conte
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql" });
   // A second run writes nothing.
-  assert.deepEqual(reylo(root, ["generate", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+  assert.deepEqual(reylo(root, ["generate", "-g", "typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
 });
 
 test("reylo generate typescript writes the drivers the package it is written into declares, or js.drivers names", () => {
   const sql = { "src/delete_session.sql": "delete from sessions where id = :id\n" };
   const schema = "create table sessions (id text primary key not null, expires_at integer not null)";
   const drivers = (root: string) => {
-    const r = reylo(root, ["generate", "typescript", "src", "--out", "src/queries.ts"]);
+    const r = reylo(root, ["generate", "-g", "typescript", "src", "--out", "src/queries.ts"]);
     assert.equal(r.status, 0, r.err);
     return /\n  drivers: \[([^\]]*)\],\n/.exec(readFileSync(join(root, "src", "queries.ts"), "utf8"))?.[1];
   };
@@ -166,11 +166,11 @@ test("reylo generate typescript writes the drivers the package it is written int
 test("the first line names the paths from the package's directory, so the command runs again from there, wherever it ran", () => {
   const root = project({ "src/queries/get_user.sql": "select id, name from users where id = :id\n" }, { sqlite: SQLITE });
   const first = (out: string) => /^\/\/ Written by `reylo generate typescript` from (.+): edit the queries and run it again, never this file\.\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
-  assert.equal(reylo(join(root, "src"), ["generate", "typescript", "queries/*.sql", "--out", "queries.ts"]).status, 0);
+  assert.equal(reylo(join(root, "src"), ["generate", "-g", "typescript", "queries/*.sql", "--out", "queries.ts"]).status, 0);
   assert.equal(first("src/queries.ts"), "src/queries/*.sql");
   // Run again from the package's directory with that path, it writes the same file.
-  assert.deepEqual(reylo(root, ["generate", "typescript", first("src/queries.ts")!, "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
-  assert.equal(reylo(root, ["generate", "typescript", ".", "--out", "all.ts"]).status, 0);
+  assert.deepEqual(reylo(root, ["generate", "-g", "typescript", first("src/queries.ts")!, "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+  assert.equal(reylo(root, ["generate", "-g", "typescript", ".", "--out", "all.ts"]).status, 0);
   assert.equal(first("all.ts"), ".");
 });
 
@@ -181,24 +181,24 @@ test("reylo generate typescript --url types the queries by the database it names
   other.exec("create table users (id text primary key, name text not null)");
   other.close();
   const params = (out: string) => /\n  type Params = (.*);\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
-  assert.equal(reylo(root, ["generate", "typescript", "src", "--out", "own.ts"]).status, 0);
+  assert.equal(reylo(root, ["generate", "-g", "typescript", "src", "--out", "own.ts"]).status, 0);
   assert.equal(params("own.ts"), "{ id: number }");
   // A file --url names that is not there is that database, unreachable: never the project's analysis.
-  const missing = reylo(root, ["generate", "typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
+  const missing = reylo(root, ["generate", "-g", "typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
   assert.equal(missing.status, 1, missing.out);
   assert.equal(existsSync(join(root, "missing.ts")), false);
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
-    const r = reylo(join(root, "other"), ["generate", "typescript", "../src", "--out", "../named.ts", ...flag]);
+    const r = reylo(join(root, "other"), ["generate", "-g", "typescript", "../src", "--out", "../named.ts", ...flag]);
     assert.equal(r.status, 0, r.err);
     assert.equal(params("named.ts"), "{ id: string }", flag.join(" "));
   }
   // A project file whose direct_url cannot be read is never read with --url.
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: ${NOT_SET}\n");
-  assert.equal(reylo(root, ["generate", "typescript", "src", "--out", "unset.ts", "--url", "file:other/other.db"]).status, 0);
+  assert.equal(reylo(root, ["generate", "-g", "typescript", "src", "--out", "unset.ts", "--url", "file:other/other.db"]).status, 0);
   assert.equal(params("unset.ts"), "{ id: string }");
-  assert.deepEqual(reylo(root, ["generate", "typescript", "src", "--out", "x.ts", "--url"]), { status: 2, out: "", err: "reylo generate: --url takes a database URL (reylo generate typescript --help)\n" });
-  assert.equal(reylo(root, ["generate", "typescript", "src", "--out", "x.ts", "--url", "redis://x"]).status, 2);
-  assert.equal(reylo(root, ["generate", "typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate: --url takes a database URL (reylo generate typescript --help)\n");
+  assert.deepEqual(reylo(root, ["generate", "-g", "typescript", "src", "--out", "x.ts", "--url"]), { status: 2, out: "", err: "reylo generate: --url takes a database URL (reylo generate -g typescript --help)\n" });
+  assert.equal(reylo(root, ["generate", "-g", "typescript", "src", "--out", "x.ts", "--url", "redis://x"]).status, 2);
+  assert.equal(reylo(root, ["generate", "-g", "typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate: --url takes a database URL (reylo generate -g typescript --help)\n");
 });
 
 test("each .sql file's project is its own directory's, in reylo generate rust-sqlx and typescript, and a project file below its manifest is refused", () => {
@@ -207,12 +207,12 @@ test("each .sql file's project is its own directory's, in reylo generate rust-sq
   const svc = new DatabaseSync(join(root, "svc", "svc.db"));
   svc.exec("create table users (id text primary key)");
   svc.close();
-  const ts = reylo(root, ["generate", "typescript", ".", "--out", "queries.ts"]);
+  const ts = reylo(root, ["generate", "-g", "typescript", ".", "--out", "queries.ts"]);
   assert.equal(ts.status, 0, ts.err);
   const module = readFileSync(join(root, "queries.ts"), "utf8");
   assert.match(module, /type Params = \{ id: number \}/);
   assert.match(module, /type Params = \{ id: string \}/);
-  const rust = reylo(root, ["generate", "rust-sqlx", ".", "--out", "queries.rs"]);
+  const rust = reylo(root, ["generate", "-g", "rust-sqlx", ".", "--out", "queries.rs"]);
   assert.equal(rust.status, 0, rust.err);
   const items = readFileSync(join(root, "queries.rs"), "utf8");
   assert.match(items, /\bid: i64\b/);
@@ -220,14 +220,14 @@ test("each .sql file's project is its own directory's, in reylo generate rust-sq
   // A relative REYLO_CONFIG is read from the working directory, wherever the .sql files are: here it names the Go module's database for every file.
   writeFileSync(join(root, "dev.yaml"), "direct_url: file:./svc/svc.db\n");
   for (const [generator, out, typed] of [["typescript", "named.ts", /type Params = \{ id: number \}/], ["rust-sqlx", "named.rs", /\bid: i64\b/]] as const) {
-    const r = spawnSync(process.execPath, [CLI, "generate", generator, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
+    const r = spawnSync(process.execPath, [CLI, "generate", "-g", generator, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);
   }
   // A project file nearer the file than its manifest would never be read: each generator says so.
   writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
   for (const generator of ["typescript", "rust-sqlx"]) {
-    const r = reylo(root, ["generate", generator, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
+    const r = reylo(root, ["generate", "-g", generator, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
     assert.notEqual(r.status, 0, generator);
     assert.match(r.err + r.out, /\.reylo\.yaml is not read: Reylo reads the project file beside [^ ]*go\.mod; move it there, or name it in REYLO_CONFIG\./, generator);
   }
@@ -244,15 +244,15 @@ test("a directory's search and a glob leave out the project's Reylo directory, w
   );
   const sources = (out: string) => [...readFileSync(join(root, out), "utf8").matchAll(/source: "([^"]+)"/g)].map((m) => m[1]);
   for (const path of [".", "**/*.sql"]) {
-    const r = reylo(root, ["generate", "typescript", path, "--out", "all.ts"]);
+    const r = reylo(root, ["generate", "-g", "typescript", path, "--out", "all.ts"]);
     assert.equal(r.status, 0, r.err);
     assert.deepEqual(sources("all.ts"), ["src/get_user.sql"], path);
   }
   // Named, it is read as any directory is: its migration is no export's name.
-  assert.match(reylo(root, ["generate", "typescript", "reylo", "--out", "all.ts"]).err, /reylo\/migrations\/20261209050421_init\.sql: "20261209050421_init" is no export's name/);
+  assert.match(reylo(root, ["generate", "-g", "typescript", "reylo", "--out", "all.ts"]).err, /reylo\/migrations\/20261209050421_init\.sql: "20261209050421_init" is no export's name/);
   // The project file's dir names it.
   writeFileSync(join(root, ".reylo.yaml"), "dir: db\n");
-  const r = reylo(root, ["generate", "typescript", ".", "--out", "all.ts"]);
+  const r = reylo(root, ["generate", "-g", "typescript", ".", "--out", "all.ts"]);
   assert.equal(r.status, 1);
   assert.match(r.err, /reylo\/migrations\/20261209050421_init\.sql/);
 });
@@ -274,8 +274,8 @@ test("reylo generate typescript writes nothing where a name is taken twice or re
   assert.equal(existsSync(join(root, "out.ts")), false);
   assert.deepEqual(await generate(["q/users"], join(root, "mine.ts"), root), { ok: false, errors: ["mine.ts exists and reylo generate did not write it: move it, or name another file with --out"] });
   await closeSessions();
-  const usage = reylo(root, ["generate", "typescript", "q/users"]);
-  assert.deepEqual(usage, { status: 2, out: "", err: "reylo generate: name the file to write with --out, as --out src/queries.ts (reylo generate typescript --help)\n" });
+  const usage = reylo(root, ["generate", "-g", "typescript", "q/users"]);
+  assert.deepEqual(usage, { status: 2, out: "", err: "reylo generate: name the file to write with --out, as --out src/queries.ts (reylo generate -g typescript --help)\n" });
 });
 
 test("Postgres: the module carries JSON shapes and enum types, and runs on a driver", { skip: pgLive }, async () => {
@@ -299,7 +299,7 @@ test("Postgres: the module carries JSON shapes and enum types, and runs on a dri
       },
       { env: `DATABASE_URL=${url}\n`, drivers: ["postgres"] },
     );
-    const r = reylo(root, ["generate", "typescript", "sql", "--out", "queries.ts"]);
+    const r = reylo(root, ["generate", "-g", "typescript", "sql", "--out", "queries.ts"]);
     assert.equal(r.status, 0, r.err);
     assert.equal(typecheck(root), "");
     const run = spawnSync(process.execPath, [join(root, "main.ts")], { cwd: root, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });

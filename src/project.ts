@@ -39,7 +39,7 @@ export type ProjectFile = {
   /** Reylo Migrate's settings, which its own code reads. */
   migrate?: { exclude?: unknown; schema?: string; strict_checks?: boolean };
   /** Third-party code generators run by `reylo generate`. */
-  generators?: Record<string, string[] | { command: string[]; options?: Record<string, unknown> }>;
+  generators?: Record<string, string[]>;
 };
 
 export type ResolvedProject = {

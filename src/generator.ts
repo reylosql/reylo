@@ -7,7 +7,7 @@
 //   import { writeFileSync } from "node:fs";
 //   import { defineGenerator } from "reylo/generator";
 //
-//   defineGenerator(({ schema, queries, options }) => {
+//   defineGenerator(({ schema, queries }) => {
 //     writeFileSync("src/generated.ts", render(schema, queries));
 //     return { files: ["src/generated.ts"] };
 //   });
@@ -25,7 +25,7 @@ export type * from "../spec/index.ts";
 export interface GenerateParams {
   /** Protocol major version. */
   version: 1;
-  /** Reylo CLI version (e.g. "0.10.0"). */
+  /** Reylo CLI version (e.g. "0.11.0"). */
   reylo_version: string;
   /** Database dialect and server version (RTD `Dialect`). */
   dialect: Dialect;
@@ -37,8 +37,6 @@ export interface GenerateParams {
   schema: SchemaDescriptor;
   /** Analyzed `.sql` query files, sorted deterministically by `file`. */
   queries: QueryEntry[];
-  /** Free-form options object from this generator's entry in `.reylo.yaml`, if configured. */
-  options?: Record<string, unknown>;
 }
 
 /** One analyzed `.sql` query file passed to a generator. */
@@ -49,6 +47,41 @@ export interface QueryEntry {
   raw: string;
   /** Full RTD `StatementDescriptor` (same shape as `reylo analyze --format json`). */
   descriptor: StatementDescriptor;
+  /** `descriptor.sql` cut at each bare driver token (never a cast or wrapper); `strings.length === slots.length + 1`, empty strings kept. */
+  text: QueryText;
+  /** How a database driver binds parameter values for `descriptor.sql`. */
+  bind: QueryBind;
+  /** MySQL only: session quoting flags required for `text.slots` to match placeholders. */
+  sql_mode?: MysqlSqlMode;
+}
+
+/** `descriptor.sql` split into alternating SQL literal strings and bare driver placeholder tokens. */
+export interface QueryText {
+  strings: string[];
+  slots: SqlSlot[];
+}
+
+/** One bare driver placeholder occurrence in `descriptor.sql`. */
+export interface SqlSlot {
+  /** 0-based index into `descriptor.params`. */
+  index: number;
+  /** Bare driver placeholder token in `descriptor.sql` (`"$1"`, `"?"`, `"@p_1"`, `"{id:Int64}"`). */
+  token: string;
+  /** Bind-by-name key when `bind.by === "name"` (`"p_1"` on SQL Server, `"id"` on ClickHouse). */
+  key?: string;
+  /** ClickHouse native parameter type inside `{name:Type}` (e.g. `"Int64"`). */
+  native_type?: string;
+}
+
+/** How a database driver takes parameter values for `descriptor.sql`. */
+export type QueryBind =
+  | { by: "position"; order: number[] }
+  | { by: "name" };
+
+/** MySQL session quoting flags required for `text.slots` to match placeholders. */
+export interface MysqlSqlMode {
+  backslash_escapes: boolean;
+  ansi_quotes: boolean;
 }
 
 /** The optional `result` returned from a generator handler. */
@@ -176,6 +209,8 @@ export interface SchemaNamedType {
   kind: NamedTypeKind;
   /** RTD representation (`EnumType`, `StructType`, `RangeType`, or narrowed base `Type` for domains). */
   type: Type;
+  /** For `kind: "domain"`: qualified name of the ultimate base type (e.g. `"int4"`, `"text"`, `"public.vector"`). */
+  base?: string;
   comment?: string;
 }
 
@@ -288,7 +323,7 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
       continue;
     }
     if (request.method === "generate") {
-      const params = request.params as { version?: unknown } | null | undefined;
+      const params = request.params as { version?: unknown; queries?: unknown } | null | undefined;
       if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== 1) {
         if (id !== undefined) {
           await writeLine(output, {
@@ -297,6 +332,22 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
             error: {
               code: -32602,
               message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected 1)`,
+            },
+          });
+        }
+        continue;
+      }
+      if (
+        Array.isArray(params.queries) &&
+        params.queries.some((q) => !q || typeof q !== "object" || !("text" in q) || !("bind" in q))
+      ) {
+        if (id !== undefined) {
+          await writeLine(output, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Incompatible generator payload: query entries must include `text` and `bind` (upgrade the reylo CLI)",
             },
           });
         }

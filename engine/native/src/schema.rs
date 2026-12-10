@@ -206,6 +206,10 @@ pub struct SchemaNamedType {
     pub kind: NamedTypeKind,
     #[serde(rename = "type")]
     pub ty: Type,
+    /// For `kind: "domain"`: qualified name of the ultimate base type (e.g. `"int4"`, `"text"`,
+    /// `"public.vector"`), matching the decoder base type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -906,12 +910,29 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     }
 
     // Named user-defined types: enums, domains, composite types, ranges.
+    // For domains, resolve the ultimate non-domain base type from `pg_type.typbasetype` so `base`
+    // matches `PgType::qualified` even when `select null::<domain>` describes as the base OID.
     let type_rows = session
         .query(
-            "select n.nspname::text, t.typname::text, t.typtype::text, pg_catalog.obj_description(t.oid, 'pg_type') \
+            "with recursive domain_base(oid, base_oid) as ( \
+               select oid, typbasetype from pg_catalog.pg_type where typtype = 'd' \
+               union all \
+               select d.oid, t.typbasetype \
+               from domain_base d \
+               join pg_catalog.pg_type t on t.oid = d.base_oid \
+               where t.typtype = 'd' and t.typbasetype <> 0 \
+             ) \
+             select n.nspname::text, t.typname::text, t.typtype::text, pg_catalog.obj_description(t.oid, 'pg_type'), \
+                    db.base_nsp, db.base_name \
              from pg_catalog.pg_type t \
              join pg_catalog.pg_namespace n on n.oid = t.typnamespace \
              left join pg_catalog.pg_class c on c.oid = t.typrelid \
+             left join ( \
+               select d.oid, bn.nspname::text as base_nsp, bt.typname::text as base_name \
+               from domain_base d \
+               join pg_catalog.pg_type bt on bt.oid = d.base_oid and bt.typtype <> 'd' \
+               join pg_catalog.pg_namespace bn on bn.oid = bt.typnamespace \
+             ) db on db.oid = t.oid \
              where n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
              and (t.typtype in ('e', 'd', 'r') or (t.typtype = 'c' and c.relkind = 'c')) \
@@ -931,13 +952,22 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             _ => continue,
         };
         let comment = text_nonempty(&r, 3);
+        let base = if kind == NamedTypeKind::Domain {
+            match (text_nonempty(&r, 4), text_nonempty(&r, 5)) {
+                (Some(base_nsp), Some(base_name)) => Some(format_pg_qualified(&base_nsp, &base_name)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let qualified = format!("{}.{}", quote_double(&schema), quote_double(&name));
-        let ty = analyzed_columns(session.analyze(&format!("select null::{qualified} as v")).await)?
-            .into_values()
-            .next()
-            .map(|(ty, _, _)| ty)
-            .unwrap_or_else(unknown_type);
-        types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, comment });
+        let ty = match session.analyze(&format!("select null::{qualified} as v")).await {
+            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
+            Ok(_) => unknown_type(),
+            Err(err) if is_connection_failure(&err) => return Err(err),
+            Err(_) => unknown_type(),
+        };
+        types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, base, comment });
     }
 
     // Dialect extras: extensions, functions, RLS policies, triggers.
@@ -1026,6 +1056,109 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         types,
         extras: Some(DialectExtras::Postgres { schemas, extensions, functions, policies, triggers }),
     })
+}
+
+/// Formats a Postgres `(namespace, name)` pair identically to `PgType::qualified`: bare for
+/// `pg_catalog`, `schema.name` (double-quoting non-plain identifiers) otherwise.
+#[cfg(any(feature = "postgres", test))]
+fn format_pg_qualified(namespace: &str, name: &str) -> String {
+    if namespace == "pg_catalog" {
+        return name.to_string();
+    }
+    let quote = |s: &str| {
+        let plain = s.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if plain { s.to_string() } else { format!("\"{}\"", s.replace('"', "\"\"")) }
+    };
+    format!("{}.{}", quote(namespace), quote(name))
+}
+
+/// Parses a Postgres type name written by `PgType::qualified` (`"schema.name"`, `"\"A\".\"b.c\""`,
+/// or bare `"name"` for `pg_catalog`) into `(schema, unquoted_name)`.
+#[cfg(any(feature = "postgres", test))]
+fn parse_pg_qualified(label: &str) -> (Option<String>, String) {
+    fn read_ident(s: &str) -> (String, &str) {
+        if let Some(rest) = s.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = rest.char_indices();
+            while let Some((i, ch)) = chars.next() {
+                if ch == '"' {
+                    if let Some((_, '"')) = chars.clone().next() {
+                        chars.next();
+                        out.push('"');
+                    } else {
+                        return (out, &rest[i + 1..]);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            (out, "")
+        } else {
+            match s.find('.') {
+                Some(dot) => (s[..dot].to_string(), &s[dot..]),
+                None => (s.to_string(), ""),
+            }
+        }
+    }
+    let (first, rest) = read_ident(label);
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (second, _) = read_ident(after_dot);
+        (Some(first), second)
+    } else {
+        (None, first)
+    }
+}
+
+/// Ensures every Postgres domain referenced by analyzed queries (including domains in
+/// `information_schema` or owned by extensions that `read_postgres` omits by default) appears in
+/// `schema.types` with its RTD `type` and `base` type name.
+#[cfg(feature = "postgres")]
+pub async fn merge_postgres_domains(
+    session: &mut crate::postgres::Session,
+    schema: &mut SchemaDescriptor,
+    referenced: &std::collections::BTreeMap<String, String>,
+) -> Result<(), crate::Failure> {
+    if referenced.is_empty() {
+        return Ok(());
+    }
+    let mut added = false;
+    for (domain_label, base) in referenced {
+        let (dom_schema, dom_name) = parse_pg_qualified(domain_label);
+        if let Some(existing) = schema
+            .types
+            .iter_mut()
+            .find(|t| t.kind == NamedTypeKind::Domain && t.schema == dom_schema && t.name == dom_name)
+        {
+            if existing.base.is_none() {
+                existing.base = Some(base.clone());
+            }
+            continue;
+        }
+        let qualified = match &dom_schema {
+            Some(s) => format!("{}.{}", quote_double(s), quote_double(&dom_name)),
+            None => quote_double(&dom_name),
+        };
+        let ty = match session.analyze(&format!("select null::{qualified} as v")).await {
+            Ok(a) if a.diagnostics.is_empty() => a.columns.into_iter().next().map(|c| c.ty).unwrap_or_else(unknown_type),
+            Ok(_) => unknown_type(),
+            Err(err) if is_connection_failure(&err) => return Err(err),
+            Err(_) => unknown_type(),
+        };
+        schema.types.push(SchemaNamedType {
+            schema: dom_schema,
+            name: dom_name,
+            kind: NamedTypeKind::Domain,
+            ty,
+            base: Some(base.clone()),
+            comment: None,
+        });
+        added = true;
+    }
+    if added {
+        schema.types.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1997,5 +2130,17 @@ mod tests {
                 CheckConstraint { name: Some("quoted name".into()), expression: "length(\"check\") > 0".into(), not_valid: false },
             ]
         );
+    }
+
+    #[test]
+    fn parses_pg_qualified_labels() {
+        assert_eq!(parse_pg_qualified("int4"), (None, "int4".into()));
+        assert_eq!(parse_pg_qualified("public.email_addr"), (Some("public".into()), "email_addr".into()));
+        assert_eq!(parse_pg_qualified("information_schema.sql_identifier"), (Some("information_schema".into()), "sql_identifier".into()));
+        assert_eq!(parse_pg_qualified("\"MySchema\".\"dot.name\""), (Some("MySchema".into()), "dot.name".into()));
+        assert_eq!(parse_pg_qualified("\"a\"\"b\".\"c\"\"d\""), (Some("a\"b".into()), "c\"d".into()));
+        assert_eq!(format_pg_qualified("pg_catalog", "varchar"), "varchar");
+        assert_eq!(format_pg_qualified("public", "role"), "public.role");
+        assert_eq!(format_pg_qualified("MySchema", "dot.name"), "\"MySchema\".\"dot.name\"");
     }
 }

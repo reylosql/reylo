@@ -284,22 +284,36 @@ test("reylo migrate init starts no project in the home directory, and passes ove
   assert.equal(existsSync(join(home, "reylo")), false);
 });
 
-test("reylo generate names its generators, and needs the file to write", () => {
+test("reylo generate names its generators via -g, and needs the file to write", () => {
+  const help = reylo(project(), ["generate", "--help"]);
+  assert.equal(help.status, 0, help.err);
+  assert.match(help.out, /^Usage: reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}\[-g <name>\]\.\.\. \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]\n {22}-g <typescript \| rust-sqlx> --out <file> \[--url <url>\]\n {7}reylo generate \[<file\.sql \| directory \| 'glob'> \.\.\.\]/);
+  assert.match(help.out, /\n  -g typescript {2,}/);
+  assert.match(help.out, /\n  -g rust-sqlx {2,}/);
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.out, /^Usage: reylo generate \[<name>\] [^]*?\[--url <url>\]\n {7}reylo generate [^]*?-- <command> \[<args>\.\.\.\]\n {7}reylo generate <typescript \| rust-sqlx>[^]*? --out <file>\n/);
-  assert.match(bare.out, /\n  typescript {2,}/);
-  assert.match(bare.out, /\n  rust-sqlx {2,}/);
-  const unknown = reylo(project(), ["generate", "kotlin"]);
+  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in /);
+  const unknown = reylo(project(), ["generate", "-g", "kotlin"]);
   assert.equal(unknown.status, 2);
   assert.equal(unknown.err, "reylo generate: no generator kotlin: use typescript or rust-sqlx (reylo generate --help)\n");
-  const out = reylo(project(), ["generate", "rust-sqlx", "."]);
+  // Pre-`-g` positional generator spelling gives a migration hint.
+  const oldTs = reylo(project(), ["generate", "typescript", ".", "--out", "q.ts"]);
+  assert.equal(oldTs.status, 2);
+  assert.match(oldTs.err, /`reylo generate typescript` is now `reylo generate -g typescript`/);
+  const out = reylo(project(), ["generate", ".", "-g", "rust-sqlx"]);
   assert.equal(out.status, 2);
   assert.equal(out.err, "reylo generate: name the file to write with --out, as --out src/queries.rs (reylo generate --help)\n");
+  // Combining -g with -- <command> or combining a built-in with another -g is refused.
+  const mixed = reylo(project(), ["generate", "-g", "zod", "--", "node", "gen.ts"]);
+  assert.equal(mixed.status, 2);
+  assert.match(mixed.err, /cannot be combined with -g/);
+  const multiBuiltin = reylo(project(), ["generate", "-g", "typescript", "-g", "zod", "--out", "q.ts"]);
+  assert.equal(multiBuiltin.status, 2);
+  assert.match(multiBuiltin.err, /built-in generator `typescript` cannot be combined/);
   // The TypeScript generator renders TypeScript, and so runs in JavaScript (src/generate.ts).
-  const typescript = reylo(project(), ["generate", "typescript", "--help"]);
+  const typescript = reylo(project(), ["generate", "-g", "typescript", "--help"]);
   assert.equal(typescript.status, 0, typescript.err);
-  assert.match(typescript.out, /^Usage: reylo generate typescript /);
+  assert.match(typescript.out, /^Usage: reylo generate <file\.sql \| directory \| 'glob'> \.\.\. -g typescript/);
 });
 
 test("reylo play is the playground's server, in JavaScript", () => {
