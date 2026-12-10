@@ -262,7 +262,7 @@ A date or time outside 0000–9999 uses ISO 8601's extended year, a sign and six
 
 **Times**
 
-A `time` or `timetz` is the text Postgres writes in its default `DateStyle`. If your session changes it, the text changes too. A `date`, `timestamp`, or `timestamptz` is read in the ISO style only. Under another `DateStyle`, `.run()` throws rather than return a date in another format. The type check reports it too. Inside JSON, bare dates and timestamps stay ISO. Date and timestamp ranges or multiranges still follow `DateStyle`, so the type check reports them too.
+A `time` or `timetz` is the text Postgres writes in its default `DateStyle`. If your session changes it, the text changes too. A `date`, `timestamp`, or `timestamptz` is read in the ISO style only. Under another `DateStyle`, `.run()` throws rather than return a date in another format. The type check reports it too. Inside JSON, bare dates and timestamps stay ISO, while a date or timestamp range or multirange is its text in the session's `DateStyle`.
 
 <Pairs>
 

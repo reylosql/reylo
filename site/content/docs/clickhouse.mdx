@@ -331,7 +331,7 @@ Reylo validates every value before sending the query, preventing silent ClickHou
 - Numbers outside the SQL type's range
 - A `number` past 2^53 - 1 for 64-bit or wider integers, where you must pass a `bigint`
 - Decimals with more digits than the type holds
-- Dates or timestamps outside the type's range, including `1970-01-01` to `2149-06-06` for `Date`. Parameters for `Date32` and `DateTime64` stay within `1900-01-01` to `2299-12-31`. Older servers read wider dates as another date without error.
+- Dates or timestamps outside the type's range, including `1970-01-01` to `2149-06-06` for `Date`. Parameters for `Date32` and `DateTime64` stay within `1900-01-01` to `2299-12-31` (to `2262-04-11` for `DateTime64(9)`). Older servers read wider dates as another date without error.
 - Invalid calendar dates like February 30
 - Strings containing unpaired UTF-16 surrogates
 - Named tuples with missing or extra keys

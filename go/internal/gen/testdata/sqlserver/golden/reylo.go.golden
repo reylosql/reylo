@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,6 +99,45 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 			yield(zero, err)
 		}
 	}
+}
+
+// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
+// SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		switch s {
+		case "NaN":
+			*f = JSONFloat(math.NaN())
+		case "Infinity":
+			*f = JSONFloat(math.Inf(1))
+		case "-Infinity":
+			*f = JSONFloat(math.Inf(-1))
+		default:
+			return fmt.Errorf("reylo: %q is no float", s)
+		}
+		return nil
+	}
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsNaN(v):
+		return []byte(`"NaN"`), nil
+	case math.IsInf(v, 1):
+		return []byte(`"Infinity"`), nil
+	case math.IsInf(v, -1):
+		return []byte(`"-Infinity"`), nil
+	}
+	return json.Marshal(float64(f))
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.

@@ -345,14 +345,14 @@ What MySQL 8.4 returns for `TIME` and `AVG()`:
 
 **UTF-16 and UTF-32 text**
 
-Reylo refuses a UTF-16, UTF-32, or UCS-2 column read straight from its table inside built JSON. The error names the column and suggests `CONVERT(col USING utf8mb4)`. That covers these columns and character sets:
+Reylo refuses a UTF-16, UTF-32, or UCS-2 column read straight from its table inside built JSON, and any string column read through a derived table beside one. The error names the column that holds the document and suggests `CONVERT(col USING utf8mb4)`. That covers these columns and character sets:
 
 | Refused inside built JSON | Values |
 | --- | --- |
 | Column types | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET` |
 | Character sets | `utf16`, `utf16le`, `utf32`, `ucs2` |
 
-An expression such as `CONVERT(x USING utf16)`, or a column read through a derived table, still goes in as its bytes. Reylo can't see its character set there, so convert it to `utf8mb4` first:
+An expression such as `CONVERT(x USING utf16)` or `upper(col)`, or a column read through a view or a schema-qualified table, still goes in as its bytes. Reylo can't see its character set there, so convert it to `utf8mb4` first:
 
 <Pairs>
 
