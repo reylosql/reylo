@@ -266,19 +266,7 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
 fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
-        let mut read: Vec<Option<Value>> = Vec::new();
-        for s in any_of {
-            if let Some(at) = schema_numbers(s, dialect, decimal, root) {
-                read.push(Some(at));
-            } else if !admits_number(s) || integer_only(s) || (dialect == Dialect::Sqlite && float_only(s)) {
-                // Compatible alternative without its own reading.
-            } else {
-                read.push(None);
-            }
-        }
-        let first = read.first()?.as_ref()?;
-        let first_text = first.to_string();
-        return read.iter().all(|at| at.as_ref().is_some_and(|v| v.to_string() == first_text)).then(|| first.clone());
+        return union_plan(any_of, dialect, decimal, root).flatten();
     }
     if let Some(decimal) = decimal.filter(|_| !root && is_decimal_schema(schema)) {
         return Some(Value::String(decimal.into()));
@@ -346,6 +334,39 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
         return Some(Value::Object(obj));
     }
     None
+}
+
+/// What a union's alternatives are read by (src/render.ts, `unionPlan`), where they agree: an
+/// integer or null reads as the integer, and so does a 64-bit integer beside a narrower one, and on
+/// SQLite beside a float; a decimal only where nothing beside it may be another number. `None` where
+/// they disagree, and nothing beneath the union is read; `Some(None)` where it holds nothing to read.
+pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+    let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
+    let mut read: Vec<Option<&Value>> = Vec::new();
+    for (s, plan) in alternatives.iter().zip(&plans) {
+        if let Some(at) = plan {
+            read.push(Some(at));
+        } else if !admits_number(s) || integer_only(s) || (dialect == Dialect::Sqlite && float_only(s)) {
+            // Compatible alternative without its own reading.
+        } else {
+            read.push(None);
+        }
+    }
+    let Some(first) = read.first() else { return Some(None) };
+    let first = (*first)?;
+    let first_text = first.to_string();
+    if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
+        return None;
+    }
+    if first.as_str().is_some_and(is_decimal_leaf) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && admits_number(s)) {
+        return None;
+    }
+    Some(Some(first.clone()))
+}
+
+/// Whether a plan's leaf reads a decimal (src/values.ts, `isDecimal`).
+pub(crate) fn is_decimal_leaf(at: &str) -> bool {
+    at == "decimal" || at.starts_with("decimal:")
 }
 
 fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {

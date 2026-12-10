@@ -318,6 +318,20 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
   assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
+  // A union is read by one rule for its type and its plan: a decimal beside an object holding one, or
+  // beside another number, which the same JSON number could be, is neither read nor typed as its digits
+  // (an ABSENT ON NULL json_array of a row's object and a nullable numeric, or of a numeric and an int4).
+  const mixed = checked({ type: "array", items: { anyOf: [object({ price: decimal }), decimal] } });
+  assert.equal(renderType(mixed), "({ price: number } | number)[]");
+  assert.deepEqual(jsonNumbers(mixed), { items: false, flat: true });
+  const beside = checked({ type: "array", items: { anyOf: [decimal, int4] } });
+  assert.equal(renderType(beside), "number[]");
+  assert.deepEqual(jsonNumbers(beside), { items: false, flat: true });
+  // Beside null, text or an object holding no number it is read.
+  const alone = checked({ type: "array", items: { anyOf: [decimal, { type: "null" }, { type: "string" }, object({ s: { type: "string" } })] } });
+  assert.equal(renderType(alone), "(string | null | { s: string })[]");
+  assert.deepEqual(jsonNumbers(alone), { items: "decimal", flat: true });
+  assert.deepEqual(numbersInJson(exactJson(`[12.50, null, "x", {"s" : "y"}]`), jsonNumbers(alone)!, "doc"), ["12.50", null, "x", { s: "y" }]);
   // A document that is a lone number is that JSON number, whose text no reader keeps (`to_jsonb(x.*)` of a one-column relation, a jsonb[] of numbers).
   const lone = checked(nonFinite);
   assert.equal(renderType(lone), 'number | "NaN" | "Infinity" | "-Infinity"');

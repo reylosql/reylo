@@ -7,6 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
+use crate::ts_module::{is_decimal_leaf, union_plan};
 use regex::Regex;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{Map, Value};
@@ -708,7 +709,10 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
         "json" => {
             return match t.get("schema") {
                 None => JSON_TYPE.into(),
-                Some(_) => schema_type_at(&schema_of(t), false, false, json_decimal(dialect, codecs).as_deref().map(decimal_type), true),
+                Some(_) => {
+                    let at = json_decimal(dialect, codecs);
+                    schema_type_at(&schema_of(t), false, false, at.as_deref().map(|at| DecimalReading { type_: decimal_type(at), at, dialect }), true)
+                }
             };
         }
         "tagged_union" => {
@@ -769,6 +773,15 @@ pub(crate) fn json_decimal(dialect: Dialect, codecs: &Value) -> Option<String> {
     })
 }
 
+/// How a decimal inside a document is typed: the type `at`, its plan's leaf, reads it as, and the
+/// dialect, whose union rule (`union_plan`) decides where it is read at all (src/render.ts, `DecimalReading`).
+#[derive(Clone, Copy)]
+pub(crate) struct DecimalReading<'a> {
+    pub(crate) type_: &'a str,
+    pub(crate) at: &'a str,
+    pub(crate) dialect: Dialect,
+}
+
 /// The TypeScript type of a decimal inside a document, as `json_decimal` reads it.
 fn decimal_type(at: &str) -> &'static str {
     if at == "decimal" { "string" } else { codec_type_of(at) }
@@ -799,21 +812,24 @@ fn non_finite_text(schema: &Value) -> bool {
 /// parameter's (`input`), an integer takes a BigInt too, which `.run()` writes as its digits.
 /// `decimal`: the type of a decimal (`format: decimal`) the run time reads from its text, which
 /// takes the text Postgres writes beside it for NaN and the infinities, as a decimal column's does.
-fn schema_type(schema: &Value, beside_objects: bool, input: bool, decimal: Option<&str>) -> String {
+fn schema_type(schema: &Value, beside_objects: bool, input: bool, decimal: Option<DecimalReading<'_>>) -> String {
     schema_type_at(schema, beside_objects, input, decimal, false)
 }
 
 /// `schema_type` of a value at a document's `root`, where a lone number is that JSON number, whose
 /// text no reader keeps, so `decimal` applies only inside its arrays and objects.
-fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Option<&str>, root: bool) -> String {
+fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Option<DecimalReading<'_>>, root: bool) -> String {
     if schema == &Value::Bool(false) {
         return "never".into();
     }
     let Some(m) = schema.as_object() else { return JSON_TYPE.into() };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         let shared = beside_objects || object_alternatives(schema) > 1;
-        let read = decimal.is_some() && !root && any_of.iter().any(is_decimal_schema);
-        return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type_at(s, shared, input, decimal, root) }).collect());
+        // A union's decimals are typed as their digits only where its plan reads them (`union_plan`).
+        let plan = decimal.map(|d| union_plan(any_of, d.dialect, Some(d.at), root));
+        let reading = if matches!(plan, Some(None)) { None } else { decimal };
+        let read = !root && matches!(&plan, Some(Some(Some(Value::String(at)))) if is_decimal_leaf(at));
+        return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type_at(s, shared, input, reading, root) }).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
         return union(values.iter().map(literal_type).collect());
@@ -824,7 +840,7 @@ fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Op
     // A parameter's integer, `number | bigint`, holds every number it takes.
     let all = kinds_of(m);
     if let Some(decimal) = decimal.filter(|_| !root && is_decimal_schema(schema)) {
-        let mut parts = vec![decimal.to_string()];
+        let mut parts = vec![decimal.type_.to_string()];
         if all.iter().any(|k| k == "null") {
             parts.push("null".into());
         }
@@ -856,7 +872,7 @@ fn object_alternatives(schema: &Value) -> usize {
     usize::from(kinds_of(m).iter().any(|k| k == "object"))
 }
 
-fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool, decimal: Option<&str>) -> String {
+fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool, decimal: Option<DecimalReading<'_>>) -> String {
     match kind {
         "string" => "string".into(),
         "integer" => if input { "number | bigint" } else { "number" }.into(),
@@ -2394,12 +2410,20 @@ mod tests {
         assert_eq!(schema_type(&json!({ "type": "integer" }), false, false, None), "number");
         // A decimal is the type a decimal column is, its NaN and infinities' text included, where the run time reads its digits.
         let decimal = json!({ "type": "object", "properties": { "n": { "anyOf": [{ "type": "number", "format": "decimal" }, { "enum": ["NaN", "Infinity", "-Infinity"] }] }, "d": { "type": ["number", "null"], "format": "decimal" } }, "required": ["n", "d"], "additionalProperties": false });
-        assert_eq!(schema_type(&decimal, false, false, Some("string")), "{ n: string; d: string | null }");
-        assert_eq!(schema_type(&decimal, false, false, Some("number")), "{ n: number; d: number | null }");
+        let digits = Some(DecimalReading { type_: "string", at: "decimal", dialect: Dialect::Postgres });
+        assert_eq!(schema_type(&decimal, false, false, digits), "{ n: string; d: string | null }");
+        assert_eq!(schema_type(&decimal, false, false, Some(DecimalReading { type_: "number", at: "decimal:number", dialect: Dialect::Postgres })), "{ n: number; d: number | null }");
+        // A union reads a decimal only where nothing beside it may be another number, and types it so.
+        let mixed = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "number", "format": "decimal" }] } });
+        assert_eq!(schema_type(&mixed, false, false, digits), "({ p: number } | number)[]");
+        let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "integer", "format": "int32" }] } });
+        assert_eq!(schema_type(&beside, false, false, digits), "number[]");
+        let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });
+        assert_eq!(schema_type(&alone, false, false, digits), "(string | null)[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);
-        assert_eq!(schema_type(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }), false, false, Some("string")), "1.5 | 2");
+        assert_eq!(schema_type(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }), false, false, digits), "1.5 | 2");
         // A document that is a lone number is that JSON number, whose text no reader keeps.
-        assert_eq!(schema_type_at(&decimal["properties"]["n"], false, false, Some("string"), true), r#"number | "NaN" | "Infinity" | "-Infinity""#);
+        assert_eq!(schema_type_at(&decimal["properties"]["n"], false, false, digits, true), r#"number | "NaN" | "Infinity" | "-Infinity""#);
         assert!(!is_decimal_schema(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] })));
         assert_eq!(json_decimal(Dialect::Postgres, &json!({ "decimal": "big.js" })).as_deref(), Some("decimal:big.js"));
         assert_eq!(json_decimal(Dialect::Mysql, &json!({})).as_deref(), Some("decimal"));

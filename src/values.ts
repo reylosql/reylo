@@ -75,7 +75,7 @@ export type JsonDecimal = "decimal" | `decimal:${string}`;
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
 
-const isDecimal = (at: JsonNumbers | false | null): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
+export const isDecimal = (at: JsonNumbers | false | null | undefined): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
 
 /**
  * Whether JSON a plan reads holds a decimal, whose digits only the JSON text keeps: a query whose
