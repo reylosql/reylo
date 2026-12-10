@@ -1,6 +1,1 @@
-lateral_concat.sql 160000
-lateral_arrayagg_beside.sql 160000
-lateral_arrayagg_in_leaf.sql 160000
-lateral_json_array.sql 160000
-top_concat.sql 160000
-lateral_objectagg_filter_outer.sql 160000
+160000
