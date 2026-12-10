@@ -89,14 +89,17 @@ fn utf16_text(d: &Described, fixed: bool) -> Type {
 }
 
 /// `char`, `varchar` and `text`: bytes in the collation's code page, UTF-8 for a `_UTF8`
-/// collation. A collation whose code page is not one the format names leaves the encoding out.
+/// collation, which may be ill-formed: SQL Server refuses some ill-formed sequences in one (`0xFF`)
+/// and stores others (a surrogate's three bytes, a lone continuation byte, a code point past
+/// U+10FFFF), which a client reads as U+FFFD. A collation whose code page is not one the format
+/// names leaves the encoding out.
 fn code_page_text(d: &Described, fixed: bool) -> Type {
     let encoding = d.collation.as_deref().and_then(code_page);
     let size = (d.max_length > 0 && encoding.is_some()).then(|| {
         let n = d.max_length as u64;
         Size { unit: Some(SizeUnit::Byte), exact: fixed.then_some(n), max: (!fixed).then_some(n), min: None }
     });
-    Type::new(Kind::Text(TextType { encoding: encoding.map(String::from), size, ..TextType::default() }))
+    Type::new(Kind::Text(TextType { encoding: encoding.map(String::from), ill_formed: encoding == Some("UTF-8"), size, ..TextType::default() }))
 }
 
 /// The character set of a collation's code page, by the collation's name: a `_UTF8` collation is
@@ -129,7 +132,7 @@ mod tests {
         assert_eq!(typed("money", 8, 19, 4, None), json!({"kind": "decimal", "precision": 19, "min_scale": 4, "max_scale": 4, "min": "-922337203685477.5808", "max": "922337203685477.5807", "label": "money"}));
         assert_eq!(typed("nvarchar(10)", 20, 0, 0, Some("SQL_Latin1_General_CP1_CI_AS")), json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}));
         assert_eq!(typed("nvarchar(max)", -1, 0, 0, None), json!({"kind": "text", "encoding": "UTF-16", "ill_formed": true, "label": "nvarchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Latin1_General_100_CI_AS_SC_UTF8")), json!({"kind": "text", "encoding": "UTF-8", "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Latin1_General_100_CI_AS_SC_UTF8")), json!({"kind": "text", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
         assert_eq!(typed("varchar(20)", 20, 0, 0, Some("Japanese_CI_AS")), json!({"kind": "text", "label": "varchar"}));
         assert_eq!(typed("datetime2(3)", 7, 23, 3, None), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
         assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, None), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
