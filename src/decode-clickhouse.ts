@@ -602,7 +602,10 @@ function shortest32(v: number): string {
 function daysOf(text: string): number | undefined {
   const m = DATE.exec(text);
   if (!m) return undefined;
-  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  // `Date.UTC` reads a year below 100 as one of the 1900s; setUTCFullYear reads it as written.
+  const day = new Date(0);
+  day.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const ms = day.getTime();
   return dateText(ms / 86_400_000) === text ? ms / 86_400_000 : undefined;
 }
 
@@ -688,9 +691,11 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
     case "Date32": {
       const days = typeof v === "string" ? daysOf(v) : undefined;
       if (days === undefined) fail("which takes a date's text (2026-01-02)");
+      // ClickHouse reads a date outside the range as another date, without an error. A Date32
+      // holds 0000-01-01 to 9999-12-31 from 26.8 and 1900-01-01 to 2299-12-31 before, and no
+      // parameter says which the server is: the range every release reads as written.
       const [min, max] = t.name === "Date" ? [0, 65535] : [-25567, 120529];
-      // ClickHouse reads a date outside the range as another date, without an error.
-      if (days! < min || days! > max) fail(`which holds ${dateText(min)} to ${dateText(max)}`);
+      if (days! < min || days! > max) fail(t.name === "Date" ? `which holds ${dateText(min)} to ${dateText(max)}` : `which every ClickHouse since 25.11 reads as written from ${dateText(min)} to ${dateText(max)}`);
       return quote(v as string);
     }
     case "DateTime":
@@ -717,9 +722,9 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
         if (ticks < 0n || ticks > 4294967295n) fail("which holds 1970-01-01T00:00:00Z to 2106-02-07T06:28:15Z");
         return ticks.toString().padStart(5, "0");
       }
-      // The years ClickHouse says a DateTime64 holds: some releases read one past them as the
-      // last instant of 9999, without an error.
-      if (ticks < -2208988800n * second64 || ticks >= 10413792000n * second64) fail("which holds 1900-01-01T00:00:00Z to 2299-12-31T23:59:59Z");
+      // The years every release reads as written: a DateTime64 holds 0000 to 9999 from 26.7 and
+      // 1900 to 2299 before, and some releases read an instant past them as the last of 9999.
+      if (ticks < -2208988800n * second64 || ticks >= 10413792000n * second64) fail("which every ClickHouse since 25.11 reads as written from 1900-01-01T00:00:00Z to 2299-12-31T23:59:59Z");
       if (ticks < -(2n ** 63n) || ticks >= 2n ** 63n) fail("whose 64 bits hold no instant so far from 1970");
       const negative = ticks < 0n;
       const magnitude = negative ? -ticks : ticks;

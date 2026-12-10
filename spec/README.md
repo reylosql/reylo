@@ -32,7 +32,7 @@ Where vendors' tables for a name differ, it stands for the widest of them, so a 
 
 ## JSON
 
-A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is `\x` hex on Postgres and `base64:type15:…` on MySQL ([Facts about each database](#facts-about-each-database)). For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits. Serializing a value of any other kind as JSON uses a value's JSON (rule 9), which requires the value's type to decode.
+A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is its text in the session's `bytea_output` on Postgres (`\x` hex by default) and `base64:type15:…` on MySQL. For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits. Serializing a value of any other kind as JSON uses a value's JSON (rule 9), which requires the value's type to decode.
 
 ## Rules
 
@@ -97,24 +97,7 @@ What a SQLite column that is not STRICT holds, by its declared type's affinity: 
 
 Which types hold infinities and NaN: Postgres's floats (both), `numeric` (NaN, and with no size the infinities), `date`, `timestamp`, `timestamptz` and, from version 17, `interval`; SQLite's `REAL` holds the infinities and stores a NaN as NULL. MySQL has none, refusing NaN and the infinities even in `FLOAT` and `DOUBLE`.
 
-What a database writes inside its own JSON:
-  - Postgres:
-      - a `boolean` is `true` or `false`;
-      - an integer, a float or a `numeric` is a JSON number, a `numeric`'s of any length and an `int8`'s one that may pass 2^53, and a float's or a `numeric`'s NaN or Infinity a string;
-      - a `date`, a `timestamp` and a `timestamptz` are ISO 8601 (`"2026-01-02T03:04:05"`), a `timestamptz` in the session's offset (the offset can carry seconds), a BC year with a suffix (`"0001-01-01 BC"`), and an infinity the string `"infinity"` or `"-infinity"`;
-      - an array is a JSON array of its elements, and a composite or any other row an object of its fields (`row(1, 'x')` is `{"f1":1,"f2":"x"}`);
-      - an `hstore` is an object of nullable text, and PostGIS's `geometry` GeoJSON;
-      - `jsonb` sorts keys and keeps the last duplicate, while `json` keeps the text as written;
-      - every other type is a string of its text, structured or not: `bit` and `varbit` (`"101"`), the geometric types (`"(1,2)"`, `"[(0,0),(1,1)]"`), `inet`, `cidr`, `macaddr` and `macaddr8`, ranges and multiranges (`"[1,5)"`), `interval` in the session's IntervalStyle (`"1 mon -1 days"`), `time`, `uuid`, `money`, `oid`, `xml`, and `bytea` in the session's `bytea_output` (hex by default, `"\\x0102"`).
-  - MySQL:
-      - a `DATETIME` or `TIMESTAMP` is a string with a space and six fractional digits, and a `TIME` its text with six fractional digits (`"12:00:01.500000"`);
-      - a `DECIMAL` is a number that keeps its scale, and a `YEAR` a number;
-      - a comparison is `true` or `false`;
-      - an `ENUM` is its value as text, and a `SET` its elements joined by commas (`"a,b"`);
-      - a binary value, a `BIT` among them, is `"base64:type15:…"`, the number its protocol type;
-      - a spatial value is GeoJSON;
-      - the last duplicate key wins.
-  - SQLite: ±Infinity is the number `9e999`, and from 3.45 a blob is read as JSONB (`x'01'` is `true`) or refused if not valid JSONB.
+What a database writes inside a JSON document it builds is what that document's `schema` describes, so no list of it is kept here: each database's page of the docs (reylo.dev/postgres, /mysql, /sqlite, /sqlserver) states what its writer changes in a value, and a statement whose document would hold a value the writer keeps no JSON for (a SQLite blob, which it reads as JSONB; MySQL text in a UTF-16 or UTF-32 character set, which it writes as its bytes) is refused rather than described.
 
 Bounds no field states:
   - offsets: Postgres's run to ±15:59:59, SQL Server's to ±14:00;
@@ -122,7 +105,7 @@ Bounds no field states:
   - Oracle `VARCHAR2(n CHAR)` is also capped at 4,000 bytes, which its one size, in code points, leaves out.
 
 Each Postgres, MySQL and SQLite type as the engine writes it is on that database's page of the docs (reylo.dev/postgres, /mysql and /sqlite). Other databases' types, as a source would write them:
-  - SQL Server: `bit` is a `boolean`, `tinyint` an 8-bit unsigned integer, `float` a double, and `money` a decimal of precision 19 and scale 4 from -922,337,203,685,477.5808 to 922,337,203,685,477.5807; `nvarchar`, `nchar` and `ntext` are ill-formed UTF-16 text whose sizes count code units; `rowversion` is 8 bytes and `uniqueidentifier` a UUID; `datetime2` is a `datetime`, `datetime` one of tick `1/300` and `smalldatetime` one of tick `60`, and `datetimeoffset` a `zoned_datetime` of offsets alone; `hierarchyid` and `sql_variant` are opaque; and `select 1`'s column has an empty name.
+  - SQL Server: `bit` is a `boolean`, `tinyint` an 8-bit unsigned integer, `float` a double, and `money` a decimal of precision 19 and scale 4 from -922,337,203,685,477.5808 to 922,337,203,685,477.5807; `nvarchar`, `nchar` and `ntext` are ill-formed UTF-16 text whose sizes count code units, and `varchar`, `char` and `text` in a `_UTF8` collation ill-formed UTF-8 text whose sizes count bytes; `rowversion` is 8 bytes and `uniqueidentifier` a UUID; `datetime2` is a `datetime`, `datetime` one of tick `1/300` and `smalldatetime` one of tick `60`, and `datetimeoffset` a `zoned_datetime` of offsets alone; `hierarchyid` and `sql_variant` are opaque; and `select 1`'s column has an empty name.
   - Oracle: `NUMBER` is a decimal of precision 40 below 10^126 in magnitude, `NUMBER(5,-2)` one of scale -2, rounding to hundreds, and `INTEGER` one of scale at most 0; `VARCHAR2(20 CHAR)`, which stores `''` as null, is text of 1 to 20 code points, and `NVARCHAR2` counts UTF-16 units; `RAW(n)` is bytes; `DATE` is a `datetime`, `TIMESTAMP WITH LOCAL TIME ZONE` an `instant`, and `TIMESTAMP WITH TIME ZONE` a `zoned_datetime`, each value's zone a region or an offset; `INTERVAL YEAR TO MONTH` is a duration of months alone (`P1199M`) and `INTERVAL DAY TO SECOND` one of time alone (`PT2399H59M59.999999S`), a day being 24 hours; a `BFILE` is a struct, `{ directory, file }`; an object type with subtypes is a union of the structs of each; a nested table is a `table`; and `ANYDATA` is opaque.
   - DuckDB: `HUGEINT` is a 128-bit integer and `UHUGEINT` an unsigned one; a `LIST` and an `ARRAY` are arrays whose elements may be NULL; a `STRUCT` is a struct whose fields may each be NULL, and one whose fields have no names a tuple of its values in order, each of which may be NULL too; a `MAP` is a map; and a `UNION` is a tagged union whose every alternative may hold NULL.
   - Elsewhere: `DECFLOAT(34)`, IEEE's decimal128, is a decimal of precision 34 and scale -6111 to 6176 with the infinities and NaN; Vertica's `TINYINT` is 64 bits; ClickHouse's `BFloat16` is a float of widths 8 and 7, and its `String` ill-formed UTF-8 text, as is the text of a Postgres `SQL_ASCII` database and Firebird's `NONE`; Firebird's `WITH TIME ZONE` types are `zoned_datetime`; Cassandra's `timeuuid` is a UUID of version 1; MariaDB's `UUID` is a UUID; and Teradata's `PERIOD` is a range.

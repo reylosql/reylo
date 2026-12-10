@@ -177,7 +177,7 @@ FROM orders
 WHERE placed_at >= {since:DateTime64(3, 'UTC')}
 ```
 
-Fractional seconds match the column's scale. Pass timestamp parameters in the same format with `Z` or an offset, since Reylo rejects zoneless timestamps.
+Fractional seconds match the column's scale. On ClickHouse 26.8 and later, `Date32` results can hold years `0000` to `9999`. From 26.7, `DateTime64` holds `0000` to `9999` at precision 7 or less, `0000` to `4892-10-07` at precision 8, and `1677-09-21` to `2262-04-11` at precision 9. Calling `.run()` returns those dates as stored. Pass timestamp parameters in the same format with `Z` or an offset, since Reylo rejects zoneless timestamps.
 
 ### Unsupported types [#unread-types]
 
@@ -331,7 +331,7 @@ Reylo validates every value before sending the query, preventing silent ClickHou
 - Numbers outside the SQL type's range
 - A `number` past 2^53 - 1 for 64-bit or wider integers, where you must pass a `bigint`
 - Decimals with more digits than the type holds
-- Dates or timestamps outside the type's range (1900 to 2299 for `DateTime64`)
+- Dates or timestamps outside the type's range, including `1970-01-01` to `2149-06-06` for `Date`. Parameters for `Date32` and `DateTime64` stay within `1900-01-01` to `2299-12-31` (to `2262-04-11` for `DateTime64(9)`). Older servers read wider dates as another date without error.
 - Invalid calendar dates like February 30
 - Strings containing unpaired UTF-16 surrogates
 - Named tuples with missing or extra keys

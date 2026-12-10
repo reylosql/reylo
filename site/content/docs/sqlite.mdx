@@ -355,13 +355,33 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value can differ from the same value in a column. A boolean is `1` or `0`. An integer past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Cast it to text to read it exactly.
+Inside JSON, a value can differ from the same value in a column. A boolean is `1` or `0`, and `-0.0` is written as `0.0` on every version. An integer past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Cast it to text to read it exactly:
 
 <Pairs>
 
 - `json_object('a', 1 = 1)` → `{ a: 1 }`
+- `json_object('n', 0.0 * -1)` → `{ n: 0 }`
 - `json_object('n', 9007199254740993)` → `throws TypeError`
 - `json_object('n', cast(9007199254740993 as text))` → `{ n: "9007199254740993" }`
+
+</Pairs>
+
+Before SQLite 3.53.0, a `REAL` is written with 15 significant digits. The largest double then comes back as `Infinity`. That affects `sqlite3` 6.0.1 and `@libsql/client`, which bundle SQLite 3.52.0 and 3.45.1. Both `better-sqlite3` and `node:sqlite` run SQLite 3.53 or later and keep every digit:
+
+<Pairs>
+
+- `json_object('n', 0.1 + 0.2)` → `{ n: 0.3 }`
+
+</Pairs>
+
+**Blobs inside built JSON**
+
+SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'` become `true`, `x'0c'` becomes `{}`, and other bytes write invalid JSON. Reylo refuses a `BLOB` handed to any JSON function at type check. Use `hex(col)` for raw bytes or `json(col)` for a JSONB column:
+
+<Pairs>
+
+- `json_object('b', hex(x'01'))` → `{ b: "01" }`
+- `json_object('b', json(jsonb('{"a":1}')))` → `{ b: { a: 1 } }`
 
 </Pairs>
 
