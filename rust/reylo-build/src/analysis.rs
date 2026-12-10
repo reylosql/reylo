@@ -153,14 +153,21 @@ impl Dialect {
 }
 
 /// The analysis of `sql` and the database it is for, or the message a build shows for it. The
-/// project is the one `dir` is in: the crate's directory for the macro and a build script, the
-/// `.sql` file's for the generator. An entry holds the error the type check gives a Postgres
+/// project is the one `dir` is in: the crate's directory for the macro's inline SQL, and a `.sql`
+/// file's own directory for the generator and a build script. An entry holds the error the type check gives a Postgres
 /// session whose DateStyle is not ISO's, for `.run()` in TypeScript, which reads a date as the
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
 pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
+    analyze_on(dir, dir, sql, None)
+}
+
+/// [`analyze`], with a relative `REYLO_CONFIG` and every path a message names read from `cwd`, on the
+/// database `url` names in place of the project's, whose own is then never read:
+/// `reylo generate rust-sqlx --url`.
+pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let (dialect, mut analysis) = recorded(dir, sql)?;
+    let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
     #[cfg(feature = "postgres")]
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(|d| d["code"].as_u64() != Some(reylo_engine::postgres::DATE_STYLE.into()));
@@ -169,8 +176,8 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
-    let located = locate(dir)?;
+fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+    let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
         // No URL: whichever database the cache holds an analysis of the statement for.
@@ -207,7 +214,7 @@ fn recorded(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 /// provider's short-lived token) runs once in that while, not once per statement.
 const URL_TTL: Duration = Duration::from_secs(300);
 
-/// A crate's project, as the CLI and the loader read it.
+/// A project, as the CLI and the loader read it.
 #[derive(Clone)]
 struct Located {
     /// The directory a relative path resolves against: the project file's, else the crate's.
@@ -220,24 +227,37 @@ struct Located {
     source: String,
     /// What to say where no URL is set.
     missing: String,
+    /// Whether the caller named the URL (`--url`), whose database alone answers: never another's entries.
+    given: bool,
 }
 
 static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new());
 
-/// The project of the crate at `manifest`: `.reylo.yaml` where the crate has one above it, its
+/// The project of the directory `dir`: `.reylo.yaml` where the project has one beside its manifest, its
 /// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
 /// (`reylo_engine::project`).
-fn locate(manifest: &Path) -> Result<Located, String> {
+fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String> {
+    // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
+    // per project, so every directory of one project shares it.
+    let project = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect())?;
+    let key = project.root.clone();
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| m == manifest && at.elapsed() < URL_TTL) {
+    if let Some((_, _, located)) = held.iter().find(|(m, at, _)| *m == key && at.elapsed() < URL_TTL).filter(|_| given.is_none()) {
         return Ok(located.clone());
     }
-    let project = reylo_engine::project::Project::resolve(manifest, std::env::vars().collect())?;
-    let (url, source) = project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source));
+    // A URL the caller names stands in for the project's, which is left unread, so that neither a
+    // command in `direct_url` nor a variable it names can fail.
+    let (url, source) = match given {
+        Some(url) => (Some(url.to_string()), "--url".to_string()),
+        None => project.analysis_url()?.map_or((None, String::new()), |(url, source)| (Some(url), source)),
+    };
     let cache = project.root.join(project.config.dir.as_deref().unwrap_or("reylo")).join(".cache");
-    let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url() };
-    held.retain(|(m, _, _)| m != manifest);
-    held.push((manifest.to_path_buf(), Instant::now(), located.clone()));
+    let located = Located { root: project.root.clone(), cache, url, source, missing: project.missing_url(), given: given.is_some() };
+    if given.is_some() {
+        return Ok(located);
+    }
+    held.retain(|(m, _, _)| *m != key);
+    held.push((key, Instant::now(), located.clone()));
     Ok(located)
 }
 
@@ -263,7 +283,7 @@ pub fn declares_schema(dir: &Path) -> Result<bool, String> {
     Ok(reylo_engine::project::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
 }
 
-fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
+pub(crate) fn home_of(project: &reylo_engine::project::Project) -> PathBuf {
     project.root.join(project.config.dir.as_deref().unwrap_or("reylo"))
 }
 
@@ -300,8 +320,8 @@ fn shell_word(path: &str) -> String {
 /// The files a statement's analysis depends on beside the statement, which a build script names
 /// to Cargo so that a change to one runs it again: the project file, the `.env` files, and the
 /// schema and migrations in the project's `reylo/` directory, each where it exists.
-pub fn watched(dir: &Path) -> Vec<PathBuf> {
-    let Ok(project) = reylo_engine::project::Project::resolve(dir, std::env::vars().collect()) else { return Vec::new() };
+pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let Ok(project) = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect()) else { return Vec::new() };
     let home = home_of(&project);
     let own = [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")];
     project.file.iter().cloned().chain(project.env_files().iter().cloned()).chain(own).filter(|p| p.exists()).collect()
@@ -470,9 +490,11 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str) -> Result<Val
     let server = path.to_string_lossy().to_string();
     // A file that is gone is a database that cannot be reached: the entries are used as they are.
     if !path.exists() {
-        return offline(located, queries, &statement, &server, true, &located.cannot_connect(url, "it does not exist"));
+        return offline(located, queries, &statement, &server, !located.given, &located.cannot_connect(url, "it does not exist"));
     }
-    let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let target = reylo_engine::project::sqlite_target(url, &located.root).map_err(|why| format!("Cannot read the SQLite URL {url}: {why}."))?;
+    let file = reylo_engine::sqlite::ReadableFile::new(&target);
+    let conn = file.open().map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut schema = sqlite_schema(&conn)?;
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
     if let Some(entry) = current(&own, &schema.fingerprint) {

@@ -111,7 +111,7 @@ Applying to postgres://db.example.com/app
 ✓ Applied 1 migration
 ```
 
-## Non-blocking migrations
+## Non-blocking migrations [preview]
 
 Reylo Migrate writes Postgres migrations to avoid long locks on live tables.
 
@@ -145,52 +145,94 @@ create index concurrently orders_email on orders (email);
 
 Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one.
 
-### Split constraints and pre-checks
+### Strict checks and split constraints [#strict-checks]
 
-New `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints on existing tables split across two migrations:
+Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Using `not valid` skips that scan, yet creates a trap: Postgres enforces it on every later `update`, even one that only touches another column:
 
-```sql title="reylo/schema.sql"
-create table orders (
-  id bigint generated always as identity primary key,
-  email text not null,
-  total numeric(10, 2) not null -- [!code --]
-  total numeric(10, 2) not null check (total >= 0) -- [!code ++]
-);
+```sql title="The NOT VALID trap on products (price >= 0, with row (1, 'Free sample', 0))"
+-- NOT VALID skips existing rows during ALTER TABLE
+alter table products add constraint products_price_positive check (price > 0) not valid;
+
+-- an unrelated UPDATE touching only name now fails on the old row
+update products set name = 'Sample' where id = 1;
+-- ERROR:  new row for relation "products" violates check constraint "products_price_positive"
+-- DETAIL:  Failing row contains (1, Sample, 0).
+
+-- VALIDATE fails too, leaving the unvalidated constraint live
+alter table products validate constraint products_price_positive;
+-- ERROR:  check constraint "products_price_positive" of relation "products" is violated by some row
 ```
 
-Write the migrations:
+Tightening an existing check is worse, because file 1 drops the old validated check before validation fails. Reylo splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` changes across two files. For `CHECK` and `SET NOT NULL`, it also prepends a non-blocking row check. Tightening `price numeric not null check (price >= 0)` to `check (price > 0)` writes two migrations:
 
 ```terminal
-$ reylo migrate new check_order_total
-✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
-✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + constraint orders_total_check on orders
+$ reylo migrate new tighten_price
+✓ Wrote reylo/migrations/20261208204530_tighten_price.sql
+✓ Wrote reylo/migrations/20261208204531_tighten_price_2.sql
+  ~ changed constraint products_price_check on products
 ```
 
-The first migration runs a non-blocking row check before adding the constraint `not valid`. The second validates it without blocking writes:
+File 1 checks existing rows without blocking writes before touching the constraint, and file 2 validates it:
 
-```sql title="20261201003839_check_order_total.sql" tab="Add"
+```sql title="20261208204530_tighten_price.sql" tab="File 1"
 do $$
 begin
-  if exists (select 1 from orders where not (total >= 0)) then
-    raise exception 'existing rows in orders violate check constraint "orders_total_check"'
-      using errcode = 'check_violation', schema = 'public', table = 'orders', constraint = 'orders_total_check';
+  if exists (select 1 from products where not (price > 0)) then
+    raise exception 'existing rows in products violate check constraint "products_price_check"'
+      using errcode = 'check_violation', schema = 'public', table = 'products', constraint = 'products_price_check';
   end if;
 end $$;
-alter table orders add constraint orders_total_check check (total >= 0) not valid;
+alter table products drop constraint products_price_check;
+alter table products add constraint products_price_check check (price > 0) not valid;
 ```
 
-```sql title="20261201003840_check_order_total_2.sql" tab="Validate"
-alter table orders validate constraint orders_total_check;
+```sql title="20261208204531_tighten_price_2.sql" tab="File 2"
+alter table products validate constraint products_price_check;
 ```
 
-How split constraints work on Postgres:
+With a `price = 0` row in the table, `reylo migrate deploy` stops on file 1 before touching the catalog. The old check stays intact, unrelated updates keep working, and deploy prints the query to inspect failing rows:
 
-- **Default row pre-check:** The pre-check runs under a read lock, rolling back bad rows before a `NOT VALID` constraint blocks unrelated updates.
-- **Disabling the pre-check:** Pass `--no-strict-checks` or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks) to skip it, and pass `--strict-checks` to re-enable it. Reylo skips it automatically when the same file adds, renames, or retypes the column.
-- **Non-blocking `SET NOT NULL`:** Reylo adds a `NOT VALID` `IS NOT NULL` check first, validates it in the second migration, then sets `NOT NULL` and drops the check.
-- **Live JSON Schema and union checks:** Widen the check first and deploy readers accepting both shapes. Switch writers, backfill old rows, and tighten the check in a later migration.
-- **Constraints that need `--blocking`:** Exclusion constraints and primary keys on nullable columns block writes while reading existing rows, so `new` requires `--blocking`.
+```terminal
+$ reylo migrate deploy
+Applying to postgres://localhost:5432/app
+  ✗ 20261208204530_tighten_price.sql    failed
+
+✗ The migration 20261208204530_tighten_price.sql failed on rows that break products_price_check
+  existing rows in products violate check constraint "products_price_check"
+  Nothing was recorded, so the next deploy runs it again.
+  List the rows that break it:
+    select * from products where not (price > 0);
+  Fix them here, then deploy again:
+    reylo migrate deploy
+```
+
+Running `reylo migrate deploy --dry-run` catches the same row before anything runs. It prints `✗ fails on this database: 1 row breaks products_price_check` with the same `select`.
+
+<Details summary="Why two migration files" id="why-two-files">
+
+- **Separate transactions release the exclusive lock first:** Each migration file runs in one transaction, and Postgres keeps every lock until commit. Putting both statements in one file would hold file 1's `ACCESS EXCLUSIVE` lock across the scan. Splitting lets file 2 validate under `SHARE UPDATE EXCLUSIVE` without blocking writes. On 3-million-row tables, split files blocked writes for 0 ms versus up to a second for single-file changes.
+- **File 2 is still needed after the row check:** A concurrent write between the `select` and `add … not valid` can slip past the pre-check. Until `validate constraint` finishes, Postgres marks the constraint unproven, so a later `set not null` cannot skip its scan.
+
+</Details>
+
+Strict checks also cover `SET NOT NULL`, which Reylo splits through a `not valid` check on `col is distinct from null`. To skip the extra read on a large table you've already checked, pass `--no-strict-checks` or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks):
+
+```terminal
+$ reylo migrate new tighten_price --no-strict-checks
+✓ Wrote reylo/migrations/20261208203627_tighten_price.sql
+✓ Wrote reylo/migrations/20261208203628_tighten_price_2.sql
+  ~ changed constraint products_price_check on products
+
+» Backfill existing rows before add constraint … not valid. Postgres checks it on every row update, even of other columns, and keeps it if validation fails.
+```
+
+Reylo skips the pre-check automatically in three cases:
+
+- **Same-file schema changes:** The file adds, renames, or retypes the column. Reylo also skips when the file changes a referenced function, type, or extension.
+- **Forced row-level security:** The table uses `FORCE ROW LEVEL SECURITY`, which could hide violating rows from the `select`.
+- **Volatile or sequence calls:** The check expression calls a volatile function or a sequence function.
+
+For live JSON Schema or union checks, widen the check first and deploy readers accepting both shapes. Switch writers, backfill old rows, and tighten the check in a later migration. Exclusion constraints block writes while scanning existing rows, so `new` requires `--blocking`.
 
 ### Lock timeouts and retries
 
@@ -558,7 +600,7 @@ Postgres supports seven keys under `migrate.exclude`:
 | `publications` | Publication name (`internal_pub`) |
 | `event_triggers` | Event trigger name (`ddl_audit`) |
 
-## Programmatic API
+## Programmatic API [preview]
 
 Run pending Postgres migrations from application code at startup with `migrate()`.
 
@@ -571,7 +613,7 @@ import postgres from "postgres";
 import { migrate } from "reylo";
 
 // postgres.js 4 or later
-const sql = postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL!);
 await migrate(sql);
 ```
 
@@ -579,7 +621,7 @@ await migrate(sql);
 import pg from "pg";
 import { migrate } from "reylo";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 await migrate(pool);
 ```
 

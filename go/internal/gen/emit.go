@@ -56,6 +56,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 
 	var params []string // "Field Type" lines
 	var args []string
+	argOf := map[string]string{}
 	seen := map[string]string{}
 	for i, prm := range q.desc.Params {
 		field := exported(prm.Name)
@@ -83,6 +84,18 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			arg = fmt.Sprintf("sql.Named(%q, %s)", fmt.Sprintf("p_%d", i+1), arg)
 		}
 		args = append(args, arg)
+		argOf[prm.Name] = arg
+	}
+	if q.desc.Binds != nil {
+		// A parameter written twice on MySQL or SQLite is a ? at each use, bound at each.
+		args = args[:0]
+		for _, name := range q.desc.Binds {
+			arg, ok := argOf[name]
+			if !ok {
+				return nil, fmt.Errorf("the statement binds :%s, which is not one of its parameters", name)
+			}
+			args = append(args, arg)
+		}
 	}
 
 	if card != "none" && len(slots) == 0 {
@@ -293,6 +306,10 @@ func (m *mapper) scan(c column) string {
 		parse = fmt.Sprintf("%s[%s]", reader, base)
 	}
 	switch {
+	case reader == "reyloParseJSON" && base != c.typ:
+		// A JSON value that may be null: SQL's NULL and JSON's null are both nil.
+		m.pkg.uses["reyloScanOrNil"] = true
+		return fmt.Sprintf("reyloScanOrNil(%s, reyloParseJSON[%s])", dst, c.typ)
 	case base != c.typ:
 		m.pkg.uses["reyloScanIntoNull"] = true
 		return fmt.Sprintf("reyloScanIntoNull(%s, %s)", dst, parse)
@@ -307,14 +324,14 @@ func (m *mapper) scan(c column) string {
 }
 
 // reader names the reylo.go function that reads a column's value from what the driver gives, or ""
-// where the driver converts it itself. A JSON document is read with encoding/json on both targets,
-// since pgx gives a document whose content is text as its raw JSON.
+// where the driver converts it itself. A JSON value its schema types is read with encoding/json on
+// both targets, since pgx gives a document whose content is text as its raw JSON.
 func (m *mapper) reader(t *Type, goType string) string {
 	t = valueKind(t)
 	switch {
 	case t == nil:
 		return ""
-	case t.Kind == "json" && t.Content != nil:
+	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
 		return "reyloParseJSON"
 	case m.pkg.target == pgx:
 		return ""
@@ -355,14 +372,14 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		field = use("reyloOrEmpty", field)
 	}
 	switch {
-	case t.Kind == "json" && t.Content == nil && nullable:
+	case t.Kind == "json" && nullable:
 		return use("reyloRawOrNull", field)
-	case t.Kind == "json" && t.Content == nil:
+	case t.Kind == "json":
 		return use("reyloRawArg", field)
-	case (t.Kind == "json" || structured(t)) && nullable:
-		// A document, or a row parameter's fields, which the statement reads as JSON.
+	case structured(t) && nullable:
+		// A row parameter's fields, which the statement reads as JSON.
 		return use("reyloJSONOrNull", field)
-	case t.Kind == "json" || structured(t):
+	case structured(t):
 		return use("reyloJSONArg", field)
 	}
 	if m.pkg.target == pgx {

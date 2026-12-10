@@ -8,7 +8,7 @@ l07_sibling_same_type_array.sql: many () -> { arr: (public.replies{ id: int8?, c
 l08_sibling_same_type_bare.sql: many () -> { c: public.replies{ id: int8, comment_id: int8, body: text(¬NUL) } }
 l09_both_not_lateral.sql: many () -> { j: jsonb?, arr: record?[]? }
 l10_both_lateral.sql: many () -> { j: jsonb?, arr: (public.replies{ id: int8?, comment_id: int8?, body: text(¬NUL)? }?)[]? }
-l11_both_lateral_mixed.sql: many () -> { j: jsonb { id: int8, comment_id: int8, body: text(¬NUL) }, arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
+l11_both_lateral_mixed.sql: many () -> { j: jsonb { id: int64, comment_id: int64, body: string }, arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
 l12_case_lateral.sql: many () -> { arr: (public.replies{ id: int8?, comment_id: int8?, body: text(¬NUL)? }?)[]? }
 l13_coalesce_lateral.sql: many () -> { j: jsonb? }
 l14_case_json_lateral.sql: many () -> { j: jsonb? }

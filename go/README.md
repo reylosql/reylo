@@ -20,7 +20,7 @@ go get -tool github.com/reylosql/reylo/go/cmd/reylo
 
 Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
-The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`.
+The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. Put `.reylo.yaml` and `.env` beside `go.mod`.
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
-A package is written whole, so a path to one `.sql` file writes its whole directory. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
+A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
 
 ## Types
 
@@ -66,13 +66,13 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
-| an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's beside its statement |
+| an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice; a column's elements are pointers where they may be null |
-| JSON the statement builds | a struct per object, read with `encoding/json` |
-| other JSON, and JSON a parameter's schema types | `json.RawMessage` |
+| JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
+| JSON with no schema, and every JSON parameter | `json.RawMessage` |
 
-Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval or a network address as a `string`, a decimal as a `json.Number` on `database/sql`, a float that may be NaN or infinite as `JSONFloat`, which reads Postgres's `"NaN"` and `"Infinity"`, and Postgres's bytea as `JSONBytes`, its `\x` and hex. A `::row(…)` or `::rows(…)` parameter's fields are typed the same way, since it is bound as JSON: a member that may be null is nil for NULL, and a `?` member is nil to leave its key out, so that its column's default applies. On MySQL, where leaving a key out takes a statement written for each call, `go-sql` stops at a `?` member.
+Inside a JSON document a value is the JSON its database writes there: the text of a date, a time, an interval, or a network address as a `string`, a decimal on `database/sql` or a number that may be an integer or a float (such as a SQLite `INTEGER` column, which may hold a `REAL`) as a `json.Number`, a float that may be NaN or infinite as `JSONFloat` (which reads Postgres's `"NaN"` and `"Infinity"`), Postgres's bytea as `JSONBytes` (its `\x` hex), and an enum (including a Postgres enum column) as a `string` type declared beside its statement and named after its key (such as `UserWithPostsRole`). A `::row(…)` or `::rows(…)` parameter's fields are typed the same way, since it is bound as JSON: a member that may be null is nil for NULL, and a `?` member is nil to leave its key out, so that its column's default applies. On MySQL, where leaving a key out takes a statement written for each call, `go-sql` stops at a `?` member.
 
 pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 

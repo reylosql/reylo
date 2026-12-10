@@ -1,19 +1,19 @@
 ---
 title: Usage
-description: Reylo Migrate's workflows, the schema file, schemaless mode, the order migrations run in, and running migrations from code.
+description: Workflows for developing locally, making schema changes, deploying, and configuring your schema and lockfile with Reylo Migrate.
 ---
 
-<p className="dk-subheader">Workflows, the schema file and the order your migrations run in</p>
+<p className="dk-subheader">Day-to-day workflows, schema changes, deployments, and schema modes</p>
 
-Each workflow below is a few commands of the [CLI](/docs/migrate/cli).
+Each workflow below runs through the [CLI](/docs/migrate/cli) or the [programmatic API](#api).
 
 ## Workflows
 
-Every workflow keeps your schema file, migration history and development database in step.
+Core workflows, ordered from everyday development to production deployments and hotfixes.
 
-### Trying a change
+### Developing locally
 
-Push changes to your development database, then write the migration:
+Push edits to your development database while iterating, then write and lock the migration:
 
 ```terminal
 # sync your database with schema.sql (dev only, possibly destructive)
@@ -25,28 +25,39 @@ $ reylo migrate new add_bio
 $ reylo migrate dev
 ```
 
-### Dropping and renaming
-
-A drop, or a rename Reylo Migrate can't be sure of, is refused until you [name it](#disambiguation):
+Destructive or ambiguous pushes ask for confirmation, or accept every change at once with `--force`:
 
 ```terminal
-# drop a column, and its data
-$ reylo migrate new drop_bio --drop users.bio
+$ reylo db push
+✗ This push drops the column users.nick and its data
+  To drop it:
+    reylo db push --drop users.nick
+  Accept all destructive changes:
+    reylo db push --force
 
-# rename a column whose type changes too, keeping its rows
-$ reylo migrate new rename_bio --rename users.bio=about
+Nothing was changed.
 ```
 
-### Changing a large table
+With `--force`, an ambiguous column change becomes a rename when both types share a kind, such as two numbers. Otherwise it's dropped. A push never asks for `--blocking`.
 
-A change that blocks writes to a table while it reads every row is refused until you accept it:
+### Deploying
+
+Try the deploy, run it, then confirm it:
 
 ```terminal
-# a column's new type copies its table, on Postgres and MySQL
-$ reylo migrate new widen_amount --blocking
+# in CI, before you deploy: on shadow databases, running nothing
+$ reylo migrate deploy --dry-run
+
+# when you deploy
+$ reylo migrate deploy
+
+# after: exits 1 unless the database has run every migration
+$ reylo migrate status
 ```
 
-On a large table, the app's writes wait for as long as that takes. To avoid copying the table, add a column, fill it in batches, and swap the two across separate migrations.
+Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
+
+Your old code keeps serving while the deploy runs. Drop a column only once no running code reads it. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration instead of editing deployed files.
 
 ### Switching branches
 
@@ -66,36 +77,7 @@ Applying to postgres://localhost:5432/app
 $ reylo migrate dev
 ```
 
-### Deploying
-
-Try the deploy, run it, then confirm it:
-
-```terminal
-# in CI, before you deploy: on shadow databases, running nothing
-$ reylo migrate deploy --dry-run
-
-# when you deploy
-$ reylo migrate deploy
-
-# after: exits 1 unless the database has run every migration
-$ reylo migrate status
-```
-
-Run the deploy before your new code goes live. On Postgres, MySQL, and SQL Server, two deploys at once take turns. So each instance of your app can instead run [`migrate()`](#api) as it starts. On [Aurora DSQL](/docs/aurora-dsql#migrations), a second deploy is refused rather than waiting. On [Turso Cloud](/docs/turso#migrations), deploys on one machine wait, while a deploy from another machine is refused. On a rollback, an older release warns and runs nothing instead of failing to start. Queries that read what newer migrations changed fail when they run.
-
-Your old code keeps serving while the deploy runs, and after one that fails. So drop a column only once no running code reads it.
-
-### Undoing a deployed migration
-
-Never drop, edit or reorder a migration that has been deployed. Revert the change in `reylo/schema.sql` and write a new migration that undoes it:
-
-```terminal
-# revert the change in reylo/schema.sql, then write and lock the undo migration
-$ reylo migrate new undo_add_bio
-$ reylo migrate dev
-```
-
-### Starting over
+### Resetting the database
 
 Rebuild your development database from your migrations, or empty it:
 
@@ -105,6 +87,118 @@ $ reylo db reset
 
 # keep the schema, delete every row, and load your seed
 $ reylo db wipe && reylo run --file seed.sql
+```
+
+### Running migrations from code [#api]
+
+Run your migrations from code:
+
+```ts title="server.ts"<Rust> tab="TypeScript"</Rust>
+import { migrate } from "reylo";
+
+// reylo migrate deploy, in this directory, on direct_url's database
+const ran = await migrate();
+```
+
+<Rust>
+
+```rust title="src/main.rs" tab="Rust"
+let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+
+// reylo migrate deploy, on the pool's database
+let ran = reylo::migrate!().run(&pool).await?;
+```
+
+</Rust>
+
+It resolves to the names of the migrations it ran, and rejects with the deploy's problems. Pass `url` for another database:
+
+```ts
+await migrate({ url: process.env.PRODUCTION_URL });
+```
+
+Pass your app's own client, and the migrations run on it, without the command line in your install:
+
+```ts tab="postgres.js"
+// postgres.js 4 or later
+const sql = postgres(process.env.DATABASE_URL!);
+await migrate(sql);
+```
+
+```ts tab="pg"
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+await migrate(pool);
+```
+
+```ts tab="mysql2"
+const pool = mysql.createPool(process.env.DATABASE_URL!);
+await migrate(pool);
+```
+
+```ts tab="SQLite"
+// Turso's own engine, better-sqlite3, node:sqlite or bun:sqlite
+const db = await connect("app.db");
+await migrate(db);
+```
+
+How `migrate()` runs:
+
+- **WebAssembly engine:** Passing a client runs the same deploy as the CLI in WebAssembly for Node, Bun, and Deno ([Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api)). Connect directly on Postgres and MySQL, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting, and a run through any other that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
+- **Bundled vs. on-disk migrations:** Reylo's Vite, Rollup, Rolldown, esbuild, Next.js (`withReylo`), webpack, and Rspack plugins bundle your migrations when you pass a client. Unbundled setups, externalized `reylo`, and `migrate()` / `migrate({ url })` read `reylo/` or [`dir`](/docs/configuration#dir) from disk at run time across all dialects, including SQL Server (preview).
+
+Calling `migrate()` or `migrate({ url })` spawns the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to point elsewhere:
+
+```sh
+REYLO_CONFIG=/srv/app/.reylo.yaml       # the project file; dir is relative to it
+REYLO_ENGINE_PATH=/opt/reylo/bin/reylo  # the reylo executable, instead of the platform package
+```
+
+<Rust>
+In Rust, `.run()` returns the same names, or an error with the deploy's problems. Its `.applied()` lists the migrations that ran before one failed. The macro compiles your migrations into the crate, so the app runs the migrations it was built with. To check the database without changing it, call `.status()`:
+
+```rust
+let status = reylo::migrate!().status(&pool).await?;
+if !status.is_current() {
+    eprintln!("{status}");
+}
+```
+
+A run holds a session, so connect this pool directly, never through a transaction pooler. Known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
+
+The crate compiles again when a migration, the lock or `reylo/schema.sql` changes. The lock lists each new migration, so without one, have a build script watch the directory:
+
+```rust title="build.rs"
+fn main() {
+    println!("cargo:rerun-if-changed=reylo/migrations");
+}
+```
+</Rust>
+
+A [Cloudflare Durable Object](/docs/durable-objects#migrations) runs its migrations on itself, from its constructor.
+
+### Moving from another tool
+
+Start from a database your old tool migrated, then record the baseline on every other database:
+
+```terminal
+# write schema.sql and init.sql from your development database
+$ reylo migrate init
+
+# record init.sql as run on production, running nothing
+$ reylo migrate history push --url $PROD_URL
+```
+
+Reylo leaves the old tool's history table out of both files and every comparison. Drop it once nothing reads it:
+
+```sql tab="Prisma Migrate"
+drop table if exists _prisma_migrations;
+```
+
+```sql tab="Drizzle Kit"
+drop table if exists drizzle.__drizzle_migrations;
+
+-- where nothing else is in the drizzle schema
+drop schema if exists drizzle;
 ```
 
 ### Adopting a hotfix
@@ -133,141 +227,11 @@ $ reylo migrate deploy --url $PROD_URL
 
 It moves yours past no migration that changes data. Past one, it refuses and says to undo your change on production, then deploy. It prints the undo where it can run it safely. A server that ran them before yours, such as staging, takes your change too. Its deploy refusal gives the commands.
 
-### Moving from another tool
+## Schema changes
 
-Start from a database your old tool migrated, then record the baseline on every other database:
+How Reylo Migrate handles drops, renames, blocking changes, and table rebuilds.
 
-```terminal
-# write schema.sql and init.sql from your development database
-$ reylo migrate init
-
-# record init.sql as run on production, running nothing
-$ reylo migrate history push --url $PROD_URL
-```
-
-Reylo leaves the old tool's history table out of both files and every comparison. Drop it once nothing reads it:
-
-```sql tab="Prisma Migrate"
-drop table if exists _prisma_migrations;
-```
-
-```sql tab="Drizzle Kit"
-drop table if exists drizzle.__drizzle_migrations;
-
--- where nothing else is in the drizzle schema
-drop schema if exists drizzle;
-```
-
-### Sharing a database
-
-On Postgres, Reylo Migrate owns only the schemas your migrations populate. Give your project its own schema when sharing a database or shipping migrations into a customer's database:
-
-```sql title="reylo/schema.sql"
-create schema app;
-
-create table app.repos (
-  id bigint primary key,
-  name text not null
-);
-```
-
-Running `reylo migrate dev` or `reylo migrate lock` records `schemas: [app]` in `reylo/reylo.lock`. When the first migration creates `app`, the history table lives at `app.__reylo_migrations`, letting multiple Reylo projects share one database.
-
-To adopt one schema on a shared database, or move an existing project out of `public`:
-
-```terminal
-# read one schema (and any schema it refers to) into schema.sql, init.sql, and the lock
-$ reylo migrate init --schema shop
-
-# move an existing project out of public after qualifying tables as app.<name> in schema.sql
-$ reylo migrate new move_to_app
-```
-
-Moving tables out of `public` generates `set schema` statements that keep your rows and sequences:
-
-```sql
-create schema app;
-alter table events set schema app;
-```
-
-The move works for existing databases, though new installs replay earlier migrations in `public` and keep history there. Once every database has moved, squash into one migration creating `app`, for example with `reylo migrate init`. Then run `reylo migrate history push` on each deployed database to record over its old history.
-
-How schema ownership behaves on Postgres:
-
-- **Extensions don't claim a schema.** Tables and views claim their schema, as do types and routines. Installing an extension with `with schema public` leaves `public` to other apps.
-- **Owned schemas stay strict.** A hand-made change inside your schema is refused by `status` and `deploy`.
-- **Shared schemas are refused.** Adding a first object to a schema holding another app's tables is refused at deploy. Put it in your own schema instead.
-- **External dependencies block drops.** Dry runs fail and name any external view, foreign key, or other object depending on what a migration drops. At deploy, Reylo names it and rolls back even `cascade` drops, recording nothing so the next deploy retries.
-- **Supabase platform tables.** On `auth.users` or `storage.objects`, Reylo compares and deploys triggers and policies that call your functions or read your tables. When your project owns `public`, triggers and policies using only Supabase objects like `using (bucket_id = 'avatars')` count too. Everything else there, including other apps' triggers and policies, is left alone.
-- **Development commands keep the whole database.** Scoping applies to commands that reach a deployed database. In development, `migrate dev` still refuses hand-made tables in any schema, and `db reset` drops every non-platform object.
-- **Lock-free mode and other dialects.** Without `reylo.lock`, Reylo Migrate owns the whole database. Other dialects don't scope by schema.
-
-A dry run catches another app's view before deploy:
-
-```terminal
-$ reylo migrate deploy --dry-run
-✓ This database matches its migrations
-✓ The migrations match reylo/schema.sql
-✓ Tested 1 pending migration:
-    · 20261208093945_drop_name.sql
-      ! drops app.repos.name, which holds no value on this database
-      ✗ drops app.repos.name, which view acme.recent depends on, so the deploy would fail
-
-✗ The deploy would reach objects its migrations didn't make
-  Change them so they no longer depend on what it drops, then try again:
-    reylo migrate deploy --dry-run --url <url>
-```
-
-## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
-
-Declare your schema in plain SQL, using every feature your database supports:
-
-| Database | Tracked objects |
-| --- | --- |
-| [Postgres](/docs/migrate/postgres#schema-schemasql) | Tables, constraints, exclusion constraints, partial and expression indexes, generated and identity columns, views, materialized views, triggers, event triggers, routines, enums, domains, composite and range types, partitions, RLS policies, grants, comments, extensions, and publications |
-| [MySQL](/docs/migrate/mysql#schema-schemasql) | Tables, `CHECK` constraints, table options, generated columns, indexes, views, triggers, functions, procedures, events, `ENUM` and `SET`, partitions, grants, and comments |
-| [SQLite](/docs/migrate/sqlite#schema-schemasql) | Tables, `STRICT` and `WITHOUT ROWID` options, constraints, generated columns, partial and expression indexes, views, triggers, and virtual tables |
-
-Editing any tracked object in `schema.sql` generates its migration:
-
-```sql title="schema.sql"
-create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
-create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null); -- [!code ++]
-```
-
-It writes this migration:
-
-```sql title="20261106120000_writers_read.sql"
-drop policy docs_read on docs;
-create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null);
-```
-
-Roles and server accounts belong to the server, so create them outside `schema.sql`.
-
-## Schema from a command
-
-Set [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml` to read your desired schema from a command instead of `reylo/schema.sql`:
-
-```yaml title=".reylo.yaml"
-migrate:
-  schema: $(npx drizzle-kit export)
-```
-
-Combine hand-written SQL with generated files:
-
-```yaml title=".reylo.yaml"
-migrate:
-  # a hand-written file plus one a generator writes
-  schema: $(cat schema/tables.sql schema/melange.generated.sql)
-```
-
-Reylo treats the output as your whole desired schema, so anything missing is planned as a drop. It reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
-
-## Disambiguation
-
-Some changes to `schema.sql` read two ways, such as a drop or a rename. Reylo Migrate asks which you mean, and you answer with a flag.
-
-### Drops
+### Dropping a column or table [#drops]
 
 Dropping a table or column is refused until you name it:
 
@@ -307,7 +271,7 @@ $ reylo migrate new drop_tags --drop tags
   ! drops table tags and its rows
 ```
 
-### Column renames
+### Renaming a column [#column-renames]
 
 A column replaced by one just like it is a rename, which keeps its rows:
 
@@ -412,7 +376,66 @@ $ reylo migrate new tidy_columns --rename posts.title=heading --drop users.bio
   ! drops column users.bio and its data
 ```
 
-### Table renames
+### Adding indexes and constraints [#indexes-and-constraints]
+
+How Reylo Migrate handles new indexes and constraints depends on the database:
+
+- **Postgres:** Builds new and changed indexes with [`concurrently`](/docs/migrate/postgres#concurrent-indexes). Splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` constraints across two files. For `CHECK` and `SET NOT NULL`, Reylo prepends a [strict row pre-check](/docs/migrate/postgres#strict-checks). Exclusion constraints require `--blocking`.
+- **MySQL:** Adding a foreign key to an existing table blocks writes during the row scan. Running `new` requires `--blocking` ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)).
+- **SQLite:** Constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
+
+### Changing a column's type [#type-changes]
+
+A type change that loses values is refused until you name the column with `--drop`:
+
+```sql title="schema.sql"
+create table events (
+  id integer primary key,
+  starts_at timestamptz not null, -- [!code --]
+  price numeric(10, 2) -- [!code --]
+  starts_at date not null, -- [!code ++]
+  price numeric(10, 0) -- [!code ++]
+);
+```
+
+Each loss names its flag, and the last gives one command for all of them:
+
+```terminal
+$ reylo migrate new dates_only
+✗ Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
+  Accept this change:
+    --drop events.price
+
+✗ Column events.starts_at changes from timestamp with time zone to date, which keeps only the date
+  Accept this change:
+    --drop events.starts_at
+  It also rewrites events, copying every row while it blocks reads and writes to it.
+  Accept all changes:
+    reylo migrate new dates_only \
+      --drop events.price,events.starts_at \
+      --blocking
+
+Nothing was changed.
+```
+
+Run it:
+
+```terminal
+$ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
+✓ Wrote reylo/migrations/20261104150000_dates_only.sql
+  ~ changed column events.price
+  ~ changed column events.starts_at
+
+  ! rewrites events, copying every row while it blocks reads and writes to it
+  ! changes column events.price from numeric(10,2) to numeric(10,0), which rounds to whole numbers
+  ! changes column events.starts_at from timestamp with time zone to date, which keeps only the date
+```
+
+A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
+
+Changing between Postgres types with no cast (like `integer` to `interval`) is refused too. Without a cast, values convert through text. One enum to another still converts by label.
+
+### Renaming a table [#table-renames]
 
 A table replaced by one with the same columns is a rename:
 
@@ -482,82 +505,9 @@ $ reylo migrate new invoices --drop invoices.note --rename orders=invoices
   ! drops column invoices.note and its data
 ```
 
-### Indexes and constraints
+### Rewriting a large table [#table-rewrites]
 
-On Postgres, no new index or constraint blocks writes while it reads the table.
-
-An index is built concurrently:
-
-```sql title="schema.sql"
-create table orders (
-  id bigint generated always as identity primary key,
-  email text not null,
-  total numeric(10, 2) not null
-);
-
-create index orders_email on orders (email); -- [!code ++]
-```
-
-Write its migration:
-
-```terminal
-$ reylo migrate new index_order_email
-✓ Wrote reylo/migrations/20261201003835_index_order_email.sql
-  + added index orders_email on orders
-```
-
-The migration builds it with `concurrently`:
-
-```sql title="20261201003835_index_order_email.sql"
-create index concurrently orders_email on orders (email);
-```
-
-A constraint is added unvalidated, then validated in a migration of its own:
-
-```sql title="schema.sql"
-create table orders (
-  id bigint generated always as identity primary key,
-  email text not null,
-  total numeric(10, 2) not null -- [!code --]
-  total numeric(10, 2) not null check (total >= 0) -- [!code ++]
-);
-```
-
-Write its migrations:
-
-```terminal
-$ reylo migrate new check_order_total
-✓ Wrote reylo/migrations/20261201003839_check_order_total.sql
-✓ Wrote reylo/migrations/20261201003840_check_order_total_2.sql
-  + added constraint orders_total_check on orders
-```
-
-The first checks existing rows without blocking writes before adding the check, and the second validates it:
-
-```sql title="20261201003839_check_order_total.sql" tab="Add"
-do $$
-begin
-  if exists (select 1 from orders where not (total >= 0)) then
-    raise exception 'existing rows in orders violate check constraint "orders_total_check"'
-      using errcode = 'check_violation', schema = 'public', table = 'orders', constraint = 'orders_total_check';
-  end if;
-end $$;
-alter table orders add constraint orders_total_check check (total >= 0) not valid;
-```
-
-```sql title="20261201003840_check_order_total_2.sql" tab="Validate"
-alter table orders validate constraint orders_total_check;
-```
-
-The pre-check runs first under a read lock, rolling back bad rows before a `NOT VALID` check blocks unrelated updates. Reylo skips it when the same file adds, renames or retypes the column, or under `--no-strict-checks` and `migrate.strict_checks: false`. For live JSON Schema or union changes, widen the check first and deploy readers accepting both shapes. Switch writers to the new shape, backfill old rows and tighten the check in a later migration.
-
-On Postgres, a few constraints need `--blocking` on an existing table, such as an exclusion constraint. Postgres blocks writes while it reads every row to add one.
-
-On MySQL, a foreign key added to an existing table needs `--blocking`. MySQL blocks writes to the table while it reads every row ([MySQL locks and copies](/docs/migrate/mysql#locks-table-copies-and-ddl-commits)). On SQLite, constraint and schema edits trigger foreign-key-safe [table rebuilds](/docs/migrate/sqlite#table-rebuilds).
-
-### Table rewrites
-
-On Postgres and MySQL, a change that copies a table while it blocks writes is refused until you accept it with `--blocking`:
+On Postgres and MySQL, any change that copies a table while blocking writes requires `--blocking`:
 
 ```sql title="schema.sql"
 create table payments (
@@ -586,58 +536,9 @@ $ reylo migrate new widen_amount --blocking
   ! rewrites payments, copying every row while it blocks reads and writes to it
 ```
 
-### Type changes
+On a large table, writes wait for as long as the copy takes. To avoid copying the table, add a new column and backfill it in batches. Swap the two in a later migration.
 
-A type change that loses values is refused until you name the column with `--drop`:
-
-```sql title="schema.sql"
-create table events (
-  id integer primary key,
-  starts_at timestamptz not null, -- [!code --]
-  price numeric(10, 2) -- [!code --]
-  starts_at date not null, -- [!code ++]
-  price numeric(10, 0) -- [!code ++]
-);
-```
-
-Each loss names its flag, and the last gives one command for all of them:
-
-```terminal
-$ reylo migrate new dates_only
-✗ Column events.price changes from numeric(10,2) to numeric(10,0), which rounds to whole numbers
-  Accept this change:
-    --drop events.price
-
-✗ Column events.starts_at changes from timestamp with time zone to date, which keeps only the date
-  Accept this change:
-    --drop events.starts_at
-  It also rewrites events, copying every row while it blocks reads and writes to it.
-  Accept all changes:
-    reylo migrate new dates_only \
-      --drop events.price,events.starts_at \
-      --blocking
-
-Nothing was changed.
-```
-
-Run it:
-
-```terminal
-$ reylo migrate new dates_only --drop events.price,events.starts_at --blocking
-✓ Wrote reylo/migrations/20261104150000_dates_only.sql
-  ~ changed column events.price
-  ~ changed column events.starts_at
-
-  ! rewrites events, copying every row while it blocks reads and writes to it
-  ! changes column events.price from numeric(10,2) to numeric(10,0), which rounds to whole numbers
-  ! changes column events.starts_at from timestamp with time zone to date, which keeps only the date
-```
-
-A change that fails on an existing value, such as a shorter `varchar`, isn't asked about. The migration fails on that row instead. On SQLite, only a change from text to a number loses values.
-
-Changing between Postgres types with no cast (like `integer` to `interval`) is refused too. Without a cast, values convert through text. One enum to another still converts by label.
-
-### Partitioned tables
+### Partitioning a table [#partitioned-tables]
 
 Postgres can't partition a table in place:
 
@@ -687,24 +588,72 @@ drop table users_rows; -- [!code ++]
 
 The same goes for a partitioned table made plain, and a changed partition key.
 
-### Pushes
+## Schema and lockfile
 
-A push asks the same questions, and takes `--force` for every one at once:
+How Reylo Migrate reads your schema and tracks migration order, plus opt-in modes without `schema.sql` or `reylo.lock`.
 
-```terminal
-$ reylo db push
-✗ This push drops the column users.nick and its data
-  To drop it:
-    reylo db push --drop users.nick
-  Accept all destructive changes:
-    reylo db push --force
+### Declaring your schema [#schema-schemasql]
 
-Nothing was changed.
+Declare your schema in `reylo/schema.sql`, using every feature your database supports:
+
+| Database | Tracked objects |
+| --- | --- |
+| [Postgres](/docs/migrate/postgres#schema-schemasql) | Tables, constraints, exclusion constraints, partial and expression indexes, generated and identity columns, views, materialized views, triggers, event triggers, routines, enums, domains, composite and range types, partitions, RLS policies, grants, comments, extensions, and publications |
+| [MySQL](/docs/migrate/mysql#schema-schemasql) | Tables, `CHECK` constraints, table options, generated columns, indexes, views, triggers, functions, procedures, events, `ENUM` and `SET`, partitions, grants, and comments |
+| [SQLite](/docs/migrate/sqlite#schema-schemasql) | Tables, `STRICT` and `WITHOUT ROWID` options, constraints, generated columns, partial and expression indexes, views, triggers, and virtual tables |
+
+Editing any tracked object in `schema.sql` generates its migration:
+
+```sql title="schema.sql"
+create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
+create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null); -- [!code ++]
 ```
 
-With `--force`, an ambiguous column change becomes a rename when both types share a kind, such as two numbers. Otherwise it's dropped. A push never asks for `--blocking`.
+It writes this migration:
 
-## Schemaless mode
+```sql title="20261106120000_writers_read.sql"
+drop policy docs_read on docs;
+create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null);
+```
+
+Roles and server accounts belong to the server, so create them outside `schema.sql`.
+
+### Ordering with a lockfile [#ordering]
+
+The lockfile `reylo/reylo.lock` lists your migrations in order, each with a checksum chained to the one before. A migration it doesn't list yet is a draft, free to edit:
+
+```yaml title="reylo.lock"
+version: 1
+schema: c7bf681b
+migrations:
+  - name: 20261104120000_users.sql
+    checksum: c86e9de4
+  - name: 20261104140347_add_bio.sql
+    checksum: 78ad08c0
+```
+
+Two branches that each add a migration conflict on the lock in git. Keep main's lines, then run `reylo migrate dev` to add yours after them.
+
+### Using a generated schema [preview]
+
+Set [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml` to read your desired schema from a command instead of `reylo/schema.sql`:
+
+```yaml title=".reylo.yaml"
+migrate:
+  schema: $(npx drizzle-kit export)
+```
+
+Combine hand-written SQL with generated files:
+
+```yaml title=".reylo.yaml"
+migrate:
+  # a hand-written file plus one a generator writes
+  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+```
+
+Reylo treats the output as your whole desired schema, so anything missing is planned as a drop. It reads the output in memory without writing a file, and refuses a `schema.sql` beside the key. The lockfile checksums the command's output just like `schema.sql`. Running `reylo migrate deploy` never runs the command, though `deploy --dry-run` in CI does.
+
+### Working without a schema file [#schemaless-mode]
 
 Delete `schema.sql`, and your migrations are your schema.
 
@@ -734,30 +683,7 @@ What changes:
 
 You lose the one file that shows your whole schema.
 
-## Ordering <code className="dk-aside">reylo.lock</code> [#ordering]
-
-Your migrations run in one order: the lockfile's, or their names'.
-
-### Lockfile
-
-The lockfile lists your migrations in order, each with a checksum chained to the one before. A migration it doesn't list yet is a draft, free to edit:
-
-```yaml title="reylo.lock"
-version: 2
-schema: c7bf681b
-schemas: [public]
-migrations:
-  - name: 20261104120000_users.sql
-    checksum: c86e9de4
-  - name: 20261104140347_add_bio.sql
-    checksum: 78ad08c0
-```
-
-On Postgres, `schemas:` records the schemas your migrations own for [sharing a database](#sharing-a-database). Other dialects omit it and stay `version: 1`.
-
-Two branches that each add a migration conflict on the lock in git. Keep main's lines, then run `reylo migrate dev` to add yours after them.
-
-### Lock-free mode
+### Working without a lockfile [#lock-free-mode]
 
 Delete `reylo.lock`, and your migrations run in name order.
 
@@ -798,92 +724,7 @@ You give up:
 
 - **The same data everywhere.** No check can show that data written in two orders matches.
 - **Checksums.** A migration edited before any database ran it goes unseen.
-- **Scoped schemas on Postgres.** Without a lock, Reylo Migrate owns every schema in the database.
 
 Only a missing lock turns it on. A `reylo.lock` that is there and can't be read is refused by every command.
 
 To turn the lock back on, run `reylo migrate lock`.
-
-## API
-
-Run your migrations from code:
-
-```ts title="server.ts"<Rust> tab="TypeScript"</Rust>
-import { migrate } from "reylo";
-
-// reylo migrate deploy, in this directory, on direct_url's database
-const ran = await migrate();
-```
-
-<Rust>
-```rust title="src/main.rs" tab="Rust"
-let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
-
-// reylo migrate deploy, on the pool's database
-let ran = reylo::migrate!().run(&pool).await?;
-```
-</Rust>
-
-It resolves to the names of the migrations it ran, and rejects with the deploy's problems. Pass `url` for another database:
-
-```ts
-await migrate({ url: process.env.PRODUCTION_URL });
-```
-
-Pass your app's own client, and the migrations run on it, without the command line in your install:
-
-```ts tab="postgres.js"
-// postgres.js 4 or later
-const sql = postgres(process.env.DATABASE_URL!);
-await migrate(sql);
-```
-
-```ts tab="pg"
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-await migrate(pool);
-```
-
-```ts tab="mysql2"
-const pool = mysql.createPool(process.env.DATABASE_URL!);
-await migrate(pool);
-```
-
-```ts tab="SQLite"
-// Turso's own engine, better-sqlite3, node:sqlite or bun:sqlite
-const db = await connect("app.db");
-await migrate(db);
-```
-
-It's the same deploy the command line runs, built to WebAssembly for Node, Bun, and Deno, supporting [Postgres](/docs/migrate/postgres#programmatic-api), [MySQL](/docs/migrate/mysql#programmatic-api), and [SQLite](/docs/migrate/sqlite#programmatic-api) clients. On Postgres and MySQL a run holds a session, so connect directly, never through a transaction pooler. On Postgres, known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-
-Reylo's Vite, Rollup, Rolldown, and esbuild plugins bundle your migrations when you pass a connection to `migrate`. Next.js's `withReylo` does too, along with `rule()` from `reylo/webpack` on webpack and Rspack. Calling `migrate()` or `migrate({ url })` always reads `reylo/` or [`dir`](/docs/configuration#dir) at run time. So do unbundled setups and configs that keep `reylo` external: ship that directory and start from the project root. This applies to Postgres, MySQL, SQLite, and SQL Server (in preview) alike.
-
-Calling `migrate()` or `migrate({ url })` runs the `reylo` CLI, so keep `reylo` and its `@reylosql/engine-<platform>` package installed beside your bundle. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to locate the project file or `reylo` executable elsewhere:
-
-```sh
-REYLO_CONFIG=/srv/app/.reylo.yaml       # the project file; dir is relative to it
-REYLO_ENGINE_PATH=/opt/reylo/bin/reylo  # the reylo executable, instead of the platform package
-```
-
-<Rust>
-In Rust, `.run()` returns the same names, or an error with the deploy's problems. Its `.applied()` lists the migrations that ran before one failed. The macro compiles your migrations into the crate, so the app runs the migrations it was built with. To check the database without changing it, call `.status()`:
-
-```rust
-let status = reylo::migrate!().status(&pool).await?;
-if !status.is_current() {
-    eprintln!("{status}");
-}
-```
-
-A run holds a session, so connect this pool directly, never through a transaction pooler. Known transaction poolers (Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler`) are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-
-The crate compiles again when a migration, the lock or `reylo/schema.sql` changes. The lock lists each new migration, so without one, have a build script watch the directory:
-
-```rust title="build.rs"
-fn main() {
-    println!("cargo:rerun-if-changed=reylo/migrations");
-}
-```
-</Rust>
-
-A [Cloudflare Durable Object](/docs/durable-objects#migrations) runs its migrations on itself, from its constructor.

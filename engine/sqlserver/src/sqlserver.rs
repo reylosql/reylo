@@ -55,7 +55,10 @@ type Deduced = Vec<Option<Described>>;
 
 /// The analysis of a statement, its structured parameters refused first ([`crate::structured`]).
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+    // The server deduces each use of a parameter on its own ([`UNDECLARED`]).
+    crate::uses::analyze(sql, Dialect::Sqlserver, host, crate::uses::Typing::Apart, &|sql| {
+        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+    })
 }
 
 fn whole(sql: &str, message: String, code: u32, server_code: Option<String>) -> Diagnostic {
@@ -73,18 +76,6 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Err(e) => return Some(crate::analysis::bare(sql, &no_lexed(), Dialect::Sqlserver, vec![Diagnostic { message: e.message, start: e.offset, length: 1, code: 1, server_code: None }])),
     };
     let refuse = |d: Vec<Diagnostic>| Some(crate::analysis::bare(sql, &lexed, Dialect::Sqlserver, d));
-    // A batch reads a value twice through a variable, which the parameter's one use declares.
-    let repeated: Vec<Diagnostic> = crate::analysis::repeated(sql, &lexed)
-        .into_iter()
-        .map(|mut d| {
-            let written = &sql[d.start..d.start + d.length];
-            d.message = format!("The parameter {written} appears more than once; use each parameter once, and to read it twice, read it into a variable first, as in: declare @v <type> = {written}");
-            d
-        })
-        .collect();
-    if !repeated.is_empty() {
-        return refuse(repeated);
-    }
     if let Some(at) = go_line(sql, &lexed) {
         return refuse(vec![Diagnostic { message: GO.into(), start: at, length: 2, code: 10, server_code: None }]);
     }
@@ -119,7 +110,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Vec::new()
     } else {
         let collation = host.query(DATABASE_COLLATION, Vec::new(), Scope::Session);
-        let undeclared = host.query(UNDECLARED, vec![json!(rewritten.sql)], Scope::Statement);
+        let undeclared = host.query(UNDECLARED, vec![json!(each_use_apart(&rewritten, &lexed))], Scope::Statement);
         let collation = collation?.ok().and_then(|rows| rows.first()?.first().and_then(as_str).map(String::from));
         match undeclared? {
             Ok(rows) => deduced(&rows, rewritten.order.len(), collation.as_deref()),
@@ -252,6 +243,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: None,
         value: false,
         rewritten,
         sql_mode: None,
@@ -303,6 +295,25 @@ fn undescribed(code: &str) -> Option<&'static str> {
 /// types (11506).
 fn cannot_deduce(code: &Option<String>) -> bool {
     matches!(code.as_deref(), Some("11502" | "11503" | "11506"))
+}
+
+/// The statement as the server deduces its parameters' types: it refuses a name written twice
+/// (11508), so each use of a parameter after its first is a parameter of its own there, numbered
+/// past the statement's. The first use's type is the parameter's, and the analysis holds the
+/// others to it ([`crate::uses`]).
+fn each_use_apart(rewritten: &lex::Rewritten, lexed: &Lexed) -> String {
+    let (mut out, mut last, mut next) = (String::with_capacity(rewritten.sql.len()), 0, rewritten.order.len() + 1);
+    for (k, &(_, _, start, end)) in rewritten.spans.iter().enumerate() {
+        if !lexed.placeholders[..k].iter().any(|p| p.name == lexed.placeholders[k].name) {
+            continue;
+        }
+        out.push_str(&rewritten.sql[last..start]);
+        out.push_str(&format!("@p_{next}"));
+        next += 1;
+        last = end;
+    }
+    out.push_str(&rewritten.sql[last..]);
+    out
 }
 
 /// Each parameter's deduced type, in binding order, by the name the rewrite gave it (`@p_1`).

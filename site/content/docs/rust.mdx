@@ -329,10 +329,10 @@ let author = row.author.0;
 A JSON column a JSON Schema `CHECK` holds is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
-- An integer is an `i64`. Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
+- An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
 
-Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal inside built JSON fails to compile because no Rust float represents it exactly. Cast it to text inside the JSON instead.
+A JSON number that may be an integer or a float becomes `serde_json::Number`, keeping whichever was written. Examples include SQLite `BIGINT` columns (which may hold a `REAL`) and `sum()`. Any other JSON becomes `serde_json::Value`, including unions like string-or-number. A decimal inside built JSON fails to compile because no Rust float represents it exactly. That holds even when narrowed to listed values or beside Postgres's `"NaN"` text. Cast it to text inside the JSON instead.
 
 ### Errors
 
@@ -370,7 +370,7 @@ error[E0560]: struct `Params` has no field named `user_id`
 Reylo can write every query's module to one file instead.
 
 ```sh
-reylo generate rust-sqlx --out src/queries.rs
+reylo generate -g rust-sqlx --out src/queries.rs
 ```
 
 It writes what `#[reylo::query]` would for each `.sql` file of the crate: `Query`, `Row` and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
@@ -399,8 +399,8 @@ The crate compiles the file as any other Rust: no proc macro, and no database wh
 Name the files or folders to read, or a glob in quotes:
 
 ```sh
-reylo generate rust-sqlx src/queries src/reports --out src/queries.rs
-reylo generate rust-sqlx 'src/**/*.sql' --out src/queries.rs
+reylo generate src/queries src/reports -g rust-sqlx --out src/queries.rs
+reylo generate 'src/**/*.sql' -g rust-sqlx --out src/queries.rs
 ```
 
 If you omit input paths, it reads every `.sql` file under `src/` from the nearest `Cargo.toml`. At a workspace root, it reads every member's.
@@ -410,7 +410,7 @@ If you omit input paths, it reads every `.sql` file under `src/` from the neares
 A module is named after its file in snake_case, whatever folder the file is in. Two files with one name fail:
 
 ```terminal
-$ reylo generate rust-sqlx --out src/queries.rs
+$ reylo generate -g rust-sqlx --out src/queries.rs
 ✗ src/queries/admin/get-user.sql and src/queries/users/get_user.sql are both the module get_user: rename one
 ```
 
@@ -426,7 +426,7 @@ let same: queries::UserRole = role; // the public schema's, also at the top
 Generate again in CI, against its database, and fail when the file changed:
 
 ```sh
-reylo generate rust-sqlx --out src/queries.rs && git diff --exit-code
+reylo generate -g rust-sqlx --out src/queries.rs && git diff --exit-code
 ```
 
 An edited query fails to compile until the file is written again.

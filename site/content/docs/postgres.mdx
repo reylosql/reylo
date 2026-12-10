@@ -66,6 +66,23 @@ Reylo types each query from Postgres's own analysis of it.
 
 Reylo sends each query to your live database [prepared](https://www.postgresql.org/docs/current/sql-prepare.html) to read Postgres's parameter and column types. It then reads constraints, keys and nullability from the catalog. If a later migration retypes a column, Reylo warns at run time and flags it on [`reylo:query`](/docs/typescript#schema-drift).
 
+## Search path [#search-path]
+
+Unqualified table, type, and function names resolve on the search path of Reylo's type-check connection. Pass `search_path` in the URL's `options` parameter to set it per connection:
+
+```sh title=".env"
+DATABASE_URL=postgres://localhost:5432/app?options=-c%20search_path%3Dtenant,public
+```
+
+Or set a default on the database or role:
+
+```sql
+alter database app set search_path = tenant, public;
+alter role app set search_path = tenant, public;
+```
+
+A search path set only on your app's connection (Knex's `searchPath` or `set search_path`) doesn't reach the type check. Use the same path for both, or schema-qualify names so runtime queries hit the tables Reylo typed.
+
 ## Data types
 
 Each Postgres type has one TypeScript type<Rust> and one Rust type</Rust>.
@@ -358,7 +375,7 @@ Inside JSON, a value can differ from the same value in a column:
 | A year outside 1–9999 | Postgres's own year |
 | PostGIS `geometry` | GeoJSON |
 | A type with no JSON cast, such as `vector` | its text |
-| A non-finite float or `numeric` | `NaN`, `Infinity` or `-Infinity` |
+| A non-finite float or `numeric` | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
 <Pairs>
 
@@ -366,7 +383,7 @@ Inside JSON, a value can differ from the same value in a column:
 - `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: 9007199254740992 }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: 12.5 }`
-- `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: NaN }`
+- `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: "NaN" }`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
 - `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
 - `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
@@ -879,7 +896,7 @@ Pass a `Pool`, a connected `Client`, or a client taken from the pool. The last c
 import pg from "pg";
 import getUser from "./pg_get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 const client = await db.connect();
@@ -901,7 +918,7 @@ Pass the `sql` function, or a transaction, savepoint or reserved connection take
 import postgres from "postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL, {
+const db = postgres(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
@@ -933,7 +950,7 @@ import pgPromise from "pg-promise";
 import getUser from "./pg_get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.task((t) => getUser.run(t, { id: 1 }));
@@ -973,7 +990,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 import { SQL } from "bun";
 import getUser from "./pg_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL, {
+const db = new SQL(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
@@ -1015,10 +1032,10 @@ Pass the `neon()` function, which sends each query over HTTP. Or pass a `Pool` o
 import { neon, Pool } from "@neondatabase/serverless";
 import getUser from "./pg_get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL);
+const sql = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(sql, { id: 1 });
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
 const client = await pool.connect();
 await client.query("begin");
 await getUser.run(client, { id: 1 });
@@ -1049,7 +1066,7 @@ Pass its `Pool`, a `Connection`, or a transaction or savepoint taken from one:
 import { Pool } from "drizzle-orm/postgres/client";
 import getUser from "./pg_get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -1074,7 +1091,7 @@ Pass a Drizzle connection made over `pg`, postgres.js, Neon, PGlite, `Bun.sql` o
 import { drizzle } from "drizzle-orm/node-postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -1093,7 +1110,7 @@ Pass a Knex instance over `pg`, or a transaction or savepoint taken from it. Eac
 import knex from "knex";
 import getUser from "./pg_get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (trx) => {
@@ -1104,7 +1121,7 @@ await db.transaction(async (trx) => {
 
 Cancellation with `{ signal }` follows the underlying driver. An abort also stops waiting for a connection from Knex's pool.
 
-### Effect
+### Effect [preview]
 
 Run a query inside an Effect with `effect(query, params)` from `reylo/effect` and `@effect/sql-pg`. It reads the `SqlClient` from context, and runs on the active transaction inside `sql.withTransaction()`:
 

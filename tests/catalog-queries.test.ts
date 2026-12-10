@@ -275,7 +275,8 @@ test("every catalog query answers the same rows under a search path that puts a 
         if (kind === "FUNCTIONS_QUERY") {
           const defined = new Set([...hostile().matchAll(/create (?:function|aggregate) \w+\.(\w+)\(/g)].map((m) => m[1]));
           const functions = new Set([...hostile().matchAll(/create function \w+\.(\w+)\(/g)].map((m) => m[1]));
-          expected = expected.map((r) => [...r.slice(0, 4), r[4] === true || defined.has(r[0] as string), r[5], r[6] === true && !functions.has(r[0] as string)]);
+          const aggregates = new Set([...hostile().matchAll(/create aggregate \w+\.(\w+)\(/g)].map((m) => m[1]));
+          expected = expected.map((r) => [...r.slice(0, 4), r[4] === true || defined.has(r[0] as string), r[5], r[6] === true && !functions.has(r[0] as string), r[7] === true || aggregates.has(r[0] as string)]);
         }
         const sorted = (rs: unknown[][]) => rs.map((r) => JSON.stringify(plain(r))).sort();
         assert.deepEqual(sorted(again), sorted(expected), `${kind} answers otherwise under the hostile path, for ${JSON.stringify(params)}`);

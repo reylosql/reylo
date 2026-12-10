@@ -8,7 +8,7 @@ import { listening } from "../src/trace.ts";
 import { handWritten } from "./helpers.ts";
 
 // Every query Reylo runs is published on the tracing channel "reylo:query" (src/trace.ts): one
-// call per `.run()`, `.runSync()`, `.try()`, `.trySync()` and call of the function `.with()`
+// call per `.run()`, `.runSync()`, `.try()`, `.trySync()` and call of the function `.bindClient()`
 // returns, with the query, the client, the parameters, whether it is synchronous, and its result
 // or error.
 const channel = tracingChannel<QueryTrace>("reylo:query");
@@ -87,10 +87,10 @@ test(".try() and .trySync() publish the database's error they return as a value,
   assert.equal(sync[0]!.ctx.sync, true);
 });
 
-test(".with() publishes nothing itself, and each call of its function publishes one", async () => {
+test(".bindClient() publishes nothing itself, and each call of its function publishes one", async () => {
   const db = database();
-  let get: ReturnType<typeof getUser.with> | undefined;
-  assert.deepEqual(await traced(() => (get = getUser.with(db))), []);
+  let get: ReturnType<typeof getUser.bindClient> | undefined;
+  assert.deepEqual(await traced(() => (get = getUser.bindClient(db))), []);
   const events = await traced(async () => {
     await get!({ id: 1 });
     await get!({ id: 1 });

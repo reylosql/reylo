@@ -190,7 +190,7 @@ You can import it like this. Hover over `author` to see the inferred type!
 import postgres from "postgres";
 import getAuthor from "./get_author.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const author = await getAuthor.run(db, { id: 1 });
 ```
 

@@ -14,6 +14,7 @@
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
@@ -43,7 +44,10 @@ export function schemaChecksum(last: string, sql: string): string {
   return digest(["schema\n", last, "\n", canonical(sql.replace(/\r\n/g, "\n"))]);
 }
 
-/** The version of the lock's format this reads, and older (`VERSION` in engine/migrate/src/lock.rs). */
+/**
+ * The newest version of the lock's format this reads (`READS` in engine/migrate/src/lock.rs). 0.11.0
+ * wrote version 2, which differs from 1 only by a `schemas:` line this passes over.
+ */
 const LOCK_VERSION = 2;
 
 /** A lock's entry: a migration's name and its checksum. */
@@ -191,7 +195,7 @@ function refusal(title: string, ...lines: string[]): string {
 }
 
 /** The project's migrations in the order they run, or why they can't be read; undefined for a project with none. */
-export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[] }> {
+export async function projectMigrations(root: string): Promise<{ list?: Migration[]; error?: string; watched: string[]; dirs: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read (as in
   // `projectFiles`): a `direct_url` that runs a command doesn't run it.
   const project = resolveProject(await projectEngine(), root, process.env, { urlGiven: true });
@@ -204,12 +208,14 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
   // engine/migrate/src/commands.rs): read as no lock, it would run the migrations in name order.
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, schemaPath];
+  // The migrations directory, whose added and removed files change what is read as much as an edit does.
+  const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
-  if (project.unread !== undefined) return { error: project.unread, watched };
+  if (project.unread !== undefined) return { dirs, error: project.unread, watched };
   const both = declaredBeside(project, schemaPath);
-  if (both !== undefined) return { error: both, watched };
-  if (!existsSync(migrationsDir)) return { watched };
+  if (both !== undefined) return { dirs, error: both, watched };
+  if (!existsSync(migrationsDir)) return { dirs, watched };
   // Each refusal reads as `reylo migrate` prints it, which engine/migrate/tests/lock-refusal-cases.json holds both to.
   const was = `${shown}/reylo-lock.yaml`;
   const is = `${shown}/reylo.lock`;
@@ -217,14 +223,14 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     const error = existsSync(lockPath)
       ? refusal(`Both ${was} and ${is} exist`, `  Reylo reads ${is}, and ignores ${was}, the lock's name before 0.8.0.`, `  Delete ${was} in git:`, `    git rm ${shellWord(was)}`, `  Delete ${was} in jj:`, `    rm ${shellWord(was)}`)
       : refusal(`The lock still has its old name, ${was}`, "  Reylo ignores it under that name, and without a lock it would run the migrations in name order.", "  Rename it in git:", `    git mv ${shellWord(was)} ${shellWord(is)}`, "  Rename it in jj:", `    mv ${shellWord(was)} ${shellWord(is)}`);
-    return { error, watched };
+    return { dirs, error, watched };
   }
   // Every other entry but a hidden one is refused, lock or not (`stray_problem`); a `.sql` file's rename is left to `reylo migrate`, which names the time to give it.
   const files = readdirSync(migrationsDir).filter((f) => !f.startsWith("."));
   const strays = files.filter((f) => !MIGRATION.test(f)).sort();
   if (strays.length) {
     const title = strays.length === 1 ? `A file in ${shown}/migrations isn't a migration: ${strays[0]}` : `Files in ${shown}/migrations that aren't migrations: ${strays.join(", ")}`;
-    return { error: refusal(title, `  Migrations in ${shown}/migrations are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _.`), watched };
+    return { dirs, error: refusal(title, `  Migrations in ${shown}/migrations are named init.sql or <YYYYMMDDHHMMSS>_<name>.sql, with <name> in a-z, 0-9 and _.`), watched };
   }
   const migrations = files.sort((a, b) => (a === "init.sql" ? -1 : b === "init.sql" ? 1 : compareNames(a, b)));
   let names: string[];
@@ -234,22 +240,22 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     // Two branches that each added a migration leave a merge's conflict markers in the lock.
     if (CONFLICT.test(lock)) {
       const keep = (lead: string, command: string) => [`  Keep main's lines ${lead}:`, `    ${command} ${shellWord(is)}`];
-      return { error: refusal("The lock has a merge conflict", "  Another branch added migrations too.", ...keep("when merging main in with git", "git checkout --theirs"), ...keep("when rebasing onto main with git", "git checkout --ours"), ...keep("after jj rebase onto main", "jj resolve --tool :ours"), "  Then run this branch's migrations after main's, locking them again:", dev), watched };
+      return { dirs, error: refusal("The lock has a merge conflict", "  Another branch added migrations too.", ...keep("when merging main in with git", "git checkout --theirs"), ...keep("when rebasing onto main with git", "git checkout --ours"), ...keep("after jj rebase onto main", "jj resolve --tool :ours"), "  Then run this branch's migrations after main's, locking them again:", dev), watched };
     }
     const read = readLock(lock);
-    if ("newer" in read) return { error: refusal(`A newer Reylo wrote ${is}`, `  Its format is version ${read.newer}, and Reylo ${REYLO_VERSION} reads up to version ${LOCK_VERSION}.`, "  Upgrade Reylo to read it."), watched };
+    if ("newer" in read) return { dirs, error: refusal(`A newer Reylo wrote ${is}`, `  Its format is version ${read.newer}, and Reylo ${REYLO_VERSION} reads up to version ${LOCK_VERSION}.`, "  Upgrade Reylo to read it."), watched };
     if ("error" in read) {
       const line = /line (\d+)/.exec(read.error);
-      return { error: refusal(`Reylo can't read ${is} as a lock`, line ? `  Its line ${line[1]} doesn't parse.` : `  It doesn't parse: ${read.error}.`, "  Write it again from a database that ran its migrations:", "    reylo migrate history pull"), watched };
+      return { dirs, error: refusal(`Reylo can't read ${is} as a lock`, line ? `  Its line ${line[1]} doesn't parse.` : `  It doesn't parse: ${read.error}.`, "  Write it again from a database that ran its migrations:", "    reylo migrate history pull"), watched };
     }
     const { entries } = read;
     names = entries.map((e) => e.name);
     // Only a name among the migrations read above is one (`links` in engine/migrate/src/commands.rs).
     const missing = names.find((n) => !migrations.includes(n));
-    if (missing !== undefined) return { error: refusal(`The lock lists ${missing}, which isn't in ${shown}/migrations`, "  Restore it from a database that ran it:", "    reylo migrate history pull"), watched };
+    if (missing !== undefined) return { dirs, error: refusal(`The lock lists ${missing}, which isn't in ${shown}/migrations`, "  Restore it from a database that ran it:", "    reylo migrate history pull"), watched };
     // Each entry's checksum chains its file's text to the entry before it (`links` in engine/migrate/src/commands.rs).
     for (const [k, e] of entries.entries()) {
-      const sql = readFileSync(join(migrationsDir, e.name), "utf8");
+      const sql = readSqlFile(join(migrationsDir, e.name));
       const prev = k === 0 ? "" : entries[k - 1]!.sum;
       if (lockChecksum(prev, e.name, sql) === e.sum) continue;
       // Chained after an earlier entry, or as the first: moved there from another branch's lock.
@@ -258,29 +264,29 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
       const error = moved
         ? refusal(`The lock was merged out of order at ${e.name}`, `  It was locked ${moved[0] === undefined ? "first" : `right after ${moved[0]}`}. Keep main's lines, in main's order, and delete this branch's.`, "  Then run this branch's migrations after main's, locking them again:", dev)
         : refusal(`Migration ${e.name} changed after it was locked`, "  A database that ran the old text refuses it: if one did, put the change in a new migration instead.", "  If no database ran the old text, lock it as it now reads:", dev, "  If a database ran it, restore the text it ran:", "    reylo migrate history pull");
-      return { error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+      return { dirs, error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
     // A migration the lock doesn't list yet is a draft, which only development runs (`lock_problems`).
     const drafts = migrations.filter((n) => !names.includes(n));
     if (drafts.length) {
       const error = drafts.length === 1 ? refusal(`The lock doesn't list ${drafts[0]} yet`, "  Run it in development to lock it:", dev) : refusal(`The lock doesn't list ${drafts.length} migrations yet`, ...drafts.map((d) => `    ${d}`), "  Run them in development to lock them:", dev);
-      return { error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
+      return { dirs, error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
     }
     // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
     const schemaSum = read.schema;
-    if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readFileSync(schemaPath, "utf8")) !== schemaSum) {
+    if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readSqlFile(schemaPath)) !== schemaSum) {
       const error = refusal("The schema changed since the lock was written", `  The lock holds a checksum of ${shown}/schema.sql from when the migrations last matched it.`, "  If the schema changed, write and run a migration:", "    reylo migrate new <name>", dev, "  If only formatting or comments changed, update the lock:", dev);
-      return { error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+      return { dirs, error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
   } else {
     names = migrations;
   }
-  const list = names.map((name) => ({ name, sql: readFileSync(join(migrationsDir, name), "utf8") }));
-  return { list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
+  const list = names.map((name) => ({ name, sql: readSqlFile(join(migrationsDir, name)) }));
+  return { dirs, list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
 }
 
 /** The project's files a deploy reads, as they are, for `migrate(client)`: each entry of its migrations directory with a file's text (none for a directory, which the deploy names as a stray), its lock and its schema.sql; undefined for a project with no migrations directory. The deploy itself holds them to what it holds them to (src/migrate-host.ts). */
-export async function projectFiles(root: string, reader?: Pick<Engine, "call">): Promise<{ files?: DeployFiles; error?: string; watched: string[] }> {
+export async function projectFiles(root: string, reader?: Pick<Engine, "call">): Promise<{ files?: DeployFiles; error?: string; watched: string[]; dirs: string[] }> {
   // The deploy runs on a connection its caller gives, so the project's own is never read: a
   // `direct_url` that runs a command doesn't run it.
   const project = resolveProject(reader ?? (await projectEngine()), root, process.env, { urlGiven: true });
@@ -289,12 +295,14 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
   const lockPath = join(dir, "reylo.lock");
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
-  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, migrationsDir, schemaPath];
+  const watched = [...(project.file ? [project.file] : []), lockPath, oldPath, schemaPath];
+  // The migrations directory, whose added and removed files change what is read as much as an edit does.
+  const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't.
-  if (project.unread !== undefined) return { watched, error: project.unread };
+  if (project.unread !== undefined) return { dirs, watched, error: project.unread };
   const both = declaredBeside(project, schemaPath);
-  if (both !== undefined) return { watched, error: both };
-  if (!existsSync(migrationsDir)) return { watched };
+  if (both !== undefined) return { dirs, watched, error: both };
+  if (!existsSync(migrationsDir)) return { dirs, watched };
   const names = readdirSync(migrationsDir).filter((name) => !name.startsWith(".")).sort(compareNames);
   // A migration's text, a link's as what it names; one that can't be read is refused, as the command
   // line refuses it. Any other entry's is left unread, its name alone for the deploy to name as a
@@ -306,26 +314,32 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
       continue;
     }
     try {
-      files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
+      files.push([name, readSqlFile(join(migrationsDir, name))]);
     } catch (e) {
-      return { watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
+      return { dirs, watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
     }
   }
   return {
-    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readSqlFile(schemaPath) }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
     watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
+    dirs,
   };
 }
 
-/** The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what the build watches. */
-export async function embeddedModule(root: string): Promise<{ code: string; watched: string[]; warning?: string }> {
+/**
+ * The module that replaces src/embedded-migrations.ts in a bundle of the project at `root`, and what
+ * the build watches: the files it read, which an edit to changes it, and the directories it listed,
+ * which a file added or removed changes as well.
+ */
+export async function embeddedModule(root: string): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string }> {
   try {
-    const { list, error, watched } = await projectMigrations(root);
+    const { list, error, watched, dirs } = await projectMigrations(root);
     const raw = await projectFiles(root);
     const value = error !== undefined ? { error } : list;
     return {
       code: `export const embedded = ${value === undefined ? "undefined" : JSON.stringify(value)};\nexport const files = ${raw.error !== undefined ? JSON.stringify({ error: raw.error }) : raw.files === undefined ? "undefined" : JSON.stringify(raw.files)};\n`,
       watched: [...new Set([...watched, ...raw.watched])],
+      dirs: [...new Set([...dirs, ...raw.dirs])],
     };
   } catch (e) {
     // A project whose files can't be read at all, as a `reylo/migrations` that is a file, gives
@@ -333,6 +347,6 @@ export async function embeddedModule(root: string): Promise<{ code: string; watc
     // The build says so too, and rebuilds once the project changes.
     const warning = `Reylo can't read the project's migrations: ${(e as Error).message}`;
     const error = JSON.stringify({ error: warning });
-    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml"), join(root, "reylo")], warning };
+    return { code: `export const embedded = ${error};\nexport const files = ${error};\n`, watched: [join(root, ".reylo.yaml"), join(root, ".reylo.yml")], dirs: [join(root, "reylo")], warning };
   }
 }

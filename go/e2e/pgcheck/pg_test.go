@@ -67,8 +67,13 @@ func TestPgx(t *testing.T) {
 	if n, err := (pgdb.SetRoleQuery{Role: pgdb.UserRoleAdmin, ID: ids[0].ID}).Run(ctx, pool); err != nil || n != 1 {
 		t.Fatalf("set role %d %v", n, err)
 	}
+	// A parameter written twice binds its one value at each use.
+	if rows, err := (pgdb.UserActivityQuery{UserID: ids[0].ID, Pattern: "P%"}).Run(ctx, pool); err != nil || len(rows) != 2 || rows[0].Title != "P1" || rows[1].Title != "Ada" {
+		t.Fatalf("activity %v %v", rows, err)
+	}
 	w, err := pgdb.UserWithPostsQuery{Email: "a@x"}.Run(ctx, pool)
-	if err != nil || w.Profile.Role != pgdb.UserRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
+	// An enum inside a document is typed by its values, which its JSON Schema lists, named by its place.
+	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
 	d, err := pgdb.DatesInJSONQuery{}.Run(ctx, pool)

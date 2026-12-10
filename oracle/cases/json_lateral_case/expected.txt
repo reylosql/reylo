@@ -1,18 +1,18 @@
-case_else_name.sql: many () -> { jsonb_build_object: jsonb { n: text(¬NUL) }?, case: jsonb }
-case_inside_object.sql: many () -> { o: jsonb { c: { n: text(¬NUL) }? } }
-case_no_else.sql: many () -> { o: jsonb { n: text(¬NUL) }? }
-case_object.sql: many () -> { o: jsonb { n: text(¬NUL) }? }
+case_else_name.sql: many () -> { jsonb_build_object: jsonb { n: string }?, case: jsonb }
+case_inside_object.sql: many () -> { o: jsonb { c: { n: string }? } }
+case_no_else.sql: many () -> { o: jsonb { n: string }? }
+case_object.sql: many () -> { o: jsonb { n: string }? }
 case_two_shapes.sql: many () -> { o: jsonb }
-case_under_rollup.sql: many () -> { o: jsonb { n: text(¬NUL)? }? }
-inside_object.sql: many () -> { j: jsonb { teams: text(¬NUL)[]? } }
-lateral_after_comma.sql: many () -> { o: jsonb { n: text(¬NUL), motto: text(¬NUL)? }? }
-lateral_beside_aliased_join.sql: many () -> { o: jsonb { n: text(¬NUL)? } }
-lateral_coalesce.sql: many () -> { id: int4, teams: json ({ id: int4 })[] } key (id)
-lateral_column_list.sql: many () -> { b: jsonb { n: text(¬NUL) } }
-lateral_correlated_not_null.sql: many () -> { id: int4, items: jsonb ({ name: text(¬NUL) })[]? } key (id)
-lateral_left.sql: many () -> { id: int4, teams: json ({ id: int4, name: text(¬NUL) })[]? } key (id)
-lateral_nested.sql: many () -> { o: jsonb { t: { n: text(¬NUL) } } }
-lateral_object_inner.sql: many () -> { snapshot: jsonb { name: text(¬NUL) } }
-lateral_object_left.sql: many () -> { snapshot: jsonb { name: text(¬NUL) }? }
+case_under_rollup.sql: many () -> { o: jsonb { n: string? }? }
+inside_object.sql: many () -> { j: jsonb { teams: string[]? } }
+lateral_after_comma.sql: many () -> { o: jsonb { n: string, motto: string? }? }
+lateral_beside_aliased_join.sql: many () -> { o: jsonb { n: string? } }
+lateral_coalesce.sql: many () -> { id: int4, teams: json ({ id: int32 })[] } key (id)
+lateral_column_list.sql: many () -> { b: jsonb { n: string } }
+lateral_correlated_not_null.sql: many () -> { id: int4, items: jsonb ({ name: string })[]? } key (id)
+lateral_left.sql: many () -> { id: int4, teams: json ({ id: int32, name: string })[]? } key (id)
+lateral_nested.sql: many () -> { o: jsonb { t: { n: string } } }
+lateral_object_inner.sql: many () -> { snapshot: jsonb { name: string } }
+lateral_object_left.sql: many () -> { snapshot: jsonb { name: string }? }
 lateral_own_with.sql: many () -> { o: jsonb }
-lateral_rollup.sql: many () -> { o: jsonb { n: text(¬NUL) }? }
+lateral_rollup.sql: many () -> { o: jsonb { n: string }? }

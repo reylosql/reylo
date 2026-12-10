@@ -15,7 +15,7 @@ import './home-landing.css';
 const LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
   ['Playground', '/play'],
-  ['Migrate', '/#migrate'],
+  ['Migrate', '/migrate'],
   ['Blog', '/blog'],
 ];
 
@@ -127,7 +127,7 @@ const FOOT_LINKS: [label: string, href: string][] = [
   ['Docs', introUrl],
   ['Inference', '/docs/inference'],
   ['Playground', '/play'],
-  ['Migrate', '/#migrate'],
+  ['Migrate', '/migrate'],
   ['Blog', '/blog'],
   ['GitHub', githubUrl],
   ['npm', 'https://www.npmjs.com/package/reylo'],

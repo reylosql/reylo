@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,9 +27,12 @@ function run(bin: string, args: string[], nodeOptions = "", cwd = lab) {
 const cache = mkdtempSync(join(tmpdir(), "reylo-jest-"));
 const jest = (args: string[], nodeOptions?: string) => run("jest/bin/jest.js", ["--ci", `--cacheDirectory=${cache}`, ...args], nodeOptions);
 
-test("reylo/jest makes CommonJS of every import a module writes: its define function, with checks, codecRuntime, postgresTypes, its readers and its drivers", () => {
-  const code = `import { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } from "reylo/module";\nexport const sql = "select 1";\nexport default definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver] });\n`;
-  assert.equal(commonJs("q.sql", code), `Object.defineProperty(exports, "__esModule", { value: true });\nconst { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } = require("reylo/module");\nconst sql = exports.sql = "select 1";\nexports.default = definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver] });\n`);
+test("reylo/jest makes CommonJS of every import a module writes: its define function, with checks, codecRuntime, postgresTypes, its readers, its drivers, and library default or namespace imports", () => {
+  const code = `import { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } from "reylo/module";\nimport ReyloDecimal from "decimal.js";\nimport * as ReyloIpAddress from "ip-address";\nimport ReyloMssql from "mssql";\nexport const sql = "select 1";\nexport default definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver], libraries: { decimal: ReyloDecimal, inet: ReyloIpAddress, mssql: ReyloMssql.TYPES } });\n`;
+  assert.equal(
+    commonJs("q.sql", code),
+    `Object.defineProperty(exports, "__esModule", { value: true });\nconst { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } = require("reylo/module");\nconst ReyloDecimal = ((m) => (m && m.__esModule ? m.default : m))(require("decimal.js"));\nconst ReyloIpAddress = require("ip-address");\nconst ReyloMssql = ((m) => (m && m.__esModule ? m.default : m))(require("mssql"));\nconst sql = exports.sql = "select 1";\nexports.default = definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver], libraries: { decimal: ReyloDecimal, inet: ReyloIpAddress, mssql: ReyloMssql.TYPES } });\n`,
+  );
 });
 
 test("setup", { skip }, () => {
@@ -125,6 +128,62 @@ test("Vitest's watch mode makes a .sql module again when the type check analyzes
     await typeCheck();
     await until(2);
     assert.deepEqual(seen(), ["many", "maybeOne"]);
+  } finally {
+    watch.kill();
+  }
+});
+
+// A project outside the repository on lab/jest's Vitest, with Vitest's module cache on, whose test
+// imports reylo's placeholder, which reylo/vite fills with the project's migrations (the module a
+// bundled `migrate` runs from). Each run of its test adds the migrations the module carries to
+// `seen.txt`, one line a run.
+function migrationsProject() {
+  const dir = mkdtempSync(join(tmpdir(), "reylo-vitest-migrations-"));
+  mkdirSync(`${dir}/node_modules`, { recursive: true });
+  symlinkSync(`${lab}/node_modules/vitest`, `${dir}/node_modules/vitest`);
+  symlinkSync(root, `${dir}/node_modules/reylo`);
+  writeFileSync(`${dir}/package.json`, `{ "private": true }\n`);
+  writeFileSync(`${dir}/.reylo.yaml`, "direct_url: file:./app.db\n");
+  writeFileSync(`${dir}/vitest.config.mjs`, `import reylo from "reylo/vite";\nexport default { plugins: [reylo()], test: { globals: true, fsModuleCache: true } };\n`);
+  const placeholder = JSON.stringify(join(root, "src", "embedded-migrations.ts"));
+  writeFileSync(`${dir}/migrations.test.mjs`, `import { appendFileSync } from "node:fs";\nimport { files } from ${placeholder};\ntest("migrations", () => appendFileSync(new URL("./seen.txt", import.meta.url), files.files.map(([name]) => name).join(" ") + "\\n"));\n`);
+  const migrations = `${dir}/reylo/migrations`;
+  mkdirSync(migrations, { recursive: true });
+  writeFileSync(`${migrations}/20260101000000_users.sql`, "create table users (id integer primary key);\n");
+  const seen = () => (existsSync(`${dir}/seen.txt`) ? readFileSync(`${dir}/seen.txt`, "utf8").trim().split("\n") : []);
+  return { dir, migrations, seen };
+}
+
+test("Vitest's module cache makes reylo's migrations placeholder again after a migration is added", { skip }, () => {
+  const { dir, migrations, seen } = migrationsProject();
+  const vitest = () => {
+    const r = run("vitest/vitest.mjs", ["run"], "", dir);
+    assert.equal(r.status, 0, r.output);
+  };
+  vitest();
+  writeFileSync(`${migrations}/20260102000000_name.sql`, "alter table users add column name text;\n");
+  vitest();
+  vitest();
+  const both = "20260101000000_users.sql 20260102000000_name.sql";
+  assert.deepEqual(seen(), ["20260101000000_users.sql", both, both]);
+});
+
+test("Vitest's watch mode makes reylo's migrations placeholder again when a migration is added or removed", { skip }, async () => {
+  const { dir, migrations, seen } = migrationsProject();
+  const watch = spawn(process.execPath, [`${lab}/node_modules/vitest/vitest.mjs`, "--watch"], { cwd: dir, env: env(), stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  watch.stdout.on("data", (chunk) => (output += chunk));
+  watch.stderr.on("data", (chunk) => (output += chunk));
+  const until = async (lines: number) => {
+    for (const deadline = Date.now() + 30_000; seen().length < lines; await sleep(100)) if (Date.now() > deadline) assert.fail(`no run ${lines} of the test:\n${output}`);
+  };
+  try {
+    await until(1);
+    writeFileSync(`${migrations}/20260102000000_name.sql`, "alter table users add column name text;\n");
+    await until(2);
+    rmSync(`${migrations}/20260102000000_name.sql`);
+    await until(3);
+    assert.deepEqual(seen(), ["20260101000000_users.sql", "20260101000000_users.sql 20260102000000_name.sql", "20260101000000_users.sql"]);
   } finally {
     watch.kill();
   }

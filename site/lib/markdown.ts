@@ -3,10 +3,11 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pageMarkdown } from 'darjeeling/remark-sections';
 import { expandCompare } from '@/lib/compare';
-import { docsUrl, siteUrl } from '@/lib/layout.shared';
+import { allPageItems, docsUrl, siteUrl } from '@/lib/layout.shared';
 import { builtContent } from '@/lib/built-content';
 import { expandInferenceCards } from '@/lib/inference-card-markdown';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
+import { previewInMarkdown } from '@/lib/preview-headings';
 import { expandErrors } from '@/lib/sql-errors';
 import { DATABASE_NAMES, DATABASES } from '@/lib/typedefs';
 
@@ -72,8 +73,13 @@ export async function markdownOf(slug: string): Promise<string> {
   const files = [path.resolve('content/docs', own), ...(PAGE_SECTIONS[own] ?? []).map((name) => path.resolve('content/sections', name))];
   // Each inference card with the types the page shows for it (lib/inference-card-markdown.ts), and each
   // error example with its errors (lib/sql-errors.ts), and the comparison's marks as a table (lib/compare.ts).
-  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => expandTypeDefs(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text)))))))));
-  return pageMarkdown(sources, { site: siteUrl, page: docsUrl(slug ? `/${slug}` : '/') });
+  const sources = (await Promise.all(files.map((file) => readFile(file, 'utf8')))).map((text) => previewInMarkdown(expandTypeDefs(expandAnchors(expandAsides(expandSteps(expandCompare(expandErrors(expandInferenceCards(builtContent(text))))))))));
+  const page = docsUrl(slug ? `/${slug}` : '/');
+  // A preview page, whose title carries its pill on the page, says so in its title here.
+  const entry = allPageItems().find((item) => item.href === page);
+  const badge = entry && 'badge' in entry ? entry.badge : undefined;
+  const markdown = await pageMarkdown(sources, { site: siteUrl, page });
+  return badge ? markdown.replace(/^# (.+)$/m, `# $1 (${badge.toLowerCase()})`) : markdown;
 }
 
 /** A blog post of content/blog as Markdown, at /blog/<slug>.md, with its date and release link. */

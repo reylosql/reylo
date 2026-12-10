@@ -91,8 +91,9 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// What two trees of one statement both prove: the one it runs as, and the one before the
-    /// server's passes put the branch an `if` takes in its place.
+    /// What two trees of one statement both prove, each of it at another stage or with other
+    /// values: the one it runs as, the one before the server's passes put the branch an `if` takes
+    /// in its place, and the one with every parameter a value.
     pub fn and(self, other: Rows) -> Rows {
         Rows { at_most_one: self.at_most_one && other.at_most_one, one: self.one && other.one, aggregate: self.aggregate && other.aggregate }
     }
@@ -173,6 +174,17 @@ pub const UNMERGED: &str = "distributed_group_by_no_merge";
 
 /// What the tree's lines prove.
 pub fn rows(lines: &[&str]) -> Rows {
+    proved(lines, false)
+}
+
+/// What the lines prove of a tree with every parameter a value ([`rows`]): a pass may have taken
+/// a parameter's value apart there (a tuple compared with one is compared part by part), so no
+/// constant says whether the statement wrote it, and each fold of a value the run knows may be one.
+pub fn rows_with_values(lines: &[&str]) -> Rows {
+    proved(lines, true)
+}
+
+fn proved(lines: &[&str], valued: bool) -> Rows {
     let Some(tree) = Tree::read(lines, &[]).filter(|tree| tree.kind(0) == "QUERY") else { return Rows::default() };
     let nodes: Vec<usize> = (0..tree.nodes.len()).filter(|&i| !tree.names[i]).collect();
     // A setting a SETTINGS clause names, the statement's own or a subquery's.
@@ -196,14 +208,25 @@ pub fn rows(lines: &[&str]) -> Rows {
     // An aggregate makes the row only where no constant folds it away. In a query that aggregates
     // with no GROUP BY, what is no aggregate's is a constant, a parameter among them when the
     // statement runs, whatever stand-in this tree shows for it: so an aggregate is dropped where it
-    // stands in a choice's result (`if`, `multiIf`, `CASE`) one of whose conditions holds no
-    // aggregate, in an argument of `and` or `or` beside one that holds none, or in one past an
+    // stands in a choice (`if`, `multiIf`, `CASE`) anywhere but its first condition, which every
+    // run reads, and another of its conditions holds no aggregate, since a condition that is a
+    // constant settles the choice before what comes after it, a later condition included; in an
+    // argument of `and`, which the server's passes fold to a constant wherever the constants its
+    // comparisons hold contradict each other, aggregates or not (`count() >= 5 AND count() <= 2`, a
+    // `BETWEEN` whose bounds a parameter crosses); in one of `or` beside one that holds none; in one past an
     // argument of `coalesce` or `ifNull` that holds none, and where the server already folded it
-    // into a constant.
+    // into a constant. Each of those folds only where the call holds a value the server computes,
+    // which it may compute otherwise when the statement runs: a parameter, whose every stand-in and
+    // value the statement's text marks `/*reylo k*/`, a subquery, or any constant the server
+    // computed, with what it was computed from under it (`now()`, which the server computes as it
+    // reads the statement, a subquery's answer). A call of aggregates and of the numbers and
+    // strings the statement writes folds as it is checked as it does when it runs, and the tree
+    // after the passes shows it.
     let parent = |j: usize| (0..j).rev().find(|&k| tree.nodes[k].0 + 2 == tree.nodes[j].0);
     // What a constant the server folded was computed from stands under its `EXPRESSION`, as a
     // sort's expression stands under the sort's.
     let under_constant = |k: usize| tree.nodes[k].1 == "EXPRESSION" && parent(k).is_some_and(|c| tree.kind(c) == "CONSTANT");
+    let computed = |j: usize| valued || (j..tree.end(j)).any(|k| under_constant(k) || (!tree.names[k] && (tree.nodes[k].1.contains("/*reylo ") || (k != j && tree.kind(k) == "QUERY"))));
     // An aggregate of this query's own: one in a subquery is that query's, and one the server
     // folded into a constant is a constant.
     let holds_aggregate = |j: usize| {
@@ -235,10 +258,11 @@ pub fn rows(lines: &[&str]) -> Rows {
             let siblings = tree.children(up);
             let place = siblings.iter().position(|&a| a == child).unwrap_or(0);
             let name = function(tree.nodes[call].1).map_or("", |(name, _)| name);
-            let dropped = match tree.results(call) {
-                Some(results) if results.contains(&child) => siblings.iter().filter(|a| !results.contains(a)).any(|&condition| !holds_aggregate(condition)),
+            let dropped = computed(call) && match tree.results(call) {
+                Some(results) if place > 0 => siblings.iter().filter(|&&a| a != child && !results.contains(&a)).any(|&condition| !holds_aggregate(condition)),
                 _ => match name {
-                    "and" | "or" => siblings.iter().any(|&other| other != child && !holds_aggregate(other)),
+                    "and" => true,
+                    "or" => siblings.iter().any(|&other| other != child && !holds_aggregate(other)),
                     "coalesce" | "ifNull" => siblings[..place].iter().any(|&before| !holds_aggregate(before)),
                     _ => false,
                 },
@@ -1364,25 +1388,48 @@ mod tests {
         assert_eq!(read(&limited), Rows { at_most_one: true, one: true, aggregate: true });
         let one = format!("{AGGREGATE}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64");
         assert_eq!(read(&one), Rows { at_most_one: true, one: true, aggregate: true });
-        // An aggregate a constant can fold away makes no row: a choice's result, an argument of
-        // `and`, one past the first of `coalesce`, and one the server already folded into a
-        // constant. Under an operator that keeps every argument, or as a choice's condition, it does.
-        let around = |call: &str, places: usize, at: usize| {
-            let arguments: Vec<String> = (0..places)
-                .map(|k| if k == at { "            FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64".to_string() } else { format!("            CONSTANT id: {}, constant_value: UInt64_1, constant_value_type: UInt8", 20 + k) })
-                .collect();
+        // An aggregate a value only the run knows can fold away makes no row: a choice's result or a
+        // condition past its first, an argument of `and`, one past the first of `coalesce`, and one
+        // the server already folded into a constant. Under an operator that keeps every argument, or
+        // as a choice's first condition, it does, and so it does where the call holds nothing but
+        // aggregates and constants the statement writes, which fold as it is checked.
+        let parameter = |k: usize| {
+            let id = 100 + 10 * k;
+            format!("            FUNCTION id: {id}, function_name: materialize, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: {}, nodes: 1\n                  CONSTANT id: {}, constant_value: UInt64_0, constant_value_type: UInt8\n                    EXPRESSION\n                      FUNCTION id: {}, function_name: defaultValueOfTypeName, function_type: ordinary, result_type: UInt8\n                        ARGUMENTS\n                          LIST id: {}, nodes: 1\n                            CONSTANT id: {}, constant_value: \\'UInt8 /*reylo {k}*/\\', constant_value_type: String", id + 1, id + 2, id + 3, id + 4, id + 5)
+        };
+        let written = |k: usize| format!("            CONSTANT id: {}, constant_value: UInt64_1, constant_value_type: UInt8", 20 + k);
+        let around_with = |call: &str, places: usize, at: usize, value: &dyn Fn(usize) -> String| {
+            let arguments: Vec<String> = (0..places).map(|k| if k == at { "            FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64".to_string() } else { value(k) }).collect();
             let item = format!("      FUNCTION id: 2, function_name: {call}, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 8, nodes: {places}\n{}", arguments.join("\n"));
             AGGREGATE.replace("      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64", &item)
         };
-        for (call, places, at, makes_the_row) in [("multiIf", 3, 1, false), ("multiIf", 3, 0, true), ("if", 3, 2, false), ("and", 2, 1, false), ("coalesce", 2, 1, false), ("coalesce", 2, 0, true), ("plus", 2, 1, true)] {
+        let around = |call: &str, places: usize, at: usize| around_with(call, places, at, &parameter);
+        for (call, places, at, makes_the_row) in [("multiIf", 3, 1, false), ("multiIf", 3, 0, true), ("multiIf", 5, 2, false), ("caseWithExpression", 4, 1, false), ("caseWithExpression", 4, 0, true), ("if", 3, 2, false), ("and", 2, 1, false), ("coalesce", 2, 1, false), ("coalesce", 2, 0, true), ("plus", 2, 1, true)] {
             assert_eq!(read(&around(call, places, at)).aggregate, makes_the_row, "{call} at {at}");
         }
-        // Where every other argument holds an aggregate too, no constant settles the call: `count() > 0 AND sum(n) > 0`.
-        let both = around("and", 2, 1).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64");
-        assert_eq!(read(&both).aggregate, true);
+        for (call, places, at) in [("multiIf", 3, 1), ("multiIf", 5, 2), ("if", 3, 2), ("and", 2, 1), ("coalesce", 2, 1)] {
+            assert!(read(&around_with(call, places, at, &written)).aggregate, "{call} at {at}, written");
+        }
+        // A conjunction whose comparisons' constants contradict folds to 0, aggregates and all:
+        // `count() BETWEEN {p:Int64} AND max(1)`, as ClickHouse 26.9 trees it before its passes,
+        // which with 9223372036854775807 derive `max(1) >= 9223372036854775807` of a UInt8. With
+        // the bound written, the passes fold it as the statement is checked, and the tree after
+        // them shows it.
+        assert_eq!(read("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: and, function_type: ordinary, result_type: UInt8\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            FUNCTION id: 4, function_name: greaterOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 7, function_name: materialize, function_type: ordinary, result_type: Int64\n                    ARGUMENTS\n                      LIST id: 8, nodes: 1\n                        CONSTANT id: 9, constant_value: Int64_0, constant_value_type: Int64\n                          EXPRESSION\n                            FUNCTION id: 10, function_name: defaultValueOfTypeName, function_type: ordinary, result_type: Int64\n                              ARGUMENTS\n                                LIST id: 11, nodes: 1\n                                  CONSTANT id: 12, constant_value: \\'Int64 /*reylo 0*/\\', constant_value_type: String\n            FUNCTION id: 13, function_name: lessOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 14, nodes: 2\n                  FUNCTION id: 15, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 16, function_name: max, function_type: aggregate, result_type: UInt8\n                    ARGUMENTS\n                      LIST id: 17, nodes: 1\n                        CONSTANT id: 18, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 19, alias: __table1, table_name: app.t1").aggregate, false);
+        assert_eq!(read("QUERY id: 0\n  PROJECTION COLUMNS\n    c0 UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: and, function_type: ordinary, result_type: UInt8\n        ARGUMENTS\n          LIST id: 3, nodes: 2\n            FUNCTION id: 4, function_name: greaterOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: count, function_type: aggregate, result_type: UInt64\n                  CONSTANT id: 7, constant_value: UInt64_9223372036854775807, constant_value_type: UInt64\n            FUNCTION id: 8, function_name: lessOrEquals, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 9, nodes: 2\n                  FUNCTION id: 10, function_name: count, function_type: aggregate, result_type: UInt64\n                  FUNCTION id: 11, function_name: max, function_type: aggregate, result_type: UInt8\n                    ARGUMENTS\n                      LIST id: 12, nodes: 1\n                        CONSTANT id: 13, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 14, alias: __table1, table_name: app.t1").aggregate, true);
+        // A value the server computes as it reads the statement may be another when it runs:
+        // `if(toHour(now()) < 12, count(), 0)`, as ClickHouse 26.9 trees it before its passes,
+        // keeps its aggregate in the morning and drops it in the afternoon.
+        assert!(!read("QUERY id: 0\n  PROJECTION COLUMNS\n    a UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8\n              EXPRESSION\n                FUNCTION id: 5, function_name: less, function_type: ordinary, result_type: UInt8\n                  ARGUMENTS\n                    LIST id: 6, nodes: 2\n                      CONSTANT id: 7, constant_value: UInt64_14, constant_value_type: UInt8\n                        EXPRESSION\n                          FUNCTION id: 8, function_name: toHour, function_type: ordinary, result_type: UInt8\n                            ARGUMENTS\n                              LIST id: 9, nodes: 1\n                                CONSTANT id: 10, constant_value: UInt64_1796854232, constant_value_type: DateTime\n                                  EXPRESSION\n                                    FUNCTION id: 11, function_name: now, function_type: ordinary, result_type: DateTime\n                      CONSTANT id: 12, constant_value: UInt64_12, constant_value_type: UInt8\n            FUNCTION id: 13, function_name: count, function_type: aggregate, result_type: UInt64\n            CONSTANT id: 14, constant_value: UInt64_0, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 15, alias: __table1, table_name: probe.t").aggregate);
+        // Aggregates beside aggregates, with nothing only the run knows: `count() > 0 OR sum(n) > 0`,
+        // `count() > 0 AND sum(n) > 0`.
+        let both = |call: &str| around_with(call, 2, 1, &written).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64");
+        assert!(read(&both("or")).aggregate && read(&both("and")).aggregate);
+        // With every parameter a value, any constant may be a parameter's: the same `and` makes no row.
+        assert!(!rows_with_values(&both("and").lines().collect::<Vec<_>>()).aggregate);
         // An aggregate of a subquery the server folded is no aggregate of this query's: with it the
         // condition is a constant, `if((SELECT count() FROM t) = {p:UInt8}, NULL, avg(n))`.
-        let subquery = around("if", 3, 2).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8\n              EXPRESSION\n                QUERY id: 30, is_subquery: 1\n                  PROJECTION COLUMNS\n                    count() UInt64\n                  PROJECTION\n                    LIST id: 31, nodes: 1\n                      FUNCTION id: 32, function_name: count, function_type: aggregate, result_type: UInt64\n                  JOIN TREE\n                    TABLE id: 33, table_name: app.t");
+        let subquery = around_with("if", 3, 2, &written).replace("            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8", "            CONSTANT id: 20, constant_value: UInt64_1, constant_value_type: UInt8\n              EXPRESSION\n                QUERY id: 30, is_subquery: 1\n                  PROJECTION COLUMNS\n                    count() UInt64\n                  PROJECTION\n                    LIST id: 31, nodes: 1\n                      FUNCTION id: 32, function_name: count, function_type: aggregate, result_type: UInt64\n                  JOIN TREE\n                    TABLE id: 33, table_name: app.t");
         assert_eq!(read(&subquery).aggregate, false);
         // A window's ORDER BY holds its expression under the sort's EXPRESSION, a live aggregate there: the condition of
         // `if(row_number() OVER (ORDER BY sum(number)) > 0, max(number), 0)` is no constant, as ClickHouse 26.9 trees it.

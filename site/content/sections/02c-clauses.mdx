@@ -1,0 +1,215 @@
+---
+title: "Dynamic queries"
+---
+
+## Dynamic queries [preview]
+
+Filter and sort a list query dynamically with `.extend()`, or page and count its rows. Values bind as parameters, and the database uses your indexes:
+
+```ts twoslash tab="main.ts" dialect="postgres"
+// @hover: page $title
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { limit, orderBy, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+let posts = userPosts;
+if (search !== undefined) {
+  posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
+}
+
+const page = await posts
+  .extend(orderBy`${userPosts.$published_at} desc nulls last`, limit(20))
+  .run(db, { user_id: 3 });
+```
+
+```sql tab="user_posts.sql" dialect="postgres,mysql,sqlite"
+select id, title, published_at
+from posts
+where user_id = :user_id
+```
+
+Calling `.extend()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too.
+
+<Accordions>
+<Accordion title="Generated SQL" id="dynamic-queries-sql">
+
+Reylo wraps your statement unchanged inside an outer query:
+
+```sql
+select * from (
+select id, title, published_at
+from posts
+where user_id = $1
+) reylo_query where (reylo_query."title" ilike $2) order by reylo_query."published_at" desc nulls last limit $3
+```
+
+Postgres, MySQL, and SQLite merge the wrapper into plain statements so the planner uses your indexes. If the statement groups or aggregates rows, or uses `DISTINCT` or window functions, outer filters may run afterward. With `count()`, Reylo selects `count(*)` over the same wrapper.
+
+</Accordion>
+</Accordions>
+
+### Filters
+
+Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+declare const since: string | undefined;
+// ---cut---
+import { where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+let posts = userPosts.extend(where`${userPosts.$title} ilike ${"Release%"}`);
+if (since !== undefined) {
+  posts = posts.extend(where`${userPosts.$published_at} >= ${since}`);
+}
+
+const rows = await posts.run(db, { user_id: 3 });
+```
+
+Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be plain bindable data:
+
+| Allowed | Refused |
+| --- | --- |
+| Strings, numbers, bigints, booleans, `null`, and bytes (`Uint8Array`, `Buffer`) | `undefined`, arrays outside Postgres, nested clauses, and queries |
+| Arrays of those values on Postgres (for `= any(${ids}::int[])`) | All objects, including plain objects, `Date`, and class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
+
+Match how the column stores dates: SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, not ISO `T`.
+
+Use the `sql` tag for reusable or dynamic fragments. Nesting a `sql` fragment inside `where` or `orderBy` inlines its SQL:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+// ---cut---
+import { sql, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const published = sql`${userPosts.$published_at} is not null`;
+
+const rows = await userPosts
+  .extend(where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`)
+  .run(db, { user_id: 3 });
+```
+
+### Sorting
+
+Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multiple `orderBy` sorts apply in the order given:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+// ---cut---
+import { orderBy } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const rows = await userPosts
+  .extend(
+    orderBy`${userPosts.$published_at} desc nulls last`,
+    orderBy`${userPosts.$id} asc`,
+  )
+  .run(db, { user_id: 3 });
+```
+
+For user-chosen sorts, pick from a fixed map of `sql` fragments instead of interpolating raw strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+declare const input: { sort?: "newest" | "title" };
+// ---cut---
+import { orderBy, sql } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const sorts = {
+  newest: sql`${userPosts.$published_at} desc nulls last`,
+  title: sql`${userPosts.$title} asc`,
+};
+
+const rows = await userPosts
+  .extend(orderBy`${sorts[input.sort ?? "newest"]}`)
+  .run(db, { user_id: 3 });
+```
+
+Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$id} - ${target})` ``, are allowed.
+
+### Pagination
+
+Page results with `limit()` and `offset()`:
+
+```ts twoslash dialect="postgres"
+// @hover: rows
+declare const db: import("postgres").Sql;
+declare const input: { page?: number };
+// ---cut---
+import { limit, offset, orderBy } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const rows = await userPosts
+  .extend(
+    orderBy`${userPosts.$id} desc`,
+    limit(20),
+    offset(((input.page ?? 1) - 1) * 20),
+  )
+  .run(db, { user_id: 3 });
+```
+
+Both `limit()` and `offset()` take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
+
+For cursor pagination, filter past the last returned key and sort on that column. An index on it serves each page without scanning and discarding earlier rows:
+
+```ts twoslash dialect="postgres"
+// @hover: next
+declare const db: import("postgres").Sql;
+declare const lastId: number;
+// ---cut---
+import { limit, orderBy, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+const next = await userPosts
+  .extend(where`${userPosts.$id} < ${lastId}`, orderBy`${userPosts.$id} desc`, limit(20))
+  .run(db, { user_id: 3 });
+```
+
+### Row counts
+
+Pass `count()` last to count the rows your filters keep. Calling `.run()` resolves to a `number`:
+
+```ts twoslash dialect="postgres"
+// @hover: total
+declare const db: import("postgres").Sql;
+declare const search: string | undefined;
+// ---cut---
+import { count, where } from "reylo";
+import userPosts from "./user_posts.sql";
+
+let posts = userPosts;
+if (search !== undefined) {
+  posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
+}
+
+const total = await posts.extend(count()).run(db, { user_id: 3 });
+//    ^?
+```
+
+Any `orderBy` sort is dropped when counting, since order never changes a count. Passing `limit()` or `offset()` with `count()` throws. A count query has no `$` columns.
+
+<Accordions>
+<Accordion title="Query rules" id="dynamic-queries-rules">
+
+A query using `.extend()` clauses must follow these rules:
+
+- **List queries only.** The statement must return a list of rows (`many`). Single-row queries, write statements, and row-locking clauses like `for update` are refused.
+- **No outer `order by` or `limit`.** Leave sorting and pagination out of the `.sql` file. Inner `order by` or `limit` clauses inside a CTE are allowed.
+- **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL and SQLite. Unnamed single-column expressions need an `as` alias.
+- **Matching query columns.** Columns in a filter or sort must belong to that query. Passing another query's column that this one lacks is a type error.
+- **Clause order.** Pass filters and sorts in any order before `limit()` or `offset()`. Place `count()` last, with no `limit()` or `offset()`.
+- **Values outside quotes.** Interpolating inside a string, quoted name, or comment throws. Write `` like ${`%${q}%`} ``, never `like '%${q}%'`. Fragments with an unclosed string, quoted name, or comment throw too.
+- **SQLite and volatile columns.** SQLite merges the wrapper into the statement, so a column calling `random()` recomputes when filtered or sorted. Filtering `r > 0` on `random() as r` can still return rows below 0.
+- **Postgres, MySQL, and SQLite.** ClickHouse and SQL Server are not supported.
+
+</Accordion>
+</Accordions>

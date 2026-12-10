@@ -1,0 +1,1 @@
+select jsonb_build_object('v', jsonb_extract_path_text('{}', 'a')) as j, count(*) as c from docs cross join lateral (select 1 as one from other g join other h on jsonb_extract_path_text('{}', 'a') is not null) z

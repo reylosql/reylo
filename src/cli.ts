@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // The `reylo` command: the native `reylo` binary (src/native.ts finds it), run with this process's
 // arguments, standard streams and exit code, but for `reylo play`, the playground's server
-// (src/play.ts), and `reylo generate typescript` (src/generate.ts), which render each statement's
-// types as TypeScript and so run here.
+// (src/play.ts), which runs here.
 //
 // npm's `bin` must name a file in the package itself, so this file stands between the command and
 // the binary. It waits for the binary rather than replacing itself, which Node cannot do: a signal
@@ -17,9 +16,6 @@ const args = process.argv.slice(2);
 if (args[0] === "play") {
   const { play } = await import("./play.ts");
   process.exitCode = await play(args.slice(1));
-} else if (args[0] === "generate" && args[1] === "typescript" && !args.includes("--")) {
-  const { generateTypescript } = await import("./generate.ts");
-  process.exitCode = await generateTypescript(args.slice(2));
 } else {
   let binary: string;
   try {
@@ -36,8 +32,8 @@ if (args[0] === "play") {
     if (child.exitCode === null && child.signalCode === null) child.kill(signal);
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, forward);
-  // The package pins the binary's version itself, so the binary runs as it is, even in a Rust
-  // project whose Cargo.lock locks the reylo crate at another (engine/cli/src/matched.rs).
+  // The package pins the binary's version itself, so the binary runs as it is, even in a Rust or
+  // JavaScript project that locks another version (engine/cli/src/matched.rs).
   child = spawn(binary, args, { stdio: "inherit", windowsHide: true, env: { ...process.env, REYLO_VERSION_MATCHED: "1", REYLO_NODE: process.execPath } });
   child.on("error", (e) => {
     console.error(`reylo: cannot start ${binary}: ${e.message}`);

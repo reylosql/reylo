@@ -70,8 +70,8 @@
 //! a second time with SQL_BUFFER_RESULT, which puts the whole result in a temporary table and
 //! changes nothing else; a problem found there says so.
 
-use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, JsonType, Kind, Size, SizeUnit, TextType, Type};
-use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, TextType, Type};
+use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
@@ -1436,7 +1436,7 @@ fn returned_type(code: u8, charset: u16) -> Option<&'static str> {
         11 => "time",
         245 => "json",
         16 => "bytea",
-        249..=254 | 15 => {
+        247..=254 | 15 => {
             if charset == 63 { "bytea" } else { "text" }
         }
         6 => return None,
@@ -1619,127 +1619,16 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
     (fraction.chars().all(|c| c.is_ascii_digit()) && fraction.len() > allowed).then(|| format!("ticking by {tick} holds {text}"))
 }
 
-/// Why a scalar inside a document contradicts its type's narrowing, if it does: a string longer
-/// than its text's size, bytes (`"base64:type15:…"`) of another length, a BIT of n bits in other
-/// than its (n + 7) / 8 bytes (`"base64:type16:…"`), a time finer than its tick,
-/// or a DECIMAL of more digits than its type's, read where the number survives a double (a
-/// precision of at most 15 digits).
-fn scalar_contradiction(ty: &Type, json: &Value) -> Option<String> {
-    match (&ty.kind, json) {
-        (Kind::Text(TextType { size: Some(size), .. }), Value::String(text)) => {
-            let (n, unit) = text_length(size, text);
-            length_contradiction(size, n, unit)
-        }
-        (Kind::Bytes(BytesType { size: Some(size), .. }), Value::String(text)) => length_contradiction(size, base64_length(text)?, "bytes"),
-        (Kind::Array(ArrayType { size: Some(Size { exact: Some(n), .. }), .. }), Value::String(text)) if ty.label.as_deref() == Some("bit") => {
-            let len = base64_length(text)?;
-            (len != n.div_ceil(8)).then(|| format!("typed a BIT of {n} bits holds {len} bytes"))
-        }
-        (Kind::Decimal(decimal @ DecimalType { precision: Some(p), .. }), Value::Number(n)) if *p <= 15 => decimal_contradiction(decimal, &n.to_string()),
-        (Kind::DateTime(DateTimeType { tick, .. }) | Kind::Instant(InstantType { tick, .. }) | Kind::Duration(DurationType { tick: Some(tick), .. }), Value::String(text)) => fraction_contradiction(tick, text),
-        _ => None,
-    }
-}
 
-/// How many bytes a document's `"base64:type<code>:…"` holds.
-fn base64_length(text: &str) -> Option<u64> {
-    let encoded: String = text.strip_prefix("base64:")?.split_once(':')?.1.chars().filter(|c| !c.is_whitespace()).collect();
-    Some((encoded.len() / 4 * 3 - encoded.chars().rev().take_while(|&c| c == '=').count()) as u64)
-}
-
-/// Why a JSON document contradicts the type the engine gave it, if it does: a null where the type
-/// has none, a missing key, or a value of another JSON type than its field's.
+/// Why a JSON document contradicts the schema the engine gave it, if it does ([`schema_contradiction`]),
+/// but for the JSON null at the top of a document whose place may hold SQL's NULL, which a document
+/// writes alike.
 fn json_contradiction(ty: &Value, json: &Value, nullable: bool, path: &str) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
-    document_contradiction(&ty, json, nullable, path)
-}
-
-fn document_contradiction(ty: &Type, json: &Value, nullable: bool, path: &str) -> Option<String> {
-    let at = if path.is_empty() { "the top".to_string() } else { path.to_string() };
-    match &ty.kind {
-        // A JSON column a CHECK holds to a JSON Schema: the value is one the engine's schema
-        // admits, a JSON null included, unless the place may hold SQL's NULL, which a document
-        // writes alike.
-        Kind::Json(JsonType { schema: Some(_), .. }) => {
-            let schema = ty.schema().unwrap_or(Value::Bool(true));
-            return (!(json.is_null() && nullable) && !reylo_engine_core::schema_type::admits(&schema, json)).then(|| format!("holds {json} at {at}, which the schema {schema} does not admit"));
-        }
-        // What a statement built: its content, at the top of the document.
-        Kind::Json(JsonType { content: Some(content), .. }) => return document_contradiction(&content.ty, json, nullable || content.nullable, path),
-        // Any JSON, of whatever kind, but inside a document JSON's null is a null, which a place
-        // typed non-null does not hold; at the top it is a value.
-        Kind::Json(_) => return (json.is_null() && !nullable && !path.is_empty()).then(|| format!("has a null at {at}, typed non-null")),
-        Kind::Unknown => return None,
-        _ => {}
+    if json.is_null() && nullable {
+        return None;
     }
-    if json.is_null() {
-        return (!nullable).then(|| format!("has a null at {at}, typed non-null"));
-    }
-    let kind = match json {
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "a list",
-        _ => "an object",
-    };
-    match &ty.kind {
-        Kind::Struct(record) => {
-            let Some(object) = json.as_object() else { return Some(format!("holds {kind} at {at}, typed an object")) };
-            for f in &record.fields {
-                let Some(value) = object.get(&f.name) else { return Some(format!("has no key {path}.{}", f.name)) };
-                if let Some(why) = document_contradiction(&f.ty, value, f.nullable, &format!("{path}.{}", f.name)) {
-                    return Some(why);
-                }
-            }
-            None
-        }
-        // A BIT is written inside a document as its bytes, `"base64:type16:…"`, and a SET as its
-        // members joined by commas (the spec's facts).
-        Kind::Array(array) if ty.label.as_deref() != Some("bit") && !array.distinct => {
-            let Some(items) = json.as_array() else { return Some(format!("holds {kind} at {at}, typed a list")) };
-            items.iter().enumerate().find_map(|(i, item)| document_contradiction(&array.element.ty, item, array.element.nullable, &format!("{path}[{i}]")))
-        }
-        // What a driver finds in the parsed document: MySQL writes a number for its numbers, a
-        // string for its text, dates, times and bytes, and true or false for a truth value.
-        _ => {
-            let mut wanted = Vec::new();
-            for m in ty.members() {
-                wanted.push(match &m.kind {
-                    Kind::Boolean(_) => "a boolean",
-                    Kind::Integer(_) | Kind::Float(_) | Kind::Decimal(_) => "a number",
-                    Kind::Text(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Bytes(_) => "a string",
-                    Kind::Array(a) if a.distinct => "a string",
-                    Kind::Array(_) if m.label.as_deref() == Some("bit") => "a string",
-                    _ => return None,
-                });
-            }
-            if !wanted.contains(&kind) {
-                return Some(format!("holds {kind} at {at}, typed {}", ty.short()));
-            }
-            if !ty.members().iter().any(|m| written_form(m, json)) {
-                return Some(format!("holds {json} at {at}, typed {}", ty.short()));
-            }
-            scalar_contradiction(ty, json).map(|why| format!("{why} at {at}"))
-        }
-    }
-}
-
-/// Whether a scalar inside a document is of the form MySQL writes a value of the type in there: an
-/// integer as a JSON integer, a DATE as `2026-01-01`, a DATETIME and a TIMESTAMP as `2026-01-01
-/// 12:00:00.000000`, a TIME as `-06:59:59.000000`, and any other type as the JSON type it is
-/// written as.
-fn written_form(ty: &Type, json: &Value) -> bool {
-    static FORMS: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
-    let [date, datetime, time] = FORMS.get_or_init(|| [r"^\d{4}-\d{2}-\d{2}$", r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$", r"^-?\d{2,}:\d{2}:\d{2}(\.\d+)?$"].map(|form| regex::Regex::new(form).expect("a form is a valid expression")));
-    match &ty.kind {
-        Kind::Boolean(_) => json.is_boolean(),
-        Kind::Integer(_) => json.is_i64() || json.is_u64(),
-        Kind::Float(_) | Kind::Decimal(_) => json.is_number(),
-        Kind::Date(_) => json.as_str().is_some_and(|text| date.is_match(text)),
-        Kind::DateTime(_) | Kind::Instant(_) => json.as_str().is_some_and(|text| datetime.is_match(text)),
-        Kind::Duration(_) => json.as_str().is_some_and(|text| time.is_match(text)),
-        _ => json.is_string(),
-    }
+    schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path, false)
 }
 
 #[cfg(test)]
@@ -1823,7 +1712,7 @@ mod tests {
         assert_eq!(type_contradiction(&bigint, 5, 63).as_deref(), Some("typed int8 came back as number (protocol type 5)"));
         assert_eq!(type_contradiction(&json!({ "kind": "text", "label": "varchar" }), 253, 63).as_deref(), Some("typed text came back as bytea (protocol type 253)"));
         assert_eq!(type_contradiction(&date, 12, 63).as_deref(), Some("typed date came back as timestamp (protocol type 12)"));
-        assert_eq!(type_contradiction(&json!({ "kind": "json", "content": { "type": { "kind": "struct", "fields": [] } } }), 245, 63), None);
+        assert_eq!(type_contradiction(&json!({ "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object" } }), 245, 63), None);
         assert_eq!(type_contradiction(&json!({ "kind": "json" }), 251, 63).as_deref(), Some("typed json came back as bytea (protocol type 251)"));
         // Either of two types.
         assert_eq!(type_contradiction(&either(vec![bigint.clone(), double.clone()]), 5, 63), None);
@@ -1911,65 +1800,50 @@ mod tests {
         assert_eq!(value_contradiction(&time, &My::Time(true, 34, 22, 59, 59, 0)), None);
         assert!(value_contradiction(&time, &My::Time(false, 0, 12, 0, 0, 500_000)).is_some());
         assert_eq!(value_contradiction(&time, &bytes("-838:59:59")), None);
-        // Inside a document: MySQL writes six fractional digits, and bytes in base64.
-        assert_eq!(scalar_contradiction(&datetime, &json!("2026-01-01 12:00:00.123000")), None);
-        assert!(scalar_contradiction(&datetime, &json!("2026-01-01 12:00:00.123400")).is_some());
-        assert_eq!(scalar_contradiction(&binary, &json!("base64:type254:YQAA")), None);
-        assert!(scalar_contradiction(&binary, &json!("base64:type254:YQ==")).is_some());
-        let bit8 = ty(json!({ "kind": "array", "size": { "exact": 8 }, "label": "bit", "element": { "type": { "kind": "boolean" } } }));
-        assert_eq!(scalar_contradiction(&bit8, &json!("base64:type16:QQ==")), None);
-        assert_eq!(scalar_contradiction(&bit8, &json!("base64:type16:NjU=")).as_deref(), Some("typed a BIT of 8 bits holds 2 bytes"));
-        assert!(scalar_contradiction(&varchar, &json!("abc")).is_some());
-        assert_eq!(scalar_contradiction(&decimal, &json!(99.5)), None);
-        assert!(scalar_contradiction(&decimal, &json!(99.125)).is_some());
     }
 
     #[test]
-    fn a_json_document_is_held_against_its_shape() {
-        let shape = json!({ "kind": "json", "label": "json", "content": { "type": { "kind": "struct", "fields": [
+    fn a_json_document_is_held_against_its_schema() {
+        // The type an analysis writes for a document of `content` MySQL built.
+        let written = |content: Value| serde_json::to_value(Type::json_of(reylo_engine_core::types::Slot::non_null(serde_json::from_value(content).unwrap())).with_documents_written(reylo_engine_core::dialect::Dialect::Mysql, &|_| None)).unwrap();
+        let shape = written(json!({ "kind": "struct", "fields": [
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" } },
             { "name": "ok", "type": { "kind": "boolean" }, "nullable": true },
             { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "varchar" } } } },
-        ] } } });
+        ] }));
         let check = |document: Value| json_contradiction(&shape, &document, false, "");
         assert_eq!(check(json!({ "id": 1, "ok": null, "tags": ["a"] })), None);
         assert_eq!(check(json!({ "id": null, "ok": true, "tags": [] })).as_deref(), Some("has a null at .id, typed non-null"));
-        assert_eq!(check(json!({ "id": "1", "ok": true, "tags": [] })).as_deref(), Some("holds a string at .id, typed int"));
-        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })).as_deref(), Some("holds a number at .ok, typed boolean"));
-        let either = json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] });
+        assert_eq!(check(json!({ "id": "1", "ok": true, "tags": [] })).as_deref(), Some(r#"holds "1" at .id, typed int32"#));
+        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })).as_deref(), Some("holds 1 at .ok, typed boolean?"));
+        let either = written(json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] }));
         assert_eq!(json_contradiction(&either, &json!(true), false, ".ok"), None);
         assert_eq!(json_contradiction(&either, &json!(1), false, ".ok"), None);
-        assert_eq!(json_contradiction(&either, &json!("1"), false, ".ok").as_deref(), Some("holds a string at .ok, typed boolean | bigint"));
+        assert_eq!(json_contradiction(&either, &json!("1"), false, ".ok").as_deref(), Some(r#"holds "1" at .ok, typed boolean | int64"#));
         assert_eq!(check(json!({ "id": 1, "ok": true, "tags": [null] })).as_deref(), Some("has a null at .tags[0], typed non-null"));
         assert_eq!(check(json!({ "id": 1, "ok": true })).as_deref(), Some("has no key .tags"));
-        assert_eq!(check(json!([1])).as_deref(), Some("holds a list at the top, typed an object"));
+        assert!(check(json!([1])).is_some_and(|why| why.starts_with("holds [1] at the top, typed {")));
         assert_eq!(check(Value::Null).as_deref(), Some("has a null at the top, typed non-null"));
         assert_eq!(json_contradiction(&shape, &Value::Null, true, ""), None);
-        // Any JSON inside a document is held to its place's nullability, JSON's null being a null
-        // there; at the top it is a value.
-        let any = json!({ "kind": "struct", "fields": [
-            { "name": "p", "type": { "kind": "json", "label": "json" } },
-            { "name": "q", "type": { "kind": "json", "label": "json" }, "nullable": true },
-        ] });
-        assert_eq!(json_contradiction(&any, &json!({ "p": null, "q": null }), false, "").as_deref(), Some("has a null at .p, typed non-null"));
-        assert_eq!(json_contradiction(&any, &json!({ "p": [null], "q": null }), false, ""), None);
-        assert_eq!(json_contradiction(&json!({ "kind": "json", "label": "json" }), &Value::Null, false, ""), None);
-        // An integer is a JSON integer, and a date and a time the text MySQL writes for one.
-        let int = json!({ "kind": "integer", "bits": 32, "label": "int" });
-        assert_eq!(json_contradiction(&int, &json!(1.5), false, ".n").as_deref(), Some("holds 1.5 at .n, typed int"));
-        assert_eq!(json_contradiction(&int, &json!(18446744073709551615u64), false, ".n"), None);
+        // Any JSON inside a document is any JSON value, JSON's null among them.
+        let any = written(json!({ "kind": "struct", "fields": [{ "name": "p", "type": { "kind": "json", "label": "json" } }] }));
+        assert_eq!(json_contradiction(&any, &json!({ "p": null }), false, ""), None);
+        // An integer is a JSON integer between its bounds, and a date and a time the text MySQL writes for one.
+        let leaf = |ty: Value, value: Value| json_contradiction(&written(ty), &value, false, ".n");
+        assert_eq!(leaf(json!({ "kind": "integer", "bits": 32, "label": "int" }), json!(1.5)).as_deref(), Some("holds 1.5 at .n, typed int32"));
+        assert_eq!(leaf(json!({ "kind": "integer", "bits": 64, "unsigned": true, "label": "bigint" }), json!(18446744073709551615u64)), None);
         let date = json!({ "kind": "date", "label": "date" });
         for text in ["2026-01-01", "0000-00-00", "2026-00-00"] {
-            assert_eq!(json_contradiction(&date, &json!(text), false, ".d"), None, "{text}");
+            assert_eq!(leaf(date.clone(), json!(text)), None, "{text}");
         }
-        assert!(json_contradiction(&date, &json!("2026-01-01 00:00:00.000000"), false, ".d").is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at .d, typed"#)));
+        assert!(leaf(date, json!("2026-01-01 00:00:00.000000")).is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at .n, typed"#)));
         let datetime = json!({ "kind": "datetime", "tick": "1/1000000", "label": "datetime" });
-        assert_eq!(json_contradiction(&datetime, &json!("2026-01-01 12:00:00.500000"), false, ".t"), None);
-        assert!(json_contradiction(&datetime, &json!("2026-01-01"), false, ".t").is_some());
+        assert_eq!(leaf(datetime.clone(), json!("2026-01-01 12:00:00.500000")), None);
+        assert!(leaf(datetime, json!("2026-01-01")).is_some());
         let time = json!({ "kind": "duration", "max": "PT838H59M59S", "tick": "1", "label": "time" });
         for text in ["-06:59:59.000000", "838:59:59.000000", "12:00:00"] {
-            assert_eq!(json_contradiction(&time, &json!(text), false, ".t"), None, "{text}");
+            assert_eq!(leaf(time.clone(), json!(text)), None, "{text}");
         }
-        assert!(json_contradiction(&time, &json!("12:00"), false, ".t").is_some());
+        assert!(leaf(time, json!("12:00")).is_some());
     }
 }

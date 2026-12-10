@@ -149,7 +149,7 @@ export const pgvector_column: Example = {
   },
 };
 
-/** Postgres: the JSON a statement builds, typed inside, over a NOT NULL `title`. */
+/** Postgres: the JSON a statement builds, as the JSON Schema of what Postgres writes there, over a NOT NULL `title`. */
 export const json_column: Example = {
   database: "postgres",
   setup: "create table users (id int8 primary key); create table posts (id int8 primary key, author_id int8 references users, title text not null)",
@@ -158,7 +158,7 @@ export const json_column: Example = {
     result: {
       kind: "table",
       cardinality: "many",
-      columns: [{ name: "titles", nullable: true, type: { kind: "json", label: "json", content: { type: { kind: "array", element: { type: pg_text } } } } }],
+      columns: [{ name: "titles", nullable: true, type: { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "array", items: { type: "string" } } } }],
     },
   },
 };
@@ -254,6 +254,17 @@ export const range_over_array: Example = {
       cardinality: "many",
       columns: [{ name: "r", nullable: true, type: { kind: "range", label: "public.arrayrange", subtype: { kind: "array", label: "_int4", element: { nullable: true, type: { kind: "integer", bits: 32, label: "int4" } } } } }],
     },
+  },
+};
+
+/** SQLite: a parameter written twice is a `?` at each use, so `binds` names the parameter each `?` of `sql` binds. */
+export const repeated_parameter: Example = {
+  database: "sqlite",
+  setup: "create table t (id integer primary key, parent integer) strict",
+  statement: "select id from t where (id = :n or parent = :n) and id > :after",
+  descriptor: {
+    sql: "select id from t where (id = ? or parent = ?) and id > ?",
+    binds: ["n", "n", "after"],
   },
 };
 

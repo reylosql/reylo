@@ -45,7 +45,7 @@ export function queryName(fileName: string): string {
 }
 
 /**
- * The module's import from `reylo`: `Query`, and `Json` and `JsonInput` where one of `types` names
+ * The module's import from `reylo`: `Query`, and `Cardinality`, `Json`, `JsonInput` and `NestedArray` where one of `types` names
  * it. Comments, string literal types and a key of either name are left out of the search, so that the module never
  * imports a name it does not use. Strings and comments are read in one pass, from the left, so a
  * comment's delimiter inside a quoted name (`"/*"`) starts no comment, nor a quote inside a comment
@@ -53,8 +53,41 @@ export function queryName(fileName: string): string {
  */
 export function reyloImport(...types: string[]): string {
   const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? '""' : ""));
-  const names = ["Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
-  return `import type { ${names.map((name) => `${name}, `).join("")}Query } from "reylo";`;
+  const names = ["Cardinality", "Json", "JsonInput", "NestedArray"].filter((name) => new RegExp(`(?<![\\w$])${name}(?![\\w$]|\\s*\\??:)`).test(text));
+  return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";`;
+}
+
+/**
+ * A module's parameters, row and cardinality, read back from the text `queryModuleAt` writes, which
+ * the docs site shows beside a statement: here beside the writer, so the two change together.
+ * Undefined where the text is no such module.
+ */
+export function readQueryModule(text: string): { params: string; row: string; cardinality: string } | undefined {
+  const params = /^export type Params = (.*);$/m.exec(text)?.[1];
+  const row = /^export type Row = (.*);$/m.exec(text)?.[1];
+  const cardinality = /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", [\s\S]*?> & QueryColumns<Row>/m.exec(text)?.[1];
+  return params === undefined || row === undefined || cardinality === undefined ? undefined : { params, row, cardinality };
+}
+
+/**
+ * The parameters of a statement that takes none: an object with no keys. `{}`, which TypeScript
+ * reads as any value but null and undefined, would take a key meant for a parameter, which the
+ * statement runs without, and a number, which `.run()` refuses. The `reylo` command's TypeScript
+ * writes the same (engine/cli/src/typescript.rs, `NO_PARAMS`).
+ */
+export const NO_PARAMS = "Record<string, never>";
+
+/**
+ * The types of a statement nothing typed: one the database or the engine refused, or one no
+ * analysis reached. Each is `any`, as TypeScript types an import it cannot resolve, so the file's
+ * own error is the one the type check reports, and no read of the query's result is an error of
+ * its own; it may return any number of rows.
+ */
+export const UNTYPED = { params: "any", row: "any", cardinality: undefined } as const;
+
+/** A row count as the query's type names it: a literal, or `Cardinality`, any of them, where nothing typed the statement. */
+export function cardinalityType(cardinality: string | undefined): string {
+  return cardinality === undefined ? "Cardinality" : JSON.stringify(cardinality);
 }
 
 export type QueryModule = {
@@ -62,7 +95,8 @@ export type QueryModule = {
   fileName: string;
   params: string;
   row: string;
-  cardinality: string;
+  /** How many rows the statement returns, or undefined where nothing typed it (`UNTYPED`). */
+  cardinality: string | undefined;
   dialect: string;
   /** The module's `QueryError`. */
   queryError: string;
@@ -78,6 +112,8 @@ export type QueryModule = {
     raw: string;
     /** The parameters' names in order of first use. */
     names: string[];
+    /** The doc comment of the query's `sql`, the statement it sends, written (src/doc-comment.ts) and indented as a member's, or empty. */
+    sqlDoc?: string;
   };
   /** The Standard Query's `columns` (src/module-types.ts). */
   columns?: string | undefined;
@@ -111,10 +147,11 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
   // The literal types go in the Query type directly rather than through the aliases, so a hover
   // shows the row's shape (`{ id: number; ... } | null`) and not `Row | null`.
   const before = `${m.doc}declare const ${name}: Query<${m.params}, `;
-  const query = `${before}${m.row}, ${JSON.stringify(m.cardinality)}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
+  const count = cardinalityType(m.cardinality);
+  const query = `${before}${m.row}, ${count}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
   // The lines before the query's, and the query's with the lines after it.
   const head = [
-    reyloImport(m.params, m.row, m.columns ?? ""),
+    reyloImport(m.params, m.row, m.columns ?? "", count),
     `export type Params = ${m.params};`,
     `export type Row = ${m.row};`,
     `export type QueryError = ${m.queryError};`,
@@ -128,13 +165,15 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
         ]),
   ];
   const tail = [
+    // The query's columns, each as `$` and its name, for a filter or a sort (`.extend`).
     ...(m.texts === undefined
-      ? [`${query};`]
+      ? [`${query} & QueryColumns<Row>;`]
       : [
-          // The two texts go in by `typeof`, so a hover over the query names them and one over its
-          // `sql` shows the statement.
-          `${query} & {`,
-          `  readonly sql: typeof sql;`,
+          // The query's `raw` goes in by `typeof`, so a hover over the query names it. Its `sql` is a
+          // string, since a query with clauses (`.extend`) sends other SQL, with the statement this
+          // one sends in its doc comment.
+          `${query} & QueryColumns<Row> & {`,
+          `${m.texts.sqlDoc ?? ""}  readonly sql: string;`,
           `  readonly raw: typeof raw;`,
           // Every build step writes the file's path into the module, so an import's source is never
           // missing. Its text is not given: the build reads the root from the file's own project,

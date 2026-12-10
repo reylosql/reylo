@@ -1,15 +1,29 @@
+aggregated.sql: many () -> { tags: text(¬NUL)[][], scores: int4[][]?, labels: text(¬NUL)[][]?, loose: text(¬NUL)?[][]?, other: text(¬NUL)?[][]?, pair: text(¬NUL)[][] }
+aggregated_shadowed.sql: many () -> { tags: text(¬NUL)?[][] }
 beside_union.sql: many () -> { tags: text(¬NUL)[], u: text(¬NUL)?[] }
 casts.sql: many () -> { wrapped: (public.wrap{ v: text(¬NUL)? }?)[]?, points: public.score[]? }
 coalesced.sql: many () -> { literal: int4[], built: int4[], cast: int4[], domain: text(¬NUL)[], unchecked: text(¬NUL)?[], null_fallback: int4?[] }
 columns.sql: at_most_one (id: int4) -> { tags: text(¬NUL)[], scores: int4[]?, l: text(¬NUL)[]?, loose: text(¬NUL)?[]?, other: text(¬NUL)?[]? }
 filtered.sql: many () -> { tags: text(¬NUL)[], scores: int4[] }
 grids.sql: many () -> { cells: int4[]? }
-json.sql: many () -> { doc: jsonb { tags: text(¬NUL)[] } }
+json.sql: many () -> { doc: jsonb { tags: string[] } }
 jsonb_cast.sql: many () -> { bare: int4?[]?, coalesced: int4?[], kept: jsonb[] }
 left_join.sql: many () -> { tags: text(¬NUL)[]? }
 returning.sql: one (id: int4, tags: text(¬NUL)?[]) -> { tags: text(¬NUL)[] }
-row.sql: many () -> { doc: jsonb { id: int4, tags: text(¬NUL)[], scores: int4[]?, l: text(¬NUL)[]?, loose: text(¬NUL)?[]?, other: text(¬NUL)?[]? } }
+row.sql: many () -> { doc: jsonb { id: int32, tags: string[], scores: int32[]?, l: string[]?, loose: string?[]?, other: string?[]? } }
 shadowed.sql: many () -> { tags: text(¬NUL)?[]? }
 subquery.sql: many () -> { tags: text(¬NUL)[] }
 union.sql: many () -> { tags: text(¬NUL)?[] }
+unnested.sql: many () -> { tag: text(¬NUL) }
+unnested_beside.sql: many () -> { tag: text(¬NUL)?, score: int4? }
+unnested_casts.sql: many () -> { point: int4 }
+unnested_domain.sql: many () -> { label: text(¬NUL) }
+unnested_from.sql: many () -> { tag: text(¬NUL), score: int4, other: text(¬NUL)? }
+unnested_grids.sql: many () -> { cell: int4 }
+unnested_jsonb.sql: many () -> { element: jsonb }
+unnested_jsonb_cast.sql: many () -> { n: int4? }
+unnested_left.sql: many () -> { tag: text(¬NUL)? }
+unnested_shadowed.sql: many () -> { tag: text(¬NUL)? }
+unnested_unchecked.sql: many () -> { loose: text(¬NUL)? }
+unnested_wrapped.sql: many () -> { w: public.wrap{ v: text(¬NUL)? }? }
 view.sql: many () -> { tags: text(¬NUL)?[] }

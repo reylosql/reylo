@@ -7,10 +7,16 @@ const linkIcon = (_jsxs("svg", { ...ICON, children: [_jsx("path", { d: "M10 13a5
 /** A button that copies `text()` to the clipboard and shows a check for a moment. */
 function CopyButton({ className, label, icon, text }) {
     const [copied, setCopied] = useState(false);
-    const copy = () => void navigator.clipboard.writeText(text()).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-    });
+    const copy = () => {
+        const value = text();
+        void navigator.clipboard
+            ?.writeText(value)
+            .then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+        })
+            .catch(() => { });
+    };
     return (_jsx("button", { type: "button", className: `${className} not-prose`, "aria-label": label, title: label, onClick: copy, children: copied ? _jsx(CheckIcon, {}) : icon }));
 }
 /**

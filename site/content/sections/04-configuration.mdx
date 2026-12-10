@@ -2,7 +2,7 @@
 title: "Configuration"
 ---
 
-Configure Reylo in a `.reylo.yaml` (or `.reylo.yml`) file beside `package.json`. Every key is optional:
+Configure Reylo in `.reylo.yaml` or `.reylo.yml` beside `package.json`, `Cargo.toml`, or `go.mod`. Every key is optional:
 
 ```yaml title=".reylo.yaml"
 # the dev database Reylo reads your schema from (the default)
@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo uses the nearest `package.json` at or above the directory it runs in. One in your home directory doesn't count.
+Reylo finds the nearest `package.json`, `Cargo.toml`, or `go.mod` at or above each `.sql` file. Workspace packages, crates, and Go modules keep their own `.reylo.yaml` and `.env` when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A manifest in your home directory doesn't count.
 
 ## `direct_url`
 
@@ -139,7 +139,7 @@ allow_untyped_params: true
 
 Whether Postgres arrays may nest, in a column or a parameter.
 
-Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column and an array parameter are each a `NestedArray<T>` of any depth, except an array of JSON, `json[]` or `jsonb[]`, which stays `Json[]`.
+Postgres doesn't track an array's dimensions. By default Reylo types an array column as one-dimensional, and `.run()` throws on a deeper value. With this set, an array column, an array parameter, and an array inside a JSON column are each a `NestedArray<T>` of any depth, except an array of JSON (`json[]` or `jsonb[]`), which stays `Json[]`.
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -170,7 +170,7 @@ The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [mig
 dir: db
 ```
 
-## `js.drivers`
+## `js.drivers` [preview]
 
 The JavaScript drivers kept in bundled queries and generated files, in place of the ones Reylo detects. On SQLite, it also sets which drivers the type check prepares statements on:
 
@@ -196,7 +196,7 @@ Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/ad
 
 Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
 
-## `js.codecs`
+## `js.codecs` [preview]
 
 The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/inference#primitives):
 
@@ -299,31 +299,20 @@ Sent as JSON, a typed array or an address is an object of its fields. Spread the
 
 A 64-bit integer is always a `bigint`, its one exact type. Cast it in the query where you want a `number`, as `count(*)::int`.
 
-## `generators`
+## `generators` [preview]
 
-Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to a command list:
-
-```yaml title=".reylo.yaml"
-generators:
-  zod: [node, scripts/gen-zod.ts]
-```
-
-Use the object form to pass free-form `options` to the generator:
+Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to its command and CLI arguments:
 
 ```yaml title=".reylo.yaml"
 generators:
-  zod:
-    command: [node, scripts/gen-zod.ts]
-    options:
-      out: src/zod.ts
+  zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
 ```
 
 How `generators` behaves:
 
-- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators.
-- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment.
-- **Literal options.** Reylo passes `options` through as JSON without expanding `${VAR}` placeholders.
-- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name.
+- **Reserved names.** You cannot name a generator `typescript`<Rust> or `rust-sqlx`</Rust>. Those belong to the built-in generators (`-g typescript`<Rust> and `-g rust-sqlx`</Rust>).
+- **Command lists.** Every entry needs a non-empty command list. Reylo spawns each command from your project root with your resolved `.env` environment and passes arguments verbatim without expanding `${VAR}` placeholders.
+- **Execution order.** Running `reylo generate` analyzes your schema and queries once, then runs every generator sequentially by name (or only those named with `-g`).
 - **Protocol.** Each generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/reylo/cli#custom-codegen) and writes its own files.
 
 ## `shadow_url`
@@ -337,7 +326,7 @@ shadow_url: ${SHADOW_URL}
 
 On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
 
-## `migrate.schema`
+## `migrate.schema` [preview]
 
 The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
 
@@ -371,7 +360,7 @@ How `migrate.schema` behaves across commands:
 - **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
 - **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
 
-## `migrate.exclude`
+## `migrate.exclude` [preview]
 
 The objects [migrations](/docs/migrate) leave out of your database, as they leave out [other tools' objects](/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
 
@@ -382,8 +371,6 @@ migrate:
     # postgres names a trigger with its table
     triggers: [public.orders.audit_*]
 ```
-
-With a lockfile on Postgres, Reylo Migrate already leaves [other apps' schemas](/docs/migrate/usage#sharing-a-database) alone on deployed databases. Use `migrate.exclude` for another tool's objects inside your own schemas or in development.
 
 On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
 
@@ -400,7 +387,7 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 
 Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
 
-## `migrate.strict_checks`
+## `migrate.strict_checks` [preview]
 
 On Postgres, `reylo migrate new` prepends a non-blocking pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
 

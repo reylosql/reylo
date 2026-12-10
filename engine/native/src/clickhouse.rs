@@ -234,6 +234,20 @@ impl Session {
         self.connection.analyze(sql, None).map(|(analysis, _)| analysis).map_err(|answer| Failure::of(&answer))
     }
 
+    /// Analyzes `sql` against schema fingerprint `label`, returning `(analysis, kept, after, again)`.
+    pub fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+        let (analysis, judged) = self.connection.analyze(sql, label).map_err(|answer| Failure::of(&answer))?;
+        Ok(match judged {
+            Some(Judged { kept, after, again }) => (analysis, kept, after, again),
+            None => (analysis, true, None, true),
+        })
+    }
+
+    /// The schema's fingerprint ([`crate::engines::clickhouse::schema_fingerprint`]).
+    pub fn schema(&mut self) -> Result<crate::Schema, Failure> {
+        self.connection.schema().map_err(|answer| Failure::of(&answer))
+    }
+
     /// Runs a catalog query on this server and returns its rows as JSON values.
     pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Failure> {
         match self.connection.server.ask(sql) {

@@ -107,20 +107,20 @@ test("a plan follows every part of a value Reylo decodes, and stops at JSON", ()
   const tagged = { kind: "tagged_union", alternatives: [{ tag: "at", type: pg("timestamptz"), nullable: true }, { tag: "s", type: pg("text"), nullable: true }] } as EngineType;
   assert.deepEqual(planOf(tagged, "postgres", every), { tags: { at: "instant" } });
   // JSON is the database's, and a value with no codec in it has no plan.
-  assert.equal(planOf({ kind: "json", content: { type: pg("timestamptz") } }, "postgres", every), undefined);
+  assert.equal(planOf({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), undefined);
   assert.equal(planOf(pg("point"), "postgres", every), undefined);
   assert.equal(planOf(array(pg("text")), "postgres", every), undefined);
 });
 
 test("a codec position is declared its codec's type, through every part Reylo decodes, and a parameter takes it alone", () => {
-  assert.equal(renderType(pg("timestamptz"), false, "postgres", every), "Temporal.Instant");
-  assert.equal(renderType(array(pg("timestamptz")), false, "postgres", every), "(Temporal.Instant | null)[]");
-  assert.equal(renderType(array(pg("numeric"), false), false, "postgres", every), "number[]");
+  assert.equal(renderType(pg("timestamptz"), "postgres", every), "Temporal.Instant");
+  assert.equal(renderType(array(pg("timestamptz")), "postgres", every), "(Temporal.Instant | null)[]");
+  assert.equal(renderType(array(pg("numeric"), false), "postgres", every), "number[]");
   // A SET's array is of its members' type.
-  assert.equal(renderType(my("set"), false, "mysql", every), "string[]");
-  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, false, "mysql", every), '("a" | "b")[]');
+  assert.equal(renderType(my("set"), "mysql", every), "string[]");
+  assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "text" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
   // Inside JSON the database writes the value, which keeps JSON's type.
-  assert.equal(renderType({ kind: "json", content: { type: pg("timestamptz") } }, false, "postgres", every), "string");
+  assert.equal(renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), "string");
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
   assert.equal(renderParamType(array(pg("date")), "postgres", false, undefined, every), "Temporal.PlainDate[]");
   assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, every), "number");
@@ -389,11 +389,9 @@ test("a decimal library's class is a decimal's type at every position outside JS
   for (const [library, , type] of LIBRARIES) {
     const codecs: Codecs = { decimal: library };
     for (const [t, dialect] of [[pg("numeric"), "postgres"], [my("decimal"), "mysql"]] as const) assert.equal(leafCodec(t, dialect, codecs), `decimal:${library}`);
-    assert.equal(renderType(pg("numeric"), false, "postgres", codecs), `import("${library}").${type}`);
+    assert.equal(renderType(pg("numeric"), "postgres", codecs), `import("${library}").${type}`);
     assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, codecs), `import("${library}").${type}`);
-    assert.equal(renderType(array(pg("numeric")), false, "postgres", codecs), `(import("${library}").${type} | null)[]`);
-    // Inside a JSON document a decimal is the document's number.
-    assert.notEqual(renderType(pg("numeric"), true, "postgres", codecs), `import("${library}").${type}`);
+    assert.equal(renderType(array(pg("numeric")), "postgres", codecs), `(import("${library}").${type} | null)[]`);
     assert.deepEqual([...planLibraries({ array: { fields: { n: `decimal:${library}`, at: "instant" } } })], [library]);
   }
 });
@@ -557,10 +555,10 @@ test("a vector is its typed array at every position outside JSON, and nothing bu
   // A float array that is no vector keeps its numbers, and so does sparsevec's text.
   for (const [t, dialect] of [[array(pg("float4")), "postgres"], [pg("sparsevec"), "postgres"]] as const) assert.equal(leafCodec(t as EngineType, dialect, codecs), undefined);
   assert.equal(leafCodec(pg("vector"), "postgres", {}), undefined);
-  assert.equal(renderType(pg("vector"), false, "postgres", codecs), "Float32Array");
-  assert.equal(renderType(pg("halfvec"), false, "postgres", codecs), "Float16Array");
+  assert.equal(renderType(pg("vector"), "postgres", codecs), "Float32Array");
+  assert.equal(renderType(pg("halfvec"), "postgres", codecs), "Float16Array");
   assert.equal(renderParamType(pg("halfvec"), "postgres", false, undefined, codecs), "Float16Array");
-  assert.equal(renderType(array(pg("vector")), false, "postgres", codecs), "(Float32Array | null)[]");
+  assert.equal(renderType(array(pg("vector")), "postgres", codecs), "(Float32Array | null)[]");
   assert.deepEqual(planOf(array(pg("vector")), "postgres", codecs), { array: "vector:float32" });
 });
 
@@ -581,10 +579,10 @@ test("ClickHouse: a codec reaches a tuple's elements, by name and by place, an a
   }
   assert.equal(planOf({ kind: "tuple", elements: [{ type: text }] } as EngineType, "clickhouse", codecs), undefined);
   // The declared types say the same.
-  assert.equal(renderType(named, false, "clickhouse", codecs), "{ price: number; label: string }");
-  assert.equal(renderType(unnamed, false, "clickhouse", codecs), "[string, number | null]");
-  assert.equal(renderType(pairs, false, "clickhouse", codecs), "([string, number | null])[]");
-  assert.equal(renderType(map, false, "clickhouse", codecs), "{ key: string; value: number }[]");
+  assert.equal(renderType(named, "clickhouse", codecs), "{ price: number; label: string }");
+  assert.equal(renderType(unnamed, "clickhouse", codecs), "[string, number | null]");
+  assert.equal(renderType(pairs, "clickhouse", codecs), "([string, number | null])[]");
+  assert.equal(renderType(map, "clickhouse", codecs), "{ key: string; value: number }[]");
   assert.equal(renderParamType(unnamed, "clickhouse", false, undefined, codecs), "[string, number | null]");
   assert.equal(renderParamType(named, "clickhouse", false, undefined, codecs), "{ price: number; label: string }");
   // A result's values, each where the plan says, and a tuple without names still the array it is.
@@ -641,11 +639,9 @@ test("a geometry is GeoJSON with its SRID at every position outside JSON, typed 
   assert.deepEqual(planOf({ kind: "geometry", label: "geometry" } as EngineType, "mysql", codecs), { geometry: "mysql", srid: 0 });
   assert.deepEqual(planOf(array(pg("geometry")), "postgres", codecs), { array: { geometry: "postgres", srid: 0 } });
   assert.equal(planOf(pg("geometry"), "postgres", {}), undefined);
-  assert.equal(renderType(point4326, false, "postgres", codecs), `import("geojson").Point & { srid: number }`);
+  assert.equal(renderType(point4326, "postgres", codecs), `import("geojson").Point & { srid: number }`);
   assert.equal(renderParamType(point4326, "postgres", false, undefined, codecs), `import("geojson").Point & { srid?: number }`);
-  assert.equal(renderType(pg("geometry"), false, "postgres", codecs), `import("geojson").Geometry & { srid: number }`);
-  // Inside JSON a geometry is PostGIS's GeoJSON, as without the codec.
-  assert.equal(renderType(pg("geometry"), true, "postgres", codecs), renderType(pg("geometry"), true, "postgres"));
+  assert.equal(renderType(pg("geometry"), "postgres", codecs), `import("geojson").Geometry & { srid: number }`);
 });
 
 test("a geometry reads from each database's bytes as exact GeoJSON, and binds back to the same bytes", () => {
@@ -702,7 +698,7 @@ test("a network address is ip-address's class, read from Postgres's text and bou
   const codecs: Codecs = { inet: "ip-address" };
   for (const name of ["inet", "cidr"]) {
     assert.equal(leafCodec(pg(name), "postgres", codecs), "inet:ip-address");
-    assert.equal(renderType(pg(name), false, "postgres", codecs), `import("ip-address").Address4 | import("ip-address").Address6`);
+    assert.equal(renderType(pg(name), "postgres", codecs), `import("ip-address").Address4 | import("ip-address").Address6`);
   }
   assert.deepEqual([...planLibraries({ array: "inet:ip-address" })], ["ip-address"]);
   const libraries = { inet: ipAddress };

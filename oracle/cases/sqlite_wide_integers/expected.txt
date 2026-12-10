@@ -1,0 +1,5 @@
+cased.sql: many () -> { c: BIGINT? }
+literals.sql: one () -> { past: BIGINT(9007199254740993), safe: int64(9007199254740991), below: BIGINT(-9007199254740993), safe_below: int64(-9007199254740991), hex: BIGINT, hex_one: int64, folded: BIGINT, max: BIGINT(9223372036854775807), min: BIGINT(-9223372036854775808) }
+subquery.sql: one () -> { x: BIGINT }
+union_arms.sql: many () -> { x: BIGINT? }
+with_query.sql: one () -> { x: BIGINT }

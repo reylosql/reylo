@@ -297,7 +297,6 @@ export interface StructType extends Base {
 /** Keys to values, each key once and in no order: a dictionary. A map whose keys may repeat is an array of `{ key, value }` structs. Its size counts its keys, as JSON Schema's `minProperties` and `maxProperties` do. */
 export interface MapType extends Base, Sized {
   kind: "map";
-  /** Inside JSON content, a key is text and never null. */
   key: Slot;
   value: Slot;
 }
@@ -325,16 +324,9 @@ export interface SortKey {
   nulls: "first" | "last";
 }
 
-/**
- * A JSON value.
- *   - `content`: what a statement built, described with the same types, each leaf typed by the value it was written from, so a 64-bit integer may pass 2^53.
- *   - `schema`: a JSON Schema every value satisfies, whose `$schema` names the draft it is read by.
- *   - Neither: any JSON, whose numbers may have any length.
- */
+/** A JSON value: the JSON itself, which a reader parses as it is. `schema` is a JSON Schema every value satisfies, whose `$schema` names the draft it is read by: of a document a statement builds, the JSON its database writes there; of a column a CHECK holds to a schema, that schema. With no `schema`, any JSON, whose numbers may have any length. */
 export interface JsonType extends Base {
   kind: "json";
-  /** Where it may be null, the document may be JSON null. */
-  content?: Slot;
   schema?: { $schema: string; [keyword: string]: unknown; };
 }
 
@@ -417,8 +409,10 @@ export interface StatementDescriptor {
   /** The format the descriptor is written in, as the URL of its JSON Schema, which a validator or an editor reads. Until 1.0.0 the format is a preview, which changes in place and has no version number; from 1.0.0 the URL names the version. */
   $schema: "https://reylo.dev/typedefs/preview.json";
   dialect: Dialect;
-  /** The statement as the database runs it, with its own placeholders (`$1` on Postgres, `?` on MySQL and SQLite), in the order `params` lists them. */
+  /** The statement as the database runs it, with its own placeholders (`$1` on Postgres, `?` on MySQL and SQLite), in the order `params` lists them, or `binds` where it is present. */
   sql: string;
+  /** The parameter each `?` of `sql` binds, by name, in text order. Present only where a parameter is written more than once on MySQL or SQLite, whose `?` then no longer follows `params` one for one. */
+  binds?: string[];
   /** `select` for any query, a `VALUES` list and a set operation included; `other` for any statement that is none of the five: a `CALL`, whose procedure may write, an `EXPLAIN`, a `SHOW` or a SQLite `PRAGMA`, and DDL. Absent when the statement does not parse. */
   kind?: "select" | "insert" | "update" | "delete" | "merge" | "other";
   /** The prose written in comments before the statement: its summary, as an editor's hover shows it. */
@@ -440,10 +434,10 @@ export interface Diagnostic {
   code?: string;
 }
 
-/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative, JSON content. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
+/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
 export interface Slot {
   type: Type;
-  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null; inside JSON content, the value may be JSON null. */
+  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null. */
   nullable?: true;
 }
 

@@ -56,6 +56,9 @@
         "non-blocking": {
           "state": "y"
         },
+        "non-blocking-checks": {
+          "state": "y"
+        },
         "shadow": {
           "state": "y"
         },
@@ -149,6 +152,10 @@
           "state": "n",
           "note": "Prisma writes a plain `create index`, and `@@index` takes no `concurrently` argument."
         },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "Prisma's schema has no check constraint, so adding and validating one without blocking writes is written by hand in SQL."
+        },
         "shadow": {
           "state": "y"
         },
@@ -241,6 +248,10 @@
           "state": "n",
           "note": "Prisma 8 writes a plain `create index` inside the migration's transaction, and `@@index` takes no `concurrently` argument."
         },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "Prisma 8 writes a plain `alter table … add constraint … check (…)` without `not valid`, and `@@check` takes no option to split validation."
+        },
         "shadow": {
           "state": "n",
           "note": "Prisma 8 plans each migration without a database, and `prisma db migrate` ran it straight on the target, creating no other database."
@@ -331,6 +342,10 @@
         "non-blocking": {
           "state": "n",
           "note": "Drizzle writes a plain `create index`, and its index builder has no `.concurrently()`."
+        },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "Drizzle writes a plain `alter table … add constraint … check (…)` without `not valid`, and `check()` takes no option to split validation."
         },
         "shadow": {
           "state": "n",
@@ -433,6 +448,10 @@
           "state": "p",
           "note": "Only with `concurrent_index` turned on in `atlas.hcl`; by default a new index is a plain `create index`."
         },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "Atlas writes a plain `alter table … add constraint … check (…)` without `not valid`; its `PG305` lint rule warns about the scan, and its `lock_safe` policy covers `set not null`, not check constraints."
+        },
         "shadow": {
           "state": "y"
         },
@@ -516,6 +535,10 @@
         "non-blocking": {
           "state": "n",
           "note": "It writes a plain `create index`, even for an index declared `concurrently`."
+        },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "It writes a plain `alter table … add constraint … check (…)` inside a transaction, without `not valid` or `validate constraint`."
         },
         "shadow": {
           "state": "y"
@@ -615,6 +638,10 @@
           "state": "n",
           "note": "Liquibase writes a plain `createIndex`."
         },
+        "non-blocking-checks": {
+          "state": "n",
+          "note": "For a new or changed check constraint, `liquibase diff-changelog` writes nothing, so adding and validating one without blocking writes is written by hand in SQL."
+        },
         "shadow": {
           "state": "n",
           "note": "Liquibase runs the changelog straight on the target, and no command tries it on a throwaway database first."
@@ -712,6 +739,10 @@
           "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
         },
         "non-blocking": {
+          "state": "n",
+          "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
+        },
+        "non-blocking-checks": {
           "state": "n",
           "note": "Flyway writes no migrations for you: each is a file you write by hand, and `flyway diff` and `flyway generate` ask for a Flyway Enterprise license."
         },

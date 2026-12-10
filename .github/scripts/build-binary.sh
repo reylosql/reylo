@@ -24,10 +24,10 @@ case "$target" in
     export MACOSX_DEPLOYMENT_TARGET=11.0
     ;;
   *-linux-gnu)
-    # What the build reads beside the container's toolchain: python3, unzip and patch for the
-    # prepare step.
+    # What the build reads beside the container's toolchain: python3 and patch for the prepare
+    # step.
     if command -v dnf > /dev/null; then
-      dnf install -y -q python3 unzip patch > /dev/null
+      dnf install -y -q python3 patch > /dev/null
     fi
     ;;
   *-linux-musl)

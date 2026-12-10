@@ -97,7 +97,8 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if (s.Nullable || s.Optional) && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
+	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && !at.param && admitsNull(s.Type.Schema)
+	if nullable && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
 	return t, nil
@@ -190,13 +191,13 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		inner.inJSON = inner.inJSON || at.param
 		return m.structType(t.Fields, inner)
 	case "json":
-		if t.Content == nil {
+		if t.Schema == nil || at.param {
 			m.file.imports["encoding/json"] = true
 			return "json.RawMessage", nil
 		}
 		inner := at
 		inner.inJSON = true
-		return m.slotType(*t.Content, inner)
+		return m.schemaType(t.Schema, inner)
 	case "decimal":
 		if m.pkg.target == pgx {
 			// Exact, with infinity and NaN.
@@ -231,10 +232,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", at.where, label)
 }
 
-// docForm is the JSON a database writes inside a document for a value of t, as src/in-document.ts
-// says it, which this follows case by case: "string", "number", "boolean", "any" for a value of any
-// shape, or "" for a structure whose parts answer for themselves (an array, a row, an enum, a
-// document).
+// docForm is the JSON a database reads a row parameter's field from, which a statement reads its
+// values out of: "string", "number", "boolean", "any" for a value of any shape, or "" for a
+// structure whose parts answer for themselves (an array, a row, an enum, a document). A document a
+// statement returns is typed by the JSON Schema the engine writes for it (schemaType).
 func docForm(dialect string, t *Type) string {
 	if isSet(t) {
 		// MySQL writes a SET as its members joined by commas.

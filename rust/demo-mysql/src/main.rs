@@ -45,6 +45,10 @@ mod set_nickname {}
 #[reylo::query("select prefs from settings where user_id = :id")]
 mod get_prefs {}
 
+/// A parameter written twice, bound at each `?`.
+#[reylo::query("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
+mod author_posts {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -97,5 +101,9 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+
+    let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
+    assert_eq!(titles, ["hello", "again"]);
+    println!("11. twice       {titles:?}");
     Ok(())
 }

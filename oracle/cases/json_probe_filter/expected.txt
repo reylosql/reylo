@@ -1,0 +1,32 @@
+correlated_on_outer_owned.sql: many () -> { id: int4, j: jsonb { xs: string?[]? }? } key (id)
+correlated_on_own.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
+cube_where_filter.sql: many () -> { j: jsonb { xs: string[]?, v: string? }? }
+empty_set_top.sql: one () -> { j: jsonb { xs: string[]? }? }
+having_lateral.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
+having_top.sql: many () -> { j: jsonb { xs: string[]?, v: string? } }
+inner_filter_outer_arg.sql: many () -> { id: int4, j: jsonb { xs: string[]? } } key (id)
+inner_filter_outer_arg_untested.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
+merge_filter_then_plain.sql: one () -> { j: jsonb { xs: string?[]?, v: string? } }
+merge_filter_then_plain_lateral.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
+merge_untested_lateral.sql: many () -> { j: jsonb { xs: string?[]?, y: string?, z: string?, n: int64 } }
+merge_untested_lateral_on.sql: many () -> { j: jsonb { xs: string?[]?, y: string?, z: string?, n: string? } }
+merge_untested_top.sql: one () -> { j: jsonb { v: string?, m: string?, w: string? } }
+mid_owned_outer_filter.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
+mid_owned_scalar_in_lateral.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
+mid_owned_scalar_in_lateral_on.sql: many () -> { j: jsonb { xs: any[]?, y: string? } }
+outer_lateral_in_scalar.sql: many () -> { id: int4, j: jsonb? } key (id)
+outer_lateral_in_scalar_on.sql: many () -> { id: int4, j: jsonb? } key (id)
+outer_lateral_in_scalar_where.sql: many () -> { id: int4, j: jsonb? } key (id)
+outer_scalar_grouped.sql: many () -> { id: int4, j: jsonb { xs: string[]? }? } key (id)
+outer_scalar_k_on.sql: many () -> { j: jsonb { xs: string?[]? }? }
+outer_scalar_true_filter.sql: many () -> { j: jsonb { xs: string?[]? }? }
+outer_scalar_untested_top.sql: many () -> { j: jsonb { xs: string[]? }? }
+rollup_top.sql: many () -> { a: text(¬NUL)?, j: jsonb { xs: string[]?, k: string? }? }
+two_levels_lateral.sql: many () -> { j: jsonb { xs: ({ a: string, ys: any[]? })[]?, y: string? } }
+two_levels_top.sql: one () -> { j: jsonb { xs: ({ d: string, ys: string[]? })[]? } }
+window_tested_where.sql: many () -> { j: jsonb ({ v: string })[]? }
+window_untested_lateral.sql: many () -> { j: jsonb ({ x: string })[]? }
+window_untested_lateral_on.sql: many () -> { j: jsonb ({ x: string? })[]? }
+window_untested_lateral_true.sql: many () -> { j: jsonb ({ x: string? })[]? }
+window_untested_top_filter.sql: many () -> { j: jsonb ({ v: string })[]? }
+window_untested_top_on.sql: many () -> { j: jsonb ({ v: string? })[]? }

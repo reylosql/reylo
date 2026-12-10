@@ -45,7 +45,7 @@ param_group_by_alias.sql: many (n: int32) -> { bucket: bigint | double | decimal
 param_if.sql: many (a: int32) -> { picked: bigint | double | decimal? }
 param_in.sql: many (a: int32, b: int32) -> { id: int }
 param_in_insert_select.sql: none (suffix: varchar, fallback: int32, bump: int32) -> {  }
-param_in_json.sql: one (n: int32, s: varchar, h: int32) -> { o: json { n: bigint | double | decimal?, s: varchar?, half: bigint | double | decimal? } }
+param_in_json.sql: one (n: int32, s: varchar, h: int32) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, half: (int64 | number(double) | number(decimal))? } }
 param_in_json_array.sql: one (a: varchar, b: int32) -> { a: json? }
 param_in_where_arithmetic.sql: many (n: int32, m: int32) -> { id: int, whole: int }
 param_integer.sql: many (n: int32) -> { id: int }
@@ -68,7 +68,7 @@ param_pass_decimal.sql: many (p: decimal, q: decimal, r: decimal, s: decimal, t:
 param_pass_window.sql: many (a: varchar, b: int32, c: decimal) -> { a: varchar?, b: bigint | double | decimal?, c: bigint | double | decimal | text? }
 param_plus_column.sql: many (n: int32) -> { sum: bigint | double | decimal? }
 param_plus_one.sql: one (n: int32) -> { next: bigint | double | decimal? }
-param_repeated.sql: many (n: unknown) -> {  } !! reylo3: The parameter :n appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :n::<type> as n) select … from input !! reylo3: The parameter :n appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :n::<type> as n) select … from input
+param_repeated.sql: many (n: unknown) -> {  } !! reylo3: The parameter :n is bigint here and int32 at its first use: cast each use to one type, as in :n::bigint, or select it once in a with and read it from there. !! reylo3: The parameter :n is varchar here and int32 at its first use: cast each use to one type, as in :n::varchar, or select it once in a with and read it from there.
 param_string_functions.sql: many (a: varchar, b: varchar, c: varchar, d: varchar) -> { c: text?, u: varchar?, l: bigint?, wc: text? }
 param_subquery.sql: one (n: int32, m: varchar) -> { sub: bigint | double | decimal?, mx: varchar? }
 param_text.sql: many (v: varchar, c: varchar, tx: text, kind: enum('a' | 'b' | 'c'), flags: set{text('x' | 'y' | 'z')}) -> { id: int }

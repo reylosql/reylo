@@ -20,7 +20,9 @@ mysql = ["analyze", "reylo-engine/mysql", "dep:mysql_async"]
 sqlite = ["analyze", "reylo-engine/sqlite", "dep:rusqlite"]
 # The modules written to files, by `reylo generate rust-sqlx` or a build script: the inputs found, the
 # items formatted as Rust source.
-generate = ["analyze", "dep:glob", "dep:prettyplease"]
+generate = ["analyze", "dep:glob", "shown"]
+# A statement's types as the docs and the playground show them (`shown`), printed as Rust source.
+shown = ["dep:prettyplease"]
 
 [dependencies]
 # The type descriptor's kinds, and the analysis's columns and parameters.
@@ -41,6 +43,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 glob = { version = "0.3", optional = true }
 prettyplease = { version = "0.2", optional = true }
 
-[dev-dependencies]
-# The docs' renderer (examples/docs.rs) prints the items as Rust source.
-prettyplease = "0.2"
+# The docs' renderer, which the inference cards' capture runs.
+[[example]]
+name = "docs"
+required-features = ["shown"]

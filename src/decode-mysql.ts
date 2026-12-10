@@ -25,7 +25,7 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, coerce, DecodeError, describe, ParameterError, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
 import { driversOf, knexDriver, takeSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
@@ -942,8 +942,11 @@ function mysqlDecoder(name: string, kind: Kind, delim: string | undefined): (v: 
 // SET in that order, and compares one with a parameter's text as it is written. A VECTOR, MySQL's one
 // array, goes as the text of its floats, `[1,2.5]`, which the engine's `to_vector(?)` reads: drivers
 // left to themselves sent an array as the text "1,2,3" (mysql2's execute() before 3.24) or expanded
-// it into a list of values (mysql2's query(), mariadb).
+// it into a list of values (mysql2's query(), mariadb). So did a SET given an array, which an
+// execute() compares as no SET's text and stores as none, and which js.codecs.set's Array has made
+// a Set before it reaches here.
 function mysqlValue(type: EngineType, _kind: Kind, v: unknown, name: string): unknown {
+  if (type.kind === "array" && isMysqlSet(type) && Array.isArray(v)) throw new ParameterError(`Parameter "${name}" is a SET, which takes a Set of its members, as \`.run()\` returns one; got an array. Pass new Set(array).`);
   if (type.kind === "array" && isMysqlSet(type) && v instanceof Set) {
     const labels = type.element.type.kind === "enum" ? type.element.type.values.map((l) => l.value) : undefined;
     return (labels === undefined ? [...v] : [...v].sort((a, b) => labels.indexOf(a as string) - labels.indexOf(b as string))).join(",");

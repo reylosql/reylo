@@ -1,0 +1,9 @@
+filter_plain_arg_top.sql: one () -> { j: jsonb { xs: string[]? } }
+filter_sublink_arg_lateral.sql: many () -> { j: jsonb ({ a: any })[]? }
+filter_sublink_arg_scalar.sql: many () -> { id: int4, j: jsonb ({ a: any, d: any })[]? } key (id)
+filter_sublink_arg_top.sql: one () -> { j: jsonb { xs: any[]? } }
+unknown_item_lateral.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
+unknown_item_lateral_filter.sql: many () -> { j: jsonb { xs: string[]?, y: string? } }
+unknown_item_scalar_filter.sql: many () -> { id: int4, j: jsonb string[]? } key (id)
+unknown_item_top_filter.sql: one () -> { j: jsonb { xs: string[]?, v: string? } }
+unknown_item_where.sql: many () -> { j: jsonb { xs: string[]? } }

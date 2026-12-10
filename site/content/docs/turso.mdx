@@ -223,7 +223,7 @@ Where these functions run:
 - Another driver in your `package.json`, such as `better-sqlite3`, refuses them in the type check.
 - Turso Cloud's `soundex` returns `NULL` for `NULL`. So `soundex(x)` is `string | null` wherever `x` may be `NULL`.
 
-## Turso's own engine [#turso-engine]
+## Turso's own engine [preview] [#turso-engine]
 
 Turso's own engine, `@tursodatabase/database`, runs in your process on a database file. Pass the connection `connect()` resolves to, or the transaction `.transactionAsync()` hands its callback:
 

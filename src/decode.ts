@@ -1145,11 +1145,12 @@ function byType(v: unknown, name: string): unknown {
 // milliseconds and an interval into seconds. A tag made by the app's own `createSqlTag` with
 // `typeParsers` (Slonik 49.12.0 and later) overrides them for its queries alone, so Reylo's passes
 // every type that pg or Slonik converts through as the server's text, and decodes the rows itself.
-// Each parameter appears once in a statement (engine/core/src/lex.rs), so the statement is the
-// tag's template as it stands: its text between the placeholders, and the values in their order.
+// Slonik hands a query's text and values to its driver as they are, so the query Reylo runs is the
+// tag's, which carries those parsers, with Reylo's own text and values: `$1` written twice is one
+// value, as on every other Postgres driver, where the tag would give each use a `$n` of its own.
 
 type SlonikTypeParser = { name: string; parse(value: string): unknown };
-type SlonikTag = { unsafe(strings: TemplateStringsArray, ...values: unknown[]): { typeParsers?: unknown } };
+type SlonikTag = { unsafe(strings: TemplateStringsArray, ...values: unknown[]): { sql: string; values: readonly unknown[]; typeParsers?: unknown } };
 type SlonikModule = { createSqlTag(configuration: { typeParsers: SlonikTypeParser[] }): SlonikTag };
 
 /**
@@ -1205,48 +1206,21 @@ function slonikTag(c: AnyClient): SlonikTag {
   return tag;
 }
 
-/**
- * `text`, a statement with `$n` placeholders each used once, as a template literal's strings, and
- * its values in that order: the strings are the text between the marks, the engine's places of
- * the placeholders, and each value is the one its placeholder's number names.
- */
-function slonikTemplate(text: string, marks: Marks | undefined, values: readonly unknown[]): [TemplateStringsArray, unknown[]] {
-  if (marks === undefined) throw new TypeError(`Reylo cannot run this statement on Slonik, whose sql tag takes a statement as the strings between its values: a query defined by hand needs \`marks\` there, the place of each placeholder in its text, which a build step writes.`);
-  const numbers = marks.map(([start, end]) => {
-    const written = text.slice(start, end);
-    if (!/^\$[0-9]+$/.test(written)) throw new TypeError(`Reylo cannot run this statement on Slonik: its mark at ${start} covers ${JSON.stringify(written)}, not a placeholder such as $1.`);
-    return Number(written.slice(1));
-  });
-  // A query defined by hand may use a parameter twice, which the type check refuses: Slonik's tag
-  // binds every value on its own, so the second use would be a parameter of its own type.
-  if (new Set(numbers).size < numbers.length) {
-    throw new TypeError(`Reylo cannot run this statement on Slonik: it uses a parameter more than once, and Slonik's sql tag binds each use on its own, so the server would type each one separately. Use each parameter once, and select it in a with to read it twice.`);
-  }
-  const strings: string[] = [];
-  let last = 0;
-  for (const [start, end] of marks) {
-    strings.push(text.slice(last, start));
-    last = end;
-  }
-  strings.push(text.slice(last));
-  // A tag takes only what a template literal gives it: frozen strings and their raw form.
-  const template = Object.freeze(Object.assign(strings, { raw: Object.freeze([...strings]) })) as unknown as TemplateStringsArray;
-  return [template, numbers.map((n) => values[n - 1])];
-}
+/** A template literal's strings for a tag: one empty string, frozen, with its raw form. */
+const EMPTY_TEMPLATE = Object.freeze(Object.assign([""], { raw: Object.freeze([""]) })) as unknown as TemplateStringsArray;
 
-export async function slonik(c: AnyClient, text: string, marks: Marks | undefined, values: readonly unknown[], columns: Columns | undefined): Promise<unknown[]> {
+export async function slonik(c: AnyClient, text: string, values: readonly unknown[], columns: Columns | undefined): Promise<unknown[]> {
   // An interceptor's transformRow or transformRowAsync renames the columns
   // (slonik-interceptor-field-name-transformation) or rewrites each row, which Reylo's types would
   // no longer describe. It is refused before the statement runs, since a write that committed and
   // then reported an error invites a retry.
   const interceptors = (c.configuration ?? c.clientConfiguration)?.interceptors as { transformRow?: unknown; transformRowAsync?: unknown }[] | undefined;
   if (interceptors?.some((i) => typeof i?.transformRow === "function" || typeof i?.transformRowAsync === "function")) throw refuseSlonikRows();
-  const tag = slonikTag(c);
-  const [template, ordered] = slonikTemplate(text, marks, values);
-  const query = tag.unsafe(template, ...ordered);
-  if (query.typeParsers === undefined) {
+  const token = slonikTag(c).unsafe(EMPTY_TEMPLATE);
+  if (token.typeParsers === undefined) {
     throw new TypeError(`Reylo cannot run on this Slonik: its sql tag takes no type parsers per query (createSqlTag's typeParsers option), so its pool's parsers would turn numeric, timestamp and interval values into lossy numbers. Upgrade slonik to 49.12.0 or later.`);
   }
+  const query = Object.freeze({ ...token, sql: text, values });
   const result = (await c.query(query)) as { rows: Record<string, unknown>[]; fields: { name: string; dataTypeId: number }[] };
   return slonikRows(result.rows, result.fields, columns);
 }
@@ -1358,7 +1332,7 @@ export const effectDriver: PostgresDriver = {
 /** Slonik, before every other query(): its query() takes only its sql tag's queries. */
 export const slonikDriver: PostgresDriver = {
   label: "a Slonik pool, connection or transaction",
-  run: (c, p) => (isSlonik(c) ? slonik(c, p.text, p.marks, withJson(p).map(slonikParam), p.query.columns) : undefined),
+  run: (c, p) => (isSlonik(c) ? slonik(c, p.text, withJson(p).map(slonikParam), p.query.columns) : undefined),
 };
 
 /** Drizzle's Postgres driver, which writes an array as its literal and binds a Uint8Array as bytea, as pg does; its HTTP clients name no column's type and are refused. */

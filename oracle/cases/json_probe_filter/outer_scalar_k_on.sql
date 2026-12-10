@@ -1,0 +1,1 @@
+select (select jsonb_build_object('xs', jsonb_agg(jsonb_extract_path_text('{}', 'a')) filter (where p.id > 0)) from other e join other f on f.a = 'k' and jsonb_extract_path_text('{}', 'a') is not null limit 1) as j from docs p

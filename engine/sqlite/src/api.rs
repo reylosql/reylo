@@ -28,7 +28,10 @@ impl Database for Sqlite {
                 Ok(lexed) => crate::sqlite::analyze(sql, &lexed, host, marked),
                 Err(bare) => Some(bare),
             };
-            crate::structured::analyze(sql, Dialect::Sqlite, host, &inner, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlite, diagnostics))
+            // SQLite types each use of a parameter on its own.
+            crate::uses::analyze(sql, Dialect::Sqlite, host, crate::uses::Typing::Apart, &|sql| {
+                crate::structured::analyze(sql, Dialect::Sqlite, host, &inner, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlite, diagnostics))
+            })
         })
     }
 

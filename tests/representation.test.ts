@@ -611,6 +611,26 @@ test("SQLite: a column declared BIGINT or INT8 is a BigInt on every driver, exac
   wasm.close();
 });
 
+test("SQLite: an integer the statement writes past 2^53, a literal or literals folded, is a BigInt, through a subquery too, and one within 2^53 a number", { skip: drivers === true ? false : drivers, timeout: 60_000 }, async () => {
+  const Database = require("better-sqlite3");
+  const root = project();
+  const file = join(root, "app.db");
+  new DatabaseSync(file).close();
+  const wide = await built(root, "file:./app.db", "wide_literals", "select 9007199254740993 as past, -9007199254740993 as below, 9007199254740992 + 1 as folded, 9007199254740991 as safe, x from (select 0x7fffffffffffffff as x)");
+  const row = { past: 9007199254740993n, below: -9007199254740993n, folded: 9007199254740993n, safe: 9007199254740991, x: 9223372036854775807n };
+  for (const safe of [false, true]) {
+    const db = new Database(file);
+    db.defaultSafeIntegers(safe);
+    assert.deepEqual(plain(wide.runSync(db)), row, `better-sqlite3 with defaultSafeIntegers(${safe})`);
+    db.close();
+  }
+  for (const readBigInts of [false, true]) {
+    const node = new DatabaseSync(file, { readBigInts });
+    assert.deepEqual(plain(await wide.run(node)), row, `node:sqlite with readBigInts ${readBigInts}`);
+    node.close();
+  }
+});
+
 test("SQLite: JSON a statement builds is the object its type says on every driver, and a text column that holds JSON stays a string", { skip: drivers === true ? false : drivers, timeout: 60_000 }, async () => {
   const Database = require("better-sqlite3");
   const { createClient } = require("@libsql/client");
@@ -644,7 +664,7 @@ from users u where u.id = :id::int`,
     for (const [name, text] of Object.entries(sql)) {
       const outcome = await session.analyze(text);
       assert.ok(outcome.ok, `${name}: ${outcome.ok ? "" : outcome.message}`);
-      types[name] = outcome.analysis.columns.map((c) => `${c.name}: ${renderType(c.type, false, "sqlite")}${c.nullable ? " | null" : ""}`).join("; ");
+      types[name] = outcome.analysis.columns.map((c) => `${c.name}: ${renderType(c.type, "sqlite")}${c.nullable ? " | null" : ""}`).join("; ");
     }
     assert.deepEqual(types, {
       profile: "profile: { user: { id: number; name: string }; posts: { id: number; title: string }[] }",

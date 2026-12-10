@@ -11,7 +11,7 @@ import { NotMysql, reason, refusedLogin } from "./connection.ts";
 import { anyEngine, engine, Unreachable, type Analysis, type Connection, type Engine } from "./engine.ts";
 import { descriptor, SCHEMA } from "./descriptor.ts";
 import { placeholdersOf, untypedParams } from "./module-types.ts";
-import { dialectOf, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrlProblem, type Dialect as Database } from "./project.ts";
+import { dialectOf, PROJECT_FILE, resolveProject, sqliteTarget, sqliteUrlProblem, type Dialect as Database } from "./project.ts";
 
 /** What a statement's untyped parameters answer to: whether each is an error, and the project file its message names. */
 type Strict = { params: boolean; file: string };
@@ -35,7 +35,7 @@ export async function analyze(input: AnalyzeInput): Promise<StatementDescriptor>
   const unusable = dialect === "sqlite" ? sqliteUrlProblem(url) : undefined;
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url} (the url given): ${unusable}.`);
   const strict: Strict = { params: project.strictParams, file: project.file ? basename(project.file) : PROJECT_FILE };
-  const target = (u: string) => (dialect === "sqlite" ? sqlitePath(u, base) : u);
+  const target = (u: string) => (dialect === "sqlite" ? sqliteTarget(u, base) : u);
   try {
     return await analyzeOn(dialect, target(url), sql, strict);
   } catch (e) {

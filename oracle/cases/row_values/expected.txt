@@ -1,15 +1,15 @@
 array.sql: one () -> { rows: (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[] }
-built.sql: one () -> { built: jsonb (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? })[]? }
-built_in_subquery.sql: one () -> { o: json { x: public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }? } }
+built.sql: one () -> { built: jsonb ({ id: int32?, title: string?, note: string? })[]? }
+built_in_subquery.sql: one () -> { o: json { x: { id: int32?, title: string?, note: string? }? } }
 correlated.sql: many () -> { id: int4, rows: (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[], one: public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? }? } key (id)
-derived.sql: one () -> { rows: jsonb (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[]? }
-function.sql: one () -> { o: json { made: public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }? } }
-held.sql: one () -> { held: jsonb (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?)[]? }
+derived.sql: one () -> { rows: jsonb ({ id: int32, title: string, note: string? })[]? }
+function.sql: one () -> { o: json { made: { id: int32?, title: string?, note: string? }? } }
+held.sql: one () -> { held: jsonb ({ id: int32?, title: string?, note: string? }?)[]? }
 held_array.sql: one () -> { held_rows: (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?)[], held_values: (public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }?)[] }
 same_named_type.sql: many () -> { wr: other.wr{ a: int4? }?, x: other.wr6{ z: int4? }? }
-scalar.sql: one () -> { o: json { first: public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? }? } }
-shadowed_name.sql: one () -> { o: json { x: public.docs{ id: int4?, title: text(¬NUL)?, note: text(¬NUL)? }? } }
-stored.sql: one () -> { stored: jsonb (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[]? }
-view.sql: one () -> { rows: jsonb (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[]? }
+scalar.sql: one () -> { o: json { first: { id: int32, title: string, note: string? }? } }
+shadowed_name.sql: one () -> { o: json { x: { id: int32?, title: string?, note: string? }? } }
+stored.sql: one () -> { stored: jsonb ({ id: int32, title: string, note: string? })[]? }
+view.sql: one () -> { rows: jsonb ({ id: int32, title: string, note: string? })[]? }
 whole_row_beside_union.sql: many () -> { d: public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? } }
-with_query.sql: one () -> { rows: jsonb (public.docs{ id: int4, title: text(¬NUL), note: text(¬NUL)? })[]? }
+with_query.sql: one () -> { rows: jsonb ({ id: int32, title: string, note: string? })[]? }

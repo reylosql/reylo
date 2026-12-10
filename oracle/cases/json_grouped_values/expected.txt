@@ -1,22 +1,22 @@
-agg_and_items.sql: many () -> { j: jsonb { name: text(¬NUL), n: int8, titles: text(¬NUL)[] } }
-aggregate_alone.sql: one () -> { j: jsonb { n: int8 } }
-array_agg_beside.sql: many () -> { j: jsonb { name: text(¬NUL), scores: int4?[] } }
-column_alone.sql: many () -> { j: jsonb { name: text(¬NUL) } }
-count_beside_column.sql: many () -> { j: jsonb { name: text(¬NUL), posts: int8 } }
-count_star_beside_column.sql: many () -> { j: jsonb { name: text(¬NUL), n: int8 } }
-expr_beside.sql: many () -> { j: jsonb { upper: text(¬NUL), n: int8 } }
-group_by_alias.sql: many () -> { j: jsonb { n: int8, best: text(¬NUL)? }, t: text(¬NUL) }
-group_by_alias_beside.sql: many () -> { j: jsonb { name: unknown?, n: unknown? }, uid: int8 }
-group_by_position.sql: many () -> { j: jsonb { name: unknown?, n: unknown? }, id: int8 } key (id)
-left_join_sum.sql: many () -> { j: jsonb { name: text(¬NUL), total: int8?, best: text(¬NUL)? } }
-max_beside_column.sql: many () -> { j: jsonb { name: text(¬NUL), best: text(¬NUL) } }
-subquery_correlated.sql: many () -> { id: int8, j: jsonb { score: int4?, n: int8 }? } key (id)
-subquery_grouped.sql: one () -> { j: jsonb { name: text(¬NUL), posts: int8 }? }
-subquery_grouped_agg.sql: one () -> { j: jsonb { name: text(¬NUL), titles: text(¬NUL)?[], best: int4? }? }
-subquery_grouped_limit.sql: one () -> { j: jsonb { name: text(¬NUL), posts: int8 }? }
-subquery_grouped_top.sql: one () -> { j: jsonb { name: text(¬NUL), posts: int8 }? }
-subquery_in_aggregate.sql: one () -> { total: int8, top: jsonb { name: text(¬NUL), posts: int8 }? }
-subquery_outer_aggregate.sql: many () -> { j: jsonb { title: unknown?, name: unknown? }? }
-subquery_ungrouped_mix.sql: one () -> { j: jsonb { titles: text(¬NUL)[]?, n: int8 } }
-sum_beside_column.sql: many () -> { j: jsonb { name: text(¬NUL), total: int8? } }
-ungrouped_mix.sql: one () -> { j: jsonb { titles: text(¬NUL)[]?, n: int8 } }
+agg_and_items.sql: many () -> { j: jsonb { name: string, n: int64, titles: string[] } }
+aggregate_alone.sql: one () -> { j: jsonb { n: int64 } }
+array_agg_beside.sql: many () -> { j: jsonb { name: string, scores: int32?[] } }
+column_alone.sql: many () -> { j: jsonb { name: string } }
+count_beside_column.sql: many () -> { j: jsonb { name: string, posts: int64 } }
+count_star_beside_column.sql: many () -> { j: jsonb { name: string, n: int64 } }
+expr_beside.sql: many () -> { j: jsonb { upper: string, n: int64 } }
+group_by_alias.sql: many () -> { j: jsonb { n: int64, best: string? }, t: text(¬NUL) }
+group_by_alias_beside.sql: many () -> { j: jsonb { name: string, n: int64 }, uid: int8 }
+group_by_position.sql: many () -> { j: jsonb { name: string, n: int64 }, id: int8 } key (id)
+left_join_sum.sql: many () -> { j: jsonb { name: string, total: int64?, best: string? } }
+max_beside_column.sql: many () -> { j: jsonb { name: string, best: string } }
+subquery_correlated.sql: many () -> { id: int8, j: jsonb { score: int32?, n: int64 }? } key (id)
+subquery_grouped.sql: one () -> { j: jsonb { name: string, posts: int64 }? }
+subquery_grouped_agg.sql: one () -> { j: jsonb { name: string, titles: string?[], best: int32? }? }
+subquery_grouped_limit.sql: one () -> { j: jsonb { name: string, posts: int64 }? }
+subquery_grouped_top.sql: one () -> { j: jsonb { name: string, posts: int64 }? }
+subquery_in_aggregate.sql: one () -> { total: int8, top: jsonb { name: string, posts: int64 }? }
+subquery_outer_aggregate.sql: many () -> { j: jsonb { title: string, name: string? }? }
+subquery_ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }
+sum_beside_column.sql: many () -> { j: jsonb { name: string, total: int64? } }
+ungrouped_mix.sql: one () -> { j: jsonb { titles: string[]?, n: int64 } }

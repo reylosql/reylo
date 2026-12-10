@@ -1,0 +1,1 @@
+select o.j from docs p cross join lateral (select jsonb_build_object('y', o2.k) as j from other e join other f on f.a = e.a cross join lateral (select jsonb_build_object('x', e.a) as k, count(*) as c from other g) o2) o

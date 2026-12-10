@@ -5,9 +5,9 @@
 //   Turbopack:         turbopack: { rules: { "*.sql": { loaders: ["reylo/turbopack"], as: "*.js" } } }
 // Besides a `.sql` file, it fills reylo's placeholder module with the project's migrations, which
 // `migrate` runs from the bundle (src/embedded-migrations.ts); `withReylo` gives Next.js both rules.
-import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
+import { readSqlFile } from "./sql-text.ts";
 import { tooling } from "./tooling-loader.ts";
 
 type LoaderContext = {
@@ -47,20 +47,26 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
   // reylo's placeholder takes the project's migrations, for `migrate`.
   if (placeholder) {
     tooling(root).then((t) => t.embeddedModule(root)).then(
-      ({ code, watched, warning }) => {
+      ({ code, watched, dirs, warning }) => {
         if (warning) this.emitWarning?.(new Error(warning));
+        for (const file of watched) this.addDependency(file);
         // A migration added or removed rebuilds it, as an edit to one does.
-        for (const file of watched) {
-          if (this.addContextDependency && existsSync(file) && statSync(file).isDirectory()) this.addContextDependency(file);
-          else this.addDependency(file);
-        }
+        for (const dir of dirs) (this.addContextDependency ?? this.addDependency).call(this, dir);
         done(null, code);
       },
       (error: Error) => done(error),
     );
     return;
   }
-  tooling(dirname(this.resourcePath)).then((t) => t.sqlModule(this.resourcePath, source, root)).then(
+  // The file's own bytes, read strictly (src/sql-text.ts), rather than the host's text of it, which
+  // has put U+FFFD in place of a byte that isn't UTF-8.
+  let sql: string;
+  try {
+    sql = readSqlFile(this.resourcePath);
+  } catch (error) {
+    return done(error as Error);
+  }
+  tooling(dirname(this.resourcePath)).then((t) => t.sqlModule(this.resourcePath, sql, root)).then(
     ({ code, entry, watched }) => {
       // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
       // and so does a change to the project file or a `.env` file, which the module's text reads.

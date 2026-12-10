@@ -10,10 +10,10 @@
 // unresolved. The caller names the directory of the live plugin's files (lib/live/plugin.ts).
 import { readdir, readFile } from 'node:fs/promises';
 import type { PGlite } from '@electric-sql/pglite';
-import { AnswerCache, type EngineCore, type EngineIo } from '../../../src/engine-core.ts';
+import { AnswerCache, type EngineIo } from '../../../src/engine-core.ts';
 import { catalog, CATALOG_QUERIES, type Catalog } from '../../../src/play-catalog.ts';
 import { analyzeStatement, type LiveResult } from './analyze.ts';
-import { instantiateEngine } from './engine.ts';
+import { instantiateEngine, type LiveEngine } from './engine.ts';
 import { pgliteIo } from './pg-io.ts';
 
 // The smallest valid module: PGlite compiles initdb.wasm unless it is handed one, and a data
@@ -33,7 +33,7 @@ function json(status: number, body: unknown, cache: string): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': cache, 'x-content-type-options': 'nosniff', ...CORS } });
 }
 
-type Loaded = { engine: EngineCore; io: EngineIo; label: string; catalog: Catalog };
+type Loaded = { engine: LiveEngine; io: EngineIo; label: string; catalog: Catalog };
 
 /**
  * The API over the live plugin's files in `live`: its engine and PGlite are made on the first

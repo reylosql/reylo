@@ -1,18 +1,18 @@
-aggregated.sql: one () -> { g: jsonb jsonb?[]?, c: jsonb jsonb?[] }
-array_column.sql: many () -> { o: json { arr: jsonb?[] }, r: jsonb { id: int4, arr: jsonb?[] }, t: json { id: int4, arr: jsonb?[] } }
-array_in_object.sql: many () -> { o: json { js: jsonb?[]?, one: jsonb?[] } }
-array_of_jsonb.sql: one () -> { o: jsonb { xs: jsonb?[] } }
-built_kept.sql: at_most_one (id: int4) -> { o: jsonb { inner: { id: int4, label: text(¬NUL) }, list: int4[]? } }
-column_items.sql: one () -> { js: jsonb jsonb?[]? }
-column_leaf.sql: at_most_one (id: int4) -> { o: jsonb { j: jsonb?, n: jsonb? }, a: json {"type":"array","prefixItems":[{}],"items":false,"minItems":1} }
-column_recast.sql: at_most_one (id: int4) -> { o: json { k: json?, n: jsonb? } }
-grouping_sets.sql: many () -> { o: jsonb { t: unknown?, n: unknown? }? }
-literal.sql: one () -> { o: jsonb { tags: jsonb?, meta: jsonb?, none: jsonb? }, a: jsonb {"type":"array","prefixItems":[{},{"type":"integer","format":"int32"}],"items":false,"minItems":2}, c: json { k: json? } }
-param_one_cast.sql: one (p: int4, q: text(¬NUL)) -> { o: json { p: int4?, q: text(¬NUL)? } }
-param_two_casts.sql: one (p: int4, q: date, b: int4) -> { o: json { p: unknown?, q: unknown?, b: unknown? } }
-returning_old.sql: at_most_one (label: text(¬NUL), id: int4) -> { o: jsonb { was: jsonb?, now: jsonb? } }
-row_aggregate_in_subquery.sql: one () -> { list: json (public.doc{ id: int4, j: jsonb?, n: jsonb?, label: text(¬NUL) })[]? }
-row_in_aggregate.sql: one () -> { list: json (public.doc{ id: int4, j: jsonb?, n: jsonb?, label: text(¬NUL) })[]? }
-row_in_object.sql: at_most_one (id: int4) -> { o: jsonb { doc: public.doc{ id: int4, j: jsonb?, n: jsonb?, label: text(¬NUL) } } }
-row_in_subquery.sql: one () -> { o: json { r: public.doc{ id: int4, j: jsonb?, n: jsonb?, label: text(¬NUL) }? } }
-whole_row.sql: at_most_one (id: int4) -> { o: jsonb { id: int4, j: jsonb?, n: jsonb?, label: text(¬NUL) } }
+aggregated.sql: one () -> { g: jsonb any[]?, c: jsonb any[] }
+array_column.sql: many () -> { o: json { arr: any[] }, r: jsonb { id: int32, arr: any[] }, t: json { id: int32, arr: any[] } }
+array_in_object.sql: many () -> { o: json { js: any[]?, one: any[] } }
+array_of_jsonb.sql: one () -> { o: jsonb { xs: any[] } }
+built_kept.sql: at_most_one (id: int4) -> { o: jsonb { inner: { id: int32, label: string }, list: int32[]? } }
+column_items.sql: one () -> { js: jsonb any[]? }
+column_leaf.sql: at_most_one (id: int4) -> { o: jsonb { j: any, n: any }, a: json [any] }
+column_recast.sql: at_most_one (id: int4) -> { o: json { k: any, n: any } }
+grouping_sets.sql: many () -> { o: jsonb { t: any, n: int64? }? }
+literal.sql: one () -> { o: jsonb { tags: any, meta: any, none: any }, a: jsonb [any, int32], c: json { k: any } }
+param_one_cast.sql: one (p: int4, q: text(¬NUL)) -> { o: json { p: int32?, q: string? } }
+param_two_casts.sql: one (p: int4, q: date, b: int4) -> { o: json { p: any, q: any, b: any } }
+returning_old.sql: at_most_one (label: text(¬NUL), id: int4) -> { o: jsonb { was: any, now: any } }
+row_aggregate_in_subquery.sql: one () -> { list: json ({ id: int32, j: any?, n: any?, label: string })[]? }
+row_in_aggregate.sql: one () -> { list: json ({ id: int32, j: any?, n: any?, label: string })[]? }
+row_in_object.sql: at_most_one (id: int4) -> { o: jsonb { doc: { id: int32, j: any?, n: any?, label: string } } }
+row_in_subquery.sql: one () -> { o: json { r: { id: int32, j: any?, n: any?, label: string }? } }
+whole_row.sql: at_most_one (id: int4) -> { o: jsonb { id: int32, j: any, n: any, label: string } }
