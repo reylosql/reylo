@@ -321,7 +321,7 @@ How Reylo infers nested JSON shapes:
 - **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
 - **A name with dots**, as `o.total as [amount.value]`, nests its last part in objects named by the others.
 - **One object** instead of an array comes from `without_array_wrapper`, where the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object of that key.
-- **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. A `without_array_wrapper` subquery there, or `isnull` of one, is a string unless `json_query(…)` wraps it. So is any other text. A `bigint` or decimal is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
+- **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. A `without_array_wrapper` subquery there, or `isnull` of one, is a string unless `json_query(…)` wraps it. So is any other text. A decimal keeps its exact digits as a string, as in a column. A `bigint` is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
 - **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON.
 - **Joined tables under `for json auto`** nest by rules of their own, so such a document is any JSON. Over one table it's typed as `path` is.
 

@@ -362,12 +362,12 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value can differ from the same value in a column:
+Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). Other values can differ from a plain column:
 
 | Value | Inside JSON |
 | --- | --- |
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
-| Any other number past 2^53 | rounded by `JSON.parse` |
+| A number in untyped JSON past 2^53 | rounded by `JSON.parse` |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | hex text |
 | `oid` | text |
@@ -375,15 +375,14 @@ Inside JSON, a value can differ from the same value in a column:
 | A year outside 1–9999 | Postgres's own year |
 | PostGIS `geometry` | GeoJSON |
 | A type with no JSON cast, such as `vector` | its text |
-| A non-finite float or `numeric` | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
+| A non-finite float | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
 <Pairs>
 
 - `jsonb_build_object('n', 9007199254740993::bigint)` → `throws TypeError`
 - `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
-- `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: 9007199254740992 }`
-- `jsonb_build_object('n', 12.50::numeric)` → `{ n: 12.5 }`
-- `jsonb_build_object('n', 'NaN'::numeric)` → `{ n: "NaN" }`
+- `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: "9007199254740993" }`
+- `jsonb_build_object('n', 12.50::numeric)` → `{ n: "12.50" }`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
 - `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
 - `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
@@ -1008,7 +1007,7 @@ reserved.release();
 
 Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](/docs/inference#dynamic-filtering) using its indexes.
 
-From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`.
+From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It also fails on some arrays, such as a `NULL` in an `int4[]`, and parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
 
 ### PGlite
 
