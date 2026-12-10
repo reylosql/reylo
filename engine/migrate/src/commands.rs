@@ -5306,8 +5306,8 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    if let Some(note) = server.note() {
-        log(&paint("dim", note));
+    for line in server.note().into_iter().flat_map(str::lines) {
+        log(&note(line));
     }
 }
 

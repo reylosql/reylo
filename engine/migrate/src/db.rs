@@ -1426,10 +1426,52 @@ pub fn shown_url(url: &str) -> String {
     // A Postgres URL's query runs to its end, a `#` included, as libpq reads it; another's ends at its fragment.
     let rest = if crate::postgres_scheme(url) { rest } else { &rest[..rest.find('#').unwrap_or(rest.len())] };
     let (place, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let kept: Vec<&str> = query.split('&').filter(|pair| ROUTING.contains(&crate::percent_decode(pair.split('=').next().unwrap_or_default()).to_ascii_lowercase().as_str())).collect();
+    let kept: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = crate::percent_decode(key).to_ascii_lowercase();
+            ROUTING.contains(&key.as_str()).then(|| if key == "options" { format!("options={}", shown_options(&crate::percent_decode(value))) } else { pair.to_string() })
+        })
+        .collect();
     let user = if user.is_empty() { String::new() } else { format!("{user}@") };
     let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
     format!("{scheme}://{user}{place}{query}")
+}
+
+/// A URL's `options` as a heading says them: what a pooler or a proxy routes by as written, and each
+/// setting it hands the server (`-c name=value`, `-cname=value`, `--name=value`) by its name alone,
+/// since a setting's value may be any secret the application keeps there. A `\` escapes the space
+/// after it, as Postgres reads the words.
+fn shown_options(options: &str) -> String {
+    let mut words: Vec<String> = vec![];
+    let mut word = String::new();
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                word.push(c);
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            c if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    words.push(word);
+    let mut setting = false;
+    let shown: Vec<String> = words
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let named = |w: &str| w.split_once('=').map_or(w.to_string(), |(name, _)| format!("{name}=…"));
+            let shown = if setting || w.starts_with("--") || (w.starts_with("-c") && w.len() > 2) { named(&w) } else { w.clone() };
+            setting = w == "-c";
+            shown
+        })
+        .collect();
+    shown.join(" ")
 }
 
 /// Whether what a URL holds before its path reads as `user:password`, a port that is no number
@@ -1664,7 +1706,7 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
                 Err(e) => e.message,
             },
         };
-        note = Some(format!("· {LEFT_OUT} {}, the platform's, which Reylo can't make, so a migration that uses it fails in them: {fix}", unread.join(", ")));
+        note = Some(format!("{LEFT_OUT} {}, the platform's, which Reylo can't make, so a migration that uses it fails in them: {fix}", unread.join(", ")));
     }
     Ok((plan.statements.into_iter().filter(|s| !s.trim_start().starts_with("--")).collect(), note))
 }
@@ -1772,7 +1814,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let theirs = |owner: &str| format!("{} and pg_get_userbyid({owner}) <> all (array[{named}])", beyond_reach(owner));
     let rows = target
         .rows(&format!(
-            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, null::text as v from pg_namespace n
+            "select 's' as k, n.nspname::text as a, null::text as b, pg_get_userbyid(n.nspowner)::text as owner, 0::int8 as o, {} as v from pg_namespace n
               where {} and n.nspname <> 'public' and n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema' and {}
             union all
             select 'x', x.extname, n.nspname, pg_get_userbyid(x.extowner), 0, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}
@@ -1780,6 +1822,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
             select 'f', pg_get_functiondef(p.oid), null, pg_get_userbyid(p.proowner), p.oid::int8, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
               where p.prokind in ('f', 'p') and {user_ns} and {} and {} and {}
             order by 1, 5, 2",
+            schema_contents("n"),
             theirs("n.nspowner"),
             not_extension("pg_namespace", "n"),
             // One in a schema of the project's is the project's, whoever owns it.
@@ -1817,7 +1860,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     // the target's.
     let user = pg_rows(admin, "select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let note = format!(
-        "· {LEFT_OUT} what {} {} here, the platform's, so a migration that uses it fails in them. To let them make it, create a role {role} on their server and grant it to {user}, the role they are made as",
+        "{LEFT_OUT} what {} {} here, the platform's, so a migration that uses it fails in them. To let them make it, create a role {role} on their server and grant it to {user}, the role they are made as",
         owners.join(", "),
         if owners.len() == 1 { "owns" } else { "own" }
     );
@@ -1825,7 +1868,7 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
 }
 
 /// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
-/// target: its schemas (`s`), extensions (`x`, with their schema and version) and the routines outside
+/// target: its schemas (`s`, with what each holds), extensions (`x`, with their schema and version) and the routines outside
 /// the system's schemas that no extension made (`f`). Read from a database made on the shadows' server as a shadow is, then dropped;
 /// none where none can be made.
 #[cfg(feature = "cli")]
@@ -1842,12 +1885,13 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
             rows = pg_rows(
                 &client,
                 &format!(
-                "select 's' as k, nspname::text as a, null::text as b, null::text as v from pg_namespace
+                "select 's' as k, n.nspname::text as a, null::text as b, {} as v from pg_namespace n
                 union all
                 select 'x', x.extname, n.nspname, x.extversion from pg_extension x join pg_namespace n on n.oid = x.extnamespace
                 union all
                 select 'f', pg_get_functiondef(p.oid), null, null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
                   where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema' and {}",
+                schema_contents("n"),
                 crate::catalog::not_extension("pg_proc", "p")
                 ),
             )
@@ -1860,9 +1904,23 @@ async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create
     rows
 }
 
+/// What the schema `n` (a `pg_namespace` row) holds, as one text to compare with another database's:
+/// the name and kind of each relation, routine and type in it, so that a schema of the same name
+/// with other contents is no copy of it.
+#[cfg(feature = "cli")]
+fn schema_contents(n: &str) -> String {
+    format!(
+        "(select coalesce(string_agg(o, ',' order by o), '') from (
+            select c.relkind::text || ' ' || c.relname as o from pg_class c where c.relnamespace = {n}.oid
+            union all select 'f ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' from pg_proc p where p.pronamespace = {n}.oid
+            union all select 't ' || t.typname from pg_type t where t.typnamespace = {n}.oid) m)"
+    )
+}
+
 /// The rows of what the target's platform owns (`k`, `a`, `b`, `v`, as [`owned_by_platform`] reads them)
 /// that a new shadow doesn't already hold (`fresh`): an extension at the same version in the same
-/// schema (`v`), a schema of the same name or a routine of the same definition is there already.
+/// schema, a schema of the same name holding the same objects, or a routine of the same definition is
+/// there already.
 #[cfg(feature = "cli")]
 fn not_in_fresh(owned: Vec<Row>, fresh: &[Row]) -> Vec<Row> {
     owned.into_iter().filter(|r| !fresh.iter().any(|f| f.text("k") == r.text("k") && f.text("a") == r.text("a") && f.get("b") == r.get("b") && f.get("v") == r.get("v"))).collect()
@@ -3222,7 +3280,8 @@ mod url_tests {
         let row = |k: &str, a: &str, b: Option<&str>, v: Option<&str>| Row::new(["k", "a", "b", "owner", "v"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into()), v.map(String::from)]);
         let owned = vec![
             row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, None),
+            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("s", "platform", None, Some("r jobs")),
             row("x", "timescaledb", Some("public"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("1.9")),
             row("s", "timescale_functions", None, None),
@@ -3230,15 +3289,17 @@ mod url_tests {
         ];
         let fresh = vec![
             row("x", "kyber", Some("kyber"), Some("1.0")),
-            row("s", "kyber", None, None),
+            row("s", "kyber", None, Some("f kyber.mint(text)")),
+            row("s", "platform", None, Some("")),
             row("s", "public", None, None),
             row("x", "timescaledb", Some("other"), Some("2.18")),
             row("x", "pgaadauth", Some("public"), Some("2.0")),
             row("f", "create function public.g() …", None, None),
         ];
         let left: Vec<(String, String)> = not_in_fresh(owned, &fresh).iter().map(|r| (r.text("k").to_string(), r.text("a").to_string())).collect();
-        // The same extension in another schema, or at another version, is no copy of it.
-        assert_eq!(left, [("x", "timescaledb"), ("x", "pgaadauth"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
+        // The same extension in another schema, or at another version, is no copy of it, nor is a
+        // schema of the same name that holds other objects.
+        assert_eq!(left, [("s", "platform"), ("x", "timescaledb"), ("x", "pgaadauth"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
     }
 
     #[test]
@@ -3254,6 +3315,10 @@ mod url_tests {
         assert_eq!(main, "postgres://app@34.24.111.16/kirby");
         assert_eq!(preview, "postgres://app@34.24.111.16/kirby?options=branch:preview/note,data:true");
         assert_eq!(shown_url("postgres://h/app?dbname=other&application_name=x"), "postgres://h/app?dbname=other");
+        // A setting the options hand the server shows by its name alone; what routes shows whole.
+        assert_eq!(shown_url("postgres://h/app?options=-c%20app.key%3Ds3cret%20--search_path%3Dx%20-cwork_mem%3D1MB"), "postgres://h/app?options=-c app.key=… --search_path=… -cwork_mem=…");
+        assert_eq!(shown_url("postgres://h/app?options=-c%20app.key%3Da%5C%20s3cret"), "postgres://h/app?options=-c app.key=…");
+        assert_eq!(shown_url("postgres://h/app?options=endpoint%3Dep-cool-123"), "postgres://h/app?options=endpoint=ep-cool-123");
         assert_eq!(shown_url("postgres://u@/app?host=/var/run/postgresql&port=5433"), "postgres://u@/app?host=/var/run/postgresql&port=5433");
         // Supabase's pooler tells its projects apart by the user.
         assert_eq!(shown_url("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:5432/postgres"), "postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:5432/postgres");
