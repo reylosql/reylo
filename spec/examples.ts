@@ -174,9 +174,9 @@ export const literal_columns: Example = {
       cardinality: "many",
       columns: [
         { name: "id", type: int8 },
-        { name: "kind", type: { kind: "enum", type: pg_text, values: [{ value: "user" }] } },
+        { name: "kind", type: { kind: "literal", type: pg_text, value: "user" } },
         { name: "status", type: { kind: "enum", type: pg_text, values: [{ value: "banned" }, { value: "active" }] } },
-        { name: "version", type: { kind: "enum", type: { kind: "integer", bits: 32, label: "int4" }, values: [{ value: "1" }] } },
+        { name: "version", type: { kind: "literal", type: { kind: "integer", bits: 32, label: "int4" }, value: "1" } },
       ],
       unique: [["id"]],
     },

@@ -27,7 +27,7 @@
 //
 // This module runs in every generated module's process, so it names no Node type: a Buffer is
 // reached through `globalThis` where one exists.
-import { bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
+import { asList, bareName, holdsWholeArrays, isMysqlSet, namedFields, type EngineType } from "./engine-type.ts";
 import type { AnyClient, QueryModule } from "./execute.ts";
 import { lastOfEach } from "./row.ts";
 
@@ -517,6 +517,8 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       return "text";
     // One of a few values of its type: a MySQL ENUM of known labels holds one of them or `''`,
     // which the run time refuses, and any other is its type's.
+    case "literal":
+      return columnKind(asList(t), dialect);
     case "enum":
       return dialect === "mysql" && name === "enum" && t.type.kind === "text" && !t.values.some((v) => v.value === "") ? "enum" : columnKind(t.type, dialect);
     case "range":

@@ -51,6 +51,7 @@ Every type has one of these kinds:
 | [`bytes`](#bytes) | Bytes |
 | [`uuid`](#uuid) | A 128-bit identifier |
 | [`enum`](#enum) | One of a list of values |
+| [`literal`](#literal) | One value |
 | [`date`](#date) | A calendar date |
 | [`time`](#time) | A time of day |
 | [`datetime`](#datetime) | A date and time as a wall clock reads it |
@@ -223,24 +224,51 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 ### `enum`
 
-One of a list of values.
+One of a list of two or more values.
 
-Its `type` is a kind with canonical text, or a union of booleans, numbers, and text. Each entry in `values` uses canonical text. Over a union, each value takes the first member whose canonical text form it matches, ignoring constraints. It must then be a value of that member, so `300` over an 8-bit integer and text is refused. No value appears twice, so `1` and `"1"` can't both appear. One value makes a literal, as `select 'user' as kind` gives the enum of `"user"`.
+Its `type` is a kind with canonical text, and each entry in `values` writes its `value` in that text. No value appears twice. A single value is a [`literal`](#literal). A list that mixes kinds is a union of one enum or literal per kind.
 
-<TypeDef holds={["\"happy\"", "1"]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "a constant"], "mysql": ["enum", "a constant"], "sqlite": ["a constant"], "clickhouse": ["Enum8", "Enum16"]}}>
+<TypeDef holds={["\"happy\"", "\"sad\""]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "constants"], "mysql": ["enum", "constants"], "sqlite": ["constants"], "clickhouse": ["Enum8", "Enum16"]}}>
 
 ```jsonc
 // One of two strings
 { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "happy" }, { "value": "sad" }] }
 
-// The integer 1
-{ "kind": "enum", "type": { "kind": "integer", "bits": 32 }, "values": [{ "value": "1" }] }
+// 1, 2, or "a"
+{
+  "kind": "union",
+  "members": [
+    { "kind": "enum", "type": { "kind": "integer", "bits": 32 }, "values": [{ "value": "1" }, { "value": "2" }] },
+    { "kind": "literal", "type": { "kind": "text" }, "value": "a" }
+  ]
+}
+```
+
+</TypeDef>
+
+### `literal`
+
+One value.
+
+Its `type` is a kind with canonical text, with `value` written in that text. Where the source names it, `name` says what generated code calls it.
+
+<TypeDef holds={["\"user\""]} types={{"postgres": ["a constant"], "mysql": ["a constant"], "sqlite": ["a constant"]}}>
+
+```jsonc
+// The string "user", as select 'user' as kind gives it
+{ "kind": "literal", "type": { "kind": "text" }, "value": "user" }
 
 // The literal true
-{ "kind": "enum", "type": { "kind": "boolean" }, "values": [{ "value": "true" }] }
+{ "kind": "literal", "type": { "kind": "boolean" }, "value": "true" }
 
-// Mixed values: integer 1 or text "a"
-{ "kind": "enum", "type": { "kind": "union", "members": [{ "kind": "integer", "bits": 32 }, { "kind": "text" }] }, "values": [{ "value": "1" }, { "value": "a" }] }
+// 200 or "404"
+{
+  "kind": "union",
+  "members": [
+    { "kind": "literal", "type": { "kind": "integer", "bits": 32 }, "value": "200" },
+    { "kind": "literal", "type": { "kind": "text" }, "value": "404" }
+  ]
+}
 ```
 
 </TypeDef>
@@ -540,8 +568,8 @@ A union is flat, with two or more members, in the source's order. Readers try me
 {
   "kind": "union",
   "members": [
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "cat" }] } }, { "name": "meows", "type": { "kind": "boolean" } }] },
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "dog" }] } }, { "name": "barks", "type": { "kind": "boolean" } }] }
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "text" }, "value": "cat" } }, { "name": "meows", "type": { "kind": "boolean" } }] },
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "text" }, "value": "dog" } }, { "name": "barks", "type": { "kind": "boolean" } }] }
   ]
 }
 ```
@@ -756,7 +784,8 @@ Unlike a [`json`](#json) value, a reader uses the value's type to interpret each
 | `boolean`, `null` | `true`, `false`, or `null` |
 | `array`, `tuple`, `table` | JSON array of parts |
 | `struct`, text-keyed `map` | JSON object (`[key, value]` array for non-text map keys) |
-| `union`, `tagged_union` | The member's JSON (and for an enum over a union, its matching member's), or `{ "tag": ..., "value": ... }` |
+| `union`, `tagged_union` | The member's JSON, or `{ "tag": ..., "value": ... }` |
+| `enum`, `literal` | The JSON of its `type` |
 | `ref` | The JSON of the type it names |
 | `geometry` | GeoJSON |
 | Everything else (including `NaN`, infinities) | String of canonical text, or database text when none exists |

@@ -62,3 +62,20 @@ type EnumValue struct {
 	Value string `json:"value"`
 	Name  string `json:"name"`
 }
+
+// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it.
+func (t *Type) UnmarshalJSON(data []byte) error {
+	type plain Type
+	if err := json.Unmarshal(data, (*plain)(t)); err != nil {
+		return err
+	}
+	if t.Kind != "literal" {
+		return nil
+	}
+	var one EnumValue
+	if err := json.Unmarshal(data, &one); err != nil {
+		return err
+	}
+	t.Kind, t.Values = "enum", []EnumValue{one}
+	return nil
+}

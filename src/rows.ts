@@ -6,7 +6,7 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, holdsWholeArrays, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./execute.ts";
 import { validate, withDefaults } from "./json-schema.ts";
 import { columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
@@ -179,6 +179,8 @@ function check(type: EngineType, written: string, v: unknown, dialect: Dialect, 
         fail(`is ${written}, which holds a JSON value: ${thrown(e)}.`);
       }
       return v;
+    case "literal":
+      return check(asList(type), written, v, dialect, fail);
     case "enum":
       if (type.type.kind === "text") {
         const labels = type.values.map((l) => l.value);

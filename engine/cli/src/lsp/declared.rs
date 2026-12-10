@@ -121,7 +121,7 @@ impl Renderer {
             Kind::ZonedDateTime(t) => self.fraction(name(), label, t.tick.as_deref()),
             // MySQL's TIME is a length of time.
             Kind::Duration(d) => self.fraction(name(), label, d.tick.as_deref()),
-            Kind::Enum(e) => {
+            Kind::Enum(e) | Kind::Literal(e) => {
                 let values: Vec<String> = e.values.iter().map(|v| if matches!(e.ty.kind, Kind::Text(_)) { self.quote(&v.value) } else { v.value.clone() }).collect();
                 match label {
                     // A type whose declaration lists its values: MySQL's `enum('a','b')`, as its catalog writes it, and ClickHouse's `Enum8('a', 'b')`.
@@ -260,7 +260,7 @@ impl Renderer {
             },
             // MySQL's SET, which lists its members as an enum does.
             Some("set") if self.dialect == Dialect::Mysql => match &a.element.ty.kind {
-                Kind::Enum(e) => format!("set({})", e.values.iter().map(|v| self.quote(&v.value)).collect::<Vec<_>>().join(",")),
+                Kind::Enum(e) | Kind::Literal(e) => format!("set({})", e.values.iter().map(|v| self.quote(&v.value)).collect::<Vec<_>>().join(",")),
                 _ => "set".into(),
             },
             // A type of its own that holds elements, as `bit(7)`, `varbit(5)` and `vector(3)` do, with the length it is declared with.

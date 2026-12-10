@@ -74,7 +74,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         return None;
     }
     let (base, known) = match &ty.kind {
-        Kind::Enum(e) => (&*e.ty, Some(&e.values)),
+        Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
         _ => (ty, None),
     };
     let mut values: Vec<String> = Vec::new();
@@ -112,7 +112,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     let label = if known.is_some() { ty.label.clone() } else { None };
     // A value the enum already lists keeps its name.
     let values = values.into_iter().map(|v| known.and_then(|known| known.iter().find(|k| k.value == v)).cloned().unwrap_or_else(|| v.into())).collect();
-    Some(Type { kind: Kind::Enum(EnumType { ty: Box::new(base.clone()), values }), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
+    Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
 /// Whether a text type holds a string as written: every character one its code points and its

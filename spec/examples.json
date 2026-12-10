@@ -192,7 +192,7 @@
           {
             "name": "kind",
             "type": {
-              "kind": "enum",
+              "kind": "literal",
               "type": {
                 "kind": "text",
                 "code_points": [
@@ -203,11 +203,7 @@
                 ],
                 "label": "text"
               },
-              "values": [
-                {
-                  "value": "user"
-                }
-              ]
+              "value": "user"
             }
           },
           {
@@ -237,17 +233,13 @@
           {
             "name": "version",
             "type": {
-              "kind": "enum",
+              "kind": "literal",
               "type": {
                 "kind": "integer",
                 "bits": 32,
                 "label": "int4"
               },
-              "values": [
-                {
-                  "value": "1"
-                }
-              ]
+              "value": "1"
             }
           }
         ],

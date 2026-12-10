@@ -319,7 +319,7 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>) -> Option<String> {
         (Kind::ZonedDateTime(_), DateTimeOffset(_)) => true,
         (Kind::Xml(_), Xml(_)) => true,
         (Kind::Json(_), String(_)) => true,
-        (Kind::Opaque, _) | (Kind::Unknown, _) | (Kind::Enum(_), _) => true,
+        (Kind::Opaque, _) | (Kind::Unknown, _) | (Kind::Enum(_) | Kind::Literal(_), _) => true,
         _ => false,
     };
     (!ok).then(|| format!("typed {} comes back as {}", ty.short(), variant_name(value)))

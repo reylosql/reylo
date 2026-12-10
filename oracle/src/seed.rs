@@ -1176,7 +1176,7 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
 /// compares (`1.50` is the decimal 1.5) and Postgres prints it (`t`, `1e+21`): a string as it is,
 /// and any other value of a kind written as text by its text.
 pub(crate) fn literal_contradiction(ty: &Type, text: &str) -> Option<String> {
-    let Kind::Enum(e) = &ty.kind else { return None };
+    let Some(e) = ty.list() else { return None };
     let values: Vec<&str> = e.texts().collect();
     let none_of = || format!("typed as one of {values:?} holds {text:?}");
     match &e.ty.kind {
@@ -1941,7 +1941,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                         _ => unreachable!(),
                                     };
                                     let why = serde_json::from_value::<Type>(col["type"].clone()).ok().and_then(|ty| match &ty.kind {
-                                        Kind::Enum(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
+                                        Kind::Enum(e) | Kind::Literal(e) if matches!(e.ty.kind, Kind::Text(_)) => Some(format!("typed as one of {:?} holds the number {number}", e.texts().collect::<Vec<_>>())),
                                         _ => literal_contradiction(&ty, &number).or_else(|| fact_contradiction(&ty, &number)),
                                     });
                                     if let Some(why) = why {

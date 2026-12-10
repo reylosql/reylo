@@ -9,7 +9,7 @@
 
 use regex::Regex;
 use reylo_engine_core::dialect::Dialect;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -52,6 +52,20 @@ pub fn printed(analysis: &Value, dialect: Dialect, codecs: &Value, allow_nested_
 
 // ---------------------------------------------------------------------------------------------
 // The descriptor's parts (src/engine-type.ts).
+
+/// A literal as the enum of its one value, by which every reader reads it (src/engine-type.ts, `asList`).
+fn as_list(t: &Value) -> Value {
+    let mut list = t.clone();
+    if let Some(m) = list.as_object_mut() {
+        let mut one = json!({ "value": m.remove("value").unwrap_or(Value::Null) });
+        if let Some(name) = m.remove("name") {
+            one["name"] = name;
+        }
+        m.insert("kind".into(), json!("enum"));
+        m.insert("values".into(), json!([one]));
+    }
+    list
+}
 
 pub(crate) fn kind(t: &Value) -> &str {
     t["kind"].as_str().unwrap_or_default()
@@ -115,7 +129,7 @@ pub(crate) fn with_bases(t: &Value, domains: &Map<String, Value>) -> Value {
         }
     };
     match kind(&t).to_string().as_str() {
-        "enum" => t["type"] = with_bases(&t["type"], domains),
+        "enum" | "literal" => t["type"] = with_bases(&t["type"], domains),
         "array" => slot(&mut t["element"]),
         "struct" => {
             each(&mut t["fields"], &slot);
@@ -462,6 +476,7 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             format!("({})", parts.join(","))
         }
         "text" => "text".into(),
+        "literal" => column_kind(&as_list(t), dialect),
         "enum" => {
             let labels = items(&t["values"]);
             if dialect == Dialect::Mysql && name == "enum" && kind(&t["type"]) == "text" && !labels.iter().any(|v| v["value"].as_str() == Some("")) {
@@ -670,6 +685,7 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
     }
     match kind(t) {
         "enum" => return enum_literal(t, &render_type(&t["type"], dialect, codecs)),
+        "literal" => return render_type(&as_list(t), dialect, codecs),
         "tuple" => return tuple_of(t, &|e| render_type(e, dialect, codecs)),
         "array" => {
             // A SET is a Set of its members on MySQL, and its text on another database.

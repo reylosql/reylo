@@ -275,7 +275,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
             Kind::Float(_) | Kind::Decimal(_) => Some(json!({"type": "number"})),
             Kind::Bytes(_) => Some(Value::Bool(false)),
             Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => None,
-            Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
+            Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
             _ => Some(json!({})),
         },
         // SQL Server's floats hold no NaN, and ClickHouse builds no document; each writes a value
@@ -452,19 +452,18 @@ impl Type {
         }
         match &self.kind {
             Kind::Boolean(_) => json!({"type": "boolean"}),
-            // An enum's values each as the type it is of writes it, over a union the first member
-            // that holds it: a boolean or a number as itself where that type's schema, or one of its
-            // members (a number's beside the text of its NaN), is a JSON number or boolean, else as
-            // its text; with its base's schema where that is one kind.
-            Kind::Enum(e) => {
+            // An enum's or a literal's values as its base writes them: a boolean or a number as
+            // itself where its schema, or one of its members (a number's beside the text of its
+            // NaN), is a JSON number or boolean, else as its text; with its base's schema where that
+            // is one kind.
+            Kind::Enum(e) | Kind::Literal(e) => {
                 let mut base = e.ty.json_schema(opts);
                 let kind = |s: &Value| s.get("type").and_then(Value::as_str).map(str::to_owned);
+                let kinds: Vec<String> = match base.get("anyOf").and_then(Value::as_array) {
+                    Some(members) => members.iter().filter_map(kind).collect(),
+                    None => kind(&base).into_iter().collect(),
+                };
                 let as_json = |v: &str| -> Value {
-                    let schema = e.type_of(v).json_schema(opts);
-                    let kinds: Vec<String> = match schema.get("anyOf").and_then(Value::as_array) {
-                        Some(members) => members.iter().filter_map(kind).collect(),
-                        None => kind(&schema).into_iter().collect(),
-                    };
                     if kinds.iter().any(|k| k == "boolean") {
                         Value::Bool(v == "true")
                     } else if kinds.iter().any(|k| k == "integer" || k == "number") {

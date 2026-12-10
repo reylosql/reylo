@@ -11,6 +11,7 @@ export type Type =
   | BytesType
   | UuidType
   | EnumType
+  | LiteralType
   | DateType
   | TimeType
   | DateTimeType
@@ -202,13 +203,24 @@ export interface UuidType extends Base {
   versions?: number[];
 }
 
-/** One of a fixed list of values of `type`, in that type's canonical text: an enum's labels, a `CHECK (x IN (…))`, or a constant a statement writes. An enum of one value is a literal: `select 'user' as kind` is `{ kind: "enum", type: { kind: "text" }, values: [{ value: "user" }] }`. The list's order is the source's, and how its values sort is not part of the type. */
+/** Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration; or, for values of several kinds, a union of booleans, numbers and text (`boolean`, `integer`, `float`, `decimal` and `text` members), read in order: each value is of the first member whose canonical text form it is written in, whatever that member's bounds, and must then be one of its values. Never itself an enum. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list that mixes kinds is a union of one enum or literal of each kind. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];
+}
+
+/** One value of `type`, in that type's canonical text: a constant a statement writes (`select 'user' as kind` is `{ kind: "literal", type: { kind: "text" }, value: "user" }`), or the one value of a kind in a list that mixes kinds (`[200, "404"]` is a union of an integer literal and a text literal). */
+export interface LiteralType extends Base {
+  kind: "literal";
+  /** A kind whose values the format writes as text, as an enum's `type` is. */
+  type: Type;
+  /** The value, in its type's canonical text. */
+  value: string;
+  /** The name generated code gives the value, where the source names it, as OpenAPI's `x-enum-varnames` does: `Active` for `active`. */
+  name?: string;
 }
 
 /** One value of an enum. */

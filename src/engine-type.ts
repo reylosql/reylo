@@ -2,9 +2,15 @@
 // every parameter and column with. Apart from the engine's host so that the run time and the
 // modules a build writes can name it without Node's types: `src/execute.ts` reads a parameter's
 // type from a module's `inputs`.
-import type { Field, StructType, Type } from "../spec/index.ts";
+import type { EnumType, Field, LiteralType, StructType, Type } from "../spec/index.ts";
 
-export type { Alternative, ArrayType, EnumType, Field, IntersectionType, JsonType, Slot, StructType, TableType, TaggedUnionType, TupleType, Type, UnionType } from "../spec/index.ts";
+export type { Alternative, ArrayType, EnumType, Field, IntersectionType, JsonType, LiteralType, Slot, StructType, TableType, TaggedUnionType, TupleType, Type, UnionType } from "../spec/index.ts";
+
+/** A literal as the enum of its one value, by which every reader reads it. */
+export function asList(t: LiteralType): EnumType {
+  const { value, name, ...rest } = t;
+  return { ...rest, kind: "enum", values: [{ value, ...(name === undefined ? {} : { name }) }] };
+}
 
 /** A parameter's or a column's type as the engine writes it. */
 export type EngineType = Type;
@@ -65,7 +71,7 @@ export function withBases(t: Type, domains: Readonly<Record<string, string>> | u
   const named = "label" in t && t.label !== undefined && domains[t.label] !== undefined ? ({ ...t, label: domains[t.label] } as Type) : t;
   const slot = <S extends { type: Type }>(s: S): S => ({ ...s, type: withBases(s.type, domains) });
   switch (named.kind) {
-    case "enum": return { ...named, type: withBases(named.type, domains) };
+    case "enum": case "literal": return { ...named, type: withBases(named.type, domains) };
     case "array": return { ...named, element: slot(named.element) };
     case "struct": return { ...named, fields: named.fields.map(slot), ...(named.extra && { extra: slot(named.extra) }) };
     case "table": return { ...named, columns: named.columns.map(slot) };

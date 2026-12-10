@@ -5,7 +5,7 @@
 // engine found its database writes there. A `json` or `jsonb` value nothing constrains is any JSON
 // value: `Json`, which the generated module imports from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, bareName, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
+import { admitsArray, asList, bareName, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
 import { columnKind, isRowKind, kindType as typeOfKind, RANGE_BOUNDS, type Dialect, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -46,6 +46,8 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
     // An enum's labels, a CHECK's list, or a literal.
     case "enum":
       return enumLiteral(t, renderType(t.type, dialect, codecs));
+    case "literal":
+      return renderType(asList(t), dialect, codecs);
     case "tuple":
       return tupleOf(t, (e) => renderType(e, dialect, codecs));
     case "array": {

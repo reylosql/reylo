@@ -326,7 +326,7 @@ impl Types {
         match (&t.kind, self.dialect) {
             (Kind::Text(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
-            (Kind::Enum(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_text_list(&e.ty),
+            (Kind::Enum(e) | Kind::Literal(e), _) => e.values.len() < 2 && !self.is_postgres_enum(t) && self.is_text_list(&e.ty),
             (Kind::Union(_), Dialect::Sqlite) => t.label.as_deref().is_some_and(|n| !is_bool(n) && affinity(n) == Affinity::Text),
             _ => false,
         }
@@ -349,7 +349,7 @@ impl Types {
             self.serialize = false;
             return Ok(Shape::Leaf { ty: self.pgvector(label)?, leaf: Leaf::Via(quote!(::reylo::__private::PgVector)), enumeration: None });
         }
-        if let Kind::Enum(e) = &t.kind {
+        if let Some(e) = t.list() {
             if self.is_postgres_enum(t) {
                 let reference = self.postgres_enum(t)?;
                 return Ok(Shape::Leaf { ty: { let i = &reference.ident; quote!(#i) }, leaf: Leaf::Plain, enumeration: Some(reference) });
@@ -374,7 +374,7 @@ impl Types {
     fn is_text_list(&self, base: &Type) -> bool {
         match &base.kind {
             Kind::Text(_) => true,
-            Kind::Enum(e) => self.is_text_list(&e.ty),
+            Kind::Enum(e) | Kind::Literal(e) => self.is_text_list(&e.ty),
             Kind::Union(_) => self.dialect == Dialect::Sqlite && self.is_string(base),
             _ => false,
         }
@@ -428,7 +428,7 @@ impl Types {
             // 0.8's own decoder panics.
             Kind::Decimal(_) => (self.decimal(label)?, true),
             // A list of values of another type than text: its base type's values.
-            Kind::Enum(e) => self.postgres(&e.ty, label)?,
+            Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, label)?,
             Kind::Text(_) => (quote!(::std::string::String), false),
             Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), false),
             Kind::Uuid(_) => (self.uuid(label)?, false),
@@ -468,7 +468,7 @@ impl Types {
             Kind::Integer(_) => (quote!(i64), false),
             Kind::Float(_) => (quote!(f64), false),
             Kind::Text(_) => (quote!(::std::string::String), false),
-            Kind::Enum(e) => self.sqlite(&e.ty, label)?,
+            Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
             Kind::Json(j) => (self.json_column(j, label)?, false),
             Kind::Union(_) => match t.label.as_deref() {
@@ -518,7 +518,7 @@ impl Types {
             Kind::Decimal(_) => (self.decimal(label)?, false),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
-            Kind::Text(_) | Kind::Enum(_) => (quote!(::std::string::String), true),
+            Kind::Text(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), true),
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), true),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), false),
             // A BIT(1) is a truth value, and a wider BIT its bits, as sqlx reads them.
@@ -545,7 +545,7 @@ impl Types {
     /// A Postgres enum type, as against text whose values a CHECK or a constant lists, or a
     /// domain over text: an enum type is named by its schema and is no domain.
     fn is_postgres_enum(&self, t: &Type) -> bool {
-        matches!(&t.kind, Kind::Enum(_))
+        matches!(&t.kind, Kind::Enum(_) | Kind::Literal(_))
             && self.dialect == Dialect::Postgres
             && t.label.as_deref().is_some_and(|n| n.contains('.') && !self.domains.contains_key(n))
     }
@@ -564,7 +564,7 @@ impl Types {
         if let Some(reference) = self.enums.get(&format!("type:{name}")) {
             return Ok(reference.clone());
         }
-        let Kind::Enum(e) = &t.kind else { unreachable!("is_postgres_enum checked the kind") };
+        let Some(e) = t.list() else { unreachable!("is_postgres_enum checked the kind") };
         let values: Vec<String> = e.texts().map(String::from).collect();
         if values.is_empty() {
             return Err(syn::Error::new(self.span, format!("the enum {name} has no values")));
