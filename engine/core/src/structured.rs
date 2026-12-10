@@ -3080,6 +3080,7 @@ mod tests {
                     if add {
                         a.rewritten.sql = format!("{added}{}", a.rewritten.sql);
                         a.rewritten.spans = a.rewritten.spans.iter().map(|&(os, oe, rs, re)| (os, oe, rs + added.len(), re + added.len())).collect();
+                        a.rewritten.tokens = a.rewritten.tokens.iter().map(|t| crate::lex::Token { start: t.start + added.len(), end: t.end + added.len(), name: t.name.clone() }).collect();
                         a.rewritten.inserted = vec![(0, 0, added.len())];
                     }
                     Some(a)

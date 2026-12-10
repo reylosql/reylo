@@ -365,7 +365,7 @@ test("reylo analyze and reylo generate stop waiting on another session's lock at
       // The generator runs under no lock_timeout of its own, so only the engine's bound ends its wait; it reads the schema's fingerprint first, whose catalog functions wait on the same lock. The analysis takes a shorter one from its URL.
       for (const [args, said] of [
         [["analyze", "q.sql", "--url", `${url}?options=-c%20lock_timeout%3D1s`], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
-        [["generate", "rust-sqlx", "q.sql", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
+        [["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], /A table this statement names is locked by another session, and the analysis stopped waiting for it at lock_timeout/],
       ] as const) {
         const run = spawnSync(nativeBinary(), args, { cwd: project, encoding: "utf8", timeout: 20_000 });
         assert.equal(run.signal, null, `reylo ${args.join(" ")} was still waiting after 20 s`);

@@ -55,8 +55,9 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [generator]     Run generators from .reylo.yaml, a command after --,
-                           or a built-in generator
+  generate [paths]         Run generators from .reylo.yaml, -g <name>, or a
+                           command after --
+    -g, --generator <name> Run one generator (built-in or from .reylo.yaml)
     -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
@@ -294,7 +295,7 @@ What `reylo lint` checks:
 - **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
-Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
 
 ## `reylo migrate`
 
@@ -484,30 +485,30 @@ reylo db introspect --schema app
 
 Runs generators from [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator ([details](/docs/reylo/cli#reylo-generate)).
 
-Run every configured generator, name one, scope `queries` to matching paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
+Run every configured generator, select generators with `-g`, scope `queries` with positional paths, or pass a generator command directly after `--` with no `.reylo.yaml` required:
 
 ```sh
 reylo generate
-reylo generate zod
-reylo generate zod 'src/queries/**/*.sql'
+reylo generate -g zod
+reylo generate 'src/queries/**/*.sql' -g zod
 reylo generate 'src/queries/**/*.sql' -- node scripts/gen-zod.ts
 reylo generate --url "$STAGING_DATABASE_URL"
 ```
 
 Each custom generator receives your schema and analyzed queries over JSON-RPC ([Custom codegen](/docs/reylo/cli#custom-codegen)).
 
-Run the built-in `typescript` generator with `--out` to write every query into one [TypeScript file](/docs/typescript#codegen):
+Run the built-in `typescript` generator with `-g typescript` and `--out` to write every query into one [TypeScript file](/docs/typescript#codegen):
 
 ```terminal
-$ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
+$ npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
 ✓ Wrote src/queries.ts
 ```
 
 <Rust>
-Name `rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
+Pass `-g rust-sqlx` for Rust ([Codegen](/docs/rust#codegen)):
 
 ```sh
-reylo generate rust-sqlx --out src/queries.rs
+reylo generate -g rust-sqlx --out src/queries.rs
 ```
 
 </Rust>

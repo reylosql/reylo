@@ -458,7 +458,7 @@ fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
     // Lines end in LF, whichever way the checkout writes them: `same_text` reads CRLF as LF.
     let sql = std::fs::read_to_string(file).map_err(|e| Error(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let message = format!("{name} changed after its module was written: run `reylo generate rust-sqlx` again");
+    let message = format!("{name} changed after its module was written: run `reylo generate -g rust-sqlx` again");
     Ok(quote! {
         const _: () = assert!(reylo::__private::same_text(include_str!(#include), #sql), #message);
     })

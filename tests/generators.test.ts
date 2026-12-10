@@ -51,6 +51,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     "[]",
     JSON.stringify({ id: 3, method: "generate", params: { version: 1 } }),
     JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 2 } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 5, method: "generate", params: { version: 1, queries: [{ file: "q.sql", raw: "select 1", descriptor: {} }] } }),
   ].join("\n") + "\n";
 
   const chunks: string[] = [];
@@ -69,7 +70,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     output,
   );
   const responses = chunks.join("").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
-  assert.equal(responses.length, 8);
+  assert.equal(responses.length, 9);
   assert.deepEqual(responses[0], { jsonrpc: "2.0", id: 1, result: { files: ["out.ts"], warnings: ["note"] } });
   assert.equal(responses[1]!.id, 2);
   assert.equal(responses[1]!.error.code, -32601);
@@ -83,6 +84,9 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   assert.equal(responses[6]!.error.code, -32600);
   assert.equal(responses[7]!.id, 4);
   assert.equal(responses[7]!.error.code, -32602);
+  assert.equal(responses[8]!.id, 5);
+  assert.equal(responses[8]!.error.code, -32602);
+  assert.match(responses[8]!.error.message, /text.*bind/);
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];
@@ -102,7 +106,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   assert.deepEqual(errResp, { jsonrpc: "2.0", id: 7, error: { code: -32000, message: "cannot write" } });
 });
 
-test("reylo generate runs configured SQLite generators with schema, queries, options, scoping and error guards", () => {
+test("reylo generate runs configured SQLite generators with schema, queries, -g selection, scoping and error guards", () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-gen-sqlite-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
@@ -156,6 +160,9 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
 
   mkdirSync(join(root, "queries", "users"), { recursive: true });
   mkdirSync(join(root, "queries", "posts"), { recursive: true });
+  // A directory sharing a generator's name ("gen-a") proves positional paths never collide with `-g`.
+  mkdirSync(join(root, "gen-a"), { recursive: true });
+  writeFileSync(join(root, "gen-a", "reversed.sql"), "select id, email from users where email = ?2 and id = ?1\n");
   writeFileSync(join(root, "queries", "users", "get_user.sql"), "-- Fetch one user.\nselect id, email, bio from users where id = :id\n");
   writeFileSync(join(root, "queries", "posts", "list_posts.sql"), "select id, title from posts where user_id = :user_id\n");
 
@@ -166,11 +173,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
     join(root, ".reylo.yaml"),
     `generators:
   gen-a: [${JSON.stringify(process.execPath)}, "scripts/gen-a.ts"]
-  gen-b:
-    command: [${JSON.stringify(process.execPath)}, "scripts/gen-b.ts"]
-    options:
-      banner: "generated"
-      zodVersion: 4
+  gen-b: [${JSON.stringify(process.execPath)}, "scripts/gen-b.ts"]
 `,
   );
 
@@ -187,8 +190,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   assert.equal(payloadA.version, 1);
   assert.equal(payloadA.dialect.name, "sqlite");
   assert.equal(payloadA.scoped, undefined);
-  assert.equal(payloadA.options, undefined);
-  assert.deepEqual(payloadB.options, { banner: "generated", zodVersion: 4 });
+  assert.equal(payloadB.dialect.name, "sqlite");
 
   // Schema checks: history table excluded, tables + view present, RTD types + PK/FK/unique/index/check/trigger.
   assert.deepEqual(
@@ -242,19 +244,33 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   assert.equal(payloadA.schema.extras?.dialect, "sqlite");
   assert.equal(payloadA.schema.extras.triggers?.length, 1);
 
-  // Query checks: sorted, reylo/ excluded, RTD StatementDescriptor intact.
+  // Query checks: sorted, reylo/ excluded, RTD StatementDescriptor + exact text/bind intact.
   assert.deepEqual(
     payloadA.queries.map((q) => q.file),
-    ["queries/posts/list_posts.sql", "queries/users/get_user.sql"],
+    ["gen-a/reversed.sql", "queries/posts/list_posts.sql", "queries/users/get_user.sql"],
   );
   const getUser = payloadA.queries.find((q) => q.file === "queries/users/get_user.sql")!;
   assert.equal(getUser.descriptor.result.cardinality, "at_most_one");
   assert.equal(getUser.descriptor.comment, "Fetch one user.");
   assert.equal(getUser.descriptor.params[0]!.name, "id");
+  assert.deepEqual(getUser.text, {
+    strings: ["-- Fetch one user.\nselect id, email, bio from users where id = ", "\n"],
+    slots: [{ index: 0, token: "?" }],
+  });
+  assert.deepEqual(getUser.bind, { by: "position", order: [0] });
 
-  // 2. Scoped run for a single generator: `reylo generate gen-a 'queries/users/*.sql'`,
-  //    and bare directory scoping across all generators: `reylo generate queries`.
-  const scoped = reylo(root, ["generate", "gen-a", "queries/users/*.sql"]);
+  // SQLite `?2, ?1` rewrites to `?, ?` bound in text order [1, 0] while descriptor.params is sorted ["1", "2"].
+  const reversed = payloadA.queries.find((q) => q.file === "gen-a/reversed.sql")!;
+  assert.deepEqual(reversed.descriptor.params.map((p) => p.name), ["1", "2"]);
+  assert.deepEqual(reversed.text, {
+    strings: ["select id, email from users where email = ", " and id = ", "\n"],
+    slots: [{ index: 1, token: "?" }, { index: 0, token: "?" }],
+  });
+  assert.deepEqual(reversed.bind, { by: "position", order: [1, 0] });
+
+  // 2. Scoped run for a single generator via `-g`, repeatable `-g`, and a positional directory
+  //    whose name matches generator `gen-a` (runs all configured generators scoped to `gen-a/`).
+  const scoped = reylo(root, ["generate", "queries/users/*.sql", "-g", "gen-a"]);
   assert.equal(scoped.status, 0, scoped.err + scoped.out);
   const scopedPayload = JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams;
   assert.equal(scopedPayload.scoped, true);
@@ -262,21 +278,32 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
     scopedPayload.queries.map((q) => q.file),
     ["queries/users/get_user.sql"],
   );
-  const dirScoped = reylo(root, ["generate", "queries"]);
-  assert.equal(dirScoped.status, 0, dirScoped.err + dirScoped.out);
-  const dirPayloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
-  assert.equal(dirPayloadB.scoped, true);
+  const bothFlag = reylo(root, ["generate", "queries/posts/*.sql", "-g", "gen-a", "--generator=gen-b"]);
+  assert.equal(bothFlag.status, 0, bothFlag.err + bothFlag.out);
+  assert.match(bothFlag.out, /gen-a: wrote out-a\.json/);
+  assert.match(bothFlag.out, /gen-b: wrote out-b\.json/);
+
+  const sameNameDir = reylo(root, ["generate", "gen-a"]);
+  assert.equal(sameNameDir.status, 0, sameNameDir.err + sameNameDir.out);
+  const sameNamePayloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
+  assert.equal(sameNamePayloadB.scoped, true);
   assert.deepEqual(
-    dirPayloadB.queries.map((q) => q.file),
-    ["queries/posts/list_posts.sql", "queries/users/get_user.sql"],
+    sameNamePayloadB.queries.map((q) => q.file),
+    ["gen-a/reversed.sql"],
   );
+
+  // Pre-`-g` positional spelling gives a migration hint when the name does not exist on disk.
+  const oldNamed = reylo(root, ["generate", "gen-b"]);
+  assert.equal(oldNamed.status, 2);
+  assert.match(oldNamed.err, /`reylo generate gen-b` is now `reylo generate -g gen-b`/);
 
   // 3. Broken query aborts before invoking any generator.
   writeFileSync(join(root, "queries", "users", "broken.sql"), "select nope from users\n");
   const outBefore = readFileSync(join(root, "out-a.json"), "utf8");
-  const broken = reylo(root, ["generate", "gen-a"]);
+  const broken = reylo(root, ["generate", "-g", "gen-a"]);
   assert.equal(broken.status, 1);
   assert.match(broken.err, /no such column: nope/);
+  assert.match(broken.err, /hint: pass paths or a glob/);
   assert.equal(readFileSync(join(root, "out-a.json"), "utf8"), outBefore);
   unlinkSync(join(root, "queries", "users", "broken.sql"));
 
@@ -285,6 +312,25 @@ test("reylo generate runs configured SQLite generators with schema, queries, opt
   const multi = reylo(root, ["generate"]);
   assert.equal(multi.status, 1);
   assert.equal(readFileSync(join(root, "out-a.json"), "utf8"), outBefore);
+  unlinkSync(join(root, "queries", "users", "multi.sql"));
+
+  // 5. Monorepo guard: explicit path inside another project's `.reylo.yaml` refuses unless `--url` is given.
+  mkdirSync(join(root, "other-pkg"), { recursive: true });
+  writeFileSync(join(root, "other-pkg", "package.json"), "{}");
+  writeFileSync(join(root, "other-pkg", ".reylo.yaml"), "direct_url: file:./other.db\n");
+  writeFileSync(join(root, "other-pkg", "q.sql"), "select 1 as n\n");
+  const cross = reylo(root, ["generate", "other-pkg/q.sql", "-g", "gen-a"]);
+  assert.equal(cross.status, 2);
+  assert.match(cross.err, /belongs to a different project/);
+
+  // 6. Legacy `{ command, options }` mapping in `.reylo.yaml` produces a targeted migration error.
+  writeFileSync(
+    join(root, ".reylo.yaml"),
+    `generators:\n  gen-a:\n    command: [${JSON.stringify(process.execPath)}, "scripts/gen-a.ts"]\n    options:\n      out: out-a.json\n`,
+  );
+  const legacy = reylo(root, ["generate"]);
+  assert.equal(legacy.status, 2);
+  assert.match(legacy.err, /generators\.gen-a.*removed/);
 });
 
 test("reylo generate supports schema-only projects with zero .sql files", () => {
@@ -341,6 +387,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     writeDumpGenerator(root, "gen.ts", "pg-out.json");
     mkdirSync(join(root, "queries"), { recursive: true });
     writeFileSync(join(root, "queries", "user_by_id.sql"), "select id, email, role, age from users where id = :id\n");
+    writeFileSync(join(root, "queries", "info_tables.sql"), "select table_name from information_schema.tables where table_schema = :schema::information_schema.sql_identifier\n");
 
     const run = reylo(root, ["generate"]);
     assert.equal(run.status, 0, run.err + run.out);
@@ -383,11 +430,21 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.ok(partial?.where);
 
     assert.ok(payload.schema.types?.some((t) => t.name === "role" && t.kind === "enum" && t.type.kind === "enum"));
-    assert.ok(payload.schema.types?.some((t) => t.name === "email_addr" && t.kind === "domain"));
+    const emailDomain = payload.schema.types?.find((t) => t.name === "email_addr" && t.kind === "domain");
+    assert.equal(emailDomain?.base, "varchar");
+    // Query-referenced domain outside user schemas (`information_schema.sql_identifier`) is merged into schema.types with its base.
+    const sqlIdent = payload.schema.types?.find((t) => t.schema === "information_schema" && t.name === "sql_identifier" && t.kind === "domain");
+    assert.equal(sqlIdent?.base, "name");
     assert.equal(payload.schema.extras?.dialect, "postgres");
     assert.ok(payload.schema.extras.policies?.some((p) => p.name === "posts_read"));
-    assert.equal(payload.queries.length, 1);
-    assert.equal(payload.queries[0]!.descriptor.result.cardinality, "at_most_one");
+    assert.equal(payload.queries.length, 2);
+    const userById = payload.queries.find((q) => q.file === "queries/user_by_id.sql")!;
+    assert.equal(userById.descriptor.result.cardinality, "at_most_one");
+    assert.deepEqual(userById.text, {
+      strings: ["select id, email, role, age from users where id = ", "\n"],
+      slots: [{ index: 0, token: "$1" }],
+    });
+    assert.deepEqual(userById.bind, { by: "position", order: [0] });
   } finally {
     await drop();
   }
@@ -421,7 +478,7 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${JSON.stringify(url)}\ngenerators:\n  dump: [${JSON.stringify(process.execPath)}, "gen.ts"]\n`);
     writeDumpGenerator(root, "gen.ts", "mysql-out.json");
     mkdirSync(join(root, "queries"), { recursive: true });
-    writeFileSync(join(root, "queries", "user.sql"), "select id, email, status from users where id = :id\n");
+    writeFileSync(join(root, "queries", "user.sql"), "select id, email, status from users where id = :id::int\n");
 
     const run = reylo(root, ["generate"]);
     assert.equal(run.status, 0, run.err + run.out);
@@ -441,7 +498,24 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     assert.equal(activeView.comment, undefined);
     assert.equal(payload.schema.extras?.dialect, "mysql");
     assert.equal(payload.queries.length, 1);
-    assert.equal(payload.queries[0]!.descriptor.result.cardinality, "at_most_one");
+    const mysqlQ = payload.queries[0]!;
+    assert.equal(mysqlQ.descriptor.result.cardinality, "at_most_one");
+    // Exact bare `?` token inside CAST(? AS SIGNED) wrapper — cast stays in `text.strings`.
+    assert.deepEqual(mysqlQ.text.slots, [{ index: 0, token: "?" }]);
+    assert.equal(mysqlQ.text.strings[0]! + mysqlQ.text.slots[0]!.token + mysqlQ.text.strings[1]!, mysqlQ.descriptor.sql);
+    assert.match(mysqlQ.text.strings[0]!, /cast\($/i);
+    assert.deepEqual(mysqlQ.bind, { by: "position", order: [0] });
+
+    // MySQL `::rows` insert with all-required columns stays a single static query and succeeds.
+    writeFileSync(join(root, "queries", "bulk_required.sql"), "insert into users :rows::rows(email varchar(255) not null)\n");
+    const reqRows = reylo(root, ["generate", "queries/bulk_required.sql"]);
+    assert.equal(reqRows.status, 0, reqRows.err + reqRows.out);
+
+    // MySQL `::rows` insert with an optional column rewrites SQL per call and is refused for custom generators.
+    writeFileSync(join(root, "queries", "bulk_optional.sql"), "insert into users :rows::rows(email varchar(255) not null, active? tinyint(1) not null)\n");
+    const optRows = reylo(root, ["generate", "queries/bulk_optional.sql"]);
+    assert.equal(optRows.status, 1);
+    assert.match(optRows.err, /MySQL ::row\/::rows insert with optional columns/);
   } finally {
     await drop();
   }
@@ -481,6 +555,11 @@ test("SQL Server: reylo generate marks identity and rowversion columns as defaul
     assert.equal(rvCol.has_default, true);
     assert.equal(rvCol.readonly, true);
     assert.equal(payload.queries.length, 1);
+    assert.deepEqual(payload.queries[0]!.text, {
+      strings: ["select id, rv, label from items where id = ", "\n"],
+      slots: [{ index: 0, token: "@p_1", key: "p_1" }],
+    });
+    assert.deepEqual(payload.queries[0]!.bind, { by: "name" });
   } finally {
     await drop();
   }
@@ -533,7 +612,7 @@ defineGenerator((params) => {
   assert.equal(realpathSync(unscopedData.cwd), realpathSync(root));
   assert.equal(unscopedData.params.version, 1);
   assert.equal(unscopedData.params.scoped, undefined);
-  assert.equal(unscopedData.params.options, undefined);
+  assert.equal("options" in unscopedData.params, false);
   assert.equal(unscopedData.params.schema.tables.map((t) => t.name).join(","), "accounts");
   assert.deepEqual(
     unscopedData.params.queries.map((q) => q.file),
@@ -560,7 +639,7 @@ defineGenerator((params) => {
     params: GenerateParams;
   };
   assert.equal(scopedData.params.scoped, true);
-  assert.equal(scopedData.params.options, undefined);
+  assert.equal("options" in scopedData.params, false);
   assert.deepEqual(scopedData.argv, ["--out", "scoped.json", "--help"]);
   assert.deepEqual(
     scopedData.params.queries.map((q) => q.file),
@@ -606,7 +685,7 @@ defineGenerator((params) => {
   assert.match(emptyCmd.err, /-- needs a command to run/);
   const missingUrlVal = reylo(root, ["generate", "--url", "--", process.execPath, "gen.ts"]);
   assert.equal(missingUrlVal.status, 2);
-  assert.match(missingUrlVal.err, /--url takes a value/);
+  assert.match(missingUrlVal.err, /--url takes a database URL/);
 
   // 5. Ad-hoc generator returning no files prints ✓ <program>, and a failing one exits 1.
   writeFileSync(
@@ -649,29 +728,4 @@ defineGenerator(() => { throw new Error("adhoc boom"); });
   assert.equal(onlyAdhoc.status, 0, onlyAdhoc.err + onlyAdhoc.out);
   assert.equal(existsSync(join(root, "only-adhoc.json")), true);
   assert.equal(existsSync(join(root, "configured-out.json")), false);
-});
-
-test("reylo generate types named files by their own package's project, from the workspace root as from inside it, and refuses files of two projects in one run", () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-gen-workspace-"));
-  const app = join(root, "packages", "app");
-  mkdirSync(app, { recursive: true });
-  for (const [dir, table] of [[root, "root_t"], [app, "app_t"]] as const) {
-    writeFileSync(join(dir, "package.json"), "{}");
-    writeFileSync(join(dir, ".reylo.yaml"), "direct_url: file:./db.sqlite\n");
-    const db = new DatabaseSync(join(dir, "db.sqlite"));
-    db.exec(`create table ${table} (id integer primary key) strict`);
-    db.close();
-  }
-  writeFileSync(join(app, "q.sql"), "select id from app_t\n");
-  writeFileSync(join(root, "r.sql"), "select id from root_t\n");
-  writeDumpGenerator(root, "gen.ts", join(root, "out.json"));
-
-  const fromRoot = reylo(root, ["generate", "packages/app/q.sql", "--", process.execPath, "gen.ts"]);
-  assert.equal(fromRoot.status, 0, fromRoot.err + fromRoot.out);
-  const params = JSON.parse(readFileSync(join(root, "out.json"), "utf8")) as GenerateParams;
-  assert.equal(params.schema.tables.map((t) => t.name).join(","), "app_t");
-
-  const mixed = reylo(root, ["generate", "packages/app/q.sql", "r.sql", "--", process.execPath, "gen.ts"]);
-  assert.equal(mixed.status, 2, mixed.err + mixed.out);
-  assert.match(mixed.err, /the queries belong to two projects/);
 });

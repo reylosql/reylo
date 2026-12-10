@@ -2860,6 +2860,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     }
     let mut sql = String::with_capacity(rewritten.sql.len() + 11 * raw.params.len());
     let mut spans = Vec::with_capacity(rewritten.spans.len());
+    let mut tokens = Vec::with_capacity(rewritten.tokens.len());
     let mut from = 0;
     for (i, &(os, oe, rs, re)) in rewritten.spans.iter().enumerate() {
         sql.push_str(&rewritten.sql[from..rs]);
@@ -2868,7 +2869,11 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
         if vector {
             sql.push_str("to_vector(");
         }
+        let inner_start = sql.len();
         sql.push_str(&rewritten.sql[rs..re]);
+        if let Some(tok) = rewritten.tokens.get(i) {
+            tokens.push(lex::Token { start: inner_start + (tok.start - rs), end: inner_start + (tok.end - rs), name: tok.name.clone() });
+        }
         if vector {
             sql.push(')');
         }
@@ -2879,7 +2884,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     // Each text the rewrite added moved with the wraps before it.
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
-    lex::Rewritten { sql, order: rewritten.order, spans, inserted }
+    lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's

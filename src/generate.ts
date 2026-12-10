@@ -17,8 +17,8 @@ import { dialectOf, findProjectFile, geojsonTypesProblem, isPackage, libraryProb
 import { anyEngine, MissingEngine, type Engine, type Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
-export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate typescript <file.sql | directory | 'glob'> ...
-                                 --out <file.ts> [--url <url>]
+export const GENERATE_TYPESCRIPT_USAGE = `Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
+                      --out <file.ts> [--url <url>]
 
 Writes every .sql file's query into one TypeScript module, typed by the
 project's database, or the one --url names. Each is an export named after its
@@ -99,7 +99,7 @@ function namedUrl(url: string, cwd: string): string | { problem: string } {
 }
 
 function usage(message: string): number {
-  console.error(`reylo generate: ${message} (reylo generate typescript --help)`);
+  console.error(`reylo generate: ${message} (reylo generate -g typescript --help)`);
   return 2;
 }
 

@@ -688,7 +688,7 @@ test("Postgres: under another DateStyle, reylo generate rust-sqlx and the type c
     return root;
   };
   const generated = (root: string) => {
-    const run = spawnSync(nativeBinary(), ["generate", "rust-sqlx", "q.sql", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
+    const run = spawnSync(nativeBinary(), ["generate", "q.sql", "-g", "rust-sqlx", "--out", "queries.rs"], { cwd: root, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr + run.stdout);
     return readFileSync(join(root, "queries.rs"), "utf8");
   };
