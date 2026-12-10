@@ -49,7 +49,7 @@ const user = await getUser.run(db, { id: 1 });
 //    ^?
 ```
 
-The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects.
+The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects. When the database refuses a query, `.run()` throws the driver's error unchanged; [`.try()`](#try) returns `{ error }` with uniform fields.
 
 #### Postgres [#postgres-drivers]
 
