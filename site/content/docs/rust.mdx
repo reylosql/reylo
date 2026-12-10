@@ -179,6 +179,26 @@ let everyone = posts_of::Query { user_id: None }.run(&pool).await?;
 let ada_s = posts_of::Query { user_id: Some(1) }.run(&pool).await?;
 ```
 
+To pass a type of your own, declare its field in `Params`. Its value converts into the parameter's type with `Into`:
+
+```rust
+#[derive(Clone)]
+pub struct UserId(pub i32);
+
+impl From<UserId> for i32 {
+    fn from(id: UserId) -> i32 { id.0 }
+}
+
+#[reylo::query("select id, title from posts where user_id = :user_id::int order by id")]
+pub mod posts_by {
+    pub struct Params { pub user_id: crate::UserId }
+}
+
+let ada_s = posts_by::Query { user_id: UserId(1) }.run(&pool).await?;
+```
+
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:

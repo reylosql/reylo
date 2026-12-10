@@ -37,6 +37,9 @@ pub enum Leaf {
     /// field's type is made from them with `From` and gives them back with `.to_vec()`, which every
     /// release of the `pgvector` crate has, and a `Vec<f32>` too.
     Via(Codec),
+    /// A JSON value: sqlx's `Json` of its type, or a `serde_json::Value`. A field the crate declares for
+    /// a parameter of one takes any value serde writes.
+    Json,
     /// A parameter bound through a wrapper of reylo's (`reylo::__private::PgCidr`) that declares the
     /// parameter's own type around the field's value, where sqlx would declare another that the server
     /// converts into it with a cast that changes the value.
@@ -110,6 +113,14 @@ impl Shape {
         }
     }
 
+    /// The type at the bottom of the shape, inside its `Option`s and `Vec`s, and how it is read and bound.
+    pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
+        match self {
+            Shape::Leaf { ty, leaf, .. } => (ty, leaf),
+            Shape::Option(s) | Shape::Vec(s) => s.innermost(),
+        }
+    }
+
     /// The decode type of an array's elements, the value's own or inside its `Option`; none for
     /// a value that is no array.
     pub fn element_decode_ty(&self) -> Option<TokenStream2> {
@@ -148,7 +159,7 @@ impl Shape {
     /// Whether a value of the decode type is already the field's value.
     pub fn decoded_as_is(&self) -> bool {
         match self {
-            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Declared(_)),
+            Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Json | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
         }
     }
@@ -428,6 +439,7 @@ impl Types {
             // sqlx declares an `IpNetwork` or an `IpNet` an inet, which the server casts into a cidr
             // by zeroing the bits past the prefix: bound as a cidr, a value with any set is refused.
             Use::Param if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
+            _ if matches!(t.kind, Kind::Json(_)) => Leaf::Json,
             _ => Leaf::Plain,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })

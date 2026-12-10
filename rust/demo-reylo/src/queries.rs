@@ -296,3 +296,50 @@ pub mod get_domain_arrays {}
 /// Arrays of each domain, bound as arrays of their base types: the cidr one declared a cidr[].
 #[reylo::query("update domain_arrays set addrs = :addrs, nets = :nets, macs = :macs, flags = :flags, masks = :masks, halves = :halves, embeddings = :embeddings where id = :id")]
 pub mod set_domain_arrays {}
+
+/// A key of the crate's own, which converts into the parameter's type.
+#[derive(Clone, Copy)]
+pub struct UserId(pub i32);
+
+impl From<UserId> for i64 {
+    fn from(id: UserId) -> i64 {
+        i64::from(id.0)
+    }
+}
+
+/// A bigint parameter, the type the module writes.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_id {}
+
+/// The same statement, its parameter declared as the crate's own key: bound as the bigint it converts into.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_user_id {
+    pub struct Params {
+        pub id: crate::queries::UserId,
+    }
+}
+
+/// The same statement, its parameter declared as a narrower integer, which converts too.
+#[reylo::query("select :id::int8 + 1 as next")]
+pub mod next_small_id {
+    pub struct Params {
+        pub id: i16,
+    }
+}
+
+/// A JSON parameter, the type the module writes.
+#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+pub mod doc_name {}
+
+/// The same statement, its parameter declared as a struct of the crate's own, bound as the JSON serde writes.
+#[reylo::query("select :doc::jsonb ->> 'name' as name")]
+pub mod user_doc_name {
+    pub struct Params {
+        pub doc: crate::queries::Profile,
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct Profile {
+    pub name: String,
+}

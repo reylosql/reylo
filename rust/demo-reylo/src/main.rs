@@ -265,5 +265,24 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(set(vec!["10.0.0.5/8".parse().expect("a network")]).run(&mut *tx).await.is_err());
     tx.rollback().await?;
     println!("31. domain[]    {a:?}");
+
+    // Statements of the same text with their parameters declared as other types, on one connection,
+    // in both orders: each is bound as the parameter's own type, so the statement sqlx keeps prepared
+    // for the first reads every later one's value right.
+    let mut conn = pool.acquire().await?;
+    let plain = next_id::Query { id: 41 }.run(&mut *conn).await?.next;
+    let own = next_user_id::Query { id: UserId(41) }.run(&mut *conn).await?.next;
+    let small = next_small_id::Query { id: 41 }.run(&mut *conn).await?.next;
+    assert_eq!((format!("{plain:?}"), format!("{own:?}"), format!("{small:?}")), ("42".into(), "42".into(), "42".into()));
+    drop(conn);
+    let mut conn = pool.acquire().await?;
+    let small = next_small_id::Query { id: 6 }.run(&mut *conn).await?.next;
+    let plain = next_id::Query { id: 6 }.run(&mut *conn).await?.next;
+    assert_eq!((format!("{small:?}"), format!("{plain:?}")), ("7".into(), "7".into()));
+    let own = user_doc_name::Query { doc: Profile { name: "ada".into() } }.run(&mut *conn).await?.name;
+    let plain = doc_name::Query { doc: serde_json::json!({ "name": "bob" }) }.run(&mut *conn).await?.name;
+    assert_eq!((own.as_deref(), plain.as_deref()), (Some("ada"), Some("bob")));
+    drop(conn);
+    println!("32. declared    {plain:?}");
     Ok(())
 }

@@ -264,6 +264,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut param_fields = Vec::new();
     let mut vector_binds = false;
     let mut halfvec_binds = false;
+    let mut declared = Vec::new();
     let mut encodes = std::collections::HashMap::new();
     let mut borrows = false;
     for param in &params {
@@ -282,27 +283,22 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                             _ => quote!(#from(#v)),
                         })
                     }
-                    // A vector or a halfvec the crate declares is bound as the parameter's own type,
-                    // through reylo's codec: its `pgvector::Vector` or `pgvector::HalfVector`, under
-                    // any name, a vector's `Vec<f32>`, or the text of either, in any `Option`s and
-                    // `Vec`s. Any other type fails to compile, through the items `vector_binds`
-                    // writes into the module.
-                    None if shape.bound_via().is_some() => {
-                        vector_binds = true;
-                        let kind = if shape.bound_via() == Some(types::Codec::HalfVector) {
-                            halfvec_binds = true;
-                            quote!(__ReyloHalfVectorKind)
-                        } else {
-                            quote!(__ReyloVectorKind)
-                        };
-                        quote!(<#written as __ReyloVectorCodec<#kind>>::bound(#this))
+                    // Any other field the crate declares is bound as the parameter's own type, which
+                    // its value converts into through a trait the module holds for the parameter
+                    // (`declared_param`), leaf by leaf: sqlx keeps statements prepared by their text
+                    // alone, so a value declared as another type would meet a statement of the same
+                    // text prepared for this one, and be read as it.
+                    None => {
+                        let index = declared.len();
+                        let (item, codec) = declared_param(index, param, &shape, borrowed);
+                        if let Some(codec) = codec {
+                            vector_binds = true;
+                            halfvec_binds |= codec == types::Codec::HalfVector;
+                        }
+                        declared.push(item);
+                        let ident = format_ident!("__ReyloParam{}", index);
+                        bind_declared(written, &shape, this, &|v| quote!(#ident::bound(#v)))
                     }
-                    // A cidr in the crate's own type, bound inside the wrapper that declares it a cidr.
-                    None if shape.declared() => {
-                        shape.leaf_of(written, &param.name)?;
-                        shape.encode(this)
-                    }
-                    None => quote!(::core::clone::Clone::clone(#this)),
                 };
                 (quote!(#written), encode)
             }
@@ -417,6 +413,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
         #(#nested)*
         #(#converts)*
         #vector_binds
+        #(#declared)*
         /// The statement as it is sent, its parameters written as the database's own placeholders.
         pub const SQL: &str = #text;
         #doc
@@ -483,14 +480,10 @@ impl Conversions {
     }
 }
 
-/// The items a `Params` field the crate declares for a vector or a halfvec parameter is bound through:
-/// `<T as __ReyloVectorCodec<K>>::bound(v)`, for a vector parameter (`K` `__ReyloVectorKind`) where
-/// `T` is the crate's own `pgvector::Vector`, a `Vec<f32>` or text, and for a halfvec one
-/// (`__ReyloHalfVectorKind`) its `pgvector::HalfVector` or text, in any `Option`s and `Vec`s. Each
-/// is bound as the parameter's own type, a text read as pgvector reads it: pgvector casts arrays of
-/// numbers and the other kind into either type, rounding each value, and sqlx keys the statements it
-/// keeps prepared by their text alone, so a value of another declared type would meet a statement of
-/// the same text prepared for this one. Any other type fails to compile. They are written in the
+/// The codec a `Params` field the crate declares for a vector or a halfvec parameter converts through
+/// (`declared_param`): for a vector parameter (`__ReyloVectorKind`) the crate's own `pgvector::Vector`,
+/// a `Vec<f32>` or text, and for a halfvec one (`__ReyloHalfVectorKind`) its `pgvector::HalfVector` or
+/// text, each bound as the parameter's own type, a text read as pgvector reads it. It is written in the
 /// module, against the crate's own `pgvector`, since reylo depends on no version of it; the halfvec's
 /// only where a statement binds one, since the pgvector crate has `HalfVector` only with its halfvec
 /// feature.
@@ -526,7 +519,6 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
         #[allow(dead_code)]
         struct __ReyloHalfVectorKind;
         #[doc(hidden)]
-        #[diagnostic::on_unimplemented(message = "a vector parameter takes a `pgvector::Vector`, a `Vec<f32>` or its text, and a halfvec parameter a `pgvector::HalfVector` or its text, not `{Self}`")]
         trait __ReyloVectorCodec<K> {
             type Bound;
             fn bound(&self) -> Self::Bound;
@@ -556,18 +548,121 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
                 ::reylo::__private::PgVectorText(::std::string::ToString::to_string(*self))
             }
         }
-        impl<K, T: __ReyloVectorCodec<K>> __ReyloVectorCodec<K> for ::core::option::Option<T> {
-            type Bound = ::core::option::Option<T::Bound>;
-            fn bound(&self) -> Self::Bound {
-                self.as_ref().map(__ReyloVectorCodec::bound)
-            }
+    }
+}
+
+/// The trait a field the crate declares for `param` is bound through: implemented for each type whose
+/// value converts into the parameter's own type, leaf by leaf (`bind_declared`), and refusing any
+/// other with one message naming the parameter, its type and the field's. An integer, a date or
+/// text converts with `Into`, into the Rust type the module writes for it (text into a `String`);
+/// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
+/// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
+/// parameter's kind takes, for `vector_bind_items`.
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool) -> (TokenStream, Option<types::Codec>) {
+    let ident = format_ident!("__ReyloParam{}", index);
+    let (ty, leaf) = shape.innermost();
+    let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
+    // An array type by its element's name, as Postgres writes it: `_text` as `text[]`.
+    let sql = match param.ty.label.as_deref() {
+        Some(label) => match label.rsplit_once('.') {
+            Some((schema, name)) if name.starts_with('_') => format!("{schema}.{}[]", &name[1..]),
+            None if label.starts_with('_') => format!("{}[]", &label[1..]),
+            _ => label.to_string(),
+        },
+        None => param.ty.short(),
+    };
+    let (accepts, codec, body) = match leaf {
+        types::Leaf::Via(codec) => {
+            let (kind, accepts) = match codec {
+                types::Codec::Vector => (quote!(__ReyloVectorKind), "a `pgvector::Vector`, a `Vec<f32>` or its text".to_string()),
+                types::Codec::HalfVector => (quote!(__ReyloHalfVectorKind), "a `pgvector::HalfVector` or its text".to_string()),
+            };
+            let body = quote! {
+                impl<T: __ReyloVectorCodec<#kind>> #ident for T {
+                    type Bound = <T as __ReyloVectorCodec<#kind>>::Bound;
+                    fn bound(&self) -> Self::Bound {
+                        <T as __ReyloVectorCodec<#kind>>::bound(self)
+                    }
+                }
+            };
+            (accepts, Some(*codec), body)
         }
-        impl<K, T: __ReyloVectorCodec<K>> __ReyloVectorCodec<K> for ::std::vec::Vec<T> {
-            type Bound = ::std::vec::Vec<T::Bound>;
-            fn bound(&self) -> Self::Bound {
-                self.iter().map(__ReyloVectorCodec::bound).collect()
-            }
+        types::Leaf::Json => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::sqlx::types::Json<T>;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::sqlx::types::Json(::core::clone::Clone::clone(self))
+                    }
+                }
+            };
+            ("a `Clone` value serde writes".to_string(), None, body)
         }
+        types::Leaf::Declared(wrapper) => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #wrapper<#ty>;
+                    fn bound(&self) -> Self::Bound {
+                        #wrapper(::core::convert::Into::into(::core::clone::Clone::clone(self)))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+        _ => {
+            let body = quote! {
+                impl<T: ::core::clone::Clone + ::core::convert::Into<#ty>> #ident for T {
+                    type Bound = #ty;
+                    fn bound(&self) -> Self::Bound {
+                        ::core::convert::Into::into(::core::clone::Clone::clone(self))
+                    }
+                }
+            };
+            (format!("a `Clone` type that converts into `{shown}`"), None, body)
+        }
+    };
+    let message = format!("the parameter `{}` is {sql}, and takes {accepts}, not `{{Self}}`", param.name);
+    let item = quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message)]
+        trait #ident {
+            type Bound;
+            fn bound(&self) -> Self::Bound;
+        }
+        #[diagnostic::do_not_recommend]
+        #body
+    };
+    (item, codec)
+}
+
+/// `v`, a reference to a value of the crate's `written` type for a parameter of `shape`, bound leaf
+/// by leaf through `leaf`: each `Option` it writes kept, so an element or a value may be NULL, and
+/// each `Vec` the parameter is.
+fn bind_declared(written: &syn::Type, shape: &types::Shape, v: TokenStream, leaf: &dyn Fn(TokenStream) -> TokenStream) -> TokenStream {
+    let shape = match shape {
+        types::Shape::Option(s) => &**s,
+        s => s,
+    };
+    if let Some(inner) = generic_of(written, "Option") {
+        let inner = bind_declared(inner, shape, quote!(v), leaf);
+        return quote!(match #v { ::core::option::Option::Some(v) => ::core::option::Option::Some(#inner), ::core::option::Option::None => ::core::option::Option::None });
+    }
+    if let (Some(inner), types::Shape::Vec(element)) = (generic_of(written, "Vec"), shape) {
+        let inner = bind_declared(inner, element, quote!(v), leaf);
+        return quote!((#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>());
+    }
+    leaf(v)
+}
+
+/// `X` of `written` as `outer<X>`, by the last segment of its path.
+fn generic_of<'t>(written: &'t syn::Type, outer: &str) -> Option<&'t syn::Type> {
+    let syn::Type::Path(path) = written else { return None };
+    let last = path.path.segments.last().filter(|s| s.ident == outer)?;
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
+    match args.args.iter().collect::<Vec<_>>()[..] {
+        [syn::GenericArgument::Type(inner)] => Some(inner),
+        _ => None,
     }
 }
 
@@ -616,5 +711,38 @@ mod tests {
         }
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+    }
+
+    /// The module of `params`, each with the type written beside it in the crate's own `Params`.
+    fn declared(params: serde_json::Value, written: &[(&str, &str)]) -> String {
+        let names: Vec<serde_json::Value> = params.as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
+        let analysis = serde_json::json!({ "columns": [], "params": params, "rewritten": { "sql": "select 1", "order": names } });
+        let fields = written.iter().map(|(name, ty)| super::PartialField { name: name.to_string(), attrs: Vec::new(), vis: syn::parse_quote!(pub), ty: syn::parse_str(ty).unwrap() }).collect();
+        let overrides = super::Overrides { params: Some(super::Partial { attrs: Vec::new(), vis: syn::parse_quote!(pub), fields, span: Span::call_site() }), ..Default::default() };
+        super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
+    }
+
+    /// A declared field is bound as the parameter's own type, which its value converts into, each
+    /// `Option` it writes kept; a refused type's message names the parameter and both types.
+    #[test]
+    fn a_declared_field_is_bound_as_the_parameters_own_type() {
+        let params = serde_json::json!([
+            { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int4" } },
+            { "name": "names", "type": { "kind": "array", "element": { "type": { "kind": "text", "label": "text" } }, "label": "_text" } },
+            { "name": "prefs", "type": { "kind": "json", "label": "jsonb" } },
+            { "name": "title", "type": { "kind": "text", "label": "varchar" } }
+        ]);
+        let module = declared(params, &[("id", "crate::UserId"), ("names", "Vec<Option<std::borrow::Cow<'static, str>>>"), ("prefs", "crate::Prefs"), ("title", "String")]);
+        // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
+        assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
+        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
+        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam1forT"), "{module}");
+        assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
+        assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam3forT"), "{module}");
+        // An array's `Option` elements are kept, each element converted.
+        assert!(module.contains(".bind((&self.names).iter().map(|v|matchv{::core::option::Option::Some(v)=>::core::option::Option::Some(__ReyloParam1::bound(v)),::core::option::Option::None=>::core::option::Option::None}).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
+        assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");
+        assert!(module.contains("theparameter`names`istext[],andtakesa`Clone`typethatconvertsinto`String`"), "{module}");
     }
 }
