@@ -387,7 +387,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     writeDumpGenerator(root, "gen.ts", "pg-out.json");
     mkdirSync(join(root, "queries"), { recursive: true });
     writeFileSync(join(root, "queries", "user_by_id.sql"), "select id, email, role, age from users where id = :id\n");
-    writeFileSync(join(root, "queries", "info_tables.sql"), "select table_name from information_schema.tables where table_schema = :schema::text\n");
+    writeFileSync(join(root, "queries", "info_tables.sql"), "select table_name from information_schema.tables where table_schema = :schema::information_schema.sql_identifier\n");
 
     const run = reylo(root, ["generate"]);
     assert.equal(run.status, 0, run.err + run.out);
