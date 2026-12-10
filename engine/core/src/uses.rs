@@ -465,7 +465,7 @@ mod tests {
     fn a_type_is_within_another_whose_values_hold_all_of_its() {
         use crate::types::{EnumType, EnumValue, Size};
         let text = |size: Option<u64>| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: size.map(Size::at_most), ..TextType::default() }));
-        let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits, ..IntegerType::default() }));
+        let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }));
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
