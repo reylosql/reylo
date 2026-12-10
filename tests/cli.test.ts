@@ -310,7 +310,7 @@ test("reylo generate names its generators via -g, and needs the file to write", 
   const multiBuiltin = reylo(project(), ["generate", "-g", "typescript", "-g", "zod", "--out", "q.ts"]);
   assert.equal(multiBuiltin.status, 2);
   assert.match(multiBuiltin.err, /built-in generator `typescript` cannot be combined/);
-  // The TypeScript generator renders TypeScript, and so runs in JavaScript (src/generate.ts).
+  // The TypeScript generator runs natively inside the reylo binary (engine/cli/src/ts_generate.rs).
   const typescript = reylo(project(), ["generate", "-g", "typescript", "--help"]);
   assert.equal(typescript.status, 0, typescript.err);
   assert.match(typescript.out, /^Usage: reylo generate <file\.sql \| directory \| 'glob'> \.\.\. -g typescript/);

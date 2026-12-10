@@ -1,5 +1,5 @@
-// `reylo generate typescript` (src/generate.ts): every .sql file the paths name as one TypeScript
-// module, which type-checks with no content mapper and runs with no build step of Reylo's.
+// `reylo generate -g typescript` (engine/cli/src/ts_generate.rs): every .sql file the paths name as
+// one TypeScript module, which type-checks with no content mapper and runs with no build step of Reylo's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -7,7 +7,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlink
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { gather, generate, GENERATE_TYPESCRIPT_USAGE } from "../src/generate.ts";
 import { PLAY_USAGE } from "../src/play.ts";
 import { exportName, queryName } from "../src/query-module.ts";
 import { closeSessions, DRIVERS, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
@@ -70,33 +69,6 @@ test("a .sql file's module declares its query under the name its export takes, e
   assert.equal(queryName("list users.v2.sql"), "listUsersV2");
   // No name, a reserved word, or a value the module declares beside the query.
   for (const file of ["1_init.sql", "é.sql", "_.sql", "delete.sql", "default.sql", "sql.sql", "raw.sql", "params.sql"]) assert.equal(queryName(file), "query", file);
-});
-
-test("the files the paths name, as rust/reylo-build/src/file-cases.json says, as reylo generate rust-sqlx reads them", async () => {
-  type Table = { tree: string[]; texts: Record<string, string>; links: Record<string, string>; gitignore: Record<string, string>; repositories: string[]; submodules: string[]; tracked: string[]; cases: { case: string; paths: string[]; files?: string[]; error?: string[] }[] };
-  const table: Table = JSON.parse(readFileSync(join(ROOT, "rust", "reylo-build", "src", "file-cases.json"), "utf8"));
-  // A `[` in the directory the paths are read from is a character, never a glob's.
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-file-cases-[x]-")));
-  for (const file of table.tree) {
-    mkdirSync(dirname(join(root, file)), { recursive: true });
-    writeFileSync(join(root, file), table.texts[file] ?? "select 1");
-  }
-  const git = (at: string, ...args: string[]) => assert.equal(spawnSync("git", ["-C", at, ...args]).status, 0, `git ${args.join(" ")}`);
-  // Each repository with no excludes but its own, whatever the machine's git configuration says.
-  for (const repository of ["", ...table.repositories]) {
-    git(join(root, repository), "init", "-q");
-    git(join(root, repository), "config", "core.excludesFile", join(root, "no-excludes"));
-  }
-  // A junction on Windows, which needs no privilege and reads as a link.
-  for (const [link, target] of Object.entries(table.links)) symlinkSync(target, join(root, link), process.platform === "win32" ? "junction" : "dir");
-  for (const [at, text] of Object.entries(table.gitignore)) writeFileSync(join(root, at, ".gitignore"), text);
-  for (const file of table.tracked) git(root, "add", "-f", file);
-  for (const submodule of table.submodules) git(root, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},${submodule}`);
-  for (const { case: name, paths, ...want } of table.cases) {
-    const found = await gather(paths, root);
-    const got = Array.isArray(found) ? { files: found.map((f) => f.slice(root.length + 1).replaceAll("\\", "/")) } : { error: found.errors };
-    assert.deepEqual(got, want, name);
-  }
 });
 
 test("reylo generate typescript writes one module that type-checks with no content mapper and runs with no build step", async () => {
@@ -268,11 +240,16 @@ test("reylo generate typescript writes nothing where a name is taken twice or re
     },
     { sqlite: SQLITE },
   );
-  const names = await generate(["q"], join(root, "out.ts"), root);
-  assert.deepEqual(names, { ok: false, errors: ["q/delete.sql: delete is a word JavaScript reserves: rename the file", "q/admin/get-user.sql and q/users/get_user.sql are both the export getUser: rename one"] });
-  assert.deepEqual(await generate(["broken"], join(root, "out.ts"), root), { ok: false, errors: ["broken/list.sql:1:8: no such column: nme"] });
+  const names = reylo(root, ["generate", "-g", "typescript", "q", "--out", "out.ts"]);
+  assert.equal(names.status, 1);
+  assert.equal(names.err, "✗ q/delete.sql: delete is a word JavaScript reserves: rename the file\n✗ q/admin/get-user.sql and q/users/get_user.sql are both the export getUser: rename one\n");
+  const broken = reylo(root, ["generate", "-g", "typescript", "broken", "--out", "out.ts"]);
+  assert.equal(broken.status, 1);
+  assert.equal(broken.err, "✗ broken/list.sql:1:8: no such column: nme\n");
   assert.equal(existsSync(join(root, "out.ts")), false);
-  assert.deepEqual(await generate(["q/users"], join(root, "mine.ts"), root), { ok: false, errors: ["mine.ts exists and reylo generate did not write it: move it, or name another file with --out"] });
+  const owned = reylo(root, ["generate", "-g", "typescript", "q/users", "--out", "mine.ts"]);
+  assert.equal(owned.status, 1);
+  assert.equal(owned.err, "✗ mine.ts exists and reylo generate did not write it: move it, or name another file with --out\n");
   await closeSessions();
   const usage = reylo(root, ["generate", "-g", "typescript", "q/users"]);
   assert.deepEqual(usage, { status: 2, out: "", err: "reylo generate: name the file to write with --out, as --out src/queries.ts (reylo generate -g typescript --help)\n" });
@@ -324,11 +301,15 @@ test("Postgres: a codec's library is found where the module imports it, not only
     mkdirSync(join(root, "app", "node_modules"));
     symlinkSync(join(ROOT, "node_modules", "decimal.js"), join(root, "app", "node_modules", "decimal.js"));
     const out = join(root, "web", "queries.ts");
-    assert.deepEqual(await generate(["app/sql"], out, root), { ok: false, errors: ["web/queries.ts: js.codecs.decimal is decimal.js in the project file, and no decimal.js is installed where this file can import it: install it (npm install decimal.js), or set js.codecs.decimal to string."] });
+    const missing = reylo(root, ["generate", "-g", "typescript", "app/sql", "--out", "web/queries.ts"]);
+    assert.equal(missing.status, 1);
+    assert.equal(missing.err, "✗ web/queries.ts: js.codecs.decimal is decimal.js in the project file, and no decimal.js is installed where this file can import it: install it (npm install decimal.js), or set js.codecs.decimal to string.\n");
     assert.equal(existsSync(out), false);
     mkdirSync(join(root, "web", "node_modules"));
     symlinkSync(join(ROOT, "node_modules", "decimal.js"), join(root, "web", "node_modules", "decimal.js"));
-    assert.deepEqual(await generate(["app/sql"], out, root), { ok: true, path: out, changed: true });
+    const ok = reylo(root, ["generate", "-g", "typescript", "app/sql", "--out", "web/queries.ts"]);
+    assert.equal(ok.status, 0, ok.err);
+    assert.equal(ok.out, "✓ Wrote web/queries.ts\n");
     assert.match(readFileSync(out, "utf8"), /^import ReyloDecimal from "decimal\.js";$/m);
     // A column's comment that names GeoJSON's types asks for no @types/geojson.
     assert.match(readFileSync(out, "utf8"), /Not import\("geojson"\)/);
@@ -339,5 +320,7 @@ test("Postgres: a codec's library is found where the module imports it, not only
 });
 
 test("the help reylo generate typescript and reylo play print fits 80 columns, as the native commands' does", () => {
-  for (const help of [GENERATE_TYPESCRIPT_USAGE, PLAY_USAGE]) for (const line of help.split("\n")) assert.ok([...line].length <= 80, `${JSON.stringify(line)} is wider than 80 columns`);
+  const tsHelp = reylo(ROOT, ["generate", "-g", "typescript", "--help"]);
+  assert.equal(tsHelp.status, 0, tsHelp.err);
+  for (const help of [tsHelp.out, PLAY_USAGE]) for (const line of help.split("\n")) assert.ok([...line].length <= 80, `${JSON.stringify(line)} is wider than 80 columns`);
 });

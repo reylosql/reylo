@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
-import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type Engine, type Lexed, type Schema } from "./engine.ts";
+import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type EmittedModule, type Engine, type Lexed, type Schema } from "./engine.ts";
 import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
@@ -181,6 +181,11 @@ export class Session {
   async lex(sql: string): Promise<Lexed> {
     if (this.#engine instanceof MissingEngine) throw this.#engine;
     return this.#engine.lexAsync(sql, this.project.dialect);
+  }
+
+  async emit(input: object, computeMarks = false): Promise<EmittedModule> {
+    if (this.#engine instanceof MissingEngine) throw this.#engine;
+    return this.#engine.emit(input, computeMarks);
   }
 
   /**
