@@ -21,10 +21,13 @@ import type { Dialect, StatementDescriptor, Type } from "../spec/index.ts";
 
 export type * from "../spec/index.ts";
 
+/** Current generator protocol version date, bumped only on breaking wire changes. */
+export const PROTOCOL_VERSION = "2026-12-10" as const;
+
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request. */
 export interface GenerateParams {
-  /** Protocol version (`"preview"` while in preview; numbered from 1.0.0). */
-  version: "preview";
+  /** Protocol version date (bumped only on breaking wire changes). */
+  version: typeof PROTOCOL_VERSION;
   /** Reylo CLI version (e.g. "0.12.0"). */
   reylo_version: string;
   /** Database dialect and server version (RTD `Dialect`). */
@@ -331,14 +334,14 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
     }
     if (request.method === "generate") {
       const params = request.params as { version?: unknown } | null | undefined;
-      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== "preview") {
+      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== PROTOCOL_VERSION) {
         if (id !== undefined) {
           await writeLine(output, {
             jsonrpc: "2.0",
             id,
             error: {
               code: -32602,
-              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected "preview")`,
+              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected "${PROTOCOL_VERSION}")`,
             },
           });
         }
