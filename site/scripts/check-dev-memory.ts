@@ -1,6 +1,7 @@
 // `nub run check-dev-memory` in site/: the dev server's memory once it has drawn a fixed set of pages, held to a
-// budget. The server compiles every page on its first request, whichever page it is, so these pages cost the server
-// what any preview does (the browser's copy of the page a preview opens is not measured). Its JavaScript heap after a
+// budget. The server compiles every page on its first request, whichever page it is, and the browser asks it for the
+// MDX of the page it opens (BROWSER_FILES, which the check asks for as the browser would), so these pages cost the
+// server what a preview of them does. Its JavaScript heap after a
 // full collection is what it keeps for as long as it runs, so the check fails when that is over BUDGET_MB:
 // on 2026-12-08 six dev servers of this site held 1.4 to 3.4 GB each, from MDX's development output (a file path, line
 // and column on every element) and TypeScript programs Twoslash never let go, both since cut in Darjeeling.
@@ -11,6 +12,7 @@
 // 200, drawn as the error page, so the check also fails on that page's marker. Over budget, run the server with
 // `node --inspect node_modules/vite/bin/vite.js` and take a heap snapshot after loading the same pages: the largest
 // strings are usually compiled pages, and their retainers say which cache keeps them.
+import { readdirSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -18,10 +20,17 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { createServer } from 'vite';
 
+const site = path.resolve(import.meta.dirname, '..');
 const PAGES = ['/blog/reylo-migrate', '/docs/postgres', '/docs', '/'];
+/** The MDX of those pages, each with its collection (vite.config.ts), as the browser imports it to draw the page. */
+const BROWSER_FILES = [
+  '/content/blog/reylo-migrate.mdx?collection=blog',
+  '/content/docs/postgres.mdx?collection=docs',
+  '/content/docs/index.mdx?collection=docs',
+  ...readdirSync(path.join(site, 'content/sections')).map((name) => `/content/sections/${name}?collection=sections`),
+];
 const BUDGET_MB = 512;
 
-const site = path.resolve(import.meta.dirname, '..');
 // Twoslash's cache on disk and the playground's engine are found from the working directory, as under `nub run dev`.
 process.chdir(site);
 v8.setFlagsFromString('--expose-gc');
@@ -53,6 +62,9 @@ try {
     if (status !== 200) throw new Error(`${page}: ${status}`);
     if (html.includes('class="dk-error-code"')) throw new Error(`${page}: the dev server drew the error page; the server's log above says why`);
     console.log(`${page}: drawn in ${((Date.now() - start) / 1000).toFixed(1)} s`);
+  }
+  for (const file of BROWSER_FILES) {
+    if (!(await server.environments.client!.transformRequest(file))) throw new Error(`${file}: the dev server has no module for the browser`);
   }
   await sleep(12_000);
   gc();
