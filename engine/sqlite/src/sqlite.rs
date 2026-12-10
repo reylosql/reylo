@@ -2085,14 +2085,17 @@ impl Analyzer<'_> {
 
     /// The values a write stores, each read as a JSON function reads its arguments, so that a
     /// document it builds there is checked as a column's is ([`Analyzer::refuse_unwritten`]): an
-    /// INSERT's VALUES and the SELECT that feeds one, and an UPDATE's or an upsert's SET values.
+    /// INSERT's VALUES, every arm of the SELECT that feeds one, typed in its own scope as a
+    /// column of it is, and an UPDATE's or an upsert's SET values.
     fn written_values(&self) {
         let t = self.tree;
         let Some(dml) = &t.dml else { return };
         let scope: ScopeStack = Vec::new();
-        let inserted = t.statement.iter().filter(|_| dml.kind == "insert" || dml.kind == "upsert").flat_map(|sel| sel.columns.iter().map(|c| &c.expr).chain(sel.rows.iter().flatten()));
+        if let Some(sel) = t.statement.as_ref().filter(|_| dml.kind == "insert" || dml.kind == "upsert") {
+            let _ = self.select_columns(sel, &scope);
+        }
         let set = dml.set.iter().chain(dml.upserts.iter().flat_map(|u| u.set.iter())).map(|item| &item.expr);
-        for v in dml.values.iter().flatten().chain(inserted).chain(set) {
+        for v in dml.values.iter().flatten().chain(set) {
             let _ = self.json_fact(v, &scope);
         }
     }
@@ -6718,11 +6721,13 @@ mod tests {
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
         }
         // A write stores the document, which no column of its own shows.
-        for sql in ["insert into users (name, doc) values ('a', json_object('hash', x'01'))", "update users set doc = json_object('a', avatar) where id = 1", "insert into users (name, doc) select name, json_array(avatar) from users"] {
+        for sql in ["insert into users (name, doc) values ('a', json_object('hash', x'01'))", "update users set doc = json_object('a', avatar) where id = 1", "insert into users (name, doc) select name, json_array(avatar) from users",
+            "insert into users (name, doc) select 'a', json_array(x'01') union all select 'b', json_array(1)"] {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
         }
         assert!(analyze_ddl("update users set doc = json_object('a', hex(avatar)) where id = 1", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
+        assert!(analyze_ddl("insert into users (name, doc) select 'a', json_array(hex(x'01')) union all select 'b', json_array(1)", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         // A JSONB document a jsonb_*() function built nests as the JSON it is.
         assert!(analyze_ddl("select json_object('j', jsonb_object('n', id), 'k', jsonb('[1]')) as o from users", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         let hex = analyze_ddl("select json_object('b', hex(avatar)) as o from users", &json_ddl(), &Extras::default()).analysis;
