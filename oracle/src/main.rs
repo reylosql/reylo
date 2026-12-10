@@ -490,9 +490,10 @@ pub(crate) fn text_of(lines: &[String]) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// Whether a case file's text holds exactly these lines, whatever ends its last one.
+/// Whether a case file's text holds exactly these lines, whatever ends its last one: both sides
+/// are read as the file's physical lines, since a line may hold a newline of its own.
 pub(crate) fn holds(text: &str, lines: &[String]) -> bool {
-    text.lines().eq(lines.iter().map(String::as_str))
+    text.lines().eq(text_of(lines).lines())
 }
 
 /// Compare a case's lines with its `expected.txt`, or write them there under `--bless`: on a series
@@ -1494,6 +1495,8 @@ mod tests {
         assert!(holds("a.sql: one () -> { x: int }\n", &lines));
         assert!(holds("a.sql: one () -> { x: int }", &lines), "a last line with no newline holds the same");
         assert!(!holds("", &lines) && !holds("a.sql: one () -> { x: int }\n", &[]));
+        let split = ["a.sql: one () -> { \"a\nb\": int }".to_string()];
+        assert!(holds(&text_of(&split), &split), "a line holding a newline holds its own blessed text");
     }
 
     #[test]
