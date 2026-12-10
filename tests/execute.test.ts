@@ -1973,12 +1973,26 @@ test("sqlite: SQLite Wasm's oo1 Database answers at once, its statements read ro
     assert.equal(big.runSync(db).big, 2n ** 60n);
     const unique = insert.trySync(db, { email: "ada@example.com", big: null }).error;
     assert.deepEqual({ ...unique, message: unique?.message }, { message: "UNIQUE constraint failed: users.email", code: "SQLITE_CONSTRAINT_UNIQUE", errcode: 2067, table: "users", columns: ["email"], constraint: undefined });
-    // It binds a whole number as a 64-bit integer, which wraps around past 2^63, so one is refused before anything runs.
+    // From 3.55.0 it binds a whole number past 2^63 as a REAL; before, as a 64-bit integer that wraps
+    // around, so there one is refused before anything runs. Which one a database does is asked once.
     const real = defineQuery<{ r: number }, { r: number }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("select :r as r", "sqlite"), cardinality: "one" });
+    const kind = defineQuery<{ r: number }, { kind: string }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("select typeof(:r) as kind", "sqlite"), cardinality: "one" });
     assert.deepEqual(real.runSync(db, { r: 2 ** 40 }), { r: 2 ** 40 });
-    assert.throws(() => real.runSync(db, { r: 1e20 }), /Parameter "r" is 100000000000000000000, a whole number past 2\^63, which SQLite Wasm binds as a 64-bit integer that wraps around/);
-    assert.throws(() => real.runSync(db, { r: -(2 ** 63) - 2 ** 11 }), /a whole number past 2\^63/);
+    assert.deepEqual(real.runSync(db, { r: 1e20 }), { r: 1e20 });
+    assert.deepEqual(kind.runSync(db, { r: 2 ** 63 }), { kind: "real" });
+    assert.deepEqual(kind.runSync(db, { r: -(2 ** 63) - 2 ** 11 }), { kind: "real" });
+    assert.deepEqual(kind.runSync(db, { r: -(2 ** 63) }), { kind: "integer" });
     assert.deepEqual(real.runSync(db, { r: 1.5 }), { r: 1.5 });
+    const older = new Proxy(new sqlite3.oo1.DB(":memory:"), {
+      get: (target, key) => (key === "selectValue" ? (sql: string) => (sql === "select typeof(?)" ? "integer" : target.selectValue(sql)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]),
+    });
+    try {
+      assert.deepEqual(real.runSync(older, { r: 2 ** 40 }), { r: 2 ** 40 });
+      assert.throws(() => real.runSync(older, { r: 1e20 }), /Parameter "r" is 100000000000000000000, a whole number past 2\^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm 3\.55\.0 and later bind it as a REAL/);
+      assert.throws(() => real.runSync(older, { r: -(2 ** 63) - 2 ** 11 }), /a whole number past 2\^63/);
+    } finally {
+      older.close();
+    }
     assert.equal(db.openStatementCount(), 0, "every statement Reylo prepared was finalized");
   } finally {
     db.close();
