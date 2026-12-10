@@ -525,7 +525,7 @@
           "const": "enum"
         },
         "type": {
-          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list that mixes kinds is a union of one enum or literal of each kind.",
+          "description": "A kind whose values the format writes as text: a boolean (`\"true\"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each.",
           "$ref": "#/$defs/Type"
         },
         "values": {

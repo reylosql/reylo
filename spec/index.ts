@@ -206,7 +206,7 @@ export interface UuidType extends Base {
 /** Two or more of a fixed list of values of `type`, in that type's canonical text: an enum's labels, or a `CHECK (x IN (…))`. One value is a `literal`. The list's order is the source's, and how its values sort is not part of the type. */
 export interface EnumType extends Base {
   kind: "enum";
-  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list that mixes kinds is a union of one enum or literal of each kind. */
+  /** A kind whose values the format writes as text: a boolean (`"true"`), a number, text, bytes, a UUID, a date, a time or a duration. Never an enum, a literal or a union: a list whose values are of several types is a union of one enum or literal of each. */
   type: Type;
   /** No two share a `value`, whatever their names, as rule 7 says: `uniqueItems` only refuses two entries that are wholly the same. */
   values: EnumValue[];

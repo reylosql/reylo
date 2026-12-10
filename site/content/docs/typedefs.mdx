@@ -226,7 +226,7 @@ It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9
 
 One of a list of two or more values.
 
-Its `type` is a kind with canonical text, and each entry in `values` writes its `value` in that text. No value appears twice. A single value is a [`literal`](#literal). A list that mixes kinds is a union of one enum or literal per kind.
+Its `type` is a kind with canonical text, and each entry in `values` writes its `value` in that text. No value appears twice. A single value is a [`literal`](#literal). A list whose values are of several types is a union of one enum or literal per type.
 
 <TypeDef holds={["\"happy\"", "\"sad\""]} types={{"postgres": ["an enum", "a column a CHECK keeps to a list", "constants"], "mysql": ["enum", "constants"], "sqlite": ["constants"], "clickhouse": ["Enum8", "Enum16"]}}>
 

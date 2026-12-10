@@ -52,8 +52,10 @@ pub enum Kind {
     Bytes(BytesType),
     Uuid(UuidType),
     /// One of a fixed list of values of another kind: an enum's labels, a CHECK's list, a literal.
+    #[serde(with = "enum_form")]
     Enum(EnumType),
     /// One value of another kind: a constant a statement writes.
+    #[serde(with = "literal_form")]
     Literal(EnumType),
     Date(DateType),
     Time(TimeType),
@@ -266,57 +268,52 @@ pub struct UuidType {
     pub versions: Option<Vec<u8>>,
 }
 
-/// Values of `ty`: two or more as an enum, and one as a literal, which writes its value and its
-/// name beside its type, in place of `values` ([`EnumType::into_kind`]).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(try_from = "EnumWire")]
+/// Values of `ty`: two or more as an enum, and one as a literal ([`EnumType::into_kind`]), each
+/// in its own form ([`enum_form`], [`literal_form`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnumType {
     pub ty: Box<Type>,
     pub values: Vec<EnumValue>,
 }
 
-/// An enum or a literal as the format writes it: an enum's `values`, or a literal's `value` and
-/// `name`.
-#[derive(Deserialize)]
-struct EnumWire {
+/// An enum as the format writes it: its type and its `values`.
+#[derive(Serialize, Deserialize)]
+struct EnumForm<T, V> {
     #[serde(rename = "type")]
-    ty: Box<Type>,
-    #[serde(default)]
-    values: Option<Vec<EnumValue>>,
-    #[serde(default)]
-    value: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
+    ty: T,
+    values: V,
 }
 
-impl TryFrom<EnumWire> for EnumType {
-    type Error = String;
+/// A literal as the format writes it: its type, its one `value` and that value's `name`.
+#[derive(Serialize, Deserialize)]
+struct LiteralForm<T, S> {
+    #[serde(rename = "type")]
+    ty: T,
+    value: S,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<S>,
+}
 
-    fn try_from(wire: EnumWire) -> Result<EnumType, String> {
-        match (wire.values, wire.value, wire.name) {
-            (Some(values), None, None) => Ok(EnumType { ty: wire.ty, values }),
-            (None, Some(value), name) => Ok(EnumType { ty: wire.ty, values: vec![EnumValue { value, name }] }),
-            _ => Err("an enum lists its values in `values`, and a literal writes its one `value` and `name`".into()),
-        }
+mod enum_form {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
+        EnumForm { ty: &e.ty, values: &e.values }.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
+        let form = EnumForm::<Box<Type>, Vec<EnumValue>>::deserialize(d)?;
+        Ok(EnumType { ty: form.ty, values: form.values })
     }
 }
 
-impl Serialize for EnumType {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut out = s.serialize_struct("EnumType", 3)?;
-        out.serialize_field("type", &self.ty)?;
-        match self.values.as_slice() {
-            [one] => {
-                out.serialize_field("value", &one.value)?;
-                match &one.name {
-                    Some(name) => out.serialize_field("name", name)?,
-                    None => out.skip_field("name")?,
-                }
-            }
-            values => out.serialize_field("values", values)?,
-        }
-        out.end()
+mod literal_form {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(e: &EnumType, s: S) -> Result<S::Ok, S::Error> {
+        let one = e.values.first();
+        LiteralForm { ty: &e.ty, value: one.map_or("", |v| v.value.as_str()), name: one.and_then(|v| v.name.as_deref()) }.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EnumType, D::Error> {
+        let form = LiteralForm::<Box<Type>, String>::deserialize(d)?;
+        Ok(EnumType { ty: form.ty, values: vec![EnumValue { value: form.value, name: form.name }] })
     }
 }
 
@@ -1424,8 +1421,13 @@ impl Type {
                 _ => vec![member],
             };
             for m in inner {
-                if !flat.contains(&m) {
-                    flat.push(m);
+                // A union lists the values of one type once: a list of a type an earlier list
+                // holds values of merges into it.
+                let same = m.list().and_then(|list| flat.iter().position(|o| o.list().is_some_and(|other| other.ty == list.ty)));
+                match same {
+                    Some(at) => flat[at] = merged_lists(&flat[at], &m),
+                    None if !flat.contains(&m) => flat.push(m),
+                    None => {}
                 }
             }
         }
@@ -1718,6 +1720,19 @@ fn short_size(size: &Size) -> String {
     format!("{n}{unit}")
 }
 
+/// Two lists of values of one type as one: the values of each, the first's first, each once, and
+/// a name they share; both booleans are the boolean itself.
+fn merged_lists(a: &Type, b: &Type) -> Type {
+    let (Some(first), Some(second)) = (a.list(), b.list()) else { unreachable!("both are lists") };
+    let mut values = first.values.clone();
+    values.extend(second.values.iter().filter(|v| !first.values.iter().any(|w| w.value == v.value)).cloned());
+    if matches!(first.ty.kind, Kind::Boolean(_)) && values.len() == 2 {
+        return (*first.ty).clone();
+    }
+    let shared = |x: &Option<String>, y: &Option<String>| if x == y { x.clone() } else { None };
+    Type { kind: EnumType { ty: first.ty.clone(), values }.into_kind(), label: shared(&a.label, &b.label), comment: shared(&a.comment, &b.comment), title: shared(&a.title, &b.title), ext: if a.ext == b.ext { a.ext.clone() } else { None } }
+}
+
 /// Rule 7 on a table's keys and order: only where it can hold more than one row, each naming its
 /// columns, an order naming each once, and no column optional, since a row has every column.
 fn check_table(t: &TableType) -> Result<(), String> {
@@ -1975,10 +1990,10 @@ impl Type {
                     }
                     m.check_at(&format!("{at}|{i}"))?;
                 }
-                // A list that mixes kinds is a union of one enum or literal of each kind.
-                let lists: Vec<&str> = u.members.iter().filter_map(|m| m.list().map(|e| e.ty.kind.name())).collect();
-                if let Some(kind) = lists.iter().enumerate().find_map(|(i, k)| lists[..i].contains(k).then_some(k)) {
-                    return fail(format!("a union holds one enum or literal of each kind, and two of {kind}"));
+                // A list whose values are of several types is a union of one enum or literal of each.
+                let lists: Vec<&Type> = u.members.iter().filter_map(|m| m.list().map(|e| &*e.ty)).filter(|_| matches!(self.kind, Kind::Union(_))).collect();
+                if let Some(ty) = lists.iter().enumerate().find_map(|(i, t)| lists[..i].contains(t).then_some(t)) {
+                    return fail(format!("a union holds one enum or literal of each type, and two of {}", ty.short()));
                 }
                 if matches!(self.kind, Kind::Intersection(_)) {
                     let structs = u.members.iter().filter(|m| matches!(m.kind, Kind::Struct(_))).count();
@@ -2868,16 +2883,30 @@ mod tests {
         // One value is a literal, beside its type; two or more are an enum, never one.
         round(json!({"kind": "literal", "type": {"kind": "integer", "bits": 32}, "value": "200", "name": "Ok"}));
         assert!(read(json!({"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}]})).check().unwrap_err().contains("one value is a literal"));
-        assert!(read(json!({"kind": "literal", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]})).check().unwrap_err().contains("one value"));
-        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "value": "a", "values": [{"value": "b"}]})).is_err());
+        // Each in its own form: a literal's `values`, or an enum's `value`, is no literal or enum.
+        assert!(serde_json::from_value::<Type>(json!({"kind": "literal", "type": {"kind": "text"}, "values": [{"value": "a"}]})).is_err());
+        assert!(serde_json::from_value::<Type>(json!({"kind": "enum", "type": {"kind": "text"}, "value": "a"})).is_err());
         assert_eq!(Type::one_of(Type::text(), vec!["user".into()]).kind.name(), "literal");
-        // A list that mixes kinds is a union of one enum or literal of each: [200, "404"], and [1, 2, "a"].
+        // A list whose values are of several types is a union of one enum or literal of each:
+        // [200, "404"], [1, 2, "a"], and an int4 1 beside an int8 2, which a driver reads apart.
         let literal = |kind: &str, value: &str| json!({"kind": "literal", "type": {"kind": kind}, "value": value});
         let mixed = json!({"kind": "union", "members": [literal("integer", "200"), literal("text", "404")]});
         round(mixed.clone());
         read(mixed).check().unwrap();
         read(json!({"kind": "union", "members": [{"kind": "enum", "type": {"kind": "integer"}, "values": [{"value": "1"}, {"value": "2"}]}, literal("text", "a")]})).check().unwrap();
-        assert!(read(json!({"kind": "union", "members": [literal("text", "a"), literal("text", "b")]})).check().unwrap_err().contains("one enum or literal of each kind"));
+        assert!(read(json!({"kind": "union", "members": [literal("text", "a"), literal("text", "b")]})).check().unwrap_err().contains("one enum or literal of each type"));
+        let int = |bits: u32, value: &str| json!({"kind": "literal", "type": {"kind": "integer", "bits": bits}, "value": value});
+        read(json!({"kind": "union", "members": [int(32, "1"), int(64, "2")]})).check().unwrap();
+        // An intersection's lists are its own.
+        read(json!({"kind": "intersection", "members": [{"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "a"}, {"value": "b"}]}, {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "b"}, {"value": "c"}]}]})).check().unwrap();
+        // The union a database's types make merges the lists of one type: two ClickHouse Enum8s.
+        let enum8 = |values: &[&str]| Type::one_of(Type::text(), values.iter().map(|v| v.to_string()).collect()).named("Enum8");
+        let merged = Type::union(vec![enum8(&["a", "b"]), enum8(&["b", "c"]), Type::integer(32)]);
+        merged.check().unwrap();
+        let Kind::Union(u) = &merged.kind else { panic!("{merged:?}") };
+        let list = u.members.iter().find_map(|m| m.list().map(|e| (e.texts().collect::<Vec<_>>(), m.label.clone()))).unwrap();
+        assert_eq!((u.members.len(), list), (2, (vec!["a", "b", "c"], Some("Enum8".to_string()))));
+        assert_eq!(Type::union(vec![Type::one_of(Type::boolean(), vec!["true".into()]), Type::one_of(Type::boolean(), vec!["false".into()])]).kind.name(), "boolean");
         assert!(read(json!({"kind": "enum", "type": {"kind": "union", "members": [{"kind": "integer"}, {"kind": "text"}]}, "values": [{"value": "1"}, {"value": "a"}]})).check().is_err());
         // A field read or written alone, a tool's own facts, and pattern fields after the named ones.
         let object = json!({"kind": "struct", "ext": {"heyapi": {"x": 1}}, "fields": [
