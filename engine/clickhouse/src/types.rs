@@ -565,7 +565,7 @@ fn keeps(to: &Named, from: &Named) -> bool {
         }
         ("DateTime", "DateTime") => true,
         // A tick of a coarser clock is a whole number of a finer one's. A clock of nanoseconds
-        // ends in 2262, before the others' 2299, and an instant past its end wraps with no error.
+        // ends in 2262, before the others', and an instant past its end wraps with no error.
         ("DateTime64", "DateTime64") => {
             let (ticks, into) = (from.number(0).unwrap_or(3), to.number(0).unwrap_or(3));
             ticks == into || (ticks < into && into < 9)
@@ -628,6 +628,19 @@ fn tick(scale: u32) -> String {
     } else {
         format!("1/{}", 10u64.pow(scale.min(9)))
     }
+}
+
+/// The instants a `DateTime64` of `digits` holds: from 26.7, 0000-01-01 to 9999-12-31 in its zone,
+/// whose offset is between -12:00 and +14:00, as far as its 64 bits of ticks reach at 8 and 9
+/// digits; before, 1900 to 2299, within those.
+fn instants(digits: u32) -> Bounds {
+    let max = match digits {
+        ..=7 => format!("+10000-01-01T11:59:59{}Z", if digits == 0 { String::new() } else { format!(".{}", "9".repeat(digits as usize)) }),
+        8 => "4892-10-07T21:52:48.54775807Z".into(),
+        _ => "2262-04-11T23:47:16.854775807Z".into(),
+    };
+    let min = if digits >= 9 { "1677-09-21T00:12:43.145224192Z" } else { "-0001-12-31T10:00:00Z" };
+    Bounds::between(min, &max)
 }
 
 /// The slot a value of the type fills, as a statement returns one: its type descriptor, and whether
@@ -693,7 +706,10 @@ fn read(t: &Named, written: bool) -> Result<Slot, Unread> {
         // 0000-01-01 to 9999-12-31 from 26.8, and 1900-01-01 to 2299-12-31 before.
         "Date32" => Type::new(Kind::Date(DateType { bounds: Bounds::between("0000-01-01", "9999-12-31"), infinity: false })),
         "DateTime" => Type::new(Kind::Instant(InstantType { tick: "1".into(), bounds: Bounds::between("1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"), infinity: false })),
-        "DateTime64" => Type::new(Kind::Instant(InstantType { tick: tick(t.number(0).ok_or_else(unread)?), ..InstantType::default() })),
+        "DateTime64" => {
+            let digits = t.number(0).ok_or_else(unread)?;
+            Type::new(Kind::Instant(InstantType { tick: tick(digits), bounds: instants(digits), infinity: false }))
+        }
         "Enum8" | "Enum16" => {
             let labels: Option<Vec<String>> = t.args.iter().map(|a| if let Arg::Label(label, _) = a { Some(label.clone()) } else { None }).collect();
             Type::text_of(labels.filter(|l| !l.is_empty()).ok_or_else(unread)?)
@@ -855,7 +871,11 @@ mod tests {
         let nested = written("Tuple(a Decimal32(2), b Array(Decimal(38, 2)))").to_string();
         assert!(nested.contains("\"precision\":9") && nested.contains("\"precision\":38"), "{nested}");
         assert_eq!(typed("Float64"), json!({"type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true, "nan": true, "label": "Float64"}}));
-        assert_eq!(typed("DateTime64(3, 'UTC')"), json!({"type": {"kind": "instant", "tick": "1/1000", "label": "DateTime64"}}));
+        assert_eq!(typed("DateTime64(3, 'UTC')"), json!({"type": {"kind": "instant", "tick": "1/1000", "min": "-0001-12-31T10:00:00Z", "max": "+10000-01-01T11:59:59.999Z", "label": "DateTime64"}}));
+        // Its 64 bits of ticks end the range at 8 and 9 digits.
+        assert_eq!(typed("DateTime64(9)")["type"]["min"], json!("1677-09-21T00:12:43.145224192Z"));
+        assert_eq!(typed("DateTime64(8)")["type"]["max"], json!("4892-10-07T21:52:48.54775807Z"));
+        assert_eq!(typed("Date32")["type"]["min"], json!("0000-01-01"));
         assert_eq!(typed("DateTime('Asia/Tokyo')"), json!({"type": {"kind": "instant", "tick": "1", "min": "1970-01-01T00:00:00Z", "max": "2106-02-07T06:28:15Z", "label": "DateTime"}}));
         assert_eq!(typed("Date"), json!({"type": {"kind": "date", "min": "1970-01-01", "max": "2149-06-06", "label": "Date"}}));
         assert_eq!(typed("Enum8('admin' = 1, 'member' = 2)"), json!({"type": {"kind": "enum", "type": {"kind": "text"}, "values": [{"value": "admin"}, {"value": "member"}], "label": "Enum8"}}));

@@ -722,9 +722,9 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
         if (ticks < 0n || ticks > 4294967295n) fail("which holds 1970-01-01T00:00:00Z to 2106-02-07T06:28:15Z");
         return ticks.toString().padStart(5, "0");
       }
-      // The years ClickHouse says a DateTime64 holds: some releases read one past them as the
-      // last instant of 9999, without an error.
-      if (ticks < -2208988800n * second64 || ticks >= 10413792000n * second64) fail("which holds 1900-01-01T00:00:00Z to 2299-12-31T23:59:59Z");
+      // The years every release reads as written: a DateTime64 holds 0000 to 9999 from 26.7 and
+      // 1900 to 2299 before, and some releases read an instant past them as the last of 9999.
+      if (ticks < -2208988800n * second64 || ticks >= 10413792000n * second64) fail("which every ClickHouse since 25.11 reads as written from 1900-01-01T00:00:00Z to 2299-12-31T23:59:59Z");
       if (ticks < -(2n ** 63n) || ticks >= 2n ** 63n) fail("whose 64 bits hold no instant so far from 1970");
       const negative = ticks < 0n;
       const magnitude = negative ? -ticks : ticks;
