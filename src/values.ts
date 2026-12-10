@@ -56,16 +56,73 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
 /**
  * What the run time reads inside a JSON value (src/render.ts, `jsonNumbers`): where it holds an
  * integer wider than a double holds exactly, `"integer"`, or `"unsigned"` for one never below
- * zero; for an array, `items` for its elements (`false` where they need nothing), the first of
- * them by place in `elements` where they differ, through nested arrays where `deep`, and `flat`
- * where it is held to one level; and `keys` for an object's fields, `others` for every key they
- * don't name.
+ * zero; where it holds a decimal, `"decimal"`, read as its exact digits as a decimal column is, or
+ * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …); for an
+ * array, `items` for its elements (`false` where they need nothing), the first of them by place in
+ * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
+ * one level; and `keys` for an object's fields, `others` for every key they don't name.
  */
 export type JsonNumbers =
   | "integer"
   | "unsigned"
+  | JsonDecimal
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers])[]; readonly others?: JsonNumbers };
+
+/** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
+export type JsonDecimal = "decimal" | `decimal:${string}`;
+
+/** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
+export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
+
+const isDecimal = (at: JsonNumbers | false | null): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
+
+/**
+ * Whether JSON a plan reads holds a decimal, whose digits only the JSON text keeps: a query whose
+ * columns' plans hold one reads its documents with `exactJson`, which keeps each number's text.
+ */
+export function holdsDecimal(at: JsonNumbers | false | null): boolean {
+  if (at === null || at === false || typeof at === "string") return isDecimal(at);
+  if ("items" in at) return holdsDecimal(at.items) || (at.elements ?? []).some(holdsDecimal);
+  return at.keys.some(([, inner]) => holdsDecimal(inner)) || (at.others !== undefined && holdsDecimal(at.others));
+}
+
+/** Whether a query's columns' plans (`nonFinite`, by position) hold a decimal, so that the run time reads its documents with `exactJson`. */
+export const readsExactJson = (plans: readonly (JsonNumbers | null)[] | undefined): boolean => plans?.some(holdsDecimal) === true;
+
+/**
+ * The text of each number inside a document `exactJson` read whose text JSON.parse changes (more
+ * digits than a double holds, a decimal's trailing zeros, an exponent, -0), by the array or object
+ * that holds it and its key there.
+ */
+const numberTexts = new WeakMap<object, Map<string, string>>();
+
+/** The arrays and objects `exactJson` read, the numbers in which it kept the texts of. */
+const readExactly = new WeakSet<object>();
+
+/** Whether this runtime's JSON.parse hands a reviver each value's source text (Node 21 and later, Bun, Deno, workerd). */
+const SOURCE_TEXT = (JSON.parse as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown)("1.50", (_key, _value, context) => context?.source) === "1.50";
+
+/**
+ * A document read from its text with each number's text kept where JSON.parse would change it,
+ * which a decimal inside it is read from (`numbersInJson`). A reviver slows JSON.parse many times
+ * over, so only a query whose documents hold a decimal reads them this way.
+ */
+export function exactJson(text: string): unknown {
+  if (!SOURCE_TEXT) return JSON.parse(text);
+  const v: unknown = JSON.parse(text, function (this: object, key: string, x: unknown, context?: { source?: string }) {
+    if (typeof x === "number" && context?.source !== undefined && context.source !== String(x)) {
+      let texts = numberTexts.get(this);
+      if (texts === undefined) numberTexts.set(this, (texts = new Map()));
+      texts.set(key, context.source);
+    } else if (x !== null && typeof x === "object") readExactly.add(x);
+    return x;
+  });
+  return v;
+}
+
+/** A document's text read as JSON, with its numbers' texts kept where `exact` (`exactJson`). */
+export const parseJson = (text: string, exact: boolean | undefined): unknown => (exact ? exactJson(text) : JSON.parse(text));
 
 /**
  * The JSON columns of a row whose non-finite numbers `.run()` gives as numbers: each name's last
@@ -77,12 +134,18 @@ export function rowMasks(columns: Columns, nonFinite: readonly (JsonNumbers | nu
   return [...last].flatMap(([name, at]) => (at === null ? [] : [[name, at] as const]));
 }
 
-/** An integer inside a document that JSON.parse may have rounded, and where it stands, built up as the walk returns. */
-class Rounded {
+/**
+ * A number inside a document that the run time refuses, and where it stands, built up as the walk
+ * returns: an integer JSON.parse may have rounded, or a decimal whose digits were read by something
+ * that kept none of its text (`exactJson`).
+ */
+class Refused {
   readonly value: number;
+  readonly decimal: boolean;
   readonly path: string[] = [];
-  constructor(value: number) {
+  constructor(value: number, decimal = false) {
     this.value = value;
+    this.decimal = decimal;
   }
 }
 
@@ -94,34 +157,57 @@ class Rounded {
 const SIGNED_64 = 2 ** 63;
 const UNSIGNED_64 = 2 ** 64;
 
+/** How a decimal's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`). */
+export type DecimalCodec = (codec: string, text: string) => unknown;
+
+/** What a walk of one value reads by: its column, and its decimals' codec. */
+type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined };
+
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
  * levels as its value has, which Postgres doesn't hold to the one its type has, so one of more is
  * refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past 2^53 - 1
  * where a 64-bit integer stands, which JSON.parse may already have rounded to it: a column of the
- * integer is an exact BigInt, and a number refuses such a value rather than round it. The value is
- * the JSON the database wrote, which the run time leaves as it is.
+ * integer is an exact BigInt, and a number refuses such a value rather than round it. A decimal is
+ * its exact digits, as the database wrote them, which `exactJson` kept, or the value `codec` gives
+ * them where `js.codecs.decimal` names one; one read with no text kept (a driver that parsed the
+ * document itself) is refused rather than given rounded. Else the value is the JSON the database
+ * wrote, which the run time leaves as it is.
  */
-export function numbersInJson(v: unknown, at: JsonNumbers, column = ""): unknown {
+export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec): unknown {
+  const walk: Walk = { column, codec };
   try {
-    return read(v, at, column);
+    return read(v, at, walk, undefined, "");
   } catch (e) {
-    if (!(e instanceof Rounded)) throw e;
+    if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
+    if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits the driver read as a JavaScript number before Reylo could read their text, so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
     throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${BigInt(e.value)}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text and read that with BigInt().`);
   }
 }
 
-function read(v: unknown, at: JsonNumbers, column: string): unknown {
+/** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
+function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (at === "integer" || at === "unsigned") {
-    if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Rounded(v);
+    if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= (at === "integer" ? SIGNED_64 : UNSIGNED_64)) throw new Refused(v);
     return v;
+  }
+  if (isDecimal(at)) {
+    // A number is its text as the database wrote it, and the text Postgres writes for NaN and the
+    // infinities is the decimal's, as in a decimal column; any other value is left as it is.
+    let text: string;
+    if (typeof v === "number") {
+      if (holder === undefined || !readExactly.has(holder)) throw new Refused(v, true);
+      text = numberTexts.get(holder)?.get(key) ?? String(v);
+    } else if (typeof v === "string" && NON_FINITE_TEXT.includes(v)) text = v;
+    else return v;
+    return at !== "decimal" && walk.codec !== undefined ? walk.codec(at, text) : text;
   }
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
     if (at.flat === true && v.some(Array.isArray)) {
-      throw new DecodeError(`Column "${column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
+      throw new DecodeError(`Column "${walk.column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
     }
     const { items, elements = [] } = at;
     if (items === false && !elements.length) return v;
@@ -132,9 +218,9 @@ function read(v: unknown, at: JsonNumbers, column: string): unknown {
       const inner = i < elements.length ? elements[i]! : items;
       if (inner === null || inner === false) continue;
       try {
-        v[i] = nested && Array.isArray(v[i]) ? read(v[i], at, column) : read(v[i], inner, column);
+        v[i] = nested && Array.isArray(v[i]) ? read(v[i], at, walk, v, String(i)) : read(v[i], inner, walk, v, String(i));
       } catch (e) {
-        if (e instanceof Rounded) e.path.push(String(i));
+        if (e instanceof Refused) e.path.push(String(i));
         throw e;
       }
     }
@@ -145,9 +231,9 @@ function read(v: unknown, at: JsonNumbers, column: string): unknown {
   const each = (key: string, inner: JsonNumbers) => {
     let value: unknown;
     try {
-      value = read(o[key], inner, column);
+      value = read(o[key], inner, walk, o, key);
     } catch (e) {
-      if (e instanceof Rounded) e.path.push(key.replace(/~/g, "~0").replace(/\//g, "~1"));
+      if (e instanceof Refused) e.path.push(key.replace(/~/g, "~0").replace(/\//g, "~1"));
       throw e;
     }
     // `__proto__` is an own key JSON.parse made, which an assignment would not reach.
@@ -1472,20 +1558,24 @@ export function rowsDecoder(element: Decoder): Decoder {
   };
 }
 
-/** The decoder of a Postgres value of `kind` from its text; `delim` is an array's (`;` for `box[]`). */
-export function textDecoder(kind: Kind, delim = ","): Decoder {
+/**
+ * The decoder of a Postgres value of `kind` from its text; `delim` is an array's (`;` for `box[]`);
+ * `exact`, whether JSON is read with its numbers' texts (`exactJson`).
+ */
+export function textDecoder(kind: Kind, delim = ",", exact = false): Decoder {
   const whole = wholeArrayKind(kind);
   if (whole !== undefined) {
-    const inner = textDecoder(whole);
+    const inner = textDecoder(whole, ",", exact);
     return (x) => recordDepth(x, inner(x));
   }
   if (kind.endsWith("[]")) {
-    const element = textDecoder(elementKind(kind), delim);
+    const element = textDecoder(elementKind(kind), delim, exact);
     // An array of whole arrays, or of JSON, which may be arrays themselves: only the text tells its levels from its elements'.
     if (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json") return (x) => recordDepth(x, parseArray(x, element, delim));
     return isRowKind(elementKind(kind)) && delim === "," ? rare(kind, (types) => types.rowsDecoder(element)) : (x) => parseArray(x, element, delim);
   }
   if (isRareKind(kind)) return rare(kind, (types) => types.decoder(kind));
+  if (exact && kind === "json") return exactJson;
   // A kind with a reader no query of the process has installed yet is looked up again as it reads:
   // a decoder built for a result's type, which a driver's table keeps by oid, would otherwise read
   // its text for good, past the module a later import defines.
@@ -1729,9 +1819,9 @@ export function float32s(bytes: Uint8Array, column: string): number[] {
  * digits: a kind only Postgres has goes through `coercePostgres`, so that no other database's
  * bundle holds its readers.
  */
-export function coerce(kind: Kind, v: unknown, column: string, postgres = false): unknown {
+export function coerce(kind: Kind, v: unknown, column: string, postgres = false, exact = false): unknown {
   if (v === null || v === undefined) return null;
-  if (kind.endsWith("[]")) return coerceArray(kind, v, column, (k, e) => coerce(k, e, column, postgres));
+  if (kind.endsWith("[]")) return coerceArray(kind, v, column, (k, e) => coerce(k, e, column, postgres, exact));
   if (kind.includes("|")) return coerceEither(kind, v, column);
   switch (kind as ScalarKind) {
     case "bool":
@@ -1755,6 +1845,7 @@ export function coerce(kind: Kind, v: unknown, column: string, postgres = false)
       if (v === Infinity || v === -Infinity) return v > 0 ? "infinity" : "-infinity";
       return v;
     case "json":
+      return typeof v === "string" ? parseJson(v, exact) : v;
     case "vector":
       return typeof v === "string" ? JSON.parse(v) : v;
     case "bytes":
@@ -1814,16 +1905,16 @@ export type JsonElements = "text" | "decoded" | undefined;
  * Postgres has, and an array's text, which `delim` separates; `jsonElements` says how a driver's own
  * array of JSON holds each value.
  */
-export function coercePostgres(kind: Kind, v: unknown, column: string, delim = ",", jsonElements?: JsonElements): unknown {
+export function coercePostgres(kind: Kind, v: unknown, column: string, delim = ",", jsonElements?: JsonElements, exact = false): unknown {
   if (v === null || v === undefined) return null;
   const whole = wholeArrayKind(kind);
   // A whole array still in its text is the server's text, which a driver that parsed the array
   // around it left as it was.
-  if (whole !== undefined) return typeof v === "string" ? textDecoder(kind)(v) : coercePostgres(whole, v, column);
+  if (whole !== undefined) return typeof v === "string" ? textDecoder(kind, ",", exact)(v) : coercePostgres(whole, v, column, ",", undefined, exact);
   if (kind.endsWith("[]")) {
     const element = elementKind(kind);
     if (typeof v === "string") {
-      const parsed = parseArray(v, (s) => coercePostgres(element, s, column), delim);
+      const parsed = parseArray(v, (s) => coercePostgres(element, s, column, ",", undefined, exact), delim);
       return wholeArrayKind(element) === undefined && element !== "json" ? parsed : recordDepth(v, parsed);
     }
     // A driver that decoded each JSON value itself gives them as values, a string among them a JSON string, never text to read again.
@@ -1831,7 +1922,7 @@ export function coercePostgres(kind: Kind, v: unknown, column: string, delim = "
     if (Array.isArray(v) && (wholeArrayKind(element) !== undefined || element === "json")) {
       // A driver's own array, as PGlite's parser gives one, whose arrays are its levels: each whole
       // array in it is still its text.
-      const out = v.map((e) => (Array.isArray(e) ? coercePostgres(kind, e, column, delim, jsonElements) : coercePostgres(element, e, column)));
+      const out = v.map((e) => (Array.isArray(e) ? coercePostgres(kind, e, column, delim, jsonElements, exact) : coercePostgres(element, e, column, ",", undefined, exact)));
       // Its levels are the array's where each whole array, or each JSON value, is still its text, as the caller that passes `text` knows.
       if (wholeArrayKind(element) !== undefined || jsonElements === "text") {
         let depth = 0;
@@ -1840,7 +1931,7 @@ export function coercePostgres(kind: Kind, v: unknown, column: string, delim = "
       }
       return out;
     }
-    return coerceArray(kind, v, column, (k, e) => coercePostgres(k, e, column));
+    return coerceArray(kind, v, column, (k, e) => coercePostgres(k, e, column, ",", undefined, exact));
   }
   // A row value, a range, a geometric type, an hstore and a money are their text where no driver parses them.
   if (isRareKind(kind)) return typeof v === "string" ? textDecoder(kind)(v) : v;
@@ -1854,7 +1945,7 @@ export function coercePostgres(kind: Kind, v: unknown, column: string, delim = "
     case "interval":
       return typeof v === "string" ? duration(v) : v;
     default:
-      return coerce(kind, v, column, true);
+      return coerce(kind, v, column, true, exact);
   }
 }
 

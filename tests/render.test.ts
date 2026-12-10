@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
-import { columnKind, numbersInJson } from "../src/values.ts";
+import { columnKind, exactJson, numbersInJson, readsExactJson } from "../src/values.ts";
 import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 
 // A table's row type as the engine renders it once the catalog gave its columns.
@@ -292,6 +292,36 @@ test("the run time refuses an integer past 2^53 - 1 where a 64-bit integer stand
   assert.throws(() => numbersInJson([1, 9007199254740993], { items: false, elements: [null, "integer"] }, "a"), /at \/1, the integer 9007199254740992/);
   assert.deepEqual(numbersInJson([9007199254740993, 1], { items: false, elements: [null, "integer"] }, "a"), [9007199254740992, 1]);
   assert.throws(() => numbersInJson({ ok: 1, big: 9007199254740993 }, { keys: [], others: "integer" }, "b"), /at \/big, the integer/);
+});
+
+test("a decimal inside JSON is typed and read as a decimal column is, its digits from the document's text, on every dialect but SQLite and ClickHouse", () => {
+  const decimal = { type: "number", format: "decimal" };
+  const nonFinite = { anyOf: [decimal, { enum: ["NaN", "Infinity", "-Infinity"] }] };
+  const doc = checked(object({ n: nonFinite, d: { type: ["number", "null"], format: "decimal" }, ds: { type: "array", items: decimal }, f: { type: "number", format: "double" } }));
+  // The type a decimal column is: its text, or the type js.codecs.decimal gives it, NaN and the infinities included.
+  assert.equal(renderType(doc), "{ n: string; d: string | null; ds: string[]; f: number }");
+  assert.equal(renderType(doc, "postgres", { decimal: "number" }), "{ n: number; d: number | null; ds: number[]; f: number }");
+  assert.equal(renderType(doc, "mysql", { decimal: "decimal.js" }), `{ n: import("decimal.js").Decimal; d: import("decimal.js").Decimal | null; ds: import("decimal.js").Decimal[]; f: number }`);
+  assert.equal(renderType(doc, "sqlite"), "{ n: number | \"NaN\" | \"Infinity\" | \"-Infinity\"; d: number | null; ds: number[]; f: number }");
+  // The plan names each decimal, read as its digits or by the codec.
+  assert.deepEqual(jsonNumbers(doc), { keys: [["n", "decimal"], ["d", "decimal"], ["ds", { items: "decimal", flat: true }]] });
+  assert.deepEqual(jsonNumbers(doc, "sqlserver", { decimal: "big.js" }), { keys: [["n", "decimal:big.js"], ["d", "decimal:big.js"], ["ds", { items: "decimal:big.js" }]] });
+  assert.equal(jsonNumbers(doc, "sqlite"), undefined);
+  assert.equal(jsonNumbers(doc, "clickhouse"), undefined);
+  // Each decimal is the text the database wrote, which JSON.parse would round or cut the zeros of.
+  const at = jsonNumbers(doc)!;
+  const text = `{"n" : 1.23456789012345678901, "d" : 12.50, "ds" : [1e3, -0, 2.5], "f" : 0.1000000000000000055511151231257827}`;
+  assert.deepEqual(numbersInJson(exactJson(text), at, "doc"), { n: "1.23456789012345678901", d: "12.50", ds: ["1e3", "-0", "2.5"], f: 0.1 });
+  assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : null, "ds" : []}`), at, "doc"), { n: "NaN", d: null, ds: [] });
+  // A codec takes the digits, NaN's text included.
+  const codec = (c: string, digits: string) => `${c}(${digits})`;
+  assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
+  // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
+  assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits the driver read as a JavaScript number/);
+  // Only a query whose documents hold a decimal reads them with their numbers' texts.
+  assert.equal(readsExactJson([null, at]), true);
+  assert.equal(readsExactJson([null, { keys: [["big", "integer"]] }]), false);
+  assert.equal(readsExactJson(undefined), false);
 });
 
 test("a row whose columns were not read is an object of them inside a document", () => {

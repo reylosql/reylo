@@ -20,7 +20,7 @@ import type { ValueChecks } from "./value-checks.ts";
 import type { Checks } from "./checks.ts";
 import type { Members, Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
-import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
+import type { Codec, CodecRuntime, Libraries, Plan } from "./codecs.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
@@ -357,7 +357,7 @@ export type Runtime<D extends Dialect = Dialect> = {
   /** The same at once, for the synchronous clients (`.trySync()`). */
   readErrorSync?(error: unknown): QueryError<D> | undefined;
   /** A column's raw value as `.run()` gives it, as a Standard Query's `decode` maps it (src/standard-query.ts). */
-  decoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions): (v: never) => unknown;
+  decoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions, exact?: boolean): (v: never) => unknown;
 };
 
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
@@ -667,9 +667,18 @@ function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers
 /** The rows with what each JSON column's plan reads inside its document read there. */
 function inJson(query: QueryModule, rows: unknown[], plans: readonly (readonly [name: string, at: JsonNumbers])[]): unknown[] {
   if (!plans.length) return rows;
-  const read = jsonNumbersOf(query);
+  const read = jsonReaderOf(query);
   for (const row of rows as Record<string, unknown>[]) for (const [name, at] of plans) row[name] = read(row[name], at, name);
   return rows;
+}
+
+/**
+ * How a JSON column's plan is read (`numbersInJson`), with a decimal inside it given the codec
+ * `js.codecs.decimal` names, as a decimal column is (src/codecs.ts).
+ */
+export function jsonReaderOf(query: QueryModule): (v: unknown, at: JsonNumbers, name: string) => unknown {
+  const read = jsonNumbersOf(query);
+  return (v, at, name) => read(v, at, name, (codec, text) => codecsOf(query).decodePlan(codec as Codec, text, name, query.libraries));
 }
 
 /** The reading of what a JSON column's plan reads inside its document (src/values.ts, `numbersInJson`): every build step passes it where a column has a plan. */

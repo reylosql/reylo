@@ -2,11 +2,13 @@
 // on every driver (src/values.ts): one representation per SQL type, so
 // a column's type is its kind's, from the same table the run time decodes with. A JSON value is
 // the JSON itself, which its JSON Schema describes: of a document a statement builds, the JSON the
-// engine found its database writes there. A `json` or `jsonb` value nothing constrains is any JSON
-// value: `Json`, which the generated module imports from `reylo`.
+// engine found its database writes there, but for a decimal (`format: decimal`), whose every digit
+// the database writes and the run time reads, and which is the type a decimal column is. A `json`
+// or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
+// from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
 import { admitsArray, bareName, isMysqlSet, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
-import { columnKind, isRowKind, kindType as typeOfKind, RANGE_BOUNDS, type Dialect, type JsonNumbers } from "./values.ts";
+import { columnKind, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
 const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linestring: "LineString", polygon: "Polygon", multipoint: "MultiPoint", multilinestring: "MultiLineString", multipolygon: "MultiPolygon", geometrycollection: "GeometryCollection" };
@@ -29,6 +31,20 @@ export const JSON_TYPE = "Json";
 
 /** What a JSON parameter with no schema takes, the type `reylo` exports: any value `JSON.stringify` writes. */
 export const JSON_INPUT_TYPE = "JsonInput";
+
+/**
+ * How a decimal inside a document is read (src/values.ts, `JsonDecimal`), as a decimal column is:
+ * its digits, or the value `js.codecs.decimal` gives it. A SQLite decimal is a number, inside a
+ * document too, and ClickHouse builds no document, so none is read there.
+ */
+export function jsonDecimal(dialect: Dialect, codecs: Codecs = {}): JsonDecimal | undefined {
+  if (dialect === "sqlite" || dialect === "clickhouse") return undefined;
+  const v = codecs.decimal;
+  return v === undefined || v === "string" ? "decimal" : `decimal:${v}`;
+}
+
+/** The TypeScript type of a decimal inside a document, as `jsonDecimal` reads it; undefined where it stays the number JSON gives. */
+const decimalType = (at: JsonDecimal | undefined) => (at === undefined ? undefined : at === "decimal" ? "string" : CODEC_TYPE[at as Codec]);
 
 /** A type that may also be null. `Json` already admits null, which a NOT NULL `jsonb` column can hold, so it reads the same either way, as does `JsonInput`. */
 export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INPUT_TYPE ? type : `${type} | null`);
@@ -72,7 +88,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
     // A JSON value: the JSON its schema describes, what a statement built as its database writes
     // it or what a CHECK admits, or any JSON.
     case "json":
-      return t.schema === undefined ? JSON_TYPE : schemaType(schemaOf(t));
+      return t.schema === undefined ? JSON_TYPE : schemaType(schemaOf(t), false, false, decimalType(jsonDecimal(dialect, codecs)));
     case "tagged_union":
       // A tagged union is one alternative, `{ tag, value }`.
       return t.alternatives.length ? t.alternatives.map((a) => `{ tag: ${JSON.stringify(a.tag)}; value: ${a.nullable ? orNull(renderType(a.type, dialect, codecs)) : renderType(a.type, dialect, codecs)} }`).join(" | ") : "never";
@@ -105,21 +121,21 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
  * What the run time reads inside a JSON value (src/values.ts, `numbersInJson`), by its schema: on
  * every dialect but ClickHouse, an integer that may pass 2^53 - 1, whose number JSON.parse may
  * already have rounded and the run time refuses, `"integer"`, or `"unsigned"` for one never below
- * zero; on Postgres, each array whose items hold no array, which the run time holds to that one
+ * zero; a decimal, which the run time reads from its text (`jsonDecimal`); on Postgres, each array whose items hold no array, which the run time holds to that one
  * level, `flat`, as Postgres holds no array to the dimensions its type has, or reads at any depth
  * where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and `others` for where
  * those stand; undefined where it holds none. Outside a JSON value it walks a Postgres array of
  * them.
  */
-export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres"): JsonNumbers | undefined {
+export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs: Codecs = {}): JsonNumbers | undefined {
   switch (t.kind) {
     case "array": {
       if (dialect !== "postgres" || !columnKind(t, "postgres").endsWith("[]")) return undefined;
-      const items = jsonNumbers(t.element.type, dialect);
+      const items = jsonNumbers(t.element.type, dialect, codecs);
       return items === undefined ? undefined : { items, ...(nestsAnyDeep(t) ? { deep: true as const } : {}) };
     }
     case "json":
-      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect);
+      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect, jsonDecimal(dialect, codecs));
     default:
       return undefined;
   }
@@ -158,10 +174,10 @@ const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX
 
 /**
  * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): an integer that may
- * pass 2^53 - 1, which a 64-bit integer's `format` says or its bounds, and on Postgres an array
- * whose items hold no array.
+ * pass 2^53 - 1, which a 64-bit integer's `format` says or its bounds, a decimal, which its `format`
+ * says, read as `decimal` says, and on Postgres an array whose items hold no array.
  */
-function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefined {
+function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
   if (Array.isArray(m.anyOf)) {
@@ -170,20 +186,21 @@ function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefin
     // a float, as an integer column that may hold a REAL reads (`jsonNumbers`); elsewhere an integer
     // or a float reads as neither, since a float's number past 2^53 is exact.
     const read = m.anyOf.flatMap((s) => {
-      const at = schemaNumbers(s, dialect);
+      const at = schemaNumbers(s, dialect, decimal);
       return at !== undefined ? [at] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined];
     });
     return read.length && read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(read[0])) ? read[0] : undefined;
   }
   const kinds = kindsOf(m);
+  if (decimal !== undefined && isDecimalSchema(m)) return decimal;
   if (kinds.includes("integer") && kinds.every((k) => k === "integer" || k === "null")) {
     if (m.format === "int64" || m.format === "uint64") return m.format === "uint64" ? "unsigned" : "integer";
     const bounded = typeof m.minimum === "number" && typeof m.maximum === "number";
     return bounded && (unsafe(m.minimum) || unsafe(m.maximum)) ? ((m.minimum as number) >= 0 ? "unsigned" : "integer") : undefined;
   }
   if (kinds.includes("array")) {
-    const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect) ?? null) : [];
-    const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect) : undefined;
+    const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect, decimal) ?? null) : [];
+    const items = typeof m.items === "object" ? schemaNumbers(m.items, dialect, decimal) : undefined;
     // An array a statement built holds no deeper array than its items, but one Postgres wrote from
     // a Postgres array may: Postgres holds no array to the dimensions its type has. Where the
     // project lets such an array nest, its items are read at any depth.
@@ -195,10 +212,10 @@ function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefin
   if (kinds.includes("object")) {
     const properties = m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties) ? (m.properties as Record<string, unknown>) : {};
     const keys = Object.entries(properties).flatMap(([key, s]): [string, JsonNumbers][] => {
-      const at = schemaNumbers(s, dialect);
+      const at = schemaNumbers(s, dialect, decimal);
       return at === undefined ? [] : [[key, at]];
     });
-    const others = typeof m.additionalProperties === "object" ? schemaNumbers(m.additionalProperties, dialect) : undefined;
+    const others = typeof m.additionalProperties === "object" ? schemaNumbers(m.additionalProperties, dialect, decimal) : undefined;
     return keys.length || others !== undefined ? { keys, ...(others === undefined ? {} : { others }) } : undefined;
   }
   return undefined;
@@ -215,20 +232,39 @@ function schemaNumbers(schema: unknown, dialect: Dialect): JsonNumbers | undefin
  * type, `undefined` included for an optional one, to fit the signature. So does an open object that
  * is one of a union's objects (`besideObjects`): `"k" in v` narrows a union to the members that name
  * `k` or have a signature, and an open member that names no `k` may still hold one of any type.
+ * `decimal`: the type of a decimal (`format: decimal`) the run time reads from its text
+ * (`jsonDecimal`), which takes the text Postgres writes beside it for NaN and the infinities, as a
+ * decimal column's does.
  */
-export function schemaType(schema: unknown, besideObjects = false, input = false): string {
+export function schemaType(schema: unknown, besideObjects = false, input = false, decimal?: string): string {
   if (schema === false) return "never";
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return JSON_TYPE;
   const m = schema as Record<string, unknown>;
   if (Array.isArray(m.anyOf)) {
     const shared = besideObjects || objectAlternatives(m) > 1;
-    return union(m.anyOf.map((s) => schemaType(s, shared, input)));
+    const read = decimal !== undefined && m.anyOf.some(isDecimalSchema);
+    return union(m.anyOf.map((s) => (read && nonFiniteText(s) ? "never" : schemaType(s, shared, input, decimal))));
   }
   if (Array.isArray(m.enum)) return union(m.enum.map(literalType));
   if (m.not !== undefined) return "never";
   // A parameter's integer, `number | bigint`, holds every number it takes.
   const kinds = kindsOf(m).filter((kind, _, all) => !(input && kind === "number" && all.includes("integer")));
-  return kinds.length ? union(kinds.map((kind) => kindType(kind, m, besideObjects, input))) : JSON_TYPE;
+  if (decimal !== undefined && isDecimalSchema(m)) return union([decimal, ...(kinds.includes("null") ? ["null"] : [])]);
+  return kinds.length ? union(kinds.map((kind) => kindType(kind, m, besideObjects, input, decimal))) : JSON_TYPE;
+}
+
+/** Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not. */
+function isDecimalSchema(schema: unknown): boolean {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
+  const m = schema as Record<string, unknown>;
+  const kinds = kindsOf(m);
+  return m.format === "decimal" && kinds.includes("number") && kinds.every((k) => k === "number" || k === "null");
+}
+
+/** Whether a schema is the text Postgres writes for a decimal's NaN or infinities, which the run time reads with the decimal beside it. */
+function nonFiniteText(schema: unknown): boolean {
+  const values = schema !== null && typeof schema === "object" ? (schema as Record<string, unknown>).enum : undefined;
+  return Array.isArray(values) && values.every((v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
 }
 
 function kindsOf(m: Record<string, unknown>): string[] {
@@ -244,7 +280,7 @@ function objectAlternatives(schema: unknown): number {
   return kindsOf(m).includes("object") ? 1 : 0;
 }
 
-function kindType(kind: string, m: Record<string, unknown>, besideObjects: boolean, input: boolean): string {
+function kindType(kind: string, m: Record<string, unknown>, besideObjects: boolean, input: boolean, decimal: string | undefined): string {
   switch (kind) {
     case "string": return "string";
     // A parameter's integer takes a BigInt too, written as its digits (src/values.ts, `writeJson`).
@@ -253,8 +289,8 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
     case "boolean": return "boolean";
     case "null": return "null";
     case "array": {
-      const prefix = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaType(s, false, input)) : [];
-      const rest = m.items === undefined ? JSON_TYPE : schemaType(m.items, false, input);
+      const prefix = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaType(s, false, input, decimal)) : [];
+      const rest = m.items === undefined ? JSON_TYPE : schemaType(m.items, false, input, decimal);
       if (schemaNests(m) && !prefix.length) return `NestedArray<${rest}>`;
       if (!prefix.length) return rest === "never" ? "[]" : `${grouped(rest)}[]`;
       const min = typeof m.minItems === "number" ? m.minItems : 0;
@@ -265,8 +301,8 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
     case "object": {
       const properties = m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties) ? (m.properties as Record<string, unknown>) : {};
       const required = Array.isArray(m.required) ? m.required : [];
-      const fields = Object.entries(properties).map(([key, value]) => `${ident(key)}${required.includes(key) ? "" : "?"}: ${schemaType(value, false, input)}`);
-      const rest = m.additionalProperties === undefined || m.additionalProperties === false ? "never" : schemaType(m.additionalProperties, false, input);
+      const fields = Object.entries(properties).map(([key, value]) => `${ident(key)}${required.includes(key) ? "" : "?"}: ${schemaType(value, false, input, decimal)}`);
+      const rest = m.additionalProperties === undefined || m.additionalProperties === false ? "never" : schemaType(m.additionalProperties, false, input, decimal);
       const open = m.additionalProperties === undefined || rest === JSON_TYPE;
       const signature = fields.length ? (rest !== "never" && rest !== JSON_TYPE) || (open && besideObjects) : rest !== "never";
       // A parameter's named field may hold a BigInt, which `Json` doesn't, so a signature beside one is `unknown`.

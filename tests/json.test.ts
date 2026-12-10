@@ -224,6 +224,32 @@ test("Postgres: a float or a numeric inside JSON is the number Postgres writes t
   }
 });
 
+test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeric column is, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table prices (id int primary key, amount numeric not null, total numeric(30,20) check (total >= 0));
+    insert into prices values (1, 1.23456789012345678901, 12.5), (2, 'NaN', null)`;
+  const own = await postgresDatabase("reylo_json_decimals", setup);
+  const root = project(own.url, "pg");
+  const doc = `select id, amount, json_build_object('amount', amount, 'total', total) as doc, jsonb_build_object('amounts', array[amount]) as b from prices order by id\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "doc.sql": doc });
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    await closeSessions();
+    const read = await built(root, "doc", doc);
+    const expected = [
+      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] } },
+      { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] } },
+    ];
+    for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a statement builds, which `json` keeps as written, and the text it holds for NaN and the infinities, and refuses a NaN, which JSON holds no number for, on every driver", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_json_back", "create table docs (id int primary key, j json not null, b jsonb not null)");
   const root = project(own.url, "pg");

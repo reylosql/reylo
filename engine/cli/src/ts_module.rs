@@ -8,7 +8,7 @@
 //! character against `tests/module-code.json`.
 
 use crate::typescript::{
-    admits_array, column_kind, holds_whole_arrays, is_row_kind, is_true, items, js_entries, js_string, kind, kinds_of,
+    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
     last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays,
 };
 use regex::Regex;
@@ -259,12 +259,15 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
     n.and_then(Value::as_f64).is_some_and(|f| f.abs() > 9007199254740991.0)
 }
 
-fn schema_numbers(schema: &Value, dialect: Dialect) -> Option<Value> {
+/// Where JSON a schema describes holds what the run time reads (src/render.ts, `schemaNumbers`):
+/// an integer that may pass 2^53 - 1, a decimal, read as `decimal` says (`json_decimal`), and on
+/// Postgres an array whose items hold no array.
+fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         let mut read: Vec<Option<Value>> = Vec::new();
         for s in any_of {
-            if let Some(at) = schema_numbers(s, dialect) {
+            if let Some(at) = schema_numbers(s, dialect, decimal) {
                 read.push(Some(at));
             } else if !admits_number(s) || integer_only(s) || (dialect == Dialect::Sqlite && float_only(s)) {
                 // Compatible alternative without its own reading.
@@ -275,6 +278,9 @@ fn schema_numbers(schema: &Value, dialect: Dialect) -> Option<Value> {
         let first = read.first()?.as_ref()?;
         let first_text = first.to_string();
         return read.iter().all(|at| at.as_ref().is_some_and(|v| v.to_string() == first_text)).then(|| first.clone());
+    }
+    if let Some(decimal) = decimal.filter(|_| is_decimal_schema(schema)) {
+        return Some(Value::String(decimal.into()));
     }
     let kinds = kinds_of(m);
     if kinds.iter().any(|k| k == "integer") && kinds.iter().all(|k| k == "integer" || k == "null") {
@@ -296,9 +302,9 @@ fn schema_numbers(schema: &Value, dialect: Dialect) -> Option<Value> {
         let elements: Vec<Value> = m
             .get("prefixItems")
             .and_then(Value::as_array)
-            .map(|p| p.iter().map(|s| schema_numbers(s, dialect).unwrap_or(Value::Null)).collect())
+            .map(|p| p.iter().map(|s| schema_numbers(s, dialect, decimal).unwrap_or(Value::Null)).collect())
             .unwrap_or_default();
-        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect));
+        let items_num = m.get("items").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal));
         let nests = schema_nests(m);
         let flat = dialect == Dialect::Postgres && !nests && !m.contains_key("prefixItems") && m.get("items").is_some_and(|it| !admits_array(it));
         let has_elements = elements.iter().any(|at| !at.is_null());
@@ -322,12 +328,12 @@ fn schema_numbers(schema: &Value, dialect: Dialect) -> Option<Value> {
         let mut keys: Vec<Value> = Vec::new();
         if let Some(props) = m.get("properties").and_then(Value::as_object) {
             for (k, s) in js_entries(props) {
-                if let Some(at) = schema_numbers(s, dialect) {
+                if let Some(at) = schema_numbers(s, dialect, decimal) {
                     keys.push(json!([k, at]));
                 }
             }
         }
-        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect));
+        let others = m.get("additionalProperties").filter(|v| v.is_object()).and_then(|s| schema_numbers(s, dialect, decimal));
         if keys.is_empty() && others.is_none() {
             return None;
         }
@@ -341,13 +347,13 @@ fn schema_numbers(schema: &Value, dialect: Dialect) -> Option<Value> {
     None
 }
 
-fn json_numbers(t: &Value, dialect: Dialect) -> Option<Value> {
+fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {
     match kind(t) {
         "array" => {
             if dialect != Dialect::Postgres || !column_kind(t, Dialect::Postgres).ends_with("[]") {
                 return None;
             }
-            let items = json_numbers(&t["element"]["type"], dialect)?;
+            let items = json_numbers(&t["element"]["type"], dialect, decimal)?;
             let mut obj = Map::new();
             obj.insert("items".into(), items);
             if nests_any_deep(t) {
@@ -359,10 +365,29 @@ fn json_numbers(t: &Value, dialect: Dialect) -> Option<Value> {
             if dialect == Dialect::Clickhouse || t.get("schema").is_none() {
                 None
             } else {
-                schema_numbers(&schema_of(t), dialect)
+                schema_numbers(&schema_of(t), dialect, decimal)
             }
         }
         _ => None,
+    }
+}
+
+/// The codecs a JSON column's plan gives the decimals inside its document (`decimal:<library>`).
+fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
+    match at {
+        Value::String(s) if s.starts_with("decimal:") => into.push(s),
+        Value::Object(m) => {
+            for inner in [m.get("items"), m.get("others")].into_iter().flatten() {
+                json_plan_codecs(inner, into);
+            }
+            for e in items(m.get("elements").unwrap_or(&Value::Null)) {
+                json_plan_codecs(e, into);
+            }
+            for pair in items(m.get("keys").unwrap_or(&Value::Null)) {
+                json_plan_codecs(&pair[1], into);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -511,7 +536,20 @@ pub(crate) fn module_libraries(m: &ModuleInput<'_>) -> Vec<String> {
             plan_libraries(plan, &mut libs);
         }
     }
+    for codec in json_codecs(m) {
+        plan_libraries(&Value::String(codec), &mut libs);
+    }
     libs
+}
+
+/// The codecs the decimals inside the module's documents take.
+fn json_codecs(m: &ModuleInput<'_>) -> Vec<String> {
+    let plans = module_non_finite(m);
+    let mut codecs = Vec::new();
+    for at in &plans {
+        json_plan_codecs(at, &mut codecs);
+    }
+    codecs.into_iter().map(String::from).collect()
 }
 
 fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
@@ -525,7 +563,8 @@ fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
     } else {
         m.analysis
     };
-    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], m.dialect).unwrap_or(Value::Null)).collect()
+    let decimal = json_decimal(m.dialect, m.codecs);
+    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], m.dialect, decimal.as_deref()).unwrap_or(Value::Null)).collect()
 }
 
 fn writes_json(m: &ModuleInput<'_>) -> bool {
@@ -594,7 +633,7 @@ pub(crate) fn module_imports(m: &ModuleInput<'_>) -> ModuleImports {
             || p.get("members").is_some_and(|v| !v.is_null())
             || (kind(&p["type"]) == "json" && p["type"].get("schema").is_some_and(|v| !v.is_null()) && !is_true(&p["nullable"]))
     });
-    let coded = !codecs.is_empty() || inputs.values().any(|i| i.get("codec").is_some_and(|v| !v.is_null()));
+    let coded = !codecs.is_empty() || inputs.values().any(|i| i.get("codec").is_some_and(|v| !v.is_null())) || !json_codecs(m).is_empty();
     let typed = m.dialect == Dialect::Postgres
         && (items(&m.analysis["columns"]).iter().any(|c| holds_rare_kind(&column_kind(&c["type"], Dialect::Postgres)))
             || items(&m.analysis["params"]).iter().any(|p| {

@@ -703,11 +703,12 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
             }
         }
         // A JSON value: the JSON its schema describes, what a statement built as its database
-        // writes it or what a CHECK admits, or any JSON.
+        // writes it or what a CHECK admits, or any JSON; a decimal inside it is the type a decimal
+        // column is (`json_decimal`).
         "json" => {
             return match t.get("schema") {
                 None => JSON_TYPE.into(),
-                Some(_) => schema_type(&schema_of(t), false, false),
+                Some(_) => schema_type(&schema_of(t), false, false, json_decimal(dialect, codecs).as_deref().map(decimal_type)),
             };
         }
         "tagged_union" => {
@@ -754,16 +755,53 @@ pub(crate) fn schema_of(t: &Value) -> Value {
     Value::Object(keywords)
 }
 
+/// How a decimal inside a document is read (src/values.ts, `JsonDecimal`), as a decimal column is:
+/// `decimal`, its digits, or the codec `js.codecs.decimal` gives one. A SQLite decimal is a number,
+/// inside a document too, and ClickHouse builds no document, so none is read there
+/// (src/render.ts, `jsonDecimal`).
+pub(crate) fn json_decimal(dialect: Dialect, codecs: &Value) -> Option<String> {
+    if matches!(dialect, Dialect::Sqlite | Dialect::Clickhouse) {
+        return None;
+    }
+    Some(match codecs.get("decimal").and_then(Value::as_str) {
+        None | Some("string") => "decimal".into(),
+        Some(v) => format!("decimal:{v}"),
+    })
+}
+
+/// The TypeScript type of a decimal inside a document, as `json_decimal` reads it.
+fn decimal_type(at: &str) -> &'static str {
+    if at == "decimal" { "string" } else { codec_type_of(at) }
+}
+
+/// Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not.
+pub(crate) fn is_decimal_schema(schema: &Value) -> bool {
+    let Some(m) = schema.as_object() else { return false };
+    let kinds = kinds_of(m);
+    m.get("format").and_then(Value::as_str) == Some("decimal") && kinds.iter().any(|k| k == "number") && kinds.iter().all(|k| k == "number" || k == "null")
+}
+
+/// The text Postgres writes inside a document for a decimal's NaN and infinities (src/values.ts, `NON_FINITE_TEXT`).
+const NON_FINITE_TEXT: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+
+/// Whether a schema is that text, which the run time reads with the decimal beside it.
+fn non_finite_text(schema: &Value) -> bool {
+    schema.get("enum").and_then(Value::as_array).is_some_and(|values| values.iter().all(|v| v.as_str().is_some_and(|s| NON_FINITE_TEXT.contains(&s))))
+}
+
 /// The TypeScript type of a JSON value the engine's canonical JSON Schema describes; as a
 /// parameter's (`input`), an integer takes a BigInt too, which `.run()` writes as its digits.
-fn schema_type(schema: &Value, beside_objects: bool, input: bool) -> String {
+/// `decimal`: the type of a decimal (`format: decimal`) the run time reads from its text, which
+/// takes the text Postgres writes beside it for NaN and the infinities, as a decimal column's does.
+fn schema_type(schema: &Value, beside_objects: bool, input: bool, decimal: Option<&str>) -> String {
     if schema == &Value::Bool(false) {
         return "never".into();
     }
     let Some(m) = schema.as_object() else { return JSON_TYPE.into() };
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
         let shared = beside_objects || object_alternatives(schema) > 1;
-        return union(any_of.iter().map(|s| schema_type(s, shared, input)).collect());
+        let read = decimal.is_some() && any_of.iter().any(is_decimal_schema);
+        return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type(s, shared, input, decimal) }).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
         return union(values.iter().map(literal_type).collect());
@@ -773,11 +811,18 @@ fn schema_type(schema: &Value, beside_objects: bool, input: bool) -> String {
     }
     // A parameter's integer, `number | bigint`, holds every number it takes.
     let all = kinds_of(m);
+    if let Some(decimal) = decimal.filter(|_| is_decimal_schema(schema)) {
+        let mut parts = vec![decimal.to_string()];
+        if all.iter().any(|k| k == "null") {
+            parts.push("null".into());
+        }
+        return union(parts);
+    }
     let kinds: Vec<&String> = all.iter().filter(|k| !(input && k.as_str() == "number" && all.iter().any(|x| x == "integer"))).collect();
     if kinds.is_empty() {
         return JSON_TYPE.into();
     }
-    union(kinds.iter().map(|k| schema_kind_type(k, m, beside_objects, input)).collect())
+    union(kinds.iter().map(|k| schema_kind_type(k, m, beside_objects, input, decimal)).collect())
 }
 
 pub(crate) fn kinds_of(m: &Map<String, Value>) -> Vec<String> {
@@ -799,7 +844,7 @@ fn object_alternatives(schema: &Value) -> usize {
     usize::from(kinds_of(m).iter().any(|k| k == "object"))
 }
 
-fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool) -> String {
+fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool, decimal: Option<&str>) -> String {
     match kind {
         "string" => "string".into(),
         "integer" => if input { "number | bigint" } else { "number" }.into(),
@@ -807,8 +852,8 @@ fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, in
         "boolean" => "boolean".into(),
         "null" => "null".into(),
         "array" => {
-            let prefix: Vec<String> = m.get("prefixItems").and_then(Value::as_array).map(|p| p.iter().map(|s| schema_type(s, false, input)).collect()).unwrap_or_default();
-            let rest = m.get("items").map_or_else(|| JSON_TYPE.to_string(), |s| schema_type(s, false, input));
+            let prefix: Vec<String> = m.get("prefixItems").and_then(Value::as_array).map(|p| p.iter().map(|s| schema_type(s, false, input, decimal)).collect()).unwrap_or_default();
+            let rest = m.get("items").map_or_else(|| JSON_TYPE.to_string(), |s| schema_type(s, false, input, decimal));
             if prefix.is_empty() && m.contains_key(NESTS) {
                 return format!("NestedArray<{rest}>");
             }
@@ -826,11 +871,11 @@ fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, in
             let empty = Map::new();
             let properties = m.get("properties").and_then(Value::as_object).unwrap_or(&empty);
             let required = m.get("required").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let mut fields: Vec<String> = js_entries(properties).into_iter().map(|(key, value)| format!("{}{}: {}", ident(key), if required.iter().any(|r| r.as_str() == Some(key)) { "" } else { "?" }, schema_type(value, false, input))).collect();
+            let mut fields: Vec<String> = js_entries(properties).into_iter().map(|(key, value)| format!("{}{}: {}", ident(key), if required.iter().any(|r| r.as_str() == Some(key)) { "" } else { "?" }, schema_type(value, false, input, decimal))).collect();
             let additional = m.get("additionalProperties");
             let rest = match additional {
                 None | Some(Value::Bool(false)) => "never".to_string(),
-                Some(s) => schema_type(s, false, input),
+                Some(s) => schema_type(s, false, input, decimal),
             };
             let open = additional.is_none() || rest == JSON_TYPE;
             let signature = if fields.is_empty() { rest != "never" } else { (rest != "never" && rest != JSON_TYPE) || (open && beside_objects) };
@@ -994,7 +1039,7 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
     if self::kind(t) == "json" {
         return match t.get("schema") {
             None => JSON_INPUT_TYPE.into(),
-            Some(_) => schema_type(&schema_of(t), false, true),
+            Some(_) => schema_type(&schema_of(t), false, true, None),
         };
     }
     if members.is_some() {
@@ -2323,18 +2368,18 @@ mod tests {
     #[test]
     fn a_json_schema_reads_as_its_type() {
         let schema = json!({ "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": ["integer", "null"] } }, "required": ["a"], "additionalProperties": false });
-        assert_eq!(schema_type(&schema, false, false), "{ a: string; b?: number | null }");
-        assert_eq!(schema_type(&json!({ "enum": ["x", 1, 1.5, true, null] }), false, false), r#""x" | 1 | 1.5 | true | null"#);
+        assert_eq!(schema_type(&schema, false, false, None), "{ a: string; b?: number | null }");
+        assert_eq!(schema_type(&json!({ "enum": ["x", 1, 1.5, true, null] }), false, false, None), r#""x" | 1 | 1.5 | true | null"#);
         // A primitive takes its own literals beside it, and no other member of a union of them.
-        assert_eq!(schema_type(&json!({ "type": "array", "items": { "anyOf": [{ "type": "string" }, { "enum": ["auto", 1] }] } }), false, false), r#"(string | "auto" | 1)[]"#);
-        assert_eq!(schema_type(&json!({ "anyOf": [{ "type": "string" }, { "enum": ["infinity", "-infinity"] }] }), false, false), "string");
-        assert_eq!(schema_type(&json!({ "type": "object" }), false, false), "Record<string, Json>");
+        assert_eq!(schema_type(&json!({ "type": "array", "items": { "anyOf": [{ "type": "string" }, { "enum": ["auto", 1] }] } }), false, false, None), r#"(string | "auto" | 1)[]"#);
+        assert_eq!(schema_type(&json!({ "anyOf": [{ "type": "string" }, { "enum": ["infinity", "-infinity"] }] }), false, false, None), "string");
+        assert_eq!(schema_type(&json!({ "type": "object" }), false, false, None), "Record<string, Json>");
         // An array index comes first, as JavaScript orders an object's keys.
         let keyed = json!({ "type": "object", "properties": { "name": { "type": "string" }, "10": { "type": "null" }, "2": { "type": "boolean" }, "01": { "type": "null" } }, "required": ["name"], "additionalProperties": false });
-        assert_eq!(schema_type(&keyed, false, false), r#"{ "2"?: boolean; "10"?: null; name: string; "01"?: null }"#);
+        assert_eq!(schema_type(&keyed, false, false, None), r#"{ "2"?: boolean; "10"?: null; name: string; "01"?: null }"#);
         // A parameter's integer takes a BigInt, and holds the numbers beside it.
-        assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": ["integer", "number", "null"] } }), false, true), "(number | bigint | null)[]");
-        assert_eq!(schema_type(&json!({ "type": "integer" }), false, false), "number");
+        assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": ["integer", "number", "null"] } }), false, true, None), "(number | bigint | null)[]");
+        assert_eq!(schema_type(&json!({ "type": "integer" }), false, false, None), "number");
         assert_eq!(literal_type(&json!({ "b": 1, "1": 2 })), r#"{ "1": 2; b: 1 }"#);
     }
 

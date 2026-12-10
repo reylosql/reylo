@@ -25,7 +25,7 @@
 // and a column whose kind is `bool` (src/values.ts) is made a boolean after the driver, a value
 // other than 0 or 1 refused (`truth`).
 import { lastOfEach, namesInResult, rowOf } from "./row.ts";
-import { bigInteger, coerce, DecodeError, describe, ParameterError, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
+import { bigInteger, coerce, DecodeError, describe, exactJson, ParameterError, parseJson, readsExactJson, truth, utf8, withFraction, type Columns, type Kind } from "./values.ts";
 import { BUN_MYSQL, bunRows } from "./decode.ts";
 import { readMysqlError } from "./query-error.ts";
 import { driversOf, knexDriver, takeSignal, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type DriverClient, type Marks, type QueryModule, type Runtime } from "./execute.ts";
@@ -48,16 +48,17 @@ type Mysql2Field = { type: string; string(encoding?: string): string | null; buf
  * Reylo's typeCast: a DECIMAL as its text and a JSON value parsed from its bytes (both are
  * length-coded in the binary protocol too, so they read whole), JSON here because mysql2's own
  * parser turns an integer past 2^53 inside a document into a string under `supportBigNumbers`; a
- * GEOMETRY as its bytes; every other type mysql2's own reading with the options above.
+ * GEOMETRY as its bytes; every other type mysql2's own reading with the options above. `exact`:
+ * JSON is read with its numbers' texts (src/values.ts, `exactJson`).
  */
-function mysql2Cast(f: Mysql2Field, next: () => unknown): unknown {
+function mysql2Cast(f: Mysql2Field, next: () => unknown, exact = false): unknown {
   switch (f.type) {
     case "NEWDECIMAL":
     case "DECIMAL":
       return f.string("ascii");
     case "JSON": {
       const bytes = f.buffer();
-      return bytes === null ? null : JSON.parse(utf8(bytes));
+      return bytes === null ? null : parseJson(utf8(bytes), exact);
     }
     case "GEOMETRY":
       return f.buffer();
@@ -71,14 +72,18 @@ function mysql2Cast(f: Mysql2Field, next: () => unknown): unknown {
  * by Number(), since mysql2 reads a DOUBLE's text digit by digit and misses the nearest double for
  * some of them, and a VECTOR as its bytes, since mysql2's text parser reads a NULL VECTOR as [].
  */
-function mysql2TextCast(f: Mysql2Field, next: () => unknown): unknown {
+function mysql2TextCast(f: Mysql2Field, next: () => unknown, exact = false): unknown {
   if (f.type === "DOUBLE" || f.type === "FLOAT") {
     const s = f.string("ascii");
     return s === null ? null : Number(s);
   }
   if (f.type === "VECTOR") return f.buffer();
-  return mysql2Cast(f, next);
+  return mysql2Cast(f, next, exact);
 }
+
+/** Each typeCast reading JSON with its numbers' texts. */
+const exactCast = (f: Mysql2Field, next: () => unknown) => mysql2Cast(f, next, true);
+const exactTextCast = (f: Mysql2Field, next: () => unknown) => mysql2TextCast(f, next, true);
 
 /** A column's protocol type and fraction digits, as mysql2's fields give them. */
 type Mysql2Column = { name: string; columnType: number; decimals: number };
@@ -121,7 +126,7 @@ function needsCast(m: AnyClient, columns: Columns | undefined): boolean {
 }
 
 /** The options of one execute(): the app's `decimalNumbers` and `jsonStrings` turned off where the query can. */
-const mysql2Options = (m: AnyClient, columns: Columns | undefined) => ({ ...MYSQL2_OPTIONS, ...(readsPerQuery(m) ? { decimalNumbers: false, jsonStrings: false } : {}), typeCast: needsCast(m, columns) ? mysql2Cast : true });
+const mysql2Options = (m: AnyClient, columns: Columns | undefined, exact: boolean) => ({ ...MYSQL2_OPTIONS, ...(readsPerQuery(m) ? { decimalNumbers: false, jsonStrings: false } : {}), typeCast: needsCast(m, columns) ? (exact ? exactCast : mysql2Cast) : true });
 
 /** mysql2's protocol type of a BIGINT (MYSQL_TYPE_LONGLONG). */
 const LONGLONG = 8;
@@ -138,6 +143,8 @@ const toFloats: Fix = (v, name) => coerce("float[]", v, name);
 const toSet: Fix = (v, name) => coerce("set", v, name);
 // An ENUM holds one of its labels, or the `''` MySQL stores for any other value, which is refused.
 const toEnum: Fix = (v, name) => coerce("enum", v, name);
+// A document mariadb handed over as its text (`jsonStrings`), read with its numbers' texts.
+const toExactJson: Fix = (v) => (typeof v === "string" ? exactJson(v) : v);
 
 /**
  * The fix a column of `kind` needs, if any: `bool` a boolean, `int8` (a BIGINT, or an integer a
@@ -322,14 +329,14 @@ const PRIVATE_NAMES = new Set(["__proto__", "__defineGetter__", "__defineSetter_
  * sql_mode it was built under, or a value holds a backslash, the session's sql_mode is read first,
  * on the connection the statement then runs on.
  */
-async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined): Promise<[unknown, unknown]> {
+async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined, built: SqlMode | undefined, values: unknown[], columns: Columns | undefined, signal: AbortSignal | undefined, exact: boolean): Promise<[unknown, unknown]> {
   if (marks === undefined) throw new TypeError("reylo cannot run this mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
   const config = configOf(m);
   if (typeof config?.queryFormat === "function") throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo runs mysql2's query(), which passes every statement through the app's queryFormat. Connect without a queryFormat, or with the mariadb driver.");
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
   if (config?.charsetNumber !== undefined && !isUtf8(config.charsetNumber) && wide) throw new Error("reylo cannot run a mysql statement through mysql2 here: this server, as Cloudflare Hyperdrive does, refuses prepared statements, so Reylo writes the values into the statement, and this connection's charset is not UTF-8, so a character outside ASCII in a value could reach the server as a quote or a backslash (as SJIS writes ¥). Connect with utf8mb4.");
   const proto = columns?.some(([name]) => name === "__proto__") || values.some((v) => typeof v === "string" && PRIVATE_NAMES.has(v.replace(/^[\x00-\x20]+/, ""))) ? { disableEval: true } : {};
-  const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: mysql2TextCast, ...(signal ? { signal } : {}) };
+  const options = { ...MYSQL2_OPTIONS, ...proto, namedPlaceholders: false, typeCast: exact ? exactTextCast : mysql2TextCast, ...(signal ? { signal } : {}) };
   const pool = typeof m.getConnection === "function" && typeof m.release !== "function";
   return await inTurn(pool ? undefined : (m.connection ?? m), false, async (handed) => {
     // Without a backslash or a character outside ASCII in a value, every session reads the values alike.
@@ -355,20 +362,20 @@ async function mysql2Query(m: AnyClient, text: string, marks: Marks | undefined,
 }
 
 /** mysql2's execute(), resolving to [rows, fields], or its query() where the server refuses prepared statements. */
-export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal): Promise<unknown[]> {
+export async function mysql2(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, marks?: Marks, built?: SqlMode, signal?: AbortSignal, exact = false): Promise<unknown[]> {
   // mysql2's compiled parser refuses a field named `__proto__` even for an array row, and its interpreted one (`disableEval`, from 3.15) reads it.
   const proto = columns?.some(([name]) => name === "__proto__") ? { disableEval: true } : {};
   let answer: [unknown, unknown];
   if (refusesPrepares.has(preparesKey(m))) {
-    answer = await mysql2Query(m, text, marks, built, values, columns, signal);
+    answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
   } else {
     try {
       // mysql2's `signal` option (sidorares/node-mysql2#4734) rejects a statement already sent the moment it aborts, so `takeSignal` passes it for one that writes nothing; a mysql2 without the option ignores it.
-      answer = await m.execute({ sql: text, ...mysql2Options(m, columns), ...proto, ...(signal ? { signal } : {}) }, values);
+      answer = await m.execute({ sql: text, ...mysql2Options(m, columns, exact), ...proto, ...(signal ? { signal } : {}) }, values);
     } catch (e) {
       if (!isPrepareRefusal(e)) throw e;
       refusesPrepares.add(preparesKey(m));
-      answer = await mysql2Query(m, text, marks, built, values, columns, signal);
+      answer = await mysql2Query(m, text, marks, built, values, columns, signal, exact);
     }
   }
   const [result, fields] = answer;
@@ -613,9 +620,10 @@ function timeOfScale(text: string, digits: number): string {
  * as Cloudflare Hyperdrive does, takes query(), each value held to how the session reads it
  * (asWritten).
  */
-export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks): Promise<unknown[]> {
+export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
-  const options = { sql: text, ...MARIADB_OPTIONS, rowsAsArray: Boolean(columns?.length), ...(columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry")) ? { typeCast: mariadbGeometry } : {}) };
+  // A document that holds a decimal comes as its text, which Reylo reads with its numbers' texts, where mariadb's own JSON.parse would round them.
+  const options = { sql: text, ...MARIADB_OPTIONS, ...(exact ? { jsonStrings: true, autoJsonMap: false } : {}), rowsAsArray: Boolean(columns?.length), ...(columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry")) ? { typeCast: mariadbGeometry } : {}) };
   // The promise API resolves to the rows with their `meta`; the callback API hands the meta over as a third argument.
   let callbackMeta: MariadbColumn[] | undefined;
   const call = (conn: AnyClient, method: "execute" | "query", bound: unknown[]) =>
@@ -696,6 +704,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
         .map((m) => ({ name: m.name, date: !m.set }));
   // A truth value a boolean; an INT a temporary table may widen to a BIGINT a BigInt, as the BIGINT is.
   fixRows(rows, kindFixes(own));
+  if (exact) fixRows(rows, own.flatMap(([name, kind]) => (kind === "json" ? [[name, toExactJson] as const] : [])));
   if (!work.length) return rows;
   for (const row of rows) {
     for (const { name, date } of work) {
@@ -755,7 +764,10 @@ const bytesOf = (s: string) => {
 };
 
 /** PlanetScale's own default cast (cast.js), with a BIGINT a BigInt and a DATETIME's and a TIMESTAMP's `T`: it replaces any cast of the app's for this query. */
-function planetscaleCast(field: PlanetscaleField, value: string | null): unknown {
+/** PlanetScale's cast reading JSON with its numbers' texts. */
+const exactPlanetscaleCast = (field: PlanetscaleField, value: string | null): unknown => planetscaleCast(field, value, true);
+
+function planetscaleCast(field: PlanetscaleField, value: string | null, exact = false): unknown {
   if (value === null || value === undefined) return value;
   switch (field.type) {
     case "INT64":
@@ -769,7 +781,7 @@ function planetscaleCast(field: PlanetscaleField, value: string | null): unknown
     case "TIMESTAMP":
       return value.replace(" ", "T");
     case "JSON":
-      return JSON.parse(utf8(bytesOf(value)));
+      return parseJson(utf8(bytesOf(value)), exact);
     case "INT8":
     case "INT16":
     case "INT24":
@@ -789,10 +801,10 @@ function planetscaleCast(field: PlanetscaleField, value: string | null): unknown
 }
 
 /** PlanetScale's execute(): 1.x binds parameters; 2.0 takes none, and its options come second. */
-export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode): Promise<unknown[]> {
+export async function planetscale(m: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, exact = false): Promise<unknown[]> {
   if (values.length) scansAsBuilt("@planetscale/database", built);
   // By position where the module declares the columns: the driver writes each value into the statement's text, so MySQL names a column with no alias after it, as on mariadb, and Vitess in front of a PlanetScale database writes such a name its own way.
-  const options = { as: columns?.length ? "array" : "object", cast: planetscaleCast };
+  const options = { as: columns?.length ? "array" : "object", cast: exact ? exactPlanetscaleCast : planetscaleCast };
   let result;
   try {
     result = await m.execute(text, values.length ? values : null, options);
@@ -894,7 +906,7 @@ export const mariadbDriver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || typeof c.batch !== "function" || typeof c.query !== "function") return undefined;
     noLists("mariadb", bound);
-    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks);
+    return mariadb(c, bound.text, bound.values.map((v) => asMariadbValue(asBuffer(v))), query.columns, query.sqlMode, bound.marks, readsExactJson(query.nonFinite));
   },
 };
 
@@ -907,7 +919,7 @@ export const mysql2Driver: MysqlDriver = {
   run(c, { query, bound }) {
     if (typeof c.unsafe === "function" || (typeof c.batch === "function" && typeof c.query === "function")) return undefined;
     const m = promised(c);
-    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true)) : undefined;
+    return typeof m.execute === "function" && typeof m.query === "function" ? mysql2(m, bound.text, bound.values, query.columns, bound.marks, query.sqlMode, takeSignal(query, bound, true), readsExactJson(query.nonFinite)) : undefined;
   },
 };
 
@@ -919,12 +931,12 @@ export const planetscaleDriver: MysqlDriver = {
     const m = promised(c);
     if (typeof m.execute !== "function" || typeof m.query === "function") return undefined;
     noLists("@planetscale/database", bound);
-    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode);
+    return planetscale(m, bound.text, bound.values, query.columns, query.sqlMode, readsExactJson(query.nonFinite));
   },
 };
 
 /** A column's raw value as its kind, from whatever form the driver read, as a Standard Query's `decode` takes it (src/standard-query.ts). */
-function mysqlDecoder(name: string, kind: Kind, delim: string | undefined): (v: unknown) => unknown {
+function mysqlDecoder(name: string, kind: Kind, _delim: string | undefined, _inJson?: unknown, _nested?: unknown, _dropped?: unknown, _dimensions?: unknown, exact = false): (v: unknown) => unknown {
   // A MySQL DATETIME's text takes a T between the date and the time, as `.run()` writes it, a
   // column that may be one included (`mariadb`).
   if (kind.split("|").includes("timestamp")) return (v) => (typeof v === "string" ? v.replace(" ", "T") : coerce(kind, v, name));
@@ -935,7 +947,7 @@ function mysqlDecoder(name: string, kind: Kind, delim: string | undefined): (v: 
       if (typeof v === "object" && v !== null && !(v instanceof Uint8Array)) throw new DecodeError(`Column "${name}" holds ${describe(v)}, which is no raw MySQL value: a GEOMETRY's raw value is its bytes, which a driver parses into an object unless its conversions are off (mysql2's typeCast returning \`field.buffer()\`).`);
       return coerce(kind, v, name);
     };
-  return (v) => coerce(kind, v, name);
+  return (v) => coerce(kind, v, name, false, exact);
 }
 
 // A SET goes as its members joined by commas, in the order its column declares them: MySQL stores a
