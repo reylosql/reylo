@@ -353,14 +353,14 @@ Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo 
 Reylo writes one JSON-RPC request line to stdin and closes stdin:
 
 ```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":1,"reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"preview","reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
 Each field of `params`:
 
 | Field | What it holds |
 | --- | --- |
-| `version` | Protocol major version (`1`) |
+| `version` | Protocol version (`"preview"` while in preview) |
 | `reylo_version` | Reylo CLI version |
 | `dialect` | Database name and server version |
 | `root` | Absolute path to your project root |
@@ -376,11 +376,12 @@ Each field of `schema`:
 | `default_schema` | Active default schema, such as `public` or `main` |
 | `tables` | Tables, views, materialized views, and foreign tables |
 | `types` | Named Postgres enums, domains (with their resolved `base` type), composites, and ranges |
-| `extras` | Dialect objects such as schemas, extensions, functions, policies, triggers, and routines |
+| `routines` | Stored functions and procedures (Postgres, MySQL) |
+| `schemas` | Application schemas (Postgres, SQL Server), alongside `extensions`, `charset`, and `collation` where applicable |
 
 Inside `tables` and `queries`:
 
-- **Tables and columns.** Each table carries its `columns` with [Reylo Type Defs](/docs/typedefs) types, nullability, and defaults. Columns also include generated kinds, readonly flags, and comments. Tables expose primary keys, foreign keys, and unique constraints. Indexes, checks, and dialect extras sit alongside them. Migration history tables are excluded.
+- **Tables and columns.** Each table carries its `columns` with [Reylo Type Defs](/docs/typedefs) types, `declared_type`, nullability, defaults, generated kinds and expressions, readonly flags, and comments. Tables expose primary keys, foreign keys, unique constraints, indexes, checks, `triggers`, `policies`, and storage flags (`rls`, `partition_of`, `engine`, `strict`, `without_rowid`, `sorting_key`). Migration history tables are excluded.
 - **Queries.** Entries are sorted by their project-relative `file` path with forward slashes. Each holds the `raw` SQL text, exact-token `text` (`strings` alternating with `slots` carrying `index`, driver `token`, and dialect `key` or `native_type`), `bind` (`{ by: "position", order }` or `{ by: "name" }`), MySQL's active `sql_mode` flags when relevant, and its full `StatementDescriptor`.
 
 Your generator writes its own files directly, then prints one JSON-RPC response line on stdout:

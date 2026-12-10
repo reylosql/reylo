@@ -71,7 +71,7 @@ pub mod server_errors;
 pub mod scans;
 
 /// Structured schema descriptor (`SchemaDescriptor`) read from a live database session, with RTD
-/// types on columns and dialect-specific extras.
+/// types on columns, constraints, triggers, policies, named types, and routines.
 pub mod schema;
 
 /// Why a client could not answer the engine at all: a lost connection, a catalog query the
