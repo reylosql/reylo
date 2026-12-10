@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,7 +68,10 @@ test("tsc types a .sql file another package holds with that package's project, a
 
 test("a file found to belong to another project is recorded, and the tsconfig opened again watches that project's files", async () => {
   const root = tree();
-  const configFileName = join(root, "tsconfig.json");
+  // The tsconfig is reached through a link, as TypeScript may name it, and the files by their real paths.
+  const link = join(mkdtempSync(join(tmpdir(), "reylo-link-")), "app");
+  symlinkSync(root, link);
+  const configFileName = join(link, "tsconfig.json");
   const mapper = mapperHandlers();
   type Opened = { configIdentity: string; watchedFiles: string[] };
   const open = async (projectHandle: string) => (await mapper.openProject!({ projectHandle, configFileName })) as Opened;
@@ -79,7 +82,7 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   assert.ok(!first.watchedFiles.includes(join(root, "svc", ".env")));
   // The tsconfig's own files record nothing.
   await mapper.transform!({ projectHandle: "first", fileName: join(root, "q/get_user.sql"), content: "select id from users where id = :id\n" });
-  assert.ok(!existsSync(record));
+  assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), []);
   const typed = (await mapper.transform!({ projectHandle: "first", fileName: join(root, "svc/q/get_user.sql"), content: "select id from users where id = :id\n" })) as { text: string };
   assert.match(typed.text, /type Row = \{\s*id: string;?\s*\}/);
   assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), [join(root, "svc", "q")]);
@@ -94,6 +97,13 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   await mapper.closeProject!({ projectHandle: "again" });
   assert.equal((await open("third")).configIdentity, again.configIdentity);
   await mapper.closeProject!({ projectHandle: "third" });
+  // Opened with no record, as after the cache is cleared, it cannot know which projects its files belong to, and its identity matches none an incremental build kept.
+  rmSync(record);
+  const lost = await open("lost");
+  assert.notEqual(lost.configIdentity, again.configIdentity);
+  await mapper.closeProject!({ projectHandle: "lost" });
+  assert.notEqual((await open("found")).configIdentity, lost.configIdentity);
+  await mapper.closeProject!({ projectHandle: "found" });
 });
 
 test("the language server types another package's .sql file with its project, and follows an edit to that project's .env once the file is recorded", async () => {

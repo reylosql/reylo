@@ -3,7 +3,7 @@
 // database, the engine, the cache in `reylo/.cache/`, shared with the bundler plugins)
 // is `src/analyze.ts`; this file renders it as types and places its diagnostics in the file.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
@@ -18,8 +18,10 @@ import { trimmedStatement } from "./loader.ts";
 import { rowKeys, type Key } from "./intellisense.ts";
 
 type Project = {
-  /** What the project's settings are: two directories whose projects have the same key share one. */
+  /** Where the project is and the file it reads (`placeOf`): two directories whose projects have the same key share one. */
   key: string;
+  /** What its modules are a function of besides their text and the analysis (`settings`). */
+  settings: unknown[];
   /** The files a change to which changes the project (`ResolvedProject.watched`). */
   watched: string[];
   strictParams: boolean;
@@ -57,34 +59,54 @@ type Opened = {
 };
 const opened = new Map<string, Opened>();
 
-/** The directories a record names, or none. */
-function recorded(record: string): string[] {
+/** The directories a record names that still exist, or undefined where there is no record. */
+function recorded(record: string): string[] | undefined {
   try {
     const dirs = JSON.parse(readFileSync(record, "utf8")) as unknown;
-    return Array.isArray(dirs) ? dirs.filter((d): d is string => typeof d === "string") : [];
+    return Array.isArray(dirs) ? dirs.filter((d): d is string => typeof d === "string" && existsSync(d)) : [];
   } catch {
-    return [];
+    return undefined;
+  }
+}
+
+/** A directory as its links resolve, so that one reached two ways is one project's. */
+function real(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
   }
 }
 
 /** The project of a `.sql` file's directory: resolved from its package's directory, and refusing a project file below the manifest from its own, as `Session.for` resolves it; opened once per key for the tsconfig. */
-function projectOf(tsconfig: Opened, from: string): Promise<Project> {
-  let project = tsconfig.dirs.get(from);
+function projectOf(tsconfig: Opened, written: string): Promise<Project> {
+  let project = tsconfig.dirs.get(written);
   if (project) return project;
   project = (async () => {
+    const from = real(written);
     const dir = packageDir(from);
     const resolved = resolveProject(await anyEngine(), dir, process.env, { from });
-    const key = JSON.stringify(settings(resolved));
+    const key = JSON.stringify(placeOf(resolved));
     let shared = tsconfig.projects.get(key);
     if (!shared) {
-      tsconfig.projects.set(key, (shared = Promise.resolve({ key, watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
-      const dirs = recorded(tsconfig.record);
+      tsconfig.projects.set(key, (shared = Promise.resolve({ key, settings: settings(resolved), watched: resolved.watched, strictParams: resolved.strictParams, allowNestedArrays: resolved.allowNestedArrays, codecs: resolved.codecs, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), session: Session.open(from, process.env, Infinity, dir) })));
+      const dirs = recorded(tsconfig.record) ?? [];
       if (tsconfig.answered && !dirs.includes(from)) writeCache(tsconfig.cache, tsconfig.record, JSON.stringify([...dirs, from].sort()) + "\n");
     }
     return shared;
   })();
-  tsconfig.dirs.set(from, project);
+  tsconfig.dirs.set(written, project);
   return project;
+}
+
+/**
+ * Which project a directory's is: its root, the file it reads, and why that file is not read (a project
+ * file below its manifest among them). Within one opening of a tsconfig nothing else tells two apart, since
+ * a change to any file they read is watched and opens it again; a `direct_url` command that fails and later
+ * succeeds is the session's to read again (`Session`), and never makes a second project.
+ */
+function placeOf(resolved: ResolvedProject): unknown[] {
+  return [resolved.root, resolved.file ?? null, resolved.unread ?? null];
 }
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
@@ -165,7 +187,7 @@ export function mapperHandlers(): MapperHandlers {
     },
     async openProject(params) {
       const p = params as { projectHandle: string; options?: Record<string, unknown>; configFileName: string };
-      const dir = dirname(p.configFileName);
+      const dir = real(dirname(p.configFileName));
       // Every setting lives in the project file, which other hosts read too.
       const own = resolveProject(await anyEngine(), packageDir(dir), process.env, { from: dir });
       const projectFile = relative(dir, own.file ?? join(own.root, PROJECT_FILE)).split(sep).join("/");
@@ -173,15 +195,19 @@ export function mapperHandlers(): MapperHandlers {
       const record = join(own.cache, "type-check", `${createHash("sha1").update(p.configFileName).digest("hex").slice(0, 16)}.json`);
       const tsconfig: Opened = { dir, cache: own.cache, record, projects: new Map(), dirs: new Map(), answered: false };
       opened.set(p.projectHandle, tsconfig);
-      const projects = await Promise.all([dir, ...recorded(record)].map((from) => projectOf(tsconfig, from)));
+      // The record as it stood: where there was none (a cache cleared, never written, or not writable),
+      // this opening cannot know which projects its files belong to, so its identity matches no other.
+      const before = recorded(record);
+      if (!before) writeCache(own.cache, record, "[]\n");
+      const projects = await Promise.all([dir, ...(before ?? [])].map((from) => projectOf(tsconfig, from)));
       tsconfig.answered = true;
       // What every file's module is a function of besides its own text: each project's settings, and
       // what `Session.identity` names (reylo's version, the engine, the database's schema, the app's
       // SQLite drivers). An incremental `tsc` keeps a file's type errors, and those of the files that
       // import it, while its text and this identity stay the same, so a migration that changes a
       // column's type is checked again.
-      const identities = await Promise.all([...new Set(projects)].map(async (project) => [project.key, await project.session.then((s) => s.identity()).catch((e: unknown) => `unopened ${(e as Error).message}`)]));
-      const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, identities.sort()])).digest("hex");
+      const identities = await Promise.all([...new Set(projects)].map(async (project) => JSON.stringify([project.settings, await project.session.then((s) => s.identity()).catch((e: unknown) => `unopened ${(e as Error).message}`)])));
+      const configIdentity = createHash("sha1").update(JSON.stringify([p.options ?? null, before ? identities.sort() : `unrecorded ${process.pid} ${Date.now()}`])).digest("hex");
       return { configIdentity, watchedFiles: [...new Set([record, ...projects.flatMap((project) => project.watched)])], optionDiagnostics };
     },
     async transform(params) {

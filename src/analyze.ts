@@ -111,6 +111,7 @@ export class Session {
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
   #busy = 0;
+  #closed = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** What `reylo/.cache/queries` held when this session first looked. */
   #listing: string[] | undefined;
@@ -555,6 +556,7 @@ export class Session {
 
   async close(): Promise<void> {
     for (const [key, session] of sessions) if (session === this) sessions.delete(key);
+    this.#closed = true;
     await this.release();
   }
 
@@ -572,6 +574,8 @@ export class Session {
   }
 
   #connection(): Promise<Io> {
+    // A call still running when its owner closed the session, as a transform TypeScript has stopped waiting for, opens nothing: nothing would close it.
+    if (this.#closed) return Promise.reject(new Error("The session is closed."));
     this.#io ??= (async (): Promise<Io> => {
       let first: Io;
       try {
