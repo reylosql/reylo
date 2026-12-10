@@ -44,6 +44,8 @@ export const DIAGNOSTIC = {
   columnListTable: 21,
   /** A Postgres session whose DateStyle is not ISO, whose dates and times `.run()` cannot read (engine/native/src/postgres.rs, `DATE_STYLE`). */
   dateStyle: 24,
+  /** A JSON document holding a value its database writes no JSON for that a type states: a SQLite blob, MySQL text in a UTF-16 or UTF-32 set, a SQL Server CLR type (engine/core/src/schema.rs, `UNWRITTEN`). */
+  unwritten: 25,
   /** An option given to the content mapper in tsconfig.json, where the project file holds every setting (src/mapper-server.ts). */
   mapperOption: 104,
 } as const;

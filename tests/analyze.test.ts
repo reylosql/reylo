@@ -813,6 +813,22 @@ test("a build fails on a statement the database refuses, at its line and column 
   }
 });
 
+test("a build fails on a document that holds a value its database writes no JSON for", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    // SQLite reads a blob inside a document as JSONB: x'01' would come back as true.
+    const sql = "select json_object('b', x'01') as doc";
+    const file = join(root, "blob.sql");
+    writeFileSync(file, sql);
+    await assert.rejects(sqlModule(file, sql), /blob\.sql: .*SQLite reads a blob inside a JSON document as JSONB.*hex\(value\)/);
+    // Its hex is text, which the document holds as it is.
+    await sqlModule(file, "select json_object('b', hex(x'01')) as doc");
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
 test("a build fails on a file that holds no statement, as the type check reports it", async () => {
   const { root, env } = project();
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
