@@ -7,7 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
-use crate::ts_module::{is_decimal_leaf, union_plan};
+use crate::ts_module::{plan_holds_decimal, union_plan};
 use regex::Regex;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{Map, Value};
@@ -828,7 +828,7 @@ fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Op
         // A union's decimals are typed as their digits only where its plan reads them (`union_plan`).
         let plan = decimal.map(|d| union_plan(any_of, d.dialect, Some(d.at), root));
         let reading = if matches!(plan, Some(None)) { None } else { decimal };
-        let read = !root && matches!(&plan, Some(Some(Some(Value::String(at)))) if is_decimal_leaf(at));
+        let read = !root && matches!(&plan, Some(Some(Some(at @ Value::String(_)))) if plan_holds_decimal(at));
         return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type_at(s, shared, input, reading, root) }).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
@@ -2418,6 +2418,8 @@ mod tests {
         assert_eq!(schema_type(&mixed, false, false, digits), "({ p: number } | number)[]");
         let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "integer", "format": "int32" }] } });
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
+        let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
+        assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | { p: number } | string)[]");
         let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });
         assert_eq!(schema_type(&alone, false, false, digits), "(string | null)[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);

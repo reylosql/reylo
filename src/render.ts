@@ -8,7 +8,7 @@
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
 import { admitsArray, bareName, isMysqlSet, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
-import { columnKind, isDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
+import { columnKind, holdsDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
 const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linestring: "LineString", polygon: "Polygon", multipoint: "MultiPoint", multilinestring: "MultiLineString", multipolygon: "MultiPolygon", geometrycollection: "GeometryCollection" };
@@ -229,9 +229,10 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
  * What a union's alternatives are read by (`schemaNumbers`), where they agree: an integer or null
  * reads as the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold to
  * 2^53, and on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an
- * integer or a float reads as neither, since a float's number past 2^53 is exact. A decimal is read
- * only where nothing beside it may be another number, which the same JSON number would be. `false`
- * where they disagree, and nothing beneath the union is read, so its type is JSON's (`schemaType`).
+ * integer or a float reads as neither, since a float's number past 2^53 is exact. A plan that reads
+ * a decimal converts what it reaches, so it holds only where no alternative without it may hold a
+ * number anywhere, which the same JSON number would be. `false` where they disagree, and nothing
+ * beneath the union is read, so its type is JSON's (`schemaType`).
  */
 function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
   const plans = alternatives.map((s) => schemaNumbers(s, dialect, decimal, root));
@@ -239,8 +240,25 @@ function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecim
   if (!read.length) return undefined;
   const first = read[0];
   if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return false;
-  if (isDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && admitsNumber(s))) return false;
+  if (holdsDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s))) return false;
   return first;
+}
+
+/** Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values. */
+function holdsNumber(schema: unknown): boolean {
+  if (schema === false) return false;
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return true;
+  const m = schema as Record<string, unknown>;
+  if (Array.isArray(m.anyOf)) return m.anyOf.some(holdsNumber);
+  const literal = (v: unknown): boolean => typeof v === "number" || (v !== null && typeof v === "object" && Object.values(v as object).some(literal));
+  if (Array.isArray(m.enum)) return m.enum.some(literal);
+  if ("const" in m) return literal(m.const);
+  const kinds = kindsOf(m);
+  if (!kinds.length || kinds.includes("number") || kinds.includes("integer")) return true;
+  const inArray = kinds.includes("array") && (m.items === undefined || holdsNumber(m.items) || (Array.isArray(m.prefixItems) && m.prefixItems.some(holdsNumber)));
+  const properties = m.properties !== null && typeof m.properties === "object" ? Object.values(m.properties as object) : [];
+  const inObject = kinds.includes("object") && (m.additionalProperties === undefined || holdsNumber(m.additionalProperties) || properties.some(holdsNumber));
+  return inArray || inObject;
 }
 
 /**
@@ -268,7 +286,7 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
     const shared = besideObjects || objectAlternatives(m) > 1;
     const plan = decimal === undefined ? undefined : unionPlan(m.anyOf, decimal.dialect, decimal.at, root);
     const reading = plan === false ? undefined : decimal;
-    const read = isDecimal(plan) && !root;
+    const read = typeof plan === "string" && holdsDecimal(plan) && !root;
     return union(m.anyOf.map((s) => (read && nonFiniteText(s) ? "never" : schemaType(s, shared, input, reading, root))));
   }
   if (Array.isArray(m.enum)) return union(m.enum.map(literalType));

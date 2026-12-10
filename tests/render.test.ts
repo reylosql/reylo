@@ -327,6 +327,10 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const beside = checked({ type: "array", items: { anyOf: [decimal, int4] } });
   assert.equal(renderType(beside), "number[]");
   assert.deepEqual(jsonNumbers(beside), { items: false, flat: true });
+  // Nor beside an object that may hold another number where the decimal's object holds it.
+  const objects = checked({ type: "array", items: { anyOf: [object({ kind: { enum: ["amount"] }, price: decimal }), object({ kind: { enum: ["id"] }, price: int4 }), { type: "string" }] } });
+  assert.equal(renderType(objects), '({ kind: "amount"; price: number } | { kind: "id"; price: number } | string)[]');
+  assert.deepEqual(jsonNumbers(objects), { items: false, flat: true });
   // Beside null, text or an object holding no number it is read.
   const alone = checked({ type: "array", items: { anyOf: [decimal, { type: "null" }, { type: "string" }, object({ s: { type: "string" } })] } });
   assert.equal(renderType(alone), "(string | null | { s: string })[]");

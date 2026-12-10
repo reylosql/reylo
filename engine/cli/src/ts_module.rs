@@ -338,8 +338,9 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
 
 /// What a union's alternatives are read by (src/render.ts, `unionPlan`), where they agree: an
 /// integer or null reads as the integer, and so does a 64-bit integer beside a narrower one, and on
-/// SQLite beside a float; a decimal only where nothing beside it may be another number. `None` where
-/// they disagree, and nothing beneath the union is read; `Some(None)` where it holds nothing to read.
+/// SQLite beside a float; a plan that reads a decimal only where no alternative without it may hold a
+/// number anywhere. `None` where they disagree, and nothing beneath the union is read; `Some(None)`
+/// where it holds nothing to read.
 pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
     let mut read: Vec<Option<&Value>> = Vec::new();
@@ -358,14 +359,58 @@ pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Opti
     if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
         return None;
     }
-    if first.as_str().is_some_and(is_decimal_leaf) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && admits_number(s)) {
+    if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
         return None;
     }
     Some(Some(first.clone()))
 }
 
+/// Whether a plan reads a decimal anywhere (src/values.ts, `holdsDecimal`).
+pub(crate) fn plan_holds_decimal(at: &Value) -> bool {
+    match at {
+        Value::String(s) => is_decimal_leaf(s),
+        Value::Object(m) => {
+            [m.get("items"), m.get("others")].into_iter().flatten().any(plan_holds_decimal)
+                || items(m.get("elements").unwrap_or(&Value::Null)).iter().any(plan_holds_decimal)
+                || items(m.get("keys").unwrap_or(&Value::Null)).iter().any(|pair| plan_holds_decimal(&pair[1]))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a schema admits a number anywhere in a value: at its top, or in an array's items or an object's values (src/render.ts, `holdsNumber`).
+fn holds_number(schema: &Value) -> bool {
+    fn literal(v: &Value) -> bool {
+        match v {
+            Value::Number(_) => true,
+            Value::Array(a) => a.iter().any(literal),
+            Value::Object(o) => o.values().any(literal),
+            _ => false,
+        }
+    }
+    let Some(m) = schema.as_object() else { return schema != &Value::Bool(false) };
+    if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
+        return any_of.iter().any(holds_number);
+    }
+    if let Some(values) = m.get("enum").and_then(Value::as_array) {
+        return values.iter().any(literal);
+    }
+    if let Some(c) = m.get("const") {
+        return literal(c);
+    }
+    let kinds = kinds_of(m);
+    if kinds.is_empty() || kinds.iter().any(|k| k == "number" || k == "integer") {
+        return true;
+    }
+    let in_array = kinds.iter().any(|k| k == "array")
+        && (m.get("items").is_none_or(holds_number) || m.get("prefixItems").and_then(Value::as_array).is_some_and(|p| p.iter().any(holds_number)));
+    let in_object = kinds.iter().any(|k| k == "object")
+        && (m.get("additionalProperties").is_none_or(holds_number) || m.get("properties").and_then(Value::as_object).is_some_and(|p| p.values().any(holds_number)));
+    in_array || in_object
+}
+
 /// Whether a plan's leaf reads a decimal (src/values.ts, `isDecimal`).
-pub(crate) fn is_decimal_leaf(at: &str) -> bool {
+fn is_decimal_leaf(at: &str) -> bool {
     at == "decimal" || at.starts_with("decimal:")
 }
 
