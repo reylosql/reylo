@@ -56,3 +56,15 @@ insert into users (name, email) values (:name, :email)
 ```
 
 Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`. See [Nullable parameters](/docs/inference#nullable-parameters) for casts, JSON `null`, and ClickHouse.
+
+### Repeated parameters [#repeated-parameters]
+
+You can reuse a parameter name in the same statement when every use agrees on its type and nullability:
+
+```sql dialect="postgres,mysql,sqlite"
+select id
+from users
+where (:min::nullable(int) is null or age > :min::nullable(int))
+```
+
+Each use is typed by its cast where present, or by the database. Where a test like `:min is null` gives no type on its own, cast every use. If two uses disagree on type or nullability, the type check errors at the later use and names the fix.

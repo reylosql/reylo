@@ -14,9 +14,8 @@
 //! prefix: `:id`, `@id` and `$id` are `id`, and `$2` and `?2` are both `2`. SQLite reads `:id` and
 //! `@id` as two parameters, so the named placeholders of one statement share one prefix, and so
 //! do SQL Server's. A bare `?` takes the number after the largest one so far, as SQLite numbers it, so `?, ?`
-//! is `1`, `2`. Each parameter appears once in a statement, so that one place types it: a value
-//! needed twice is selected once in a `with` and read from there, and every later use of a name
-//! is an error at its place ([`repeated`]); a bare `?` is a parameter of its own. A name may be
+//! is `1`, `2`. A name may appear more than once, as one parameter, whose uses the analysis holds
+//! to one type ([`crate::uses`]); a bare `?` is a parameter of its own. A name may be
 //! dotted (`:auth.user_id`): each `.segment` starts like a name, so `arr[1:2]` and `:t.*` end
 //! where they should. On Postgres a colon before a name opens a placeholder where Postgres's own
 //! grammar takes a parameter there, and separates a slice's bounds or a JSON key from its value
@@ -481,6 +480,35 @@ pub enum Named {
     Dialect,
     /// `:name` alone; SQLite's `@name` and `$name` are errors: the portable spelling alone.
     Colon,
+}
+
+/// Where a statement's last token ends, as a byte offset: before the whitespace, comments and
+/// semicolons that follow it, which the lexer's spans tell from a string or a name that holds the
+/// same characters, read as the session the statement was analyzed on reads its strings (`text`,
+/// MySQL's alone). None where only whitespace follows it, or where the statement does not lex.
+/// Whitespace is ASCII's with the vertical tab, as every dialect here reads it and the loader trims it.
+pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<usize> {
+    let lexed = lex_text(sql, dialect, Named::Dialect, text.unwrap_or_default()).ok()?;
+    let b = sql.as_bytes();
+    let space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    let trimmed = sql.trim_end_matches(|c: char| c.is_ascii() && space(c as u8)).len();
+    let comment = |text: &str| text.starts_with("--") || text.starts_with("/*") || (dialect == Dialect::Mysql && text.starts_with('#'));
+    let mut end = trimmed;
+    loop {
+        while end > 0 && space(b[end - 1]) {
+            end -= 1;
+        }
+        if end > 0 && b[end - 1] == b';' {
+            end -= 1;
+            continue;
+        }
+        // A comment that ends here, or one left open to the end of the text, which holds `end`.
+        match lexed.opaque.iter().find(|&&(start, stop)| start < end && end <= stop && comment(&sql[start..stop])) {
+            Some(&(start, _)) => end = start,
+            None => break,
+        }
+    }
+    (end < trimmed).then_some(end)
 }
 
 pub fn lex(sql: &str, dialect: Dialect) -> Result<Lexed, LexError> {
@@ -1111,52 +1139,6 @@ fn foreign(sql: &str, i: usize, dialect: Dialect) -> LexError {
     LexError { message, offset: i }
 }
 
-/// One use of a parameter after its first, by byte offsets in the original text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Repeated {
-    pub message: String,
-    pub start: usize,
-    pub end: usize,
-}
-
-impl From<Repeated> for LexError {
-    fn from(r: Repeated) -> LexError {
-        LexError { message: r.message, offset: r.start }
-    }
-}
-
-/// Every use of a parameter after its first, each with the error that says so. Each parameter
-/// appears once in a statement, so that one place types it:
-/// a value read twice is selected once in a `with` and read from there. The rule holds for every
-/// form a parameter is named by: `:name` (a dotted global such as `:auth.user_id` too), SQLite's
-/// `@name` and `$name`, and the positional `$n` and `?n`, whose name is the number, so `?1` after
-/// a bare `?` that took 1 repeats it. A bare `?` is a parameter of its own and never repeats.
-/// Reylo's analysis reports each one where it is written, and a host's build may fail on it.
-pub fn repeated(sql: &str, lexed: &Lexed) -> Vec<Repeated> {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut out = Vec::new();
-    for p in &lexed.placeholders {
-        if !seen.contains(&p.name.as_str()) {
-            seen.push(&p.name);
-            continue;
-        }
-        let written = &sql[p.start..p.end];
-        // The name the example selects the value as: the last segment of a dotted name, and `pn`
-        // for a position.
-        let column = if is_positional(&p.name) { format!("p{}", p.name) } else { p.name.rsplit('.').next().unwrap_or(&p.name).to_string() };
-        // The example casts the value, since nothing else types a parameter a select list reads:
-        // Postgres takes it as text, MySQL as a string, and SQLite leaves it untyped.
-        out.push(Repeated {
-            message: format!(
-                "The parameter {written} appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select {written}::<type> as {column}) select … from input"
-            ),
-            start: p.start,
-            end: p.end,
-        });
-    }
-    out
-}
-
 /// Whether a parameter name is one the lexer minted for a positional placeholder: a number,
 /// where a named one starts with a letter or `_`.
 pub fn is_positional(name: &str) -> bool {
@@ -1230,6 +1212,12 @@ const LEAVE_OUT: &str = "so if it is a migration or a schema file, leave it out 
 /// The error of a file that holds several statements, on every database.
 pub fn several_statements() -> String {
     format!("A typed .sql file holds one statement and this one holds several, {LEAVE_OUT}.")
+}
+
+/// The error of a file that holds no statement, only whitespace, comments and semicolons, on every
+/// database ([`crate::api::round`]).
+pub fn no_statement() -> String {
+    "A typed .sql file holds one statement and this one holds none: it is empty, or only comments and semicolons.".to_string()
 }
 
 /// The database's error on a command ([`Statement::Command`]), with how to leave the file out of
@@ -1542,38 +1530,28 @@ mod tests {
     }
 
     #[test]
-    fn each_parameter_once() {
-        let at = |sql: &str, d: Dialect| repeated(sql, &lex(sql, d).unwrap()).into_iter().map(|r| (r.start, r.end)).collect::<Vec<_>>();
-        // Every use after the first is an error at its place, in every form a dialect names.
-        let sql = "select id, name from users where name like :q or email like :q";
-        let r = repeated(sql, &lex(sql, Dialect::Postgres).unwrap());
-        assert_eq!(r.len(), 1);
-        assert_eq!(&sql[r[0].start..r[0].end], ":q");
-        assert_eq!(r[0].start, sql.rfind(":q").unwrap());
-        assert_eq!(
-            r[0].message,
-            "The parameter :q appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :q::<type> as q) select … from input"
-        );
-        assert_eq!(at("select :a, :b, :a, :a, :b", Dialect::Postgres), [(15, 17), (19, 21), (23, 25)]);
-        assert_eq!(at("select $1, $2, $1", Dialect::Postgres), [(15, 17)]);
-        assert_eq!(at("select ?3, ?3", Dialect::Sqlite), [(11, 13)]);
-        assert_eq!(at("select @a, @a", Dialect::Sqlite), [(11, 13)]);
-        assert_eq!(at("select $a, $a", Dialect::Sqlite), [(11, 13)]);
-        assert_eq!(at("select :a, :a", Dialect::Mysql), [(11, 13)]);
+    fn a_name_written_again_is_the_same_parameter() {
+        // The uses after the first of a name, in every form a dialect names, by their places.
+        let again = |sql: &str, d: Dialect| {
+            let l = lex(sql, d).unwrap();
+            l.placeholders.iter().enumerate().filter(|(k, p)| l.placeholders[..*k].iter().any(|q| q.name == p.name)).map(|(_, p)| (p.start, p.end)).collect::<Vec<_>>()
+        };
+        assert_eq!(again("select :a, :b, :a, :a, :b", Dialect::Postgres), [(15, 17), (19, 21), (23, 25)]);
+        assert_eq!(again("select $1, $2, $1", Dialect::Postgres), [(15, 17)]);
+        assert_eq!(again("select ?3, ?3", Dialect::Sqlite), [(11, 13)]);
+        assert_eq!(again("select @a, @a", Dialect::Sqlite), [(11, 13)]);
+        assert_eq!(again("select $a, $a", Dialect::Sqlite), [(11, 13)]);
+        assert_eq!(again("select :a, :a", Dialect::Mysql), [(11, 13)]);
+        assert_eq!(again("select @a, @a", Dialect::Sqlserver), [(11, 13)]);
         // A bare `?` takes 1 here, so `?1` names the same parameter again.
-        assert_eq!(at("select ?, ?1", Dialect::Sqlite), [(10, 12)]);
-        // A dotted global is one name; the example selects it by its last segment, and a
-        // position by `p` and its number.
-        let sql = "select * from t where owner = :auth.user_id or author = :auth.user_id";
-        assert!(repeated(sql, &lex(sql, Dialect::Postgres).unwrap())[0].message.contains("with input as (select :auth.user_id::<type> as user_id)"));
-        let sql = "select $1::int + $1";
-        assert!(repeated(sql, &lex(sql, Dialect::Postgres).unwrap())[0].message.starts_with("The parameter $1 appears more than once;"));
-        assert!(repeated(sql, &lex(sql, Dialect::Postgres).unwrap())[0].message.contains("(select $1::<type> as p1)"));
+        assert_eq!(again("select ?, ?1", Dialect::Sqlite), [(10, 12)]);
+        assert_eq!(again("select * from t where owner = :auth.user_id or author = :auth.user_id", Dialect::Postgres).len(), 1);
         // A bare `?` never repeats; distinct names, text and casts are not uses.
-        assert!(at("select ?, ?, ?", Dialect::Mysql).is_empty());
-        assert!(at("select ?, ?", Dialect::Sqlite).is_empty());
-        assert!(at("select :a, :b, ':a', x::a -- :a", Dialect::Postgres).is_empty());
-        assert!(at("with input as (select :q::text as q) select 1 from t, input where a = input.q or b = input.q", Dialect::Postgres).is_empty());
+        assert!(again("select ?, ?, ?", Dialect::Mysql).is_empty());
+        assert!(again("select ?, ?", Dialect::Sqlite).is_empty());
+        assert!(again("select :a, :b, ':a', x::a -- :a", Dialect::Postgres).is_empty());
+        let l = lex("select :q, :q", Dialect::Postgres).unwrap();
+        assert_eq!(l.params, ["q"]);
     }
 
     #[test]
@@ -1934,5 +1912,28 @@ mod tests {
         // A misspelt keyword is a syntax error the database reports, not a statement of another kind.
         assert_eq!(check("selec id from users"), Ok(Statement::Query));
         assert_eq!(refused_command("table t already exists"), "table t already exists, so if it is a migration or a schema file, leave it out of the type check with \"exclude\" in tsconfig.json, as in \"exclude\": [\"db/**\"].");
+    }
+
+    #[test]
+    fn a_statement_ends_at_its_last_token_before_semicolons_and_comments() {
+        fn end(sql: &str, dialect: Dialect) -> Option<&str> {
+            body_end(sql, dialect, None).map(|at| &sql[..at])
+        }
+        assert_eq!(end("select 1", Dialect::Postgres), None);
+        assert_eq!(end("select 1  \n", Dialect::Postgres), None);
+        assert_eq!(end("select 1;", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1; -- a note\n", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1 /* a */ ; /* b */", Dialect::Postgres), Some("select 1"));
+        assert_eq!(end("select 1; # a note", Dialect::Mysql), Some("select 1"));
+        // A semicolon or a comment inside a string or a name is the statement's own.
+        assert_eq!(end("select ';--' as t", Dialect::Postgres), None);
+        assert_eq!(end("select 1 as \";\"", Dialect::Postgres), None);
+        assert_eq!(end("select ';' as t; -- x", Dialect::Sqlite), Some("select ';' as t"));
+        // SQLite reads a block comment left open to the end of the text.
+        assert_eq!(end("select 1 /* a note  ", Dialect::Sqlite), Some("select 1"));
+        assert_eq!(end("select 1;\x0b", Dialect::Postgres), Some("select 1"));
+        // A string ending in a backslash ends there where the session's mode has NO_BACKSLASH_ESCAPES.
+        let plain = MysqlText { backslash_escapes: false, ansi_quotes: false };
+        assert_eq!(body_end("select '\\' as t;", Dialect::Mysql, Some(plain)).map(|at| &"select '\\' as t;"[..at]), Some("select '\\' as t"));
     }
 }

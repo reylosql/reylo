@@ -417,7 +417,7 @@ $ tsc --noEmit --runExternalCode
 Found 1 error in get_user.sql[90m:1[0m
 ```
 
-While a `.sql` file has an error, `tsc` holds back the TypeScript errors, so fix the SQL first.
+While the database refuses a `.sql` file, `tsc` types that query as `any`, so fix the SQL first.
 
 Set up your editor:
 

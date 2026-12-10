@@ -33,7 +33,7 @@ import { Session } from '../../src/analyze.ts';
 import { ident, orNull, renderParamType, renderType } from '../../src/render.ts';
 import { docComment, leadingComment, statementAfter } from '../../src/doc-comment.ts';
 import { queryErrorType, standardColumnsType } from '../../src/module-types.ts';
-import { queryModule } from '../../src/query-module.ts';
+import { NO_PARAMS, queryModule } from '../../src/query-module.ts';
 import type { Analysis } from '../../src/engine.ts';
 import { analysisWithBases } from '../../src/engine-type.ts';
 import { descriptor } from '../../src/descriptor.ts';
@@ -109,7 +109,7 @@ async function render(session: Session, source: string, written: string, sql: st
     const leading = leadingComment(written, project.dialect);
     const prose = leading.prose;
     const shown = statementAfter(written, leading);
-    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names }, columns, ordered });
+    return queryModule({ fileName: source, params: paramsType, row: rowType, cardinality, dialect: project.dialect, queryError, doc: docComment(prose, shown), texts: { sql: compiled, raw: written, names, sqlDoc: docComment('', compiled.trim(), '', '  ') }, columns, ordered });
   };
   let names: string[] = [];
   try {
@@ -137,7 +137,7 @@ async function render(session: Session, source: string, written: string, sql: st
   // A parameter that takes null may be left out, and so may a typed JSON one whose schema has a `default`.
   const optional = new Set(analysis.params.filter((q) => q.nullable || q.optional).map((q) => q.name));
   const paramTypes = typed.map(([name, type]) => `${ident(name)}${optional.has(name) ? '?' : ''}: ${type}`);
-  return { text: emit(analysis.rewritten.sql.trimEnd(), paramTypes.length ? `{ ${paramTypes.join('; ')} }` : 'Record<never, never>', rowType, inferred, order, queryErrorType(dialect, analysis.errors), standardColumnsType(analysis.columns, dialect), analysis.ordered === true), analysis, raw: outcome.analysis };
+  return { text: emit(analysis.rewritten.sql.trimEnd(), paramTypes.length ? `{ ${paramTypes.join('; ')} }` : NO_PARAMS, rowType, inferred, order, queryErrorType(dialect, analysis.errors), standardColumnsType(analysis.columns, dialect), analysis.ordered === true), analysis, raw: outcome.analysis };
 }
 
 // ---- The scratch databases ----

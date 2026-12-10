@@ -22,7 +22,7 @@ export const DIAGNOSTIC = {
   unreadPlaceholders: 1,
   /** Named and positional placeholders mixed in one statement (engine/core/src/analysis.rs, `lexed`). */
   mixedPlaceholders: 2,
-  /** A parameter written more than once, at each later use (engine/core/src/analysis.rs, `repeated`). */
+  /** A use of a parameter written more than once that differs from its first in type or in taking null, at that use (engine/core/src/uses.rs). */
   repeatedParameter: 3,
   /** No database is named, and `reylo/.cache/` holds no analysis of the statement (src/analyze.ts). */
   noDatabase: 4,
@@ -32,6 +32,8 @@ export const DIAGNOSTIC = {
   refused: 6,
   /** The content mapper has no project for the file (src/mapper-server.ts). */
   noProject: 9,
+  /** A statement a typed `.sql` file cannot hold, which the engine leaves untyped: none or several statements in one file, a Postgres `COPY` through the connection, and each database's own (each database's engine). */
+  cannotHold: 10,
   /** The project cannot be used as it is set up: its file does not read, there is no engine to run, or a library `js.codecs` names is not installed (src/project.ts). */
   project: 11,
   /** A parameter nothing in the statement types, where the project file leaves `allow_untyped_params` off (src/module-types.ts). */
@@ -45,6 +47,24 @@ export const DIAGNOSTIC = {
   /** An option given to the content mapper in tsconfig.json, where the project file holds every setting (src/mapper-server.ts). */
   mapperOption: 104,
 } as const;
+
+/**
+ * The codes of the diagnostics that leave a statement untyped, which the engine gives with its bare
+ * analysis (`analysis::bare`, engine/core/src/analysis.rs): its placeholders unread, mixed or
+ * repeated, SQLite's schema unread, the database's refusal, and a statement a typed file cannot
+ * hold. A build refuses each, so a statement that has one never runs. The `reylo` command's
+ * TypeScript reads the same list (engine/cli/src/typescript.rs, `UNTYPED`).
+ */
+export const UNTYPED_CODES: readonly number[] = [DIAGNOSTIC.unreadPlaceholders, DIAGNOSTIC.mixedPlaceholders, DIAGNOSTIC.repeatedParameter, DIAGNOSTIC.unreachable, DIAGNOSTIC.refused, DIAGNOSTIC.cannotHold];
+
+/**
+ * The diagnostic by which the engine typed nothing of the statement (`UNTYPED_CODES`). Its analysis
+ * has no columns and any number of rows, so the type check leaves its query untyped
+ * (src/module-types.ts) and a build fails on it (src/loader.ts).
+ */
+export function untypedBy(analysis: Pick<Analysis, "diagnostics">): Diagnostic | undefined {
+  return analysis.diagnostics.find((d) => UNTYPED_CODES.includes(d.code));
+}
 
 /**
  * What the engine answers for a statement: the format's statement descriptor (spec/index.ts,
@@ -80,6 +100,8 @@ export type Analysis = {
   order?: { column: string; desc?: true; nulls: "first" | "last" }[];
   /** Whether the statement's ORDER BY orders its rows totally: no two rows of a result tie on every sort key, so the order is the same on every run. Only for a result that can hold more than one row, as `key` is (engine/core/src/api.rs). */
   ordered?: true;
+  /** For a statement the engine read as a query, what about it a query written around it would undo or could not take: an ORDER BY at its outermost level, a LIMIT, OFFSET or FETCH there, a locking clause, a WITH that writes. Absent for any other statement (engine/core/src/api.rs). */
+  outer?: { order?: true; limit?: true; lock?: true; writes?: true; end?: number };
   /** `inserted`: text the engine added that the statement as written does not hold, as `[original offset, start, end]` (the space written between a name and the placeholder right after it). */
   rewritten: { sql: string; order: string[]; spans: [number, number, number, number][]; inserted?: [number, number, number][] };
   /** How the MySQL session the statement was read on reads strings and double quotes, by its `sql_mode`, where another mode would read the statement otherwise: its placeholders hold only for a session that reads it so. Absent where every mode reads it alike (engine/core/src/api.rs). */
@@ -159,6 +181,8 @@ export interface ComponentExports {
   call(request: string): string;
   /** The answer to a request on a connection the engine opens itself: `open`, `run`, `query`, `describe`, `forget`, `close`. */
   serve(request: string): string;
+  /** An analysis's Rust types, as the docs show them; it throws the message `#[reylo::query]` fails with. A build from before the export has none. */
+  rust?(analysis: string): { params: string; returns: string };
 }
 
 /** The transpiled component's `instantiate`, as `jco transpile --instantiation sync` writes it. */

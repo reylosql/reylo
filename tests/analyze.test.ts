@@ -11,13 +11,14 @@ import { fileURLToPath } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine, type Connection } from "../src/engine.ts";
 import { installedDrivers } from "../src/installed-drivers.ts";
-import { sqlModule } from "../src/loader.ts";
+import { compiledText, moduleInputOf, sqlModule } from "../src/loader.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
 import { reportedDiagnostics, type Reported } from "../src/mapper-diagnostics.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
 import { refusedLogin, Unreachable } from "../src/connection.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
+import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, postgresDatabase } from "./helpers.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
@@ -747,7 +748,7 @@ test("the module a build step emits carries the analysis and reads nothing at ru
       `export const sql = "select id, name from users where id = ?";`,
       `export const raw = ${JSON.stringify(SELECT)};`,
       `export const params = ["id"];`,
-      `export default defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
+      `export default defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, outer: {}, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
       ``,
     ].join("\n"));
     // Built for an app, as a bundler builds it from its root, the module passes the drivers the
@@ -812,26 +813,101 @@ test("a build fails on a statement the database refuses, at its line and column 
   }
 });
 
-test("a parameter written twice is an error at each later use, which the type check places and a build fails on; a with reads the value twice", async () => {
+test("a build fails on a file that holds no statement, as the type check reports it", async () => {
   const { root, env } = project();
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
-  const twice = "select id, name from users\nwhere name like :q or name = :q or id = :q";
+  try {
+    await assert.rejects(sqlModule(join(root, "later.sql"), "-- Every user, later.\n"), /later\.sql:1:1: A typed \.sql file holds one statement and this one holds none: it is empty, or only comments and semicolons\.$/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("a build fails on a file of several statements, which a typed file cannot hold, and builds a typed statement whose error is the type check's to report", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  try {
+    const several = "select id from users;\nselect name from users;\n";
+    writeFileSync(join(root, "two.sql"), several);
+    await assert.rejects(sqlModule(join(root, "two.sql"), several), /two\.sql:1:1: A typed \.sql file holds one statement and this one holds several/);
+    // Two columns of one name is an error of a statement the engine typed, as a TypeScript error is.
+    const named = "select id as a, name as a from users";
+    writeFileSync(join(root, "named.sql"), named);
+    assert.match((await sqlModule(join(root, "named.sql"), named)).code, /select id as a, name as a from users/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("Postgres: a build reads a file saved with a byte order mark as the statement after it, and runs the statement without it", { skip: live }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_marked", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-marked-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
+  try {
+    const { input } = await moduleInputOf(join(root, "user.sql"), "\uFEFF-- One user.\nselect name from users where id = :id\n");
+    assert.equal(compiledText(input).trimStart(), "-- One user.\nselect name from users where id = $1");
+    assert.equal(input.analysis.cardinality, "at_most_one");
+    await assert.rejects(sqlModule(join(root, "bad.sql"), "\uFEFFselect nmae from users"), /bad\.sql:1:8: column "nmae" does not exist/);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await drop();
+  }
+});
+
+test("Postgres: a build fails on COPY ... TO STDOUT, which a typed file cannot hold, and the type check leaves its query untyped", { skip: live }, async () => {
+  const own = await postgresDatabase("reylo_cannot_hold", "create table users (id int primary key, name text not null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-cannot-hold-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const copy = "copy users (name) to stdout\n";
+  try {
+    writeFileSync(join(root, "copy.sql"), copy);
+    await assert.rejects(sqlModule(join(root, "copy.sql"), copy), /copy\.sql:1:1: COPY \.\.\. FROM STDIN and COPY \.\.\. TO STDOUT/);
+    const outcome = await (await Session.for(root)).analyze(copy);
+    assert.ok(outcome.ok);
+    const types = moduleTypes(copy, outcome.analysis, "postgres", undefined, true);
+    assert.deepEqual([types.params, types.row, types.cardinality], ["any", "any", undefined]);
+  } finally {
+    for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
+test("a parameter written more than once is one parameter, bound at each use; a use that differs from its first is an error at its place, which a build fails on", async () => {
+  const { root, env } = project();
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("insert into users (id, name) values (1, 'ada'), (2, 'bob')");
+  const twice = "select id, name from users\nwhere name like :q or name = :q";
   try {
     const session = await Session.for(root);
     const outcome = await session.analyze(twice);
     assert.ok(outcome.ok);
-    // Byte offsets, as the content mapper hands them to the type check: the second and third :q.
-    const second = twice.indexOf(":q or id");
-    assert.deepEqual(outcome.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, second, 2], [3, twice.lastIndexOf(":q"), 2]]);
-    assert.equal(outcome.analysis.diagnostics[0]!.message, "The parameter :q appears more than once; use each parameter once, and select it in a with to read it twice, cast to its type, as in: with input as (select :q::<type> as q) select … from input");
+    assert.deepEqual(outcome.analysis.diagnostics, []);
+    assert.deepEqual(outcome.analysis.params.map((p) => p.name), ["q"]);
+    // SQLite's `?` at each use, each bound with the value.
+    const { rewritten } = outcome.analysis;
+    assert.deepEqual(rewritten.order, ["q", "q"]);
+    const query = defineQuery({ dialect: "sqlite", sql: twice, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
+    assert.deepEqual((await query.run(db, { q: "bob" })).map((r) => (r as { id: number }).id), [2]);
     const file = join(root, "search.sql");
     writeFileSync(file, twice);
-    await assert.rejects(sqlModule(file, twice), /search\.sql: The parameter :q appears more than once/);
+    assert.match((await sqlModule(file, twice)).code, /order: \["q","q"\]/);
+    // Byte offsets, as the content mapper hands them to the type check: the use that differs.
+    const differs = "select id, name from users\nwhere id = :q or name = :q";
+    const refused = await session.analyze(differs);
+    assert.ok(refused.ok);
+    assert.deepEqual(refused.analysis.diagnostics.map((d) => [d.code, d.start, d.length]), [[3, differs.lastIndexOf(":q"), 2]]);
+    assert.match(refused.analysis.diagnostics[0]!.message, /^The parameter :q is .+ here and .+ at its first use: cast each use to one type/);
+    writeFileSync(file, differs);
+    await assert.rejects(sqlModule(file, differs), /search\.sql:2:\d+: The parameter :q is /);
     // SQLite's own forms and its numbered placeholder are names too; a bare ? never repeats.
     for (const sql of ["select id from users where name = @q or name = @q", "select id from users where id = ?1 or id = ?1", "select id from users where id = ? or id = ?1"]) {
-      const refused = await session.analyze(sql);
-      assert.ok(refused.ok);
-      assert.deepEqual(refused.analysis.diagnostics.map((d) => d.code), [3], sql);
+      const repeated = await session.analyze(sql);
+      assert.ok(repeated.ok);
+      assert.deepEqual(repeated.analysis.diagnostics, [], sql);
+      assert.equal(repeated.analysis.params.length, 1, sql);
     }
     const bare = await session.analyze("select id from users where id = ? or id = ?");
     assert.ok(bare.ok);
@@ -847,7 +923,30 @@ test("a parameter written twice is an error at each later use, which the type ch
     const { code } = await sqlModule(file, once);
     assert.match(code, /export const params = \["q"\];/);
   } finally {
+    db.close();
     for (const session of Session.opened()) await session.close();
+  }
+});
+
+test("on MySQL, a parameter written more than once is a ? at each use, each bound with its value, and its uses must agree", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_repeated", "create table users (id int primary key, name varchar(20) not null, nick varchar(20)); insert into users values (1, 'ada', 'countess'), (2, 'bob', null)");
+  const root = mkdtempSync(join(tmpdir(), "reylo-repeated-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  const env = { DATABASE_URL: own.url };
+  const sql = "select id from users where name = :q or nick = :q";
+  try {
+    const outcome = await analyze(root, env, sql);
+    assert.ok(outcome.ok);
+    assert.deepEqual(outcome.analysis.diagnostics, []);
+    const { params, rewritten } = outcome.analysis;
+    assert.deepEqual([params.map((p) => p.name), rewritten.order], [["q"], ["q", "q"]]);
+    const query = defineQuery({ dialect: "mysql", sql, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
+    assert.deepEqual((await query.run(own.db, { q: "countess" })).map((r) => (r as { id: number }).id), [1]);
+    const differs = await analyze(root, env, "select id from users where id = :q or name = :q");
+    assert.ok(differs.ok);
+    assert.deepEqual(differs.analysis.diagnostics.map((d) => d.code), [3]);
+  } finally {
+    await own.drop();
   }
 });
 
@@ -1455,7 +1554,7 @@ test("the type check names the dialect of the project a kept session recovers to
     const after = await transform();
     assert.deepEqual(after.diagnostics.map((d) => d.code), [5]);
     assert.match(after.text, /QueryError<"mysql">/);
-    assert.match(after.text, /"many", "mysql", QueryError>/);
+    assert.match(after.text, /Cardinality, "mysql", QueryError>/);
   } finally {
     await mapper.closeProject!({ projectHandle });
     await server.close();

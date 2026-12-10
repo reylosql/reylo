@@ -1,0 +1,4 @@
+bare_outer_column.sql: many () -> { x: varchar(≤10)?, c: bigint }
+outer_only_column.sql: many () -> { x: varchar(≤10)?, c: bigint }
+rows_passed.sql: many () -> { x: varchar(≤10)? }
+scalar_outer.sql: many () -> { x: varchar? }

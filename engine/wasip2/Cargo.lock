@@ -1272,6 +1272,16 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
@@ -1386,8 +1396,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "reylo-build"
+version = "0.11.1"
+dependencies = [
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "reylo-engine-core",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "reylo-engine"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deno_task_shell",
  "mysql_async",
@@ -1411,11 +1433,11 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-build"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "reylo-engine-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "libc",
  "reylo-engine-build",
@@ -1427,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-mysql"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -1438,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-postgres"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "reylo-engine-build",
  "reylo-engine-core",
@@ -1449,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-engine-sqlite"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "cc",
  "reylo-engine-build",
@@ -1463,6 +1485,7 @@ dependencies = [
 name = "reylo-engine-wasip2"
 version = "0.0.0"
 dependencies = [
+ "reylo-build",
  "reylo-engine",
  "reylo-engine-build",
  "serde_json",
@@ -1472,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "reylo-sql"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "reylo-engine-build",
  "serde",
@@ -2590,7 +2613,7 @@ dependencies = [
  "anyhow",
  "heck",
  "indexmap",
- "prettyplease",
+ "prettyplease 0.3.0",
  "syn 3.0.9",
  "wasm-metadata",
  "wit-bindgen-core",
@@ -2605,7 +2628,7 @@ checksum = "16a008a0d6b4840677326beb4edbeb210a2f1b7d0183fb7cc33f466b90fd7fb6"
 dependencies = [
  "anyhow",
  "macro-string",
- "prettyplease",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "syn 3.0.9",

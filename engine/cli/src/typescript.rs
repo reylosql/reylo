@@ -45,7 +45,7 @@ impl Printed {
 pub fn printed(analysis: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> Printed {
     let types = module_types(analysis, dialect, codecs, allow_nested_arrays && dialect == Dialect::Postgres);
     Printed {
-        params: (types.params != "Record<never, never>").then(|| format_type(&types.params, WIDTH)),
+        params: (types.params != NO_PARAMS).then(|| format_type(&types.params, WIDTH)),
         returns: format_type(&if types.analyzed { result_type(&types.row, &types.cardinality) } else { "unknown".to_string() }, WIDTH),
     }
 }
@@ -1111,8 +1111,14 @@ fn object_type(fields: &[(String, Option<&str>)]) -> String {
     format!("{{\n{}\n}}", lines.join("\n"))
 }
 
-/// The diagnostic code of a statement the database refused (src/engine-core.ts, `DIAGNOSTIC.refused`).
-const REFUSED: u64 = 6;
+/// The parameters of a statement that takes none: an object with no keys (src/query-module.ts,
+/// `NO_PARAMS`).
+const NO_PARAMS: &str = "Record<string, never>";
+
+/// The codes of the diagnostics that leave a statement untyped, which the engine gives with its bare
+/// analysis: its placeholders unread, mixed or repeated, SQLite's schema unread, the database's
+/// refusal, and a statement a typed file cannot hold (src/engine-core.ts, `UNTYPED_CODES`).
+const UNTYPED: [u64; 6] = [1, 2, 3, 5, 6, 10];
 
 fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_arrays: bool) -> ModuleTypes {
     let empty = Map::new();
@@ -1130,7 +1136,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
         other => other,
     }
     .to_string();
-    let refused = items(&written["diagnostics"]).iter().any(|d| d["code"].as_u64() == Some(REFUSED));
+    let refused = items(&written["diagnostics"]).iter().any(|d| d["code"].as_u64().is_some_and(|code| UNTYPED.contains(&code)));
     if refused || dialect == Dialect::Postgres && written.get("kind").is_none_or(Value::is_null) {
         return ModuleTypes { params: "unknown".into(), row: "unknown".into(), cardinality, analyzed: false };
     }
@@ -1169,7 +1175,7 @@ fn module_types(written: &Value, dialect: Dialect, codecs: &Value, allow_nested_
     } else {
         object_type(&column_types)
     };
-    ModuleTypes { params: if param_types.is_empty() { "Record<never, never>".into() } else { object_type(&param_types) }, row, cardinality, analyzed: true }
+    ModuleTypes { params: if param_types.is_empty() { NO_PARAMS.into() } else { object_type(&param_types) }, row, cardinality, analyzed: true }
 }
 
 fn with_type(slot: &Value, ty: Value) -> Value {

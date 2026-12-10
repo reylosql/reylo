@@ -2222,7 +2222,7 @@ test("postgres: Slonik, through a tag from its own createSqlTag that passes ever
   // A query defined by hand, with no kinds: each column by its type's oid.
   assert.deepEqual(await execute(client([{ at: "2026-10-23 05:34:56.123456-07" }], [{ name: "at", dataTypeId: 1184 }]), { dialect: "postgres", sql: "select at from t", params: [] }), [{ at: "2026-10-23T12:34:56.123456Z" }]);
   // A parameter used twice would be two parameters to Slonik's tag.
-  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag binds each use on its own/);
+  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag assigns each value its own \$n placeholder/);
   // A value the driver converted anyway (a custom driverFactory ignores the query's parsers).
   await assert.rejects(() => execute(client([{ ...row, n: 12345678901234567000 }], fields), q, { id: 1, raw: Uint8Array.of(1) }) as Promise<unknown>, /Column "n" reached Reylo already converted by Slonik's driver \(number\)/);
   // An interceptor that rewrites rows, on a pool or a transaction, is refused before anything runs.
@@ -2590,10 +2590,13 @@ test("a query's source names its file, and Reylo's own errors about the query st
 
 // A SQLite-backed Durable Object's ctx.storage.sql, as workerd's answers
 // (lab/driver-matrix/probes/durable-object.mjs): exec() runs at once and returns a cursor; a BigInt
-// binding throws; an INTEGER comes back as a number, rounded past 2^53; a BLOB as an ArrayBuffer.
+// binding throws; an INTEGER comes back as a number, rounded past 2^53; a BLOB as an ArrayBuffer;
+// a statement with only comments after its `;` is refused as an empty one.
 function durableObjectSql(db: DatabaseSync) {
   return {
     exec(sql: string, ...bindings: unknown[]) {
+      const tail = sql.slice(sql.lastIndexOf(";") + 1);
+      if (tail.trim() !== "" && tail.replace(/--[^\n]*|\/\*[\s\S]*?(\*\/|$)/g, "").trim() === "") throw new Error("SQL code did not contain a statement.");
       if (bindings.some((b) => typeof b === "bigint")) throw new TypeError("Cannot convert a BigInt value to a number");
       const st = db.prepare(sql);
       st.setReadBigInts(true);
@@ -2636,6 +2639,14 @@ test("a Durable Object's ctx.storage.sql: runSync and run take it, its values gi
   assert.deepEqual(select.runSync(sql, second), { n: 6, big: 7n, data: new Uint8Array([3]), flag: false, doc: [] });
   // A BigInt past 2^53 anywhere else is refused before it reaches exec().
   assert.throws(() => insert.runSync(sql, { n: 2n ** 53n, big: 1n, data: new Uint8Array(), flag: true, doc: "1" }), /^TypeError: A Durable Object's SQL storage binds no BigInt, and 9007199254740992 is past 2\^53 - 1/);
+  // A comment after the statement's `;`, which the storage refuses as an empty statement, is left out.
+  const noted = defineQuery<{ id: number }, unknown, "one", "sqlite">({
+    dialect: "sqlite",
+    ...handWritten("select n from items where id = :id; -- the first", "sqlite"),
+    cardinality: "one",
+    columns: [["n", "int"]],
+  });
+  assert.deepEqual(noted.runSync(sql, second), { n: 6 });
   // A write without returning gives no rows.
   const touch = defineQuery<{}, unknown, "none", "sqlite">({ dialect: "sqlite", sql: "update items set n = n + 1", params: [], cardinality: "none" });
   assert.equal(touch.runSync(sql), undefined);

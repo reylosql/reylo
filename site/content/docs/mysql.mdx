@@ -764,7 +764,7 @@ await db.transaction(async (trx) => {
 
 An abort with `{ signal }` also stops waiting for a connection from Knex's pool.
 
-### Effect
+### Effect [preview]
 
 Run a query inside an Effect with `effect(query, params)` from `reylo/effect` and `@effect/sql-mysql2`. It reads the `SqlClient` from context, and runs on the active transaction inside `sql.withTransaction()`:
 

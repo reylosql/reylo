@@ -192,7 +192,11 @@ fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, ahea
         NodeEnum::SelectStmt(s) => s.window_clause.clone(),
         _ => Vec::new(),
     };
-    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust) };
+    let untested = match top {
+        NodeEnum::SelectStmt(s) if crate::infer::untested(s, trust, Some(&Level::of(&from, &withs[0], columns))) => std::iter::once(0).collect(),
+        _ => std::collections::HashSet::new(),
+    };
+    let mut builder = Builder { stack: vec![(0, from, filter)], dialect, trust, columns, withs, rows: Rows::of(top), ahead, next_ctx: 0, drafts: Vec::new(), overflowed: false, grouped, groups: group.into_iter().map(|g| (0, g)).collect(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, windows, fields, lockstep: crate::infer::targets_lockstep(top, &targets, dialect, trust), untested, window_filters: std::collections::HashSet::new(), entered_tested: std::collections::HashSet::new(), from_items: std::collections::HashSet::new(), own_aggregates: 0 };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -454,6 +458,23 @@ struct Builder<'a> {
     /// which the server runs in step: a shorter one is NULL in the rows a longer one goes on for,
     /// which a probe of one of them alone never shows ([`crate::infer::targets_lockstep`]).
     lockstep: bool,
+    /// The contexts of a SELECT that may return a row its WHERE never passed
+    /// ([`crate::infer::untested`]): their WHERE filters only the probes of what they read inside
+    /// their aggregates.
+    untested: std::collections::HashSet<usize>,
+    /// The contexts of a window's FILTER in an untested one, whose condition is the FILTER alone,
+    /// which every row the window reads passed.
+    window_filters: std::collections::HashSet<usize>,
+    /// The contexts of nested SELECTs entered where the context around read rows that passed its
+    /// WHERE and inner joins' ON ([`Builder::tested`]).
+    entered_tested: std::collections::HashSet<usize>,
+    /// The contexts of subqueries in a FROM, where no aggregate is the query's whose FROM holds
+    /// them ([`Builder::owns`]).
+    from_items: std::collections::HashSet<usize>,
+    /// How many of its context's own aggregates the walk stands in, windows left out: a window's
+    /// argument is read in the rows the group gives, which the WHERE of an untested context never
+    /// tested.
+    own_aggregates: usize,
 }
 
 /// A target of a LATERAL subquery that builds JSON ([`Builder::lateral_target`]).
@@ -487,6 +508,8 @@ struct Draft {
     /// Whether the probe reads its FROM with every enclosing one already, for a bare name the
     /// FROM alone would read as something else ([`Builder::renamed_in_probe`]).
     widened: bool,
+    /// Whether its rows passed the context's WHERE and inner joins' ON ([`Builder::tested`]).
+    tested: bool,
     items: Vec<Node>,
 }
 
@@ -696,11 +719,14 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
+                self.enter(select, &Level::of(&select.from_clause, &withs, self.columns));
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
+                let own_aggregates = std::mem::take(&mut self.own_aggregates);
                 let items = self.walk(&inner);
+                self.own_aggregates = own_aggregates;
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
@@ -726,13 +752,16 @@ impl Builder<'_> {
                 if let Some(group) = self.subquery_group(select, &inner, &level) {
                     self.groups.insert(self.next_ctx, group);
                 }
+                self.enter(select, &level);
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
+                let own_aggregates = std::mem::take(&mut self.own_aggregates);
                 let shape = self.walk(&inner);
+                self.own_aggregates = own_aggregates;
                 self.in_aggregate = in_aggregate;
                 self.rows = rows;
                 self.withs.pop();
@@ -775,11 +804,14 @@ impl Builder<'_> {
                 let Some(inner) = single_target(select).and_then(|rt| rt.val.clone()) else { return Shape::Unknown };
                 let withs = self.withs.last().cloned().unwrap_or_default().with(select.with_clause.as_ref(), self.columns);
                 self.next_ctx += 1;
+                self.enter(select, &Level::of(&select.from_clause, &withs, self.columns));
                 self.stack.push((self.next_ctx, select.from_clause.clone(), None));
                 self.withs.push(withs);
                 let rows = self.rows.take();
                 self.rows = rows.as_ref().map(|r| r.under(&select.from_clause));
+                let own_aggregates = std::mem::take(&mut self.own_aggregates);
                 let items = self.walk(&inner);
+                self.own_aggregates = own_aggregates;
                 self.rows = rows;
                 self.withs.pop();
                 self.stack.pop();
@@ -809,18 +841,29 @@ impl Builder<'_> {
         // Only rows its FILTER passes reach an aggregate: its argument is read in a
         // context of its own whose probe filters by it too, so `FILTER (WHERE p.id IS
         // NOT NULL)` over a LEFT JOIN reads `p` as a row that exists.
+        let own = usize::from(f.over.is_none() && self.owns(f));
         let Some(filter) = f.agg_filter.as_deref() else {
             self.in_aggregate += 1;
+            self.own_aggregates += own;
             let items = self.walk(&f.args[0]);
+            self.own_aggregates -= own;
             self.in_aggregate -= 1;
             return Shape::Array { items: Box::new(items), non_null, distinct: f.agg_distinct };
         };
-        let (_, from, outer) = self.stack[self.stack.len() - 1].clone();
+        let (ctx, from, outer) = self.stack[self.stack.len() - 1].clone();
+        // A window's rows never passed an untested context's WHERE, only its own FILTER.
+        let outer = outer.filter(|_| own == 1 || !self.untested.contains(&ctx));
         let both = match outer {
             Some(outer) => and(outer, filter.clone()),
             None => filter.clone(),
         };
         self.next_ctx += 1;
+        // A window's FILTER context reads the untested context's rows, as the window does, with
+        // its FILTER alone to narrow them.
+        if own == 0 && self.untested.contains(&ctx) {
+            self.untested.insert(self.next_ctx);
+            self.window_filters.insert(self.next_ctx);
+        }
         self.stack.push((self.next_ctx, from, Some(both)));
         self.withs.push(self.withs.last().cloned().unwrap_or_default());
         let items = self.walk(&f.args[0]);
@@ -920,13 +963,18 @@ impl Builder<'_> {
             self.stack[parent].1 = left;
         }
         self.next_ctx += 1;
+        self.from_items.insert(self.next_ctx);
+        self.enter(&l.body, &Level::of(&l.body.from_clause, &withs, self.columns));
         self.stack.push((self.next_ctx, l.body.from_clause.clone(), l.body.where_clause.as_deref().cloned()));
         self.withs.push(withs);
         let rows = self.rows.take();
         // The subquery's rows are its own, which no grouping set of the statement's nulls.
         let (grouping_sets, under_aggregate) = (self.grouping_sets, self.under_aggregate);
         self.grouping_sets = false;
+        // The subquery is a query of its own, whose rows no aggregate around it reads.
+        let own_aggregates = std::mem::take(&mut self.own_aggregates);
         let shape = self.walk(&l.target);
+        self.own_aggregates = own_aggregates;
         self.grouping_sets = grouping_sets;
         self.under_aggregate = under_aggregate;
         self.rows = rows;
@@ -1009,7 +1057,8 @@ impl Builder<'_> {
         // stays beside the arguments.
         let grouped = self.outside_aggregates() && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
         let ctx = self.stack[self.stack.len() - 1].0;
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.row.is_none() && d.grouped == grouped && d.widened == widened) {
+        let tested = self.tested();
+        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.row.is_none() && d.grouped == grouped && d.widened == widened && d.tested == tested) {
             Some(i) => i,
             None => match self.draft(None) {
                 Some(i) => {
@@ -1149,6 +1198,37 @@ impl Builder<'_> {
         Shape::Row { probe }
     }
 
+    /// Marks the context a nested SELECT opens, numbered `next_ctx`, untested where it may
+    /// return a row its WHERE never passed ([`crate::infer::untested`]).
+    /// Whether a call where the walk stands is an aggregate of the context's own query, for
+    /// certain. Postgres refuses an aggregate in a query's FROM item that is that query's, so a
+    /// query around may own it only where the walk went down from it through an expression, not
+    /// a FROM item: with none such, it is this query's; else [`Level::surely_owns`] says.
+    fn owns(&self, f: &protobuf::FuncCall) -> bool {
+        let depth = self.stack.len() - 1;
+        if (0..depth).all(|k| self.from_items.contains(&self.stack[k + 1].0)) {
+            return true;
+        }
+        let mut levels: Vec<Level> = self.stack.iter().zip(&self.withs).map(|((_, from, _), withs)| Level::of(from, withs, self.columns)).collect();
+        let Some(level) = levels.pop() else { return false };
+        serde_json::to_value(f).is_ok_and(|call| level.surely_owns(&call, &levels))
+    }
+
+    fn enter(&mut self, select: &SelectStmt, level: &Level) {
+        if crate::infer::untested(select, self.trust, Some(level)) {
+            self.untested.insert(self.next_ctx);
+        }
+        if self.tested() {
+            self.entered_tested.insert(self.next_ctx);
+        }
+    }
+
+    /// Whether what the walk reads where it stands is read over rows that passed the context's
+    /// WHERE and its inner joins' ON: anywhere but outside the own aggregates of an untested one.
+    fn tested(&self) -> bool {
+        self.own_aggregates > 0 || !self.untested.contains(&self.stack[self.stack.len() - 1].0)
+    }
+
     fn draft(&mut self, row: Option<String>) -> Option<usize> {
         if self.drafts.len() >= MAX_PROBES {
             self.overflowed = true;
@@ -1156,25 +1236,40 @@ impl Builder<'_> {
         }
         let depth = self.stack.len() - 1;
         let (ctx, from, filter) = self.stack[depth].clone();
+        let tested = self.tested();
+        let filter = filter.filter(|_| tested || self.window_filters.contains(&ctx));
         // The FROMs around come first, outermost first, and each subquery of one inside the top
         // statement's is LATERAL: one may read a query around it (`(SELECT … FROM (SELECT … WHERE
         // c.post_id = p.id) c)`), which in the probe is an item left of it. An aggregate's FILTER
         // reads its FROM again, which is no FROM around it.
         let mut wider: Vec<Node> = Vec::new();
-        for (d, (_, around, _)) in self.stack[..depth].iter().enumerate() {
+        for (d, (around_ctx, around, _)) in self.stack[..depth].iter().enumerate() {
             if *around != from {
-                wider.extend(around.iter().cloned().map(|item| if d == 0 { item } else { lateral_item(item) }));
+                // An untested context around reads its inner joins as LEFT ones here too, unless the
+                // query inside it stands inside its aggregates, reading rows that passed them.
+                let untested = self.untested.contains(around_ctx) && !self.entered_tested.contains(&self.stack[d + 1].0);
+                wider.extend(around.iter().cloned().map(|item| if untested { untested_joins(item) } else { item }).map(|item| if d == 0 { item } else { lateral_item(item) }));
             }
         }
         // Wrapped, the FROM keeps its subqueries as they are: one made LATERAL there would read an
         // item beside it before a query around it.
         let inner = (depth > 0 && !wider.is_empty() && from.iter().any(correlated_on)).then_some(wider.len());
         wider.extend(from.iter().cloned().map(|item| if depth == 0 || inner.is_some() { item } else { lateral_item(item) }));
+        // Outside an untested context's aggregates its inner joins are read as LEFT joins, whose ON
+        // narrows nothing: no column of the FROM is read there but a grouping set's, which may be
+        // NULL anyway.
+        let from = if tested { from } else { from.into_iter().map(untested_joins).collect() };
+        if !tested {
+            let at = wider.len() - from.len();
+            for item in &mut wider[at..] {
+                *item = untested_joins(std::mem::take(item));
+            }
+        }
         // A subquery with no `FROM` of its own only ever resolves against the enclosing one.
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        self.drafts.push(Draft { ctx, row, from, filter, wider, inner, grouped: false, widened: false, items: Vec::new() });
+        self.drafts.push(Draft { ctx, row, from, filter, wider, inner, grouped: false, widened: false, tested, items: Vec::new() });
         Some(self.drafts.len() - 1)
     }
 }
@@ -1969,6 +2064,23 @@ fn display_path(path: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // Parse-tree helpers
 // ---------------------------------------------------------------------------------------------
+
+/// A FROM item with every inner join in it that tests a condition, an ON, a USING or a NATURAL
+/// one, read as a LEFT join, so that the condition narrows nothing on the side it keeps. Each
+/// subquery is a query of its own, and keeps its joins.
+fn untested_joins(mut node: Node) -> Node {
+    if let Some(NodeEnum::JoinExpr(j)) = node.node.as_mut() {
+        if j.jointype == protobuf::JoinType::JoinInner as i32 && (j.quals.is_some() || !j.using_clause.is_empty() || j.is_natural) {
+            j.jointype = protobuf::JoinType::JoinLeft as i32;
+        }
+        for side in [&mut j.larg, &mut j.rarg] {
+            if let Some(n) = side.take() {
+                *side = Some(Box::new(untested_joins(*n)));
+            }
+        }
+    }
+    node
+}
 
 /// `from` with each outer join that may null `alias`'s row made one that keeps the row: a LEFT
 /// JOIN with the alias on its right side, or a RIGHT JOIN with it on its left, an inner one, and a

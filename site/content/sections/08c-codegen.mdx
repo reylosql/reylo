@@ -34,6 +34,12 @@ const user = await getUser.run(db, { id: 1 });
 
 The file needs no TypeScript 7.1, content mapper, bundler plugin or preload. It includes only the drivers declared in its package or elsewhere in its workspace, or listed in [`js.drivers`](/docs/configuration#jsdrivers). Generate it again when your drivers change.
 
+Directory walks and globs skip `node_modules`, git-ignored paths, and your `reylo/` folder. Pass `--url` to type queries against another database instead of the project's default:
+
+```sh
+npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts --url "$STAGING_DATABASE_URL"
+```
+
 ### Types
 
 Each export's parameter and row types are on its name:
@@ -64,7 +70,7 @@ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts && git
 
 An edited query runs its old SQL until the file is written again.
 
-### Custom generators
+### Custom generators [preview]
 
 Configure your own generators under [`generators`](/docs/configuration#generators) in `.reylo.yaml` and run them with `reylo generate`:
 

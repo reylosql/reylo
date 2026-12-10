@@ -77,6 +77,7 @@ pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<name>] [<file.s
                       -- <command> [<args>...]
        reylo generate <typescript | rust-sqlx>
                       [<file.sql | directory | 'glob'> ...] --out <file>
+                      [--url <url>]
 
 Runs generators configured under `generators:` in .reylo.yaml, a command passed
 after `--`, or a built-in generator.
@@ -642,6 +643,22 @@ fn generate_command(args: &[String]) -> i32 {
             }
         } else if let Some(file) = arg.strip_prefix("--out=") {
             builder = builder.out(file);
+        } else if arg == "--url" || arg.starts_with("--url=") {
+            let url = match arg.strip_prefix("--url=") {
+                Some(url) => Some(url.to_string()),
+                None => rest.next().cloned(),
+            };
+            match url.filter(|u| !u.is_empty() && !u.starts_with('-')).map(|u| named_url(&u)) {
+                Some(Ok(url)) => builder = builder.url(url),
+                Some(Err(why)) => {
+                    eprintln!("reylo generate: {why} (reylo generate --help)");
+                    return 2;
+                }
+                None => {
+                    eprintln!("reylo generate: --url takes a database URL (reylo generate --help)");
+                    return 2;
+                }
+            }
         } else if arg.starts_with('-') {
             eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
             return 2;
@@ -672,6 +689,20 @@ fn generate_command(args: &[String]) -> i32 {
     }
 }
 
+/// The database `--url` names, as the generator reads it: a relative SQLite path in it is the
+/// shell's, from the working directory, as `reylo analyze --url` reads one, so it is written out in
+/// full, which no project's root then moves.
+fn named_url(url: &str) -> Result<String, String> {
+    match project::dialect_of(url) {
+        None => return Err(format!("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs, not {url:?}")),
+        Some(reylo_engine_core::dialect::Dialect::Sqlite) => {}
+        Some(_) => return Ok(url.to_string()),
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
+    let path = project::sqlite_path(url, &cwd).map_err(|why| format!("--url {url} is no SQLite file Reylo reads: {why}"))?;
+    Ok(if path == ":memory:" { url.to_string() } else { reylo_engine_core::url::sqlite_url(&path, reylo_engine_core::url::query(url)) })
+}
+
 fn run_command(args: &[String]) -> Result<i32, String> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{RUN_USAGE}");
@@ -689,7 +720,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     let mut items: Vec<(String, String)> = parsed.rest.iter().map(|sql| (if sql.chars().count() > 60 { format!("{}…", sql.chars().take(57).collect::<String>()) } else { sql.clone() }, sql.clone())).collect();
     for f in &parsed.files {
         let sql = std::fs::read_to_string(Path::new(f)).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no file {f}") } else { format!("can't read {f}: {}", e.kind()) })?;
-        items.push((f.clone(), sql));
+        items.push((f.clone(), analyze::unmarked(sql)));
     }
     if items.is_empty() {
         println!("{RUN_USAGE}");
@@ -727,10 +758,32 @@ fn engine_command(args: &[String]) -> i32 {
     0
 }
 
+/// Has a write to standard output that finds its reader gone end the process with 0. A reader may
+/// stop early (`reylo analyze src | head`, a pager that quits), which closes the pipe, and `print!`
+/// panics on the next write, which aborts the process with a message about a broken pipe. Every
+/// command prints with `print!`, the migrations' included, so the panic is the one place to catch
+/// it; any other failed write still panics.
+fn exit_when_stdout_closes() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload_as_str().is_some_and(reader_gone) {
+            std::process::exit(0);
+        }
+        before(info);
+    }));
+}
+
+/// Whether a panic's message is `print!`'s own on a pipe whose reader closed: `EPIPE` on Unix, and
+/// on Windows `ERROR_BROKEN_PIPE` (109) or `ERROR_NO_DATA` (232), which Rust reads as the same kind.
+fn reader_gone(message: &str) -> bool {
+    message.strip_prefix("failed printing to stdout: ").is_some_and(|why| why.starts_with("Broken pipe") || why.contains("(os error 109)") || why.contains("(os error 232)"))
+}
+
 /// Runs the `reylo` command on the process's arguments, and exits with its status. In a Rust
 /// project whose `Cargo.lock` locks another version of the `reylo` crate, it runs that version's
 /// binary instead (`matched`).
 pub fn main() {
+    exit_when_stdout_closes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = matched::elsewhere(&args) {
         std::process::exit(code);
@@ -739,7 +792,17 @@ pub fn main() {
     // A spinner repaints its line on stderr, so it needs a terminal there that can, and none at all
     // where stdout goes elsewhere: a redirect or a pipe takes the output alone, as it always was.
     reylo_migrate::terminal::set_spinner(std::io::stdout().is_terminal() && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"));
-    let code = match args.first().map(String::as_str) {
+    // Every command runs on the engine's stack: what a command does with an analysis (its
+    // descriptor, the JSON, the TypeScript and Rust it prints, the drop of it) walks the types as
+    // deep as the statement nests, as the engine's own passes do, and the main thread has 1 MiB of
+    // stack on Windows.
+    let code = reylo_engine_core::stack::host(|| command(&args));
+    std::process::exit(code);
+}
+
+/// The command `args` names, run, and its exit status.
+fn command(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             println!("{}", painted_usage("reylo"));
             0
@@ -773,8 +836,7 @@ pub fn main() {
             eprintln!("reylo: unknown command {other}\n\n{USAGE}");
             2
         }
-    };
-    std::process::exit(code);
+    }
 }
 
 #[cfg(test)]
@@ -788,6 +850,16 @@ mod tests {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }
         }
+    }
+
+    #[test]
+    fn a_named_url_is_checked_and_a_relative_sqlite_path_read_from_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(super::named_url("file:x.db").unwrap(), format!("sqlite:{}", cwd.join("x.db").display()));
+        // The URL's options go with it, which the type check passes to SQLite.
+        assert_eq!(super::named_url("file:x.db?immutable=1").unwrap(), format!("sqlite:{}?immutable=1", cwd.join("x.db").display()));
+        assert_eq!(super::named_url("postgres://h/db").unwrap(), "postgres://h/db");
+        assert!(super::named_url("redis://x").is_err());
     }
 
     #[test]

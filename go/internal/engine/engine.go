@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ import (
 
 // Version is the reylo release this module runs, which is reylo's own version: scripts/build.ts
 // refuses a checkout where it differs from package.json's.
-const Version = "0.11.0"
+const Version = "0.11.1"
 
 const releases = "https://github.com/reylosql/reylo/releases/download"
 
@@ -117,6 +118,29 @@ func Run(args []string) (int, error) {
 		return 0, err
 	}
 	return 0, nil
+}
+
+// Call answers one request of the engine's core, as `reylo engine <dialect> call` reads it from
+// standard input, such as {"op": "config", "text": …}, which reads a project file as every other
+// part of Reylo does. It returns the answer's JSON.
+func Call(dialect string, request any) ([]byte, error) {
+	bin, err := Path()
+	if err != nil {
+		return nil, err
+	}
+	in, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	cmd := command(bin, "engine", dialect, "call")
+	cmd.Stdin = bytes.NewReader(in)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("reylo engine %s call: %w: %s", dialect, err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
 }
 
 // Analyze runs `reylo analyze --format json` on files and returns its standard output, one

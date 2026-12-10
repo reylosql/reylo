@@ -111,7 +111,7 @@ jobs:
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false
+          postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false
           while read -r file; do
             case "$file" in
               engine/postgres/*) postgres=true ;;
@@ -122,6 +122,8 @@ jobs:
               engine/cli/*) binary=true ;;
               # The migrations, which the Rust crate's reylo::migrate!() runs from an app too.
               engine/migrate/*) binary=true rust=true migrate=true ;;
+              # The Rust crate's types, which the playground's engine prints too (its `rust` export).
+              rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/*) rust=true binary=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
@@ -144,8 +146,8 @@ jobs:
           else
             { echo engine=true; echo "tests=$tests"; echo "engine_parts=$parts"; echo "shards=[${shards#,}]"; } >> "$GITHUB_OUTPUT"
           fi
-          # The playground's engine is Postgres's alone, and the Postgres 19 job runs Postgres's engine and the migrations.
-          echo "playground=$postgres" >> "$GITHUB_OUTPUT"
+          # The playground's engine is Postgres's alone, with the Rust crate's types, and the Postgres 19 job runs Postgres's engine and the migrations.
+          if $postgres || $playground; then echo playground=true; else echo playground=false; fi >> "$GITHUB_OUTPUT"
           if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi >> "$GITHUB_OUTPUT"
 
   # The `reylo` binary the loader's tests run (REYLO_ENGINE_PATH), built once per run from this commit's

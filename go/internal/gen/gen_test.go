@@ -1,9 +1,11 @@
 package gen
 
 import (
+	"encoding/json"
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -187,5 +189,93 @@ func TestPackageFiles(t *testing.T) {
 	has("db.go")
 	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 0 {
 		t.Fatalf("a directory with nothing of reylo's: %+v %v", dirs, err)
+	}
+}
+
+// TestReyloDirectory leaves a project's Reylo directory out of a search, as every search of Reylo's
+// does, held to the cases of rust/reylo-build/src/file-cases.json that name one: each directory a
+// case names is read as <dir>/..., since a directory alone names one package here.
+func TestReyloDirectory(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join("..", "..", "..", "rust", "reylo-build", "src", "file-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Tree  []string          `json:"tree"`
+		Texts map[string]string `json:"texts"`
+		Cases []struct {
+			Case  string   `json:"case"`
+			Paths []string `json:"paths"`
+			Files []string `json:"files"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(text, &spec); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	for _, f := range spec.Tree {
+		p := filepath.Join(root, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(spec.Texts[f]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	t.Setenv("REYLO_CONFIG", "")
+	ran := 0
+	for _, c := range spec.Cases {
+		// The cases of the Reylo directory: those that read a tree holding a reylo directory.
+		top, _, _ := strings.Cut(c.Paths[0], "/")
+		if strings.ContainsAny(strings.Join(c.Paths, ""), "*?[") || !slices.ContainsFunc(spec.Tree, func(f string) bool { return strings.HasPrefix(f, top+"/") && strings.Contains(f, "/reylo/") }) {
+			continue
+		}
+		ran++
+		var args []string
+		for _, p := range c.Paths {
+			args = append(args, p+"/...")
+		}
+		dirs, err := inputs(args)
+		if err != nil {
+			t.Errorf("%s: %v", c.Case, err)
+			continue
+		}
+		var got []string
+		for _, d := range dirs {
+			for _, f := range d.files {
+				got = append(got, filepath.ToSlash(f))
+			}
+		}
+		sort.Strings(got)
+		if strings.Join(got, " ") != strings.Join(c.Files, " ") {
+			t.Errorf("%s: read %v, want %v", c.Case, got, c.Files)
+		}
+	}
+	if ran < 9 {
+		t.Errorf("ran %d of the Reylo directory's cases", ran)
+	}
+}
+
+// TestReyloConfig finds the project REYLO_CONFIG names, from the working directory, for every directory.
+func TestReyloConfig(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{"app/db/migrations/1.sql", "app/q/get.sql", "conf/project.yaml"} {
+		p := filepath.Join(root, filepath.FromSlash(f))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("dir: ../app/db\n"), 0o644)
+	}
+	t.Chdir(root)
+	t.Setenv("REYLO_CONFIG", "conf/project.yaml")
+	dirs, err := inputs([]string{"app/..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range dirs {
+		got = append(got, d.files...)
+	}
+	if strings.Join(got, " ") != filepath.FromSlash("app/q/get.sql") {
+		t.Errorf("read %v", got)
 	}
 }

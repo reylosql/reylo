@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { anyEngine, DIAGNOSTIC, engine, reason, MissingEngine, REYLO_VERSION, Unreachable, type Analysis, type Engine, type Lexed, type Schema } from "./engine.ts";
-import { packageDir, resolveProject, sqlitePath, type Dialect, type ResolvedProject } from "./project.ts";
+import { packageDir, resolveProject, sqlitePath, sqliteTarget, type Dialect, type ResolvedProject } from "./project.ts";
 import { NotMysql, refusedLogin } from "./connection.ts";
 import { keptError } from "./server-errors.ts";
 import { NotPrepared, openProjectDrivers, placeRefusal, projectDriverVersions, type SqliteDriver } from "./sqlite-drivers.ts";
@@ -84,10 +84,10 @@ const sessions = new Map<string, Session>();
 
 /**
  * The project a directory belongs to, its file read by the engine's core, and the engine of its own
- * database, or why that cannot be run.
+ * database (or of the one `url` names in its place), or why that cannot be run.
  */
-async function openProject(dir: string, env: Record<string, string | undefined>): Promise<{ project: ResolvedProject; engine: Engine | MissingEngine }> {
-  const project = resolveProject(await anyEngine(), dir, env);
+async function openProject(dir: string, env: Record<string, string | undefined>, url?: string): Promise<{ project: ResolvedProject; engine: Engine | MissingEngine }> {
+  const project = resolveProject(await anyEngine(), dir, env, url === undefined ? {} : { url: { value: url, source: "--url" } });
   const own = await engine(project.dialect).catch((e: unknown) => (e instanceof MissingEngine ? e : new MissingEngine((e as Error).message)));
   return { project, engine: own };
 }
@@ -104,6 +104,8 @@ export class Session {
   /** Where the project was resolved from, and with what environment, for `#reread`. */
   readonly #dir: string;
   readonly #env: Record<string, string | undefined>;
+  /** The URL the caller named in place of the project's, if any. */
+  readonly #given: string | undefined;
   #io: Promise<Io> | undefined;
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
@@ -116,11 +118,12 @@ export class Session {
   /** The fingerprint and stamp read last, or the unverified value that stood in for them, which a spell offline leaves in place: the engine's answers are of that schema. */
   #known: string | undefined;
 
-  private constructor(engine: Engine | MissingEngine, project: ResolvedProject, idle: number, dir: string, env: Record<string, string | undefined>) {
+  private constructor(engine: Engine | MissingEngine, project: ResolvedProject, idle: number, dir: string, env: Record<string, string | undefined>, given?: string) {
     this.root = project.root;
     this.#idle = idle;
     this.#dir = dir;
     this.#env = env;
+    this.#given = given;
     this.#adopt(engine, project);
   }
 
@@ -139,22 +142,25 @@ export class Session {
    */
   async #reread(): Promise<void> {
     if (!this.project.error || !this.project.refreshUrl) return;
-    const { project, engine } = await openProject(this.#dir, this.#env);
+    const { project, engine } = await openProject(this.#dir, this.#env, this.#given);
     if (project.error) return;
     this.#adopt(engine, project);
     this.#schema = undefined;
   }
 
-  /** The build steps' session for the project a file or directory belongs to: one per project (and connection) and process. */
-  static async for(from: string, env: Record<string, string | undefined> = process.env): Promise<Session> {
+  /**
+   * The build steps' session for the project a file or directory belongs to: one per project (and
+   * connection) and process. `url` names a database to read in place of the project's.
+   */
+  static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string): Promise<Session> {
     // From the package's directory, so that a message names a file as the project sees it.
     const dir = packageDir(from, env);
-    const { project, engine } = await openProject(dir, env);
+    const { project, engine } = await openProject(dir, env, url);
     // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
     // cache) is part of the key, so a change to it in the project file reaches a running watch process.
     const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env)));
+    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url)));
     return session;
   }
 
@@ -195,9 +201,10 @@ export class Session {
    * fails reads that server's entry alone, since another's says nothing of the database the URL
    * asks for, and a mistyped host would otherwise build from whichever database was analyzed
    * last. A database that is a file has no server to mistake: its project built elsewhere, as in
-   * a container, names the same file at another path.
+   * a container, names the same file at another path; but a file the caller named (`--url`) is the
+   * one it asked for, so a typo in it reads no other database's entry.
    */
-  #offlineEntry(sql: string, others = !this.project.url || this.project.dialect === "sqlite"): { file: string; entry: Entry } | undefined {
+  #offlineEntry(sql: string, others = !this.project.url || (this.project.dialect === "sqlite" && this.#given === undefined)): { file: string; entry: Entry } | undefined {
     const own = this.entryFile(sql);
     const entry = readEntry(own);
     if (entry) return { file: own, entry };
@@ -634,7 +641,9 @@ export class Session {
     if (this.#engine instanceof MissingEngine) throw this.#engine;
     // The engine opens the database itself: on SQLite the file the project names, and the statement
     // is prepared on the app's own SQLite drivers too, which are the app's, not the engine's.
-    const target = dialect === "sqlite" ? sqlitePath(url, root) : url;
+    const target = dialect === "sqlite" ? sqliteTarget(url, root) : url;
+    // The app's drivers open the file by its path, the options the engine's URI carries being SQLite's.
+    const file = dialect === "sqlite" ? sqlitePath(url, root) : url;
     // On SQLite the project's directory too, whose package.json names the SQLite engines the app runs.
     const c = await this.#engine.open(target, dialect === "sqlite" ? { project: packageDir(root) } : {});
     let drivers: SqliteDriver[] | undefined;
@@ -642,7 +651,7 @@ export class Session {
     // session that outlives an edit of it asks the drivers the app has now.
     let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(root, this.project.drivers)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(root, target, this.project.drivers) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(root, file, this.project.drivers) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -655,7 +664,7 @@ export class Session {
         const now = JSON.stringify(projectDriverVersions(root, this.project.drivers));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(root, target, this.project.drivers);
+        drivers = await openProjectDrivers(root, file, this.project.drivers);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });

@@ -404,9 +404,11 @@ export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
  * The project `projectDir` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
- * and neither a command in `direct_url` nor a variable it names can fail.
+ * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
+ * is the project's, its source named in messages as `url.source` names it.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string } } = {}): ResolvedProject {
+  const given = options.urlGiven || options.url !== undefined;
   const file = findProjectFile(projectDir, env);
   const root = file ? dirname(file) : packageDir(projectDir, env);
   const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
@@ -457,8 +459,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
-  const shadow = options.urlGiven ? undefined : env[ANALYSIS_URL] || undefined;
-  const written = options.urlGiven || shadow ? undefined : config.direct_url;
+  const shadow = given ? undefined : env[ANALYSIS_URL] || undefined;
+  const written = given || shadow ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
     const missing: string[] = [];
@@ -521,7 +523,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   } else if (shadow) {
     url = shadow;
     urlSource = "the shadow database of reylo migrate deploy --dry-run";
-  } else if (!options.urlGiven) {
+  } else if (options.url) {
+    url = options.url.value;
+    urlSource = options.url.source;
+  } else if (!given) {
     const hit = lookup("DATABASE_URL");
     url = hit?.value;
     if (hit) urlSource = hit.source;
@@ -570,7 +575,7 @@ function driversProblem(drivers: readonly string[], dialect: Dialect, at: (name?
  * engine/native/src/project.rs), or undefined where it names one or is no `file://` URL.
  */
 export function sqliteUrlProblem(url: string): string | undefined {
-  if (!url.startsWith("file://")) return undefined;
+  if (!/^file:\/\//i.test(url)) return undefined;
   try {
     fileURLToPath(url);
     return undefined;
@@ -582,13 +587,63 @@ export function sqliteUrlProblem(url: string): string | undefined {
   }
 }
 
-/** `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, relative ones resolved against baseDir. */
+/**
+ * The file a SQLite URL names, a relative one resolved against baseDir, or `:memory:` for the
+ * in-memory database (`sqlite_path` in engine/core/src/url.rs; both are held to
+ * sqlite-url-cases.json): the query and the fragment are no part of the path, which is
+ * percent-decoded, and `:memory:` under any scheme, or a `mode=memory` option, is the in-memory database.
+ */
 export function sqlitePath(url: string, baseDir: string): string {
-  if (url === ":memory:" || url === "file::memory:") return ":memory:";
+  const [written, query] = queryOf(url);
+  if (query.split("&").includes("mode=memory")) return ":memory:";
   const unusable = sqliteUrlProblem(url);
   if (unusable) throw new Error(`Cannot read the SQLite URL ${url}: ${unusable}.`);
-  const raw = url.startsWith("file://") ? fileURLToPath(url) : url.replace(/^(file|sqlite):(\/\/)?/, "");
+  const raw = /^file:\/\//i.test(url) ? fileURLToPath(url) : percentDecode(written.replace(/^(file|sqlite):(\/\/)?/i, ""));
+  if (raw === ":memory:") return raw;
   return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+}
+
+/**
+ * What an analysis opens for a SQLite URL (`sqlite_target` in engine/core/src/url.rs): the file
+ * `sqlitePath` names, as a SQLite URI that carries the URL's query, which SQLite reads as its own
+ * options (`immutable=1`, `vfs=…`, `cache=…`), where it has one; the path alone otherwise. A `mode`
+ * is `ro` whatever it asks, since an analysis only reads.
+ */
+export function sqliteTarget(url: string, baseDir: string): string {
+  const path = sqlitePath(url, baseDir);
+  const query = queryOf(url)[1];
+  if (!query || path === ":memory:") return path;
+  const options = query.split("&").filter(Boolean).map((o) => (o.startsWith("mode=") ? "mode=ro" : o));
+  const slashed = path.replaceAll("\\", "/");
+  const encoded = Array.from(new TextEncoder().encode(slashed), (b) => (/[A-Za-z0-9\-._~/:]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, "0")}`)).join("");
+  return `file://${slashed.startsWith("/") ? "" : "/"}${encoded}?${options.join("&")}`;
+}
+
+/**
+ * The `sqlite:` URL that names the file `path`, with `query` as its options where it has any: the
+ * inverse of `sqlitePath`, so the `%`, `?` and `#` that reading would take for an escape, the query
+ * and the fragment are escaped (`sqlite_url` in engine/core/src/url.rs).
+ */
+export function sqliteUrl(path: string, query: string): string {
+  const escaped = path.replaceAll("%", "%25").replaceAll("?", "%3F").replaceAll("#", "%23");
+  return query ? `sqlite:${escaped}?${query}` : `sqlite:${escaped}`;
+}
+
+/** The options a URL carries after its `?`, without its fragment: what `sqliteUrl` takes again. */
+export function urlQuery(url: string): string {
+  return queryOf(url)[1];
+}
+
+/** A URL without its fragment, split at its query: what comes before the `?`, and what after it. */
+function queryOf(url: string): [string, string] {
+  const bare = url.split("#")[0]!;
+  const at = bare.indexOf("?");
+  return at < 0 ? [bare, ""] : [bare.slice(0, at), bare.slice(at + 1)];
+}
+
+/** `%XX` escapes decoded, as in a URL's path; a `%` not before two hexadecimal digits is kept, and bytes that are not UTF-8 read as U+FFFD (`percent_decode` in engine/core/src/url.rs). */
+function percentDecode(text: string): string {
+  return text.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => new TextDecoder().decode(Uint8Array.from(run.slice(1).split("%"), (h) => parseInt(h, 16))));
 }
 
 /**

@@ -85,19 +85,15 @@ Reylo infers each statement's [cardinality](/docs/inference#unique-keys) from pr
 | `update`, `delete` by key | `update` / `delete … where id = :id returning …` | `Row \| null` (no P2025 throw) |
 | `findMany`, or a non-key write | `select` / `update … returning` | `Row[]` (or `void` without `returning`) |
 
-To reuse a parameter in a key write without losing its single-row cardinality, bind it in a one-row `with` query:
+A key write with `returning` keeps its single-row cardinality, even when reusing a parameter:
 
 <InferenceCard>
 
 ```sql file="rename_post.sql" dialect="postgres"
-with input as (
-  select :id::text as id, :title::text as title
-)
-update posts p
-set title = input.title
-from input
-where p.id = input.id and p.title <> input.title
-returning p.id
+update posts
+set title = :title
+where id = :id and title <> :title
+returning id
 ```
 
 </InferenceCard>

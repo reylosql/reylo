@@ -24,7 +24,7 @@ pub mod mysql_shape;
 pub mod mysql_types;
 pub mod schema_fingerprint;
 
-use reylo_engine_core::{analysis, dialect, fresh, lex, schema_type, shape, structured, types};
+use reylo_engine_core::{analysis, dialect, fresh, lex, schema_type, shape, structured, types, uses};
 #[cfg(test)]
 use reylo_engine_core::stack;
 

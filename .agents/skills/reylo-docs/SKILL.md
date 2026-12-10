@@ -47,6 +47,7 @@ Cut each of these on sight. None carries a fact.
 - **Never one h3 under an h2**, or one h4 under an h3. Two subsections or none: promote the one, or fold it into the parent.
 - **Sibling headings share one form.** At one level of one section, all gerunds ("Trying a change", "Dropping and renaming", "Keeping a change made by hand") or all noun phrases, never a mix.
 - **A command, flag or file is its own heading** where a section is its reference: `### reylo migrate new`. A file a prose heading is about sits at the heading's right as an aside chip: `## Schema <code className="dk-aside">schema.sql</code>`.
+- **A preview is marked by its chip, never a callout.** A section on a feature that may still change ends its heading with `[preview]`, before any `[#id]`: `## Batches [preview]`. That draws a Preview chip on the heading and its entry in the table of contents, and writes "(preview)" in the page's Markdown. A whole page in preview takes `badge: 'Preview'` on its entry in `site/lib/layout.shared.tsx`, which puts the chip in the sidebar and on its title.
 - **Order by the reader's task.** What they need first (get it working), then each capability with its example, then the alternatives, then internals. On a landing page, follow the workflow: model the schema, iterate, generate a migration, ship it.
 
 ## Rhythm

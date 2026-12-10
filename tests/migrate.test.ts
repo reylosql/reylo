@@ -4,12 +4,17 @@ import { DatabaseSync } from "node:sqlite";
 import { migrate, runMigrations, type MigrationStorage } from "../src/migrate.ts";
 
 // A Durable Object's storage over node:sqlite, as far as `migrate` uses it: `sql.exec` runs one or
-// more statements, its bindings going to the last, and `transactionSync` rolls back on a throw.
+// more statements, its bindings going to the last, refusing an empty statement as workerd's does, and
+// `transactionSync` rolls back on a throw.
 function storage(db = new DatabaseSync(":memory:")): MigrationStorage & { db: DatabaseSync } {
   return {
     db,
     sql: {
       exec(query: string, ...bindings: unknown[]) {
+        // A `;` with only spacing and comments before it, or comments after the last one (the texts
+        // here hold no `;` or comment marker in a string).
+        const parts = query.split(";");
+        if (parts.some((p, i) => p.replace(/--[^\n]*|\/\*[\s\S]*?(\*\/|$)/g, "").trim() === "" && (i < parts.length - 1 || p.trim() !== ""))) throw new Error("SQL code did not contain a statement.");
         const statements = query.split(/;\s*(?=\S)/).filter((s) => s.trim());
         const last = statements.pop()!;
         for (const s of statements) db.exec(s);
@@ -51,6 +56,26 @@ test("migrate runs each migration once, in order, and records it as reylo migrat
     { name: USERS.name, sql: USERS.sql, applied: 1, fingerprint: null, catalog: null },
     { name: BIO.name, sql: BIO.sql, applied: 1, fingerprint: null, catalog: null },
   ]);
+});
+
+test("a migration that ends in a comment runs, and one of only comments runs nothing, each recorded as written", () => {
+  const s = storage();
+  const users = { name: USERS.name, sql: `-- the users\ncreate table users ( -- one per person\n  id integer primary key,\n  name text not null\n);\n/* made by hand */\ninsert into users (name) values ('-- not a comment');\n-- edited after locking\n` };
+  const notes = { name: "20261106120000_notes.sql", sql: "-- nothing yet\n" };
+  assert.deepEqual(runMigrations(s, [users, notes]), [users.name, notes.name]);
+  assert.deepEqual(columns(s), ["id", "name"]);
+  assert.equal((s.db.prepare("select name from users").get() as { name: string }).name, "-- not a comment");
+  assert.deepEqual((s.db.prepare("select sql from __reylo_migrations order by rowid").all() as { sql: string }[]).map((r) => r.sql), [users.sql, notes.sql]);
+  assert.deepEqual(runMigrations(s, [users, notes]), []);
+});
+
+test("a migration saved with a byte-order mark runs as its SQL, and is recorded as written", () => {
+  const s = storage();
+  const users = { name: USERS.name, sql: `\uFEFF${USERS.sql}` };
+  const notes = { name: "20261106120000_notes.sql", sql: "\uFEFF-- nothing yet\n" };
+  assert.deepEqual(runMigrations(s, [users, notes]), [users.name, notes.name]);
+  assert.deepEqual(columns(s), ["id", "name"]);
+  assert.deepEqual((s.db.prepare("select sql from __reylo_migrations order by rowid").all() as { sql: string }[]).map((r) => r.sql), [users.sql, notes.sql]);
 });
 
 test("a migration that fails rolls back with its row, names itself, and leaves the ones before it run", () => {

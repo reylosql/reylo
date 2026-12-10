@@ -49,9 +49,10 @@ thread_local! {
 }
 
 /// Run `f` on a stack of [`STACK_BYTES`]: on a thread of the engine's own, or here where this
-/// already is one. The thread blocks every signal but those of its own faults, so a signal meant
-/// for the host (a Postgres backend's cancel, a terminal's interrupt) is delivered to one of the
-/// host's own threads; it starts no process, which would inherit the mask.
+/// already is one ([`host`]'s, whose signals are the host's to handle). The engine's own thread
+/// blocks every signal but those of its own faults, so a signal meant for the host (a Postgres
+/// backend's cancel, a terminal's interrupt) is delivered to one of the host's own threads; it
+/// starts no process, which would inherit the mask.
 #[cfg(not(target_family = "wasm"))]
 pub fn run<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     on_stack(true, f)

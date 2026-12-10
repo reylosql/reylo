@@ -446,6 +446,42 @@ impl Level {
 
     /// Whether a call that reads these columns outside its subqueries, and holds a subquery or
     /// not, is this query's ([`Level::owns`]).
+    /// Whether a call, as its JSON holds it, may read a column of this FROM, which an aggregate
+    /// must to be this query's: one qualified by an item's name, a bare one no item lacks for
+    /// certain, or an item's whole row, or anything inside a subquery among its arguments, whose
+    /// reads the walk does not place. One that reads none of them is a query's inside this one.
+    pub fn may_read(&self, call: &Value) -> bool {
+        let mut reads = Vec::new();
+        let mut subquery = false;
+        for part in ["args", "agg_order", "agg_filter", "arg", "constructor"].iter().filter_map(|k| call.get(*k)) {
+            subquery |= references(part, &mut reads);
+        }
+        subquery || reads.iter().any(|fields| match fields.as_slice() {
+            [Some(column)] => !self.lacks(column) || self.items.iter().any(|i| i.name.as_deref() == Some(column.as_str())),
+            [Some(item), _] => self.items.iter().any(|i| i.name.as_deref().is_none_or(|n| n == item)),
+            _ => true,
+        })
+    }
+
+    /// Whether an aggregate call, as its JSON holds it, is this query's for certain, where the
+    /// queries around it are `outside`: Postgres gives an aggregate to the innermost query a
+    /// column its arguments read belongs to, so it is this one's where one it reads outside its
+    /// subqueries is a column of this FROM for certain (qualified by an item's name, or bare and
+    /// shown here, or bare and neither a column nor an item of any query around), or where it
+    /// reads no column and holds no subquery, whose reads the walk does not place.
+    pub fn surely_owns(&self, call: &Value, outside: &[Level]) -> bool {
+        let mut reads = Vec::new();
+        let mut subquery = false;
+        for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
+            subquery |= references(part, &mut reads);
+        }
+        (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
+            [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || outside.iter().all(|l| l.lacks(column) && l.items.iter().all(|i| i.name.as_deref() != Some(column.as_str()))),
+            [Some(item), _] => self.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())),
+            _ => false,
+        })
+    }
+
     fn owns_reads(&self, reads: &[Vec<Option<String>>], subquery: bool) -> bool {
         (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
             [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || self.whole_row(column),

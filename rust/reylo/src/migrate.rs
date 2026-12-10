@@ -353,7 +353,7 @@ session!(sqlx::Sqlite, Dialect::Sqlite, |row: &sqlx::sqlite::SqliteRow, i| {
 impl private::Hosted for sqlx::Sqlite {
     const DIALECT: Dialect = Dialect::Sqlite;
     fn url(o: &sqlx::sqlite::SqliteConnectOptions) -> String {
-        format!("sqlite:{}", o.get_filename().to_string_lossy().replace('%', "%25"))
+        format!("sqlite:{}", o.get_filename().to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23"))
     }
     fn session(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>, restored: Arc<AtomicBool>) -> Box<dyn Session> {
         Box::new(Pooled(conn, restored))

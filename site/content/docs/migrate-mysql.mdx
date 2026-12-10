@@ -203,7 +203,7 @@ alter table measurements add partition (partition p2028 values less than (2029) 
 
 Splitting a range partition before `MAXVALUE` emits `REORGANIZE PARTITION`, copying only the affected partitions under `--blocking`. Repartitioning a table anew also requires `--blocking`.
 
-Removing a partition deletes its rows and is refused until `--drop` names it ([Disambiguation](/docs/migrate/usage#disambiguation)):
+Removing a partition deletes its rows and is refused until `--drop` names it ([Drops](/docs/migrate/usage#drops)):
 
 ```terminal
 $ reylo migrate new drop_2026 --drop measurements.p2026
@@ -424,7 +424,7 @@ Reylo automatically ignores history tables from other migration tools ([`reylo m
 | `gh-ost` | `_<table>_ghc`, `_<table>_ghk`, and `_<table>_del` cut-over tables |
 | `pt-online-schema-change` and LHM | Triggers left on your tables by interrupted runs |
 
-## Programmatic API
+## Programmatic API [preview]
 
 Run locked migrations from your application code at startup with `migrate` from `reylo`.
 

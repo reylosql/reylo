@@ -28,6 +28,7 @@ const MARK: &str = "// Written by `reylo generate rust-sqlx`";
 pub struct Generator {
     inputs: Vec<String>,
     out: Option<PathBuf>,
+    url: Option<String>,
     build_script: bool,
 }
 
@@ -78,6 +79,13 @@ impl Generator {
         self
     }
 
+    /// The database to type the statements by, in place of the project's: `--url` on the command
+    /// line. A relative SQLite path in it is read from the project's root, as the project's own is.
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+
     /// For a build script: inputs read from the crate's directory, the one file written into
     /// `OUT_DIR`, and Cargo told which files to watch.
     pub fn in_build_script(mut self) -> Self {
@@ -86,8 +94,15 @@ impl Generator {
     }
 
     /// Reads every input, analyzes each statement and writes the modules: every file, or none
-    /// where any statement fails, with every failure in the error.
+    /// where any statement fails, with every failure in the error. It runs on the engine's stack
+    /// ([`reylo_engine_core::stack::host`]): a module is written from an analysis whose types are
+    /// as deep as the statement nests, and a build script's main thread has 1 MiB of stack on
+    /// Windows.
     pub fn run(self) -> Result<Vec<Written>, Error> {
+        reylo_engine_core::stack::host(|| self.run_here())
+    }
+
+    fn run_here(self) -> Result<Vec<Written>, Error> {
         let base = if self.build_script {
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
         } else {
@@ -130,7 +145,7 @@ impl Generator {
         let mut modules = Vec::new();
         let mut options = BTreeMap::new();
         for (name, file) in &named {
-            match module(file, &shown(&base, file), &mut options) {
+            match module(file, &shown(&base, file), &mut options, self.url.as_deref()) {
                 Ok(generated) => modules.push(Module { file: (*file).clone(), name: name.clone(), tokens: generated.tokens, shared: generated.shared }),
                 Err(message) => errors.push(message),
             }
@@ -208,10 +223,10 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// One statement's module, or the messages that say why it cannot be written, each naming the
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
-fn module(file: &Path, shown: &str, options: &mut BTreeMap<PathBuf, Options>) -> Result<crate::Generated, String> {
+fn module(file: &Path, shown: &str, options: &mut BTreeMap<PathBuf, Options>, url: Option<&str>) -> Result<crate::Generated, String> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
     let package = package_dir(file);
-    let (dialect, analysis) = analysis::analyze(&package, &sql).map_err(|message| format!("{shown}: {message}"))?;
+    let (dialect, analysis) = analysis::analyze_on(&package, &sql, url).map_err(|message| format!("{shown}: {message}"))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n"));
     }
@@ -265,7 +280,9 @@ fn file_words(stem: &str) -> Option<Vec<String>> {
 fn diagnostic(shown: &str, sql: &str, d: &Value) -> String {
     let message = d["message"].as_str().unwrap_or("the statement cannot be analyzed");
     let start = d["start"].as_u64().unwrap_or(0) as usize;
+    // A byte order mark that opens the file is the encoding's, and no column an editor shows.
     let before = &sql[..start.min(sql.len())];
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     format!("{shown}:{line}:{column}: {message}")
@@ -397,9 +414,22 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
         let spread = schemas.contains_key("public").then(|| quote!(#[allow(unused_imports)] pub use self::#enums::public::*;));
         tokens = quote!(#tokens #[doc = " Each database schema's enum types, a module per schema."] pub mod #enums { #(#schema_modules)* } #spread);
     }
-    // The inputs from the file's own directory, so that every checkout writes the same header; a
-    // build script's file is in OUT_DIR, which no checkout shares, so its inputs read as given.
-    let from: Vec<String> = if build_script { inputs.to_vec() } else { inputs.iter().map(|input| relative(out.parent().unwrap_or(Path::new("")), &base.join(input))).map(|p| if p == "." { "its own directory".into() } else { p }).collect() };
+    // The inputs from the crate the file is written into, where its command is run again, so that
+    // every checkout, wherever it ran the command, writes the same header; a build script's inputs
+    // are read from the crate already, as given.
+    // A glob that ends in a separator matches directories alone, so it keeps it.
+    let package = package_dir(&files::normal(out));
+    let from: Vec<String> = if build_script {
+        inputs.to_vec()
+    } else {
+        inputs
+            .iter()
+            .map(|input| {
+                let path = relative(&package, &files::normal(&base.join(input)));
+                if input.ends_with(std::path::is_separator) && path != "." { format!("{path}/") } else { path }
+            })
+            .collect()
+    };
     let header = format!("{MARK} from {}: edit the queries and run it again, never this file.\n\n", from.join(", "));
     format_file(header, tokens)
 }
@@ -533,6 +563,21 @@ mod tests {
         let dirs = [Path::new("/a/src/q/users"), Path::new("/a/src/q/posts"), Path::new("/a/src/q")];
         assert_eq!(common_dir(dirs.into_iter()), PathBuf::from("/a/src/q"));
         assert_eq!(common_dir([Path::new("/a/src/q")].into_iter()), PathBuf::from("/a/src/q"));
+    }
+
+    #[test]
+    fn the_header_names_the_inputs_from_the_crate_the_file_is_written_into() {
+        let dir = std::env::temp_dir().join(format!("reylo-header-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        let header = |base: &Path, input: &str| one_file(&[], &[input.to_string()], base, &dir.join("src").join("queries.rs"), false).unwrap().lines().next().unwrap().to_string();
+        let from = |inputs: &str| format!("{MARK} from {inputs}: edit the queries and run it again, never this file.");
+        // Wherever the command ran, so that it runs again from the crate's directory.
+        assert_eq!(header(&dir.join("src"), "queries"), from("src/queries"));
+        assert_eq!(header(&dir, "src/queries"), from("src/queries"));
+        assert_eq!(header(&dir, "."), from("."));
+        assert_eq!(header(&dir.join("src"), "../src/queries/*/"), from("src/queries/*/"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
