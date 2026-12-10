@@ -5,13 +5,12 @@ import type { AnswerCache, EngineIo } from '../../../src/engine-core.ts';
 import { descriptor } from '../../../src/descriptor.ts';
 import { playResult, type PlayResult } from '../../../src/play-result.ts';
 import type { StatementDescriptor } from '../../../spec/index.ts';
-import { SHOW_RUST } from '../languages.ts';
 import type { LiveEngine, RustTypes } from './engine.ts';
 
 /**
  * A statement as the playground shows it, and where asked for, its descriptor in Reylo Type Defs,
- * which the types pane's JSON view shows, and while the docs show Rust (lib/languages.ts), its Rust
- * types, which its Rust view shows.
+ * which the types pane's JSON view shows, and where the engine prints them, its Rust types, which its
+ * Rust view shows.
  */
 export type LiveResult = PlayResult & { descriptor?: StatementDescriptor; rust?: RustTypes };
 export type LiveDiagnostic = PlayResult['diagnostics'][number];
@@ -48,7 +47,7 @@ export async function analyzeStatement(engine: LiveEngine, io: EngineIo, cache: 
     const result: LiveResult = playResult(sql, 'postgres', { analysis, lexed }, { ...options, ms: performance.now() - t });
     if (version !== undefined && !result.diagnostics.length) {
       result.descriptor = descriptor(sql, 'postgres', version, analysis);
-      if (SHOW_RUST && engine.rust) result.rust = engine.rust(analysis);
+      if (engine.rust) result.rust = engine.rust(analysis);
     }
     return result;
   } catch (e) {

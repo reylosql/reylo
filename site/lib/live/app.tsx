@@ -15,9 +15,8 @@ import { isOn, toggle, type Edit } from './showcase.ts';
  * The playground, on the docs' /play (components/play.tsx) and in `reylo play` (lib/live/standalone.tsx):
  * a bar with the database's state; on the docs, a strip of examples under it (lib/live/showcase.ts);
  * then three panes, as inference reads them: the schema, the query, and the types Reylo infers from
- * the two, as TypeScript (Params and Returns), as Rust while the docs show it (the `Query` struct and
- * what `.run()` returns, lib/languages.ts), or as JSON, the statement's descriptor in Reylo Type
- * Defs. Under the query, its example's edits, each a click that changes the query or the schema; and
+ * the two, as TypeScript (Params and Returns), as Rust where the engine prints it (the `Query` struct
+ * and what `.run()` returns), or as JSON, the statement's descriptor in Reylo Type Defs. Under the query, its example's edits, each a click that changes the query or the schema; and
  * whatever an edit changes in the types flashes, as does the schema's changed line. The schema's
  * tables the query reads are drawn full, the rest dimmed. Narrower, the schema and the query share
  * the left pane as two tabs; on a phone the panes stack. The page opens drawn with what it was
@@ -816,7 +815,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const live = !built && shown.ms > 0 && !failing && !blank;
   // The JSON view where the answers carry a descriptor: the docs' worker and build, never `reylo play`'s server.
   const hasJson = data.examples.some((e) => e.result.descriptor !== undefined) || shown.descriptor !== undefined;
-  // The Rust view where the answers carry Rust types: the same, while the docs show Rust (lib/languages.ts), with an engine that prints them.
+  // The Rust view where the answers carry Rust types: the same, with an engine that prints them (a release's from before it does not).
   const hasRust = data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined;
 
   return (
