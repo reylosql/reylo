@@ -323,12 +323,17 @@ pub(crate) fn character_set(name: &str) -> Option<(&'static str, u32, Option<Vec
     })
 }
 
-/// Whether MySQL writes a string stored in the character set into a JSON document as its bytes,
+/// The encoding MySQL writes a string of the collation into a JSON document in, as its bytes,
 /// unconverted, which a client then reads as UTF-8: a set whose every character takes two bytes or
-/// more (`ucs2`, `utf16`, `utf16le`, `utf32`). It converts a string of every other set (8.4.13,
-/// through `json_object`, `json_array` and their aggregates).
-pub(crate) fn unconverted_in_json(charset: &str) -> bool {
-    matches!(charset.to_ascii_lowercase().as_str(), "ucs2" | "utf16" | "utf16le" | "utf32")
+/// more (`ucs2`, `utf16`, `utf16le`, `utf32`), by its collations' numbers in MySQL 8.4. It converts a
+/// string of every other set (8.4.13, through `json_object`, `json_array` and their aggregates).
+/// `None` for every other collation.
+pub(crate) fn unconverted_in_json(collation: u32) -> Option<&'static str> {
+    match collation {
+        35 | 90 | 128..=151 | 159 | 54 | 55 | 101..=124 | 56 | 62 => Some("UTF-16"),
+        60 | 61 | 160..=183 => Some("UTF-32"),
+        _ => None,
+    }
 }
 
 /// A string column's type inside a document, whose text, an `ENUM`'s or a `SET`'s members among
