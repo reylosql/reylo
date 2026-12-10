@@ -605,9 +605,8 @@ function tursoValues(names: readonly string[], values: unknown[]): void {
 // Before SQLITE_WASM_EXACT, SQLite Wasm bound a whole number as a 64-bit integer, which wraps
 // around past 2^63: 1e20 was stored as 7766279631452241920. From it, such a number binds as a REAL.
 function sqliteWasmValues(db: Client, names: readonly string[], values: unknown[]): unknown[] {
-  if (sqliteWasmExact(db)) return values;
   values.forEach((v, i) => {
-    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63))) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm ${SQLITE_WASM_EXACT} and later bind it as a REAL.`);
+    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !sqliteWasmExact(db)) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm ${SQLITE_WASM_EXACT} and later bind it as a REAL.`);
   });
   return values;
 }
