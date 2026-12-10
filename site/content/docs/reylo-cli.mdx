@@ -262,7 +262,7 @@ How `reylo lint` checks your queries:
 
 Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
 
-## `reylo generate`
+## `reylo generate` [preview]
 
 Runs generators configured under [`generators`](/docs/configuration#generators) in `.reylo.yaml`, a command passed after `--`, or a built-in generator.
 
@@ -316,7 +316,7 @@ reylo generate rust-sqlx --out src/queries.rs
 
 </Rust>
 
-### Custom codegen [preview]
+### Custom codegen
 
 Build your own code generator in any language on top of Reylo's schema and query descriptors. Register a generator under [`generators`](/docs/configuration#generators) in `.reylo.yaml`:
 
