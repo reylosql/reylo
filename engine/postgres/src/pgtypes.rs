@@ -740,6 +740,14 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
                 5 => Some(GeometrySubtype::Multilinestring),
                 6 => Some(GeometrySubtype::Multipolygon),
                 7 => Some(GeometrySubtype::Geometrycollection),
+                8 => Some(GeometrySubtype::Circularstring),
+                9 => Some(GeometrySubtype::Compoundcurve),
+                10 => Some(GeometrySubtype::Curvepolygon),
+                11 => Some(GeometrySubtype::Multicurve),
+                12 => Some(GeometrySubtype::Multisurface),
+                13 => Some(GeometrySubtype::Polyhedralsurface),
+                14 => Some(GeometrySubtype::Triangle),
+                15 => Some(GeometrySubtype::Tin),
                 _ => None,
             };
             let coordinates = match (typmod & 2 != 0, typmod & 1 != 0) {

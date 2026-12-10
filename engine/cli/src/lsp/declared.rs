@@ -185,6 +185,14 @@ impl Renderer {
                     Some(GeometrySubtype::Multilinestring) => "MultiLineString",
                     Some(GeometrySubtype::Multipolygon) => "MultiPolygon",
                     Some(GeometrySubtype::Geometrycollection) => "GeometryCollection",
+                    Some(GeometrySubtype::Circularstring) => "CircularString",
+                    Some(GeometrySubtype::Compoundcurve) => "CompoundCurve",
+                    Some(GeometrySubtype::Curvepolygon) => "CurvePolygon",
+                    Some(GeometrySubtype::Multicurve) => "MultiCurve",
+                    Some(GeometrySubtype::Multisurface) => "MultiSurface",
+                    Some(GeometrySubtype::Polyhedralsurface) => "PolyhedralSurface",
+                    Some(GeometrySubtype::Triangle) => "Triangle",
+                    Some(GeometrySubtype::Tin) => "Tin",
                     None => "Geometry",
                 };
                 let dimensions = match g.coordinates {

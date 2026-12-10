@@ -559,7 +559,7 @@ export const sqliteWasmDriver: SqliteDriver = {
   label: "prepare(sql) as on the oo1 Database of @sqlite.org/sqlite-wasm",
   atOnce: (c) => isSyncSqlite(c) && isSqliteWasm(c),
   runSync(c, { query, bound: { text, values, names } }) {
-    return runSqliteWasm(c, text, sqliteWasmValues(names, values), query.columns);
+    return runSqliteWasm(c, text, sqliteWasmValues(c, names, values), query.columns);
   },
 };
 
@@ -602,13 +602,34 @@ function tursoValues(names: readonly string[], values: unknown[]): void {
   });
 }
 
-// SQLite Wasm binds a whole number as a 64-bit integer, which wraps around past 2^63: 1e20 would be
-// stored as 7766279631452241920.
-function sqliteWasmValues(names: readonly string[], values: unknown[]): unknown[] {
+// Before SQLITE_WASM_EXACT, SQLite Wasm bound a whole number as a 64-bit integer, which wraps
+// around past 2^63: 1e20 was stored as 7766279631452241920. From it, such a number binds as a REAL.
+function sqliteWasmValues(db: Client, names: readonly string[], values: unknown[]): unknown[] {
   values.forEach((v, i) => {
-    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63))) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number.`);
+    if (typeof v === "number" && Number.isInteger(v) && (v >= 2 ** 63 || v < -(2 ** 63)) && !sqliteWasmExact(db)) throw new ParameterError(`Parameter "${names[i]}" is ${v}, a whole number past 2^63, which this SQLite Wasm binds as a 64-bit integer that wraps around, so it would store another number: SQLite Wasm ${SQLITE_WASM_EXACT} and later bind it as a REAL.`);
   });
   return values;
+}
+
+/** The first SQLite Wasm that binds a whole number past 2^63 as a REAL. */
+const SQLITE_WASM_EXACT = "3.55.0";
+const sqliteWasmChecked = new WeakMap<object, boolean>();
+
+// Each database is asked once which its SQLite Wasm does: the number 2^63 bound to typeof(?).
+function sqliteWasmExact(db: Client): boolean {
+  let exact = sqliteWasmChecked.get(db);
+  if (exact === undefined) {
+    const st = db.prepare("select typeof(?)") as Statement;
+    try {
+      st.bind([2 ** 63]);
+      st.step();
+      exact = st.get([])[0] === "real";
+    } finally {
+      st.finalize();
+    }
+    sqliteWasmChecked.set(db, exact);
+  }
+  return exact;
 }
 
 // SQLite Wasm's oo1 Database: prepare() and selectObjects(), which no other driver has. Its

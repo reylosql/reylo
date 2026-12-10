@@ -113,7 +113,7 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
 		{sqlLib, `{"type": "integer", "minimum": -170141183460469231731687303715884105728, "maximum": 170141183460469231731687303715884105727}`, "json.Number"},
-		{pgx, `{"type": "string", "format": "hex"}`, "JSONBytes"},
+		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
 		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},

@@ -37,7 +37,8 @@ pub const DATABASE_COLLATION: &str = "select convert(nvarchar(128), databaseprop
 /// The first result set's columns, given the parameters' declarations (`@P2`, NULL for none), in
 /// browse mode, which names each column's source and adds the source's hidden key columns. A
 /// statement the server refuses is one row with its error in the last two columns, not an error.
-pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, system_type_name, max_length, precision, scale, collation_name, \
+/// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
+pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, collation_name, \
     source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
 

@@ -1196,7 +1196,15 @@
             "multipoint",
             "multilinestring",
             "multipolygon",
-            "geometrycollection"
+            "geometrycollection",
+            "circularstring",
+            "compoundcurve",
+            "curvepolygon",
+            "multicurve",
+            "multisurface",
+            "polyhedralsurface",
+            "triangle",
+            "tin"
           ]
         },
         "coordinates": {

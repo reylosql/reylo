@@ -391,7 +391,7 @@ export interface GeometryType extends Base {
   kind: "geometry";
   model?: "planar" | "geodetic";
   srid?: number;
-  subtype?: "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection";
+  subtype?: "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" | "circularstring" | "compoundcurve" | "curvepolygon" | "multicurve" | "multisurface" | "polyhedralsurface" | "triangle" | "tin";
   coordinates?: "xy" | "xyz" | "xym" | "xyzm";
 }
 

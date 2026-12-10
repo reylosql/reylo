@@ -17,7 +17,7 @@ use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
-use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, TextType, Type};
+use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StructType, TextType, TupleType, Type};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -29,6 +29,10 @@ enum Ty {
     Scalar { name: String },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
+    /// A JSON array of exactly these values, in this order, each with whether it may be null.
+    Tuple { items: Vec<(Ty, bool)> },
+    /// A JSON object of any keys, each value one of these, with whether it may be null.
+    Record { values: Vec<(Ty, bool)> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
 }
@@ -330,7 +334,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -378,6 +382,8 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         written: std::cell::RefCell::new(HashSet::new()),
         level: std::cell::RefCell::new(Level::default()),
         shapes: std::cell::RefCell::new(HashMap::new()),
+        unwritable: std::cell::RefCell::new(None),
+        checked: std::cell::RefCell::new(HashSet::new()),
         recursion: std::cell::RefCell::new(Vec::new()),
         settled: std::cell::RefCell::new(HashMap::new()),
         proofs: std::cell::RefCell::new(HashMap::new()),
@@ -385,6 +391,12 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         ..a
     };
     let (facts, kind) = a.columns();
+    a.written_values();
+    // A value a JSON function writes that no type states, wherever its document's type goes: a
+    // column's, and one a write stores, which no column of the statement's own shows.
+    if let (true, Some(why)) = (diagnostics.is_empty(), a.unwritable.borrow_mut().take()) {
+        diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
+    }
     let booleans = a.booleans();
     let literals = a.literals();
     // A truth value SQLite computes is a boolean, which the oracle holds to 0 and 1; a column
@@ -876,7 +888,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
             (None, "number") => Type::union(vec![int64(), real()]),
             _ => Type::unknown(),
         },
-        Ty::Object { .. } | Ty::List { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
+        Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
         Ty::Unknown => Type::unknown(),
@@ -914,13 +926,31 @@ fn literals_of(n: &Node) -> Option<Vec<reylo_engine_core::literal::Literal>> {
 }
 
 /// A value inside a document SQLite built: an object's fields and an array's items, each the
-/// value SQLite wrote there, a [`LAX`] one an integer or a REAL's number.
+/// value SQLite wrote there, a [`LAX`] one an integer or a REAL's number. Of what a column that is
+/// not STRICT may keep, the blob is left out, as a value of another kind than its declared type's
+/// is inside a document; core's table of JSON writers writes the rest, and refuses a blob
+/// ([`reylo_engine_core::schema::refused`]).
 fn content(ty: &Ty) -> Type {
     match ty {
         Ty::Object { fields } => Type::structure(fields.iter().map(|f| Field::new(f.name.clone(), content(&f.ty), f.nullable)).collect()),
         Ty::List { of, nullable_items } => Type::array(crate::types::Slot::new(content(of), *nullable_items)),
+        Ty::Tuple { items } => Type::new(Kind::Tuple(TupleType { elements: items.iter().map(|(t, nullable)| crate::types::Slot::new(content(t), *nullable)).collect(), ..TupleType::default() })),
+        // An object of any keys: a struct of no fields beside them.
+        Ty::Record { values } => {
+            let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
+            let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
+            Type::new(Kind::Struct(StructType { fields: Vec::new(), extra: Some(Box::new(rest)) }))
+        }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
-        other => descriptor(other, None, false, false),
+        other => {
+            let ty = descriptor(other, None, false, false);
+            match ty.kind {
+                Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Bytes(_))) => {
+                    Type { kind: Type::union(u.members.into_iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect()).kind, ..ty }
+                }
+                kind => Type { kind, ..ty },
+            }
+        }
     }
 }
 
@@ -1110,33 +1140,12 @@ fn values_type(values: &[(&Node, &Fact)]) -> Ty {
 
 /// Whether a type is JSON a constructor built, which SQLite returns as text.
 fn is_built(t: &Ty) -> bool {
-    matches!(t, Ty::Object { .. } | Ty::List { .. } | Ty::Json { .. })
+    matches!(t, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Json { .. })
 }
 
 /// A type as SQLite's storage class: built JSON is text.
 fn textual(t: &Ty) -> Ty {
     if is_built(t) { Ty::Scalar { name: "text".into() } } else { t.clone() }
-}
-
-/// A [`LAX`] value's JSON Schema inside a document: an int64 or a REAL's double, so that a reader
-/// keeps the integer exact.
-fn lax_schema() -> serde_json::Value {
-    serde_json::json!({"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number", "format": "double"}]})
-}
-
-/// The one schema two are where they differ only in that one holds an INTEGER's where the other
-/// holds a [`LAX`] value's: the [`LAX`]'s.
-fn widened_schema(a: &serde_json::Value, b: &serde_json::Value) -> Option<serde_json::Value> {
-    use serde_json::Value;
-    let integer = serde_json::json!({"type": "integer", "format": "int64"});
-    let lax = lax_schema();
-    match (a, b) {
-        _ if a == b => Some(a.clone()),
-        _ if (*a == integer && *b == lax) || (*a == lax && *b == integer) => Some(lax),
-        (Value::Object(x), Value::Object(y)) if x.len() == y.len() => x.iter().map(|(k, v)| Some((k.clone(), widened_schema(v, y.get(k)?)?))).collect::<Option<serde_json::Map<_, _>>>().map(Value::Object),
-        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => x.iter().zip(y).map(|(v, w)| widened_schema(v, w)).collect::<Option<Vec<_>>>().map(Value::Array),
-        _ => None,
-    }
 }
 
 /// The one type several are where they differ only in that one holds an INTEGER where another
@@ -1145,15 +1154,19 @@ fn widened(types: &[&Ty]) -> Option<Ty> {
     fn widen(a: &Ty, b: &Ty) -> Option<Ty> {
         match (a, b) {
             _ if a == b => Some(a.clone()),
-            (Ty::Json { schema: Some(x) }, Ty::Json { schema: Some(y) }) => Some(Ty::Json { schema: Some(widened_schema(x, y)?) }),
             (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
             (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
                 let fields = f.iter().zip(g).map(|(f, g)| (f.name == g.name && f.nullable == g.nullable).then(|| widen(&f.ty, &g.ty).map(|ty| TyField { ty, ..f.clone() })).flatten()).collect::<Option<Vec<_>>>()?;
                 Some(Ty::Object { fields })
             }
             (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) if n == m => Some(Ty::List { of: Box::new(widen(x, y)?), nullable_items: *n }),
+            (Ty::Tuple { items: x }, Ty::Tuple { items: y }) if x.len() == y.len() => Some(Ty::Tuple { items: widen_each(x, y)? }),
+            (Ty::Record { values: x }, Ty::Record { values: y }) if x.len() == y.len() => Some(Ty::Record { values: widen_each(x, y)? }),
             _ => None,
         }
+    }
+    fn widen_each(x: &[(Ty, bool)], y: &[(Ty, bool)]) -> Option<Vec<(Ty, bool)>> {
+        x.iter().zip(y).map(|((a, n), (b, m))| (n == m).then(|| Some((widen(a, b)?, *n))).flatten()).collect()
     }
     let (first, rest) = types.split_first()?;
     rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t))
@@ -1162,7 +1175,7 @@ fn widened(types: &[&Ty]) -> Option<Ty> {
 /// The one JSON shape several types are, where they differ only in that one is an empty array
 /// (`json_array()`) and the others one list: the list.
 fn same_json(types: &[&Ty]) -> Option<Ty> {
-    let empty = |t: &Ty| matches!(t, Ty::Json { schema: Some(s) } if s.get("prefixItems").is_none() && s["type"] == "array" && s["items"] == false);
+    let empty = |t: &Ty| matches!(t, Ty::Tuple { items } if items.is_empty());
     let lists: Vec<&Ty> = types.iter().copied().filter(|t| !empty(t)).collect();
     let first = lists.first()?;
     (matches!(first, Ty::List { .. }) && lists.iter().all(|t| t == first)).then(|| (*first).clone())
@@ -1231,14 +1244,14 @@ const PLAIN: &[&str] = &[
 
 /// A value without the subtype, as SQLite writes it into JSON: an INTEGER (a 64-bit column's too)
 /// as a number, a REAL as a number (an infinity as `9.0e+999`, which JSON.parse reads as one), a
-/// TEXT as a string, and a NUMERIC as either. A BLOB is read as JSONB (`x'01'` is `true`,
-/// `x'00'` null) or is an error, and a value of no known storage class may be one: any JSON.
+/// TEXT as a string, and a NUMERIC as either. A BLOB stays one, which core's table of JSON writers
+/// refuses: SQLite reads it as JSONB. A value of no known storage class may be any JSON.
 fn in_json(t: &Ty) -> Ty {
     match scalar_name(t) {
         // Nothing refuses a 64-bit column's REAL inside a document.
         Some("int8") => Ty::Scalar { name: LAX.into() },
         Some(WIDE) => Ty::Scalar { name: "integer".into() },
-        Some("integer" | "real" | "text" | "numeric" | LAX | "number") => t.clone(),
+        Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => t.clone(),
         _ => Ty::Unknown,
     }
 }
@@ -1253,48 +1266,6 @@ fn nullable_in_json(f: &JsonFact) -> bool {
         Ty::Json { schema: None } => true,
         _ => !f.non_null,
     }
-}
-
-/// The JSON Schema of a value inside a document SQLite built, for a tuple's items and an object's
-/// values of any key.
-fn value_schema(t: &Ty, nullable: bool) -> serde_json::Value {
-    use serde_json::json;
-    let schema = match t {
-        Ty::Scalar { name } => match name.as_str() {
-            "integer" | "int8" | WIDE => json!({"type": "integer", "format": "int64"}),
-            "real" => json!({"type": "number", "format": "double"}),
-            LAX | "number" => lax_schema(),
-            "text" => json!({"type": "string"}),
-            "numeric" => json!({"type": ["number", "string"]}),
-            _ => json!({}),
-        },
-        Ty::Object { fields } => {
-            // Of a key given twice, the last, as JSON reads such an object.
-            let properties: serde_json::Map<String, serde_json::Value> = fields.iter().map(|f| (f.name.clone(), value_schema(&f.ty, f.nullable))).collect();
-            json!({"type": "object", "properties": properties, "required": properties.keys().cloned().collect::<Vec<_>>(), "additionalProperties": false})
-        }
-        Ty::List { of, nullable_items } => json!({"type": "array", "items": value_schema(of, *nullable_items)}),
-        Ty::Json { schema: Some(schema) } => schema.clone(),
-        _ => json!({}),
-    };
-    if nullable { reylo_engine_core::schema::nullable(schema) } else { schema }
-}
-
-/// An object of any keys whose values are each one of `values`.
-fn record(values: Vec<serde_json::Value>) -> Ty {
-    let mut distinct: Vec<serde_json::Value> = Vec::new();
-    for v in values {
-        if !distinct.contains(&v) {
-            distinct.push(v);
-        }
-    }
-    // Of no values, no other key: JSON Schema 2020-12 refuses an empty `anyOf`.
-    let rest = match distinct.len() {
-        0 => serde_json::Value::Bool(false),
-        1 => distinct.pop().unwrap_or_default(),
-        _ => serde_json::json!({"anyOf": distinct}),
-    };
-    Ty::Json { schema: Some(serde_json::json!({"type": "object", "additionalProperties": rest})) }
 }
 
 /// The FROM lists in scope, innermost last: a column reference names a cursor of one of them.
@@ -1321,6 +1292,12 @@ struct Analyzer<'a> {
     level: std::cell::RefCell<Level>,
     /// The JSON each constructor builds, by its node ([`Analyzer::shape`]).
     shapes: std::cell::RefCell<HashMap<usize, Option<Ty>>>,
+    /// Why the first value a JSON function writes that core's table of JSON writers refuses
+    /// cannot be written ([`Analyzer::refuse_unwritten`]).
+    unwritable: std::cell::RefCell<Option<String>>,
+    /// The nodes checked for a value no JSON writer can write, by their address: each once, so a
+    /// statement nested deep is read in time linear in its size.
+    checked: std::cell::RefCell<HashSet<usize>>,
     /// The recursive WITH queries being settled, innermost last: each one's name and what its reads
     /// of itself are taken to be ([`Analyzer::recursive_column`]).
     recursion: std::cell::RefCell<Vec<(String, Vec<Fact>)>>,
@@ -2065,6 +2042,9 @@ impl Analyzer<'_> {
     /// A function call's type: the JSON a constructor builds, or what the function returns for
     /// its arguments' types.
     fn call(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        if self.checked.borrow_mut().insert(n as *const Node as usize) {
+            self.refuse_unwritten(n, scope);
+        }
         // The JSON a `json_*` constructor builds, which SQLite returns as its text.
         if let Some(ty) = self.built_text(n, scope) {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
@@ -2075,6 +2055,49 @@ impl Analyzer<'_> {
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
         Fact { non_null: fact.non_null && !nullable_strict, ..fact }
+    }
+
+    /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
+    /// ([`reylo_engine_core::schema::refused`]): a blob, which SQLite reads as JSONB, is refused
+    /// where it is handed to the function, whatever type the document then takes (a `CASE` of
+    /// two shapes is any JSON, and `json_set`'s document is), the first one found kept.
+    fn refuse_unwritten(&self, n: &Node, scope: &ScopeStack) {
+        if self.unwritable.borrow().is_some() {
+            return;
+        }
+        let Some(name) = self.builtin_name(n) else { return };
+        let values: Vec<usize> = match name {
+            "json_object" | "jsonb_object" => (1..n.args.len()).step_by(2).collect(),
+            "json_array" | "jsonb_array" => (0..n.args.len()).collect(),
+            "json_group_array" | "jsonb_group_array" | "json_quote" => vec![0],
+            "json_group_object" | "jsonb_group_object" => vec![1],
+            "json_insert" | "jsonb_insert" | "json_replace" | "jsonb_replace" | "json_set" | "jsonb_set" | "json_array_insert" | "jsonb_array_insert" => (2..n.args.len()).step_by(2).collect(),
+            _ => return,
+        };
+        for arg in values.into_iter().filter_map(|i| n.args.get(i)) {
+            let written = Type::json_of(crate::types::Slot::non_null(content(&self.json_fact(arg, scope).ty)));
+            if let Some(why) = reylo_engine_core::schema::refused(&written, Dialect::Sqlite, &|_| None) {
+                *self.unwritable.borrow_mut() = Some(why);
+                return;
+            }
+        }
+    }
+
+    /// The values a write stores, each read as a JSON function reads its arguments, so that a
+    /// document it builds there is checked as a column's is ([`Analyzer::refuse_unwritten`]): an
+    /// INSERT's VALUES, every arm of the SELECT that feeds one, typed in its own scope as a
+    /// column of it is, and an UPDATE's or an upsert's SET values.
+    fn written_values(&self) {
+        let t = self.tree;
+        let Some(dml) = &t.dml else { return };
+        let scope: ScopeStack = Vec::new();
+        if let Some(sel) = t.statement.as_ref().filter(|_| dml.kind == "insert" || dml.kind == "upsert") {
+            let _ = self.select_columns(sel, &scope);
+        }
+        let set = dml.set.iter().chain(dml.upserts.iter().flat_map(|u| u.set.iter())).map(|item| &item.expr);
+        for v in dml.values.iter().flatten().chain(set) {
+            let _ = self.json_fact(v, &scope);
+        }
     }
 
     /// Whether JSON a constructor builds ([`Analyzer::shape`]) is never NULL. Every constructor
@@ -2541,23 +2564,12 @@ impl Analyzer<'_> {
                 }
                 // A key the statement computes: an object of any keys, each value one of these.
                 if dynamic {
-                    return Some(record(fields.iter().map(|f| value_schema(&f.ty, f.nullable)).collect()));
+                    return Some(Ty::Record { values: fields.into_iter().map(|f| (f.ty, f.nullable)).collect() });
                 }
                 Some(Ty::Object { fields })
             }
             // A JSON array of exactly these values, in this order: a tuple.
-            "json_array" | "jsonb_array" if !aggregate => {
-                let items: Vec<serde_json::Value> = n.args.iter().map(|x| {
-                    let (ty, nullable) = value(x);
-                    value_schema(&ty, nullable)
-                }).collect();
-                let mut schema = serde_json::json!({"type": "array", "items": false});
-                if !items.is_empty() {
-                    schema["minItems"] = serde_json::json!(items.len());
-                    schema["prefixItems"] = serde_json::Value::Array(items);
-                }
-                Some(Ty::Json { schema: Some(schema) })
-            }
+            "json_array" | "jsonb_array" if !aggregate => Some(Ty::Tuple { items: n.args.iter().map(value).collect() }),
             // `[]` over no rows, never NULL; a FILTER and a window frame alike.
             "json_group_array" | "jsonb_group_array" if aggregate && n.args.len() == 1 => {
                 let (ty, nullable) = value(&n.args[0]);
@@ -2566,7 +2578,7 @@ impl Analyzer<'_> {
             // `{}` over no rows; a key aggregated twice is in the text twice.
             "json_group_object" | "jsonb_group_object" if aggregate && n.args.len() == 2 => {
                 let (ty, nullable) = value(&n.args[1]);
-                Some(record(vec![value_schema(&ty, nullable)]))
+                Some(Ty::Record { values: vec![(ty, nullable)] })
             }
             "json" | "jsonb" if !aggregate && n.args.len() == 1 => self.shape(&n.args[0], scope).or_else(|| self.subquery_shape(&n.args[0], scope)),
             _ => None,
@@ -2583,6 +2595,17 @@ impl Analyzer<'_> {
             JsonFact { ty: in_json(&f.ty), non_null: f.non_null, carry: Carry::No }
         };
         let any = JsonFact { ty: Ty::Unknown, non_null: false, carry: Carry::Maybe };
+        // A writer inside a value of any JSON is still refused for the blob it writes: typing the
+        // value reaches each writer it holds ([`Analyzer::refuse_unwritten`]).
+        if self.checked.borrow_mut().insert(n as *const Node as usize) {
+            match n.op.as_str() {
+                "function" => self.refuse_unwritten(n, scope),
+                "select" | "column" | "cast" => {
+                    let _ = self.type_of(n, scope);
+                }
+                _ => {}
+            }
+        }
         match n.op.as_str() {
             "function" => {
                 // A function the host registers may set the subtype on what it returns.
@@ -6499,9 +6522,25 @@ mod tests {
         let list = |s: String| if s.contains('|') { format!("({s})[]") } else { format!("{s}[]") };
         match &t.kind {
             Kind::Json(crate::types::JsonType { content: Some(c), .. }) => ts(&c.ty, true),
+            Kind::Struct(r) if r.fields.is_empty() && r.extra.is_some() => {
+                let rest = r.extra.as_deref().expect("a record's values");
+                format!("{{ [key: string]: {} }}", null(ts(&rest.ty, true), rest.nullable))
+            }
             Kind::Struct(r) => {
                 let fields: Vec<String> = r.fields.iter().map(|f| format!("{}: {}", f.name, null(ts(&f.ty, true), f.nullable))).collect();
                 if fields.is_empty() { "Record<never, never>".into() } else { format!("{{ {} }}", fields.join("; ")) }
+            }
+            Kind::Tuple(t) => format!("[{}]", t.elements.iter().map(|e| null(ts(&e.ty, true), e.nullable)).collect::<Vec<_>>().join(", ")),
+            // Inside a document, each storage class a value may be.
+            Kind::Union(u) if in_json => {
+                let mut members: Vec<String> = Vec::new();
+                for m in &u.members {
+                    let shown = ts(m, true);
+                    if !members.contains(&shown) {
+                        members.push(shown);
+                    }
+                }
+                members.join(" | ")
             }
             Kind::Array(a) => list(null(ts(&a.element.ty, true), a.element.nullable)),
             Kind::Json(crate::types::JsonType { schema: Some(_), .. }) => schema_ts(&t.schema().unwrap_or(serde_json::Value::Bool(true))),
@@ -6660,16 +6699,43 @@ mod tests {
         assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json", "at_most_one"));
         // Each value as SQLite writes it there: an INTEGER, a BIGINT column's too, as a number
         // (which the run time refuses past 2^53 - 1, where JSON.parse rounds it), a REAL, a TEXT, a NUMERIC as either, NULL as null,
-        // a truth value as 1 or 0 and a BOOLEAN column as what it holds. A BLOB is read as JSONB
-        // (`x'01'` is `true`) or is an error, and a column of no type may hold one.
+        // a truth value as 1 or 0 and a BOOLEAN column as what it holds. A column of no type may
+        // hold anything.
         assert_eq!(
-            json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'b', avatar, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: unknown; cmp: number; tru: number; flag: number | string; b: unknown; any: unknown }"
+            json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
+            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: unknown; cmp: number; tru: number; flag: number | string; any: unknown }"
         );
+        // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
+        // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.
+        for sql in ["select json_object('b', avatar) as o from users", "select json_array(x'01') as o", "select json_group_object(name, randomblob(4)) as o from users"] {
+            let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
+            assert!(reylo_engine_core::schema::refused(&a.columns[0].ty, Dialect::Sqlite, &|_| None).is_some_and(|why| why.contains("hex(value)")), "{sql}");
+        }
+        // Refused where it is handed to the writer, whatever type the document then takes.
+        for sql in ["select json_object('o', case when id > 1 then json_object('b', avatar) else json_object('b', name) end) as o from users", "select json_set('{}', '$.b', avatar) as o from users", "select json_quote(avatar) as q from users", "select coalesce(json_array(avatar), '[]') as a from users",
+            "select json_object('i', (select json_object('c', avatar) from users limit 1)) as d from users",
+            "select json_object('a', s.x) as d from (select json_array(avatar) as x from users) s",
+            "select json_object('w', json_group_array(avatar) over ()) as d from users",
+            "select json_object('o', coalesce(json_extract(doc, '$.x'), json_array(avatar))) as d from users"] {
+            let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
+            assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
+        }
+        // A write stores the document, which no column of its own shows.
+        for sql in ["insert into users (name, doc) values ('a', json_object('hash', x'01'))", "update users set doc = json_object('a', avatar) where id = 1", "insert into users (name, doc) select name, json_array(avatar) from users",
+            "insert into users (name, doc) select 'a', json_array(x'01') union all select 'b', json_array(1)"] {
+            let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
+            assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");
+        }
+        assert!(analyze_ddl("update users set doc = json_object('a', hex(avatar)) where id = 1", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
+        assert!(analyze_ddl("insert into users (name, doc) select 'a', json_array(hex(x'01')) union all select 'b', json_array(1)", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
+        // A JSONB document a jsonb_*() function built nests as the JSON it is.
+        assert!(analyze_ddl("select json_object('j', jsonb_object('n', id), 'k', jsonb('[1]')) as o from users", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
+        let hex = analyze_ddl("select json_object('b', hex(avatar)) as o from users", &json_ddl(), &Extras::default()).analysis;
+        assert_eq!(reylo_engine_core::schema::refused(&hex.columns[0].ty, Dialect::Sqlite, &|_| None), None);
         // A JSON array of these values is a tuple; an object with a key the statement computes
         // is one of any keys.
         assert_eq!(json_typed("select json_array(id, name, email, json_array(), json_object()) as a from users"), "a: [number, string, string | null, [], Record<never, never>]");
-        assert_eq!(json_typed("select json_object(name, id) as o, json_object('id', id, name, score) as m from users"), "o: { [key: string]: number }; m: { [key: string]: number | number | null }");
+        assert_eq!(json_typed("select json_object(name, id) as o, json_object('id', id, name, score) as m from users"), "o: { [key: string]: number }; m: { [key: string]: number | null }");
         // A key written twice is in the text twice, which the naming rules refuse.
         let twice = analyze_ddl("select json_object('k', id, 'k', name) as o from users", &json_ddl(), &Extras::default()).analysis;
         assert_eq!(twice.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), vec![14], "{:?}", twice.diagnostics);

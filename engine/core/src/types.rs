@@ -631,6 +631,14 @@ pub enum GeometrySubtype {
     Multilinestring,
     Multipolygon,
     Geometrycollection,
+    Circularstring,
+    Compoundcurve,
+    Curvepolygon,
+    Multicurve,
+    Multisurface,
+    Polyhedralsurface,
+    Triangle,
+    Tin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

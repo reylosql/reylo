@@ -3,9 +3,13 @@ array_null_on_null.sql: many () -> { a: json [int32, string?] }
 array_skips_nulls.sql: many () -> { a: json (int32 | string)[] }
 auto_join.sql: one () -> { people: json any? }
 auto_single.sql: one () -> { people: json ({ id: int32, name: string })[]? }
+clr_as_text.sql: many () -> { doc: json { path: string?, spot: string? } }
+clr_in_array.sql: many () -> { doc: json never[] } !! reylo25: Column "doc": SQL Server writes no JSON for a geometry inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in shape.STAsText()
+clr_in_object.sql: many () -> { doc: json { path: never?, spot: never? } } !! reylo25: Column "doc": SQL Server writes no JSON for a hierarchyid inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in path.ToString()
 correlated_value.sql: many () -> { id: int, posts: json ({ id: int32, author: string })[]? }
 dotted.sql: one () -> { people: json ({ id: int32, who: { name: string, nick?: string } })[]? }
 dotted_deep.sql: one () -> { doc: json ({ id: int32, a?: { b?: { c?: string } } })[]? }
+floats.sql: many () -> { doc: json { ratio: number, share: number } }
 include_nulls.sql: many () -> { id: int, posts: json ({ id: int32, body: string? })[]? }
 isnull_empty.sql: many () -> { id: int, posts: json ({ id: int32 })[] }
 isnull_object.sql: one (id: int) -> { o: json { id?: int32 } }
