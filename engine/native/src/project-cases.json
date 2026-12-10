@@ -1,0 +1,71 @@
+{
+  "manifests": ["package.json", "Cargo.toml", "go.mod"],
+  "cases": [
+    {
+      "case": "a Go module's root holds its .env, read from a directory below it",
+      "tree": { "mod/go.mod": "module example.com/mod\n", "mod/.env": "DATABASE_URL=postgres://h/mod\n", "mod/db/q.sql": "select 1" },
+      "from": "mod/db",
+      "package": "mod",
+      "file": null,
+      "source": "DATABASE_URL in ../.env"
+    },
+    {
+      "case": "a Go module's project file sits beside go.mod",
+      "tree": { "mod/go.mod": "module example.com/mod\n", "mod/.reylo.yaml": "direct_url: postgres://h/mod\n", "mod/db/q.sql": "select 1" },
+      "from": "mod/db",
+      "package": "mod",
+      "file": "mod/.reylo.yaml",
+      "source": "\"direct_url\" in ../.reylo.yaml"
+    },
+    {
+      "case": "a go.mod beside a package.json makes one project",
+      "tree": { "app/package.json": "{}", "app/go.mod": "module example.com/app\n", "app/.reylo.yaml": "direct_url: postgres://h/app\n", "app/db/q.sql": "select 1" },
+      "from": "app/db",
+      "package": "app",
+      "file": "app/.reylo.yaml",
+      "source": "\"direct_url\" in ../.reylo.yaml"
+    },
+    {
+      "case": "a Go module inside a repository is a project of its own, which the repository's project file and .env do not reach",
+      "tree": { "package.json": "{}", ".reylo.yaml": "direct_url: postgres://h/repo\n", ".env": "DATABASE_URL=postgres://h/repo\n", "services/api/go.mod": "module example.com/api\n", "services/api/db/q.sql": "select 1" },
+      "from": "services/api/db",
+      "package": "services/api",
+      "file": null,
+      "source": null,
+      "missing": "No database URL: set DATABASE_URL in the environment, ../.env.local or ../.env, or \"direct_url\" in ../.reylo.yaml."
+    },
+    {
+      "case": "a crate inside a repository is a project of its own",
+      "tree": { "package.json": "{}", ".reylo.yaml": "direct_url: postgres://h/repo\n", "crates/q/Cargo.toml": "", "crates/q/.env": "DATABASE_URL=postgres://h/crate\n", "crates/q/src/q.sql": "select 1" },
+      "from": "crates/q/src",
+      "package": "crates/q",
+      "file": null,
+      "source": "DATABASE_URL in ../.env"
+    },
+    {
+      "case": "the project file's env files are the ones a missing URL names",
+      "tree": { "mod/go.mod": "module example.com/mod\n", "mod/.reylo.yaml": "env: [config/.env, .env]\n", "mod/db/q.sql": "select 1" },
+      "from": "mod/db",
+      "package": "mod",
+      "file": "mod/.reylo.yaml",
+      "source": null,
+      "missing": "No database URL: set DATABASE_URL in the environment, ../config/.env or ../.env, or \"direct_url\" in ../.reylo.yaml."
+    },
+    {
+      "case": "a project file below its project's manifest is refused, since it would never be read",
+      "tree": { "mod/go.mod": "module example.com/mod\n", "mod/db/.reylo.yaml": "direct_url: postgres://h/db\n", "mod/db/q.sql": "select 1" },
+      "from": "mod/db",
+      "package": "mod",
+      "file": null,
+      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../go.mod; move it there, or name it in REYLO_CONFIG."
+    },
+    {
+      "case": "outside any manifest, the nearest project file at or above",
+      "tree": { "x/.reylo.yaml": "direct_url: postgres://h/x\n", "x/db/q.sql": "select 1" },
+      "from": "x/db",
+      "package": null,
+      "file": "x/.reylo.yaml",
+      "source": "\"direct_url\" in ../.reylo.yaml"
+    }
+  ]
+}

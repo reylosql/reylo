@@ -12,7 +12,7 @@ import { leadingComment, statementAfter, docComment, withoutMark } from "./doc-c
 import { compiledText, DEFINE, moduleDefinition, moduleImports, moduleInputOf, moduleLibraries, place, type ModuleInput } from "./loader.ts";
 import { moduleTypes } from "./module-types.ts";
 import { cardinalityType, exportName, RESERVED, reyloImport, standardQuery } from "./query-module.ts";
-import { dialectOf, findProjectFile, geojsonTypesProblem, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrl, sqliteUrlProblem, urlQuery } from "./project.ts";
+import { dialectOf, findProjectFile, geojsonTypesProblem, isPackage, libraryProblem, packageDir, PROJECT_FILE, resolveProject, sqlitePath, sqliteUrl, sqliteUrlProblem, urlQuery } from "./project.ts";
 import { anyEngine, MissingEngine, type Engine, type Lexed } from "./engine.ts";
 import type { Library } from "./codecs.ts";
 
@@ -282,7 +282,7 @@ function homes(engine: Pick<Engine, "call"> | MissingEngine): IsHome {
     // A directory is a project's only where a project file or a package's manifest names one, so a
     // folder named reylo in a tree with neither is read.
     const root = packageDir(parent);
-    const key = findProjectFile(parent) ?? (existsSync(join(root, "package.json")) || existsSync(join(root, "Cargo.toml")) ? root : undefined);
+    const key = findProjectFile(parent) ?? (isPackage(root) ? root : undefined);
     if (key === undefined) return false;
     if (!of.has(key)) {
       const project = resolveProject(engine, parent, process.env, { urlGiven: true });

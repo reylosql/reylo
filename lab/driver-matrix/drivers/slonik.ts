@@ -21,9 +21,6 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
-    // Slonik's sql tag binds each use of a parameter on its own, so reylo refuses a statement that
-    // uses one twice, which only a query defined by hand can (tests/execute.test.ts checks it).
-    skip: { S5a: "a parameter used twice is refused on Slonik", S5b: "a parameter used twice is refused on Slonik" },
     count: async (tag) => pool.oneFirst(sql.unsafe`select count(*)::int as n from driver_matrix.scratch where tag = ${tag}`),
     shapes: [
       { name: "pool", kind: "async", scope: (fn) => fn(pool) },
