@@ -369,6 +369,30 @@ select r.id, r.amount from json_table(:rounds::json('{
   }
 });
 
+test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL column is, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_decimals", "create table prices (id int primary key, amount decimal(30,20) not null, total decimal(10,2)); insert into prices values (1, 1.23456789012345678901, 12.5), (2, 0, null)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
+  try {
+    const declared = await declarations(root, { "doc.sql": doc });
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
+    await closeSessions();
+    const read = await built(root, "doc", doc);
+    const amounts = ["1.23456789012345678901", "0.00000000000000000000"];
+    const expected = [
+      { id: 1, doc: { amount: "1.23456789012345678901", total: "12.50" }, amounts },
+      { id: 2, doc: { amount: "0.00000000000000000000", total: null }, amounts },
+    ];
+    for (const db of [own.db, mariadb]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any width, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_bit", "create table flags (id int primary key, b bit(1), b8 bit(8), b16 bit(16)); insert into flags values (1, b'1', 5, 258), (2, b'0', 0, 0), (3, null, null, null)");
   const root = project(own.url, "mysql2");
