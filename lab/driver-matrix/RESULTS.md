@@ -6,6 +6,8 @@ The `postgres@4.2.0` rows are from a later filtered run, `DM_PG_URL=<Postgres 18
 
 The `@electric-sql/pglite@0.6.3` rows are from the job run by itself on 2026-12-08 at 152ec4e, `node drivers/pglite.ts --pkg <0.6.3> --version 0.6.3` on Node 26.13.1, with the change that added the job; every scenario's result and detail matched 0.5.8's, and the counts below add them.
 
+The eight `slonik@49.12.0` S5a and S5b rows are from the job run by itself on 2026-12-10 at a981ee365, `DM_PG_URL=<Postgres 18> node drivers/slonik.ts --pkg slonik --version 49.12.0` on Node 24, with the change that runs a repeated parameter on Slonik; all 134 of its scenarios passed, and the counts below take them as passes where the full run skipped them.
+
 6767 rows: 6638 pass, 60 fail, 63 unsupported (reylo refuses them with its own TypeError, as its contract says), 3 skip, 3 not run. Failing controls: 32 of 127 control rows fail, as designed.
 
 ## Per job
