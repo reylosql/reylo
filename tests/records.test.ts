@@ -137,31 +137,6 @@ test("js.codecs reach a row value's fields and a range's bounds, read and bound"
   }
 });
 
-test("a MySQL ENUM parameter takes a label and a SET parameter a Set, so a number, which MySQL reads as an index or a bitmask, is refused before it runs", { skip: mysqlLive, timeout: 60_000 }, async () => {
-  const own = await mysqlDatabase("reylo_records_enum_param", "create table members (id int primary key, role enum('admin','member') not null, tags set('a','b','c') not null, tier int not null check (tier in (1, 2))); insert into members values (1, 'admin', 'a,c', 1), (2, 'member', '', 2)");
-  const root = project(own.url, undefined, ["mysql2"]);
-  const mysql2 = await driver("mysql2/promise").createConnection(own.url);
-  try {
-    const byRole = await built(root, "by_role", "select id from members where role = :role order by id");
-    const byTags = await built(root, "by_tags", "select id from members where tags = :tags order by id");
-    const byTier = await built(root, "by_tier", "select id from members where tier = :tier order by id");
-    await assert.rejects(byRole.run(mysql2, { role: 1 }), /Parameter "role" is an ENUM, which takes one of its labels/);
-    await assert.rejects(byRole.run(mysql2, { role: true }), /Parameter "role" is an ENUM/);
-    // Refused before it was bound, the number leaves mysql2's prepared statement reading labels as labels.
-    assert.deepEqual(await byRole.run(mysql2, { role: "admin" }), [{ id: 1 }]);
-    assert.deepEqual(await byRole.run(mysql2, { role: "member" }), [{ id: 2 }]);
-    await assert.rejects(byTags.run(mysql2, { tags: 5 }), /Parameter "tags" is a SET, which takes a Set of its members/);
-    assert.deepEqual(await byTags.run(mysql2, { tags: new Set(["c", "a"]) }), [{ id: 1 }]);
-    assert.deepEqual(await byTags.run(mysql2, { tags: new Set() }), [{ id: 2 }]);
-    // An enum of numbers takes a number.
-    assert.deepEqual(await byTier.run(mysql2, { tier: 2 }), [{ id: 2 }]);
-  } finally {
-    await mysql2.end();
-    for (const session of Session.opened()) await session.close();
-    await own.drop();
-  }
-});
-
 test("a MySQL SET is a Set of its members on mysql2 and mariadb, and a parameter written to or compared with one takes a Set", { skip: mysqlLive, timeout: 60_000 }, async () => {
   const own = await mysqlDatabase("reylo_records_set", "create table tagged (id int primary key, tags set('a','b','c') not null)");
   const root = project(own.url, undefined, ["mysql2", "mariadb"]);
