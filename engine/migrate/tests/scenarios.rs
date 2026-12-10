@@ -12911,3 +12911,34 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
     forget(&dev).await;
     forget(&prod.url).await;
 }
+
+/// A setting one migration changes is the session's own again for the next, on a run of several
+/// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
+/// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
+/// turns it off. A `set` still holds for the rest of its own file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        let url = p.url.clone();
+        p.linear();
+        let (setting, set, read) = match d {
+            Dialect::Postgres => ("search_path", "select pg_catalog.set_config('search_path', '', false);\ncreate table public.inside (v text);\ninsert into public.inside select current_setting('search_path');", "insert into seen select current_setting('search_path');"),
+            _ => ("foreign_key_checks", "set session foreign_key_checks = 0;\ncreate table inside (v text);\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"),
+        };
+        p.schema("create table inside (v text);\ncreate table seen (v text);");
+        p.file("20261201000000_set.sql", set);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.file("20261201000001_seen.sql", &format!("create table seen (v text);\n{read}"));
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+        assert_eq!(seen, own, "{setting} after the first file, in a reset");
+        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        forget(&url).await;
+    }
+}
