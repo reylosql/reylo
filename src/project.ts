@@ -479,7 +479,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
   // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
   const below = env.REYLO_CONFIG ? undefined : misplaced(projectDir, env);
-  if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there.`;
+  if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
   const envFiles = (config.env ?? DEFAULT_ENV_FILES).map((f) => resolve(root, f));
   // The process environment wins; among the files, the first that sets a variable does.

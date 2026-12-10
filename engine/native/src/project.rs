@@ -234,7 +234,7 @@ impl Project {
         let file = find(from, cwd, &env);
         if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
             if let Some((unread, manifest)) = misplaced(from, &env) {
-                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there.", shown(cwd, &unread), shown(cwd, &manifest)));
+                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
             }
         }
         let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(from, &env)).unwrap_or_else(|| from.to_path_buf());
@@ -920,13 +920,12 @@ mod tests {
             let from = root.join(case["from"].as_str().unwrap());
             assert_eq!(package_dir(&from, &HashMap::new()), case["package"].as_str().map(|p| root.join(p)), "{name}");
             assert_eq!(find(&from, &from, &HashMap::new()), case["file"].as_str().map(|f| root.join(f)), "{name}");
-            let project = match (Project::resolve(&from, HashMap::new()), case["error"].as_str()) {
-                (Err(error), Some(expected)) => {
-                    assert_eq!(error, expected, "{name}");
-                    continue;
-                }
-                (project, _) => project.unwrap(),
-            };
+            let resolved = Project::resolve(&from, HashMap::new());
+            if let Some(expected) = case["error"].as_str() {
+                assert_eq!(resolved.err().as_deref(), Some(expected), "{name}");
+                continue;
+            }
+            let project = resolved.unwrap();
             let found = project.type_check_url().unwrap();
             assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
             if let Some(missing) = case["missing"].as_str() {

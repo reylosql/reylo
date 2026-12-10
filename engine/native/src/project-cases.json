@@ -57,7 +57,7 @@
       "from": "mod/db",
       "package": "mod",
       "file": null,
-      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../go.mod; move it there."
+      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../go.mod; move it there, or name it in REYLO_CONFIG."
     },
     {
       "case": "outside any manifest, the nearest project file at or above",
