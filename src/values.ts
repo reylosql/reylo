@@ -106,11 +106,21 @@ const SOURCE_TEXT = (JSON.parse as (text: string, reviver: (key: string, value: 
 /**
  * A document read from its text with each number's text kept where JSON.parse would change it,
  * which a decimal inside it is read from (`numbersInJson`). A reviver slows JSON.parse many times
- * over, so only a query whose documents hold a decimal reads them this way.
+ * over, so only a query whose documents hold a decimal reads them this way, and it recurses, so a
+ * document nested deeper than the stack holds is read without it, and a decimal in it refused.
  */
 export function exactJson(text: string): unknown {
   if (!SOURCE_TEXT) return JSON.parse(text);
-  const v: unknown = JSON.parse(text, function (this: object, key: string, x: unknown, context?: { source?: string }) {
+  try {
+    return withTexts(text);
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    return JSON.parse(text);
+  }
+}
+
+function withTexts(text: string): unknown {
+  return JSON.parse(text, function (this: object, key: string, x: unknown, context?: { source?: string }) {
     if (typeof x === "number" && context?.source !== undefined && context.source !== String(x)) {
       let texts = numberTexts.get(this);
       if (texts === undefined) numberTexts.set(this, (texts = new Map()));
@@ -118,7 +128,6 @@ export function exactJson(text: string): unknown {
     } else if (x !== null && typeof x === "object") readExactly.add(x);
     return x;
   });
-  return v;
 }
 
 /** A document's text read as JSON, with its numbers' texts kept where `exact` (`exactJson`). */
@@ -181,7 +190,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
-    if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits the driver read as a JavaScript number before Reylo could read their text, so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
+    if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
     throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${BigInt(e.value)}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text and read that with BigInt().`);
   }
 }

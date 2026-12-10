@@ -253,12 +253,16 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
   return kinds.length ? union(kinds.map((kind) => kindType(kind, m, besideObjects, input, decimal))) : JSON_TYPE;
 }
 
-/** Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not. */
+/**
+ * Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not. One that
+ * lists its values stays the JSON numbers it lists, typed as their literals, which its text may
+ * write otherwise (`1.50` for `1.5`).
+ */
 function isDecimalSchema(schema: unknown): boolean {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
   const m = schema as Record<string, unknown>;
   const kinds = kindsOf(m);
-  return m.format === "decimal" && kinds.includes("number") && kinds.every((k) => k === "number" || k === "null");
+  return m.format === "decimal" && m.enum === undefined && !("const" in m) && kinds.includes("number") && kinds.every((k) => k === "number" || k === "null");
 }
 
 /** Whether a schema is the text Postgres writes for a decimal's NaN or infinities, which the run time reads with the decimal beside it. */

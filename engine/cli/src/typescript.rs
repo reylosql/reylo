@@ -774,11 +774,17 @@ fn decimal_type(at: &str) -> &'static str {
     if at == "decimal" { "string" } else { codec_type_of(at) }
 }
 
-/// Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not.
+/// Whether a schema is a decimal's: `format: decimal` on a number, null beside it or not. One that
+/// lists its values stays the JSON numbers it lists, typed as their literals, which its text may
+/// write otherwise (`1.50` for `1.5`) (src/render.ts, `isDecimalSchema`).
 pub(crate) fn is_decimal_schema(schema: &Value) -> bool {
     let Some(m) = schema.as_object() else { return false };
     let kinds = kinds_of(m);
-    m.get("format").and_then(Value::as_str) == Some("decimal") && kinds.iter().any(|k| k == "number") && kinds.iter().all(|k| k == "number" || k == "null")
+    m.get("format").and_then(Value::as_str) == Some("decimal")
+        && !m.contains_key("enum")
+        && !m.contains_key("const")
+        && kinds.iter().any(|k| k == "number")
+        && kinds.iter().all(|k| k == "number" || k == "null")
 }
 
 /// The text Postgres writes inside a document for a decimal's NaN and infinities (src/values.ts, `NON_FINITE_TEXT`).
@@ -2385,6 +2391,8 @@ mod tests {
         assert_eq!(schema_type(&decimal, false, false, Some("string")), "{ n: string; d: string | null }");
         assert_eq!(schema_type(&decimal, false, false, Some("number")), "{ n: number; d: number | null }");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);
+        assert_eq!(schema_type(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }), false, false, Some("string")), "1.5 | 2");
+        assert!(!is_decimal_schema(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] })));
         assert_eq!(json_decimal(Dialect::Postgres, &json!({ "decimal": "big.js" })).as_deref(), Some("decimal:big.js"));
         assert_eq!(json_decimal(Dialect::Mysql, &json!({})).as_deref(), Some("decimal"));
         assert_eq!(json_decimal(Dialect::Sqlite, &json!({})), None);

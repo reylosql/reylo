@@ -317,7 +317,15 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const codec = (c: string, digits: string) => `${c}(${digits})`;
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
-  assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits the driver read as a JavaScript number/);
+  assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
+  // A decimal whose values are listed stays the JSON numbers it lists, which its text may write otherwise.
+  const listed = checked(object({ n: { type: "number", format: "decimal", enum: [1.5, 2] } }));
+  assert.equal(renderType(listed, "mysql"), "{ n: 1.5 | 2 }");
+  assert.equal(jsonNumbers(listed, "mysql"), undefined);
+  // A document nested deeper than the reviver's stack holds is still read, and a decimal in it refused rather than rounded.
+  const deep = `${"[".repeat(100_000)}1.50${"]".repeat(100_000)}`;
+  assert.ok(Array.isArray(exactJson(deep)));
+  assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "deep" : ${deep}}`), { keys: [["n", "decimal"]] }, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // Only a query whose documents hold a decimal reads them with their numbers' texts.
   assert.equal(readsExactJson([null, at]), true);
   assert.equal(readsExactJson([null, { keys: [["big", "integer"]] }]), false);

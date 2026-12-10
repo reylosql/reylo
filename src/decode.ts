@@ -619,6 +619,8 @@ const isPglite = (c: AnyClient) => typeof c.query === "function" && typeof c.exe
 const pgliteOids = new Map<string, Set<number>>();
 /** The parsers each statement's oids name, built once for each set of them. */
 const pgliteParsers = new WeakMap<Set<number>, Record<number, Decoder>>();
+/** The same, for a query that reads its JSON with its numbers' texts, whose text another module may share. */
+const pgliteExactParsers = new WeakMap<Set<number>, Record<number, Decoder>>();
 /** json[] and jsonb[], which every PGlite statement names. */
 const JSON_ARRAY_OIDS = [199, 3807];
 const PGLITE_STATEMENTS = 2000;
@@ -657,12 +659,13 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
   // transaction has no table to read.
   let named = pgliteOids.get(text);
   builtinOids ??= [...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()];
-  let parsers = named && pgliteParsers.get(named);
+  const cache = exact ? pgliteExactParsers : pgliteParsers;
+  let parsers = named && cache.get(named);
   if (parsers === undefined) {
     const oids = named ? new Set([...named, ...JSON_ARRAY_OIDS]) : new Set([...builtinOids, ...Object.keys(db.parsers ?? {}).map(Number)]);
     parsers = {};
     for (const oid of oids) parsers[oid] = builtinDecoder(oid, exact) ?? keepText;
-    if (named) pgliteParsers.set(named, parsers);
+    if (named) cache.set(named, parsers);
   }
   const result = await db.query(text, values.map(hexOnToString), { rowMode: "object", parsers });
   const rows: Record<string, unknown>[] = result.rows;

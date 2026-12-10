@@ -143,8 +143,6 @@ const toFloats: Fix = (v, name) => coerce("float[]", v, name);
 const toSet: Fix = (v, name) => coerce("set", v, name);
 // An ENUM holds one of its labels, or the `''` MySQL stores for any other value, which is refused.
 const toEnum: Fix = (v, name) => coerce("enum", v, name);
-// A document mariadb handed over as its text (`jsonStrings`), read with its numbers' texts.
-const toExactJson: Fix = (v) => (typeof v === "string" ? exactJson(v) : v);
 
 /**
  * The fix a column of `kind` needs, if any: `bool` a boolean, `int8` (a BIGINT, or an integer a
@@ -436,7 +434,12 @@ const MARIADB_OPTIONS = {
 };
 
 /** A GEOMETRY's bytes, where mariadb would give GeoJSON; only for a statement whose columns hold one, since a typeCast sends every value through mariadb's slower path. */
-const mariadbGeometry = (column: { type: string; buffer(): unknown }, next: () => unknown) => (column.type === "GEOMETRY" ? column.buffer() : next());
+const mariadbGeometry = (column: MariadbCast, next: () => unknown) => (column.type === "GEOMETRY" ? column.buffer() : next());
+/** A JSON value read from its text with its numbers' texts (src/values.ts, `exactJson`), for a statement whose documents hold a decimal. */
+const mariadbExact = (column: MariadbCast, next: () => unknown) => (column.type === "JSON" ? jsonText(column.string()) : next());
+const mariadbExactGeometry = (column: MariadbCast, next: () => unknown) => (column.type === "JSON" ? jsonText(column.string()) : mariadbGeometry(column, next));
+const jsonText = (text: string | null) => (text === null ? null : exactJson(text));
+type MariadbCast = { type: string; buffer(): unknown; string(): string | null };
 
 type MariadbColumn = { type?: string; columnType?: number; name?: string | (() => string); isSet?: () => boolean; scale?: number };
 
@@ -622,8 +625,9 @@ function timeOfScale(text: string, digits: number): string {
  */
 export async function mariadb(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, built?: SqlMode, marks?: Marks, exact = false): Promise<unknown[]> {
   // By position where the module declares the columns: MySQL names a column with no alias after its text, which is `?` where the value is bound and the value itself where query() writes it in (`select :x::int + 1` is `CAST(5 AS SIGNED) + 1`), and two of them may share a name.
-  // A document that holds a decimal comes as its text, which Reylo reads with its numbers' texts, where mariadb's own JSON.parse would round them.
-  const options = { sql: text, ...MARIADB_OPTIONS, ...(exact ? { jsonStrings: true, autoJsonMap: false } : {}), rowsAsArray: Boolean(columns?.length), ...(columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry")) ? { typeCast: mariadbGeometry } : {}) };
+  // A statement whose documents hold a decimal reads every JSON value from its text, with its numbers' texts, where mariadb's own JSON.parse would round them.
+  const geometry = columns?.some(([, kind]) => kind === "unknown" || kind.split("|").includes("geometry"));
+  const options = { sql: text, ...MARIADB_OPTIONS, rowsAsArray: Boolean(columns?.length), ...(exact ? { typeCast: geometry ? mariadbExactGeometry : mariadbExact } : geometry ? { typeCast: mariadbGeometry } : {}) };
   // The promise API resolves to the rows with their `meta`; the callback API hands the meta over as a third argument.
   let callbackMeta: MariadbColumn[] | undefined;
   const call = (conn: AnyClient, method: "execute" | "query", bound: unknown[]) =>
@@ -704,7 +708,6 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
         .map((m) => ({ name: m.name, date: !m.set }));
   // A truth value a boolean; an INT a temporary table may widen to a BIGINT a BigInt, as the BIGINT is.
   fixRows(rows, kindFixes(own));
-  if (exact) fixRows(rows, own.flatMap(([name, kind]) => (kind === "json" ? [[name, toExactJson] as const] : [])));
   if (!work.length) return rows;
   for (const row of rows) {
     for (const { name, date } of work) {
