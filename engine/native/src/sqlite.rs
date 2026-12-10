@@ -89,6 +89,20 @@ impl Session {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
         Ok(crate::scans::Planned { scans: sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default(), unchecked: None })
     }
+
+    /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema` does.
+    pub fn schema(&mut self) -> Result<crate::Schema, crate::Failure> {
+        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
+        let s = schema(&db).map_err(|e| crate::Failure::Error(e.to_string()))?;
+        if self.connection.functions.is_empty() {
+            Ok(s)
+        } else {
+            Ok(crate::Schema::of(
+                &[vec![json!(s.fingerprint)], vec![Value::from(self.connection.functions.iter().map(|row| Value::from(row.clone())).collect::<Vec<_>>())]],
+                s.stamp,
+            ))
+        }
+    }
 }
 
 /// [`Session::scans`] over an open database.

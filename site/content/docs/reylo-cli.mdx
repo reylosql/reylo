@@ -386,10 +386,10 @@ How `reylo generate` runs custom generators:
 - **Query discovery.** Auto-discovery and explicit paths skip `node_modules`, build folders, and git-ignored files. They also skip Reylo's `dir` folder so migrations aren't treated as queries, unless targeted directly. Projects with zero `.sql` files still run with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
 
-Run the built-in `typescript` generator with `-g typescript` to write every query into one [TypeScript file](/docs/typescript#codegen):
+Run the built-in `typescript` generator with `-g typescript` to write every query into one [TypeScript file](/docs/typescript#codegen). It runs natively inside the standalone `reylo` binary (matching your project's installed `reylo` package version when run outside npm):
 
 ```terminal
-$ npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
+$ reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
 ✓ Wrote src/queries.ts
 ```
 

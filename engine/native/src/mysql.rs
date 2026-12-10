@@ -224,6 +224,12 @@ impl Session {
     pub async fn scans(&mut self, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(analysis).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]).
+    pub async fn schema(&mut self) -> Result<crate::Schema, Failure> {
+        let rows = self.connection.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string()).await.map_err(|answer| Failure::of(&answer))?;
+        Ok(crate::Schema::of(&rows, None))
+    }
 }
 
 /// A value of a parameter's type for MySQL to plan with, the `n`th of its kind: one no comparison
