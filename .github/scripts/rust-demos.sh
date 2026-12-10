@@ -113,7 +113,7 @@ echo '::endgroup::'
 
 echo '::group::a parameter the crate declares in a type its kind does not take fails to compile'
 # A field declared as a type that doesn't convert into the parameter's own: a cidr or an integer as
-# text, an integer as a wider one, a vector as a double precision[], an integer[] or a halfvec, and a
+# text, an integer as a wider one, an array as one value, a vector as a double precision[], an integer[] or a halfvec, and a
 # halfvec as a real[] or a vector. Each a type error naming the parameter, with pgvector's own sqlx
 # support on, so that each type would otherwise bind. Each is checked alone, for its own error.
 refuses() {
@@ -129,6 +129,7 @@ refuses() {
 refuses cidr_as_text 'select :net::cidr::text as shown' 'net: String' 'the parameter `net` is cidr, and takes a `Clone` type that converts into `ipnetwork::IpNetwork`, not `(std::string::)?String`'
 refuses int_as_text 'select :n::int4 + 1 as next' 'n: String' 'the parameter `n` is int4, and takes a `Clone` type that converts into `i32`, not `(std::string::)?String`'
 refuses int_as_wider 'select :n::int4 + 1 as next' 'n: i64' 'the parameter `n` is int4, and takes a `Clone` type that converts into `i32`, not `i64`'
+refuses array_as_scalar 'select id from users where id = any(:ids::int[])' 'ids: i32' 'the parameter `ids` is an array, and takes a `Vec`, not `i32`'
 refuses vector_as_doubles 'update items set embedding = :near where id = 1' 'near: Vec<f64>' 'the parameter `near` is [a-z_."]*vector, and takes a `pgvector::Vector`, a `Vec<f32>` or its text, not `(std::vec::)?Vec<f64>`'
 refuses vector_as_integers 'update items set embedding = :near where id = 1' 'near: Vec<i32>' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(std::vec::)?Vec<i32>`'
 refuses vector_as_halfvec 'update items set embedding = :near where id = 1' 'near: pgvector::HalfVector' 'the parameter `near` is [a-z_."]*vector, and takes .*, not `(pgvector::)?HalfVector`'

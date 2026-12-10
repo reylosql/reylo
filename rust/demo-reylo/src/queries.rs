@@ -343,3 +343,23 @@ pub mod user_doc_name {
 pub struct Profile {
     pub name: String,
 }
+
+/// Aliases the crate declares parameters as, which bind as the shape the analysis gives the parameter.
+pub type Ids = Vec<i32>;
+pub type MaybeName = Option<String>;
+
+/// An array parameter declared as an alias of a `Vec`.
+#[reylo::query("select id from users where id = any(:ids::int[]) order by id")]
+pub mod users_in {
+    pub struct Params {
+        pub ids: crate::queries::Ids,
+    }
+}
+
+/// A nullable parameter declared as an alias of an `Option`, on the text `set_nickname` runs.
+#[reylo::query("update users set nickname = :nickname where id = :id")]
+pub mod rename_nickname {
+    pub struct Params {
+        pub nickname: crate::queries::MaybeName,
+    }
+}

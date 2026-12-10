@@ -283,6 +283,14 @@ async fn main() -> Result<(), sqlx::Error> {
     let plain = doc_name::Query { doc: serde_json::json!({ "name": "bob" }) }.run(&mut *conn).await?.name;
     assert_eq!((own.as_deref(), plain.as_deref()), (Some("ada"), Some("bob")));
     drop(conn);
-    println!("32. declared    {plain:?}");
+    let ids: Ids = vec![2, 1];
+    let found = users_in::Query { ids }.run(&pool).await?;
+    assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+    let mut tx = pool.begin().await?;
+    let cleared: MaybeName = None;
+    assert_eq!(rename_nickname::Query { nickname: cleared, id: 1 }.run(&mut *tx).await?, 1);
+    assert_eq!(set_nickname::Query { nickname: Some("ada"), id: 1 }.run(&mut *tx).await?, 1);
+    tx.rollback().await?;
+    println!("32. declared    {plain:?} {found:?}");
     Ok(())
 }

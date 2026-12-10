@@ -265,6 +265,7 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let mut vector_binds = false;
     let mut halfvec_binds = false;
     let mut declared = Vec::new();
+    let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
     let mut borrows = false;
     for param in &params {
@@ -289,15 +290,15 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
                     // alone, so a value declared as another type would meet a statement of the same
                     // text prepared for this one, and be read as it.
                     None => {
-                        let index = declared.len();
+                        let index = declared_count;
+                        declared_count += 1;
                         let (item, codec) = declared_param(index, param, &shape, borrowed);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        let ident = format_ident!("__ReyloParam{}", index);
-                        bind_declared(written, &shape, this, &|v| quote!(#ident::bound(#v)))
+                        bind_declared(index, &param.name, &shape, this, 0, &mut declared)
                     }
                 };
                 (quote!(#written), encode)
@@ -409,10 +410,12 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     let nested = &finished.items;
     let converts = &conversions.tokens;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
+    let declared_items = (!declared.is_empty()).then(declared_items);
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
         #vector_binds
+        #declared_items
         #(#declared)*
         /// The statement as it is sent, its parameters written as the database's own placeholders.
         pub const SQL: &str = #text;
@@ -636,33 +639,74 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
     (item, codec)
 }
 
-/// `v`, a reference to a value of the crate's `written` type for a parameter of `shape`, bound leaf
-/// by leaf through `leaf`: each `Option` it writes kept, so an element or a value may be NULL, and
-/// each `Vec` the parameter is.
-fn bind_declared(written: &syn::Type, shape: &types::Shape, v: TokenStream, leaf: &dyn Fn(TokenStream) -> TokenStream) -> TokenStream {
-    let shape = match shape {
-        types::Shape::Option(s) => &**s,
-        s => s,
-    };
-    if let Some(inner) = generic_of(written, "Option") {
-        let inner = bind_declared(inner, shape, quote!(v), leaf);
-        return quote!(match #v { ::core::option::Option::Some(v) => ::core::option::Option::Some(#inner), ::core::option::Option::None => ::core::option::Option::None });
+/// `v`, a reference to the value of a field the crate declares for the parameter `name` of `shape`,
+/// bound as the shape the analysis gives it, never as the field's type is spelled, so that an alias
+/// binds as what it names. Each array is one through a trait the module holds for it, which a value
+/// that is no `Vec` fails; each value the parameter may hold as NULL, and each array's element, takes
+/// an `Option` or a value alone (`__ReyloAt`, which tells them apart by the type the compiler
+/// resolved); each value at the bottom converts through the parameter's trait (`declared_param`).
+fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream, depth: usize, items: &mut Vec<TokenStream>) -> TokenStream {
+    let maybe = |inner: TokenStream| quote!((&&__ReyloAt(#v)).reylo_at().map(|v| #inner));
+    match shape {
+        types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items)),
+        types::Shape::Vec(element) => {
+            let array = format_ident!("__ReyloArray{}_{}", index, depth);
+            let message = format!("the parameter `{name}` is an array, and takes a `Vec`, not `{{Self}}`");
+            items.push(quote! {
+                #[doc(hidden)]
+                #[diagnostic::on_unimplemented(message = #message)]
+                trait #array {
+                    type Item;
+                    fn items(&self) -> &[Self::Item];
+                }
+                impl<T> #array for ::std::vec::Vec<T> {
+                    type Item = T;
+                    fn items(&self) -> &[T] {
+                        self
+                    }
+                }
+            });
+            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items);
+            let element = match &**element {
+                types::Shape::Option(_) => inner,
+                _ => quote!((&&__ReyloAt(v)).reylo_at().map(|v| #inner)),
+            };
+            quote!(#array::items(#v).iter().map(|v| #element).collect::<::std::vec::Vec<_>>())
+        }
+        types::Shape::Leaf { .. } => {
+            let ident = format_ident!("__ReyloParam{}", index);
+            quote!(#ident::bound(#v))
+        }
     }
-    if let (Some(inner), types::Shape::Vec(element)) = (generic_of(written, "Vec"), shape) {
-        let inner = bind_declared(inner, element, quote!(v), leaf);
-        return quote!((#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>());
-    }
-    leaf(v)
 }
 
-/// `X` of `written` as `outer<X>`, by the last segment of its path.
-fn generic_of<'t>(written: &'t syn::Type, outer: &str) -> Option<&'t syn::Type> {
-    let syn::Type::Path(path) = written else { return None };
-    let last = path.path.segments.last().filter(|s| s.ident == outer)?;
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
-    match args.args.iter().collect::<Vec<_>>()[..] {
-        [syn::GenericArgument::Type(inner)] => Some(inner),
-        _ => None,
+/// The items a declared field's value is told apart by, an `Option` or a value alone, by the type the
+/// compiler resolved for it (an alias included): `(&&__ReyloAt(v)).reylo_at()` takes the first impl
+/// where `v` is a reference to an `Option`, and the second otherwise, each giving an `Option` of a
+/// reference to the value. They carry no bound, so a value the parameter can't take fails where it
+/// converts, with the parameter's own message.
+fn declared_items() -> TokenStream {
+    quote! {
+        #[doc(hidden)]
+        struct __ReyloAt<'a, T: ?::core::marker::Sized>(&'a T);
+        #[doc(hidden)]
+        trait __ReyloAtSome<'a, X> {
+            fn reylo_at(self) -> ::core::option::Option<&'a X>;
+        }
+        impl<'a, X> __ReyloAtSome<'a, X> for &&__ReyloAt<'a, ::core::option::Option<X>> {
+            fn reylo_at(self) -> ::core::option::Option<&'a X> {
+                self.0.as_ref()
+            }
+        }
+        #[doc(hidden)]
+        trait __ReyloAtOne<'a, X: ?::core::marker::Sized> {
+            fn reylo_at(self) -> ::core::option::Option<&'a X>;
+        }
+        impl<'a, X: ?::core::marker::Sized> __ReyloAtOne<'a, X> for &__ReyloAt<'a, X> {
+            fn reylo_at(self) -> ::core::option::Option<&'a X> {
+                ::core::option::Option::Some(self.0)
+            }
+        }
     }
 }
 
@@ -739,8 +783,9 @@ mod tests {
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam1forT"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<::std::string::String>>__ReyloParam3forT"), "{module}");
-        // An array's `Option` elements are kept, each element converted.
-        assert!(module.contains(".bind((&self.names).iter().map(|v|matchv{::core::option::Option::Some(v)=>::core::option::Option::Some(__ReyloParam1::bound(v)),::core::option::Option::None=>::core::option::Option::None}).collect::<::std::vec::Vec<_>>())"), "{module}");
+        // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
+        assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|__ReyloParam1::bound(v))).collect::<::std::vec::Vec<_>>())"), "{module}");
+        assert!(module.contains("theparameter`names`isanarray,andtakesa`Vec`,not`{Self}`"), "{module}");
         assert!(module.contains("\"theparameter`id`isint4,andtakesa`Clone`typethatconvertsinto`i32`,not`{Self}`\""), "{module}");
         assert!(module.contains("#[diagnostic::do_not_recommend]"), "{module}");
         assert!(module.contains("theparameter`names`istext[],andtakesa`Clone`typethatconvertsinto`String`"), "{module}");
