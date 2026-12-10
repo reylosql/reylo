@@ -44,7 +44,7 @@ You can import it directly from a TypeScript file like this:
 import postgres from "postgres";
 import getAuthor from "./get_author.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 const author = await getAuthor.run(db, { id: 1 });
 // { id: number; name: string; post_count: number } | null
@@ -105,7 +105,7 @@ Point Reylo at your dev database with `DATABASE_URL`, in your environment or in 
 DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, or sqlserver://…
 ```
 
-To make `.sql` imports work at run time too, load Reylo where your code runs. On Node:
+To make `.sql` imports work at run time too, load Reylo where your code runs. On Node, set `"type": "module"` in `package.json` and load Reylo's preload with `--import`:
 
 ```sh
 node --env-file=.env --import reylo/register main.ts

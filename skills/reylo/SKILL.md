@@ -23,7 +23,7 @@ import pg from "pg";
 import createUser, { type Row as User } from "./sql/create_user.sql";
 import getUser from "./sql/get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 }); // the row, or null where the query matches at most one row
 

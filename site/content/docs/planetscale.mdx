@@ -40,7 +40,7 @@ Pass a connection from `connect()`, a `Client`, or the transaction that `.transa
 import { connect } from "@planetscale/database";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 //    ^?
 
@@ -67,7 +67,7 @@ Pass a pool, or a connection taken from one, which can run a transaction:
 import mysql from "mysql2/promise";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -128,7 +128,7 @@ import { Client } from "@planetscale/database";
 import { drizzle } from "drizzle-orm/planetscale-serverless";
 import getUser from "./get_user.sql";
 
-const db = drizzle(new Client({ url: process.env.DATABASE_URL }));
+const db = drizzle(new Client({ url: process.env.DATABASE_URL! }));
 const user = await getUser.run(db, { id: 1 });
 ```
 

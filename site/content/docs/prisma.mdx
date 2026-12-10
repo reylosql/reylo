@@ -13,7 +13,7 @@ Write a query in a `.sql` file, import it, and run it against the same `DATABASE
 import pg from "pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: "u_1" });
 //    ^?
 ```
@@ -61,7 +61,7 @@ With `pg`, attach an `error` listener to the pool and to each transaction client
 ```ts title="db.ts"
 import pg from "pg";
 
-export const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+export const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 db.on("error", (err) => {
   console.warn(`database connection lost: ${err.message}`);
 });

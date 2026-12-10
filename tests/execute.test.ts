@@ -2201,28 +2201,30 @@ test("postgres: Slonik, through a tag from its own createSqlTag that passes ever
     columns: [["n", "decimal"], ["at", "timestamptz"], ["iv", "interval"], ["nums", "decimal[]"], ["flag", "bool"], ["price", "text"]],
   };
   assert.deepEqual(await execute(client([row], fields, { typeParsers: [{ name: "citext" }] }), q, { id: 9007199254740993n, raw: Uint8Array.of(1, 2) }), [decoded]);
-  // The statement as written, the literal and the comment untouched; the values in its order, as the tag takes them.
-  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $slonik_1 and raw = $slonik_2 and note is not distinct from $slonik_3");
+  // The statement as Reylo compiled it, the literal and the comment untouched, and its values in `$n` order.
+  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $1 and raw = $2 and note is not distinct from $3");
   assert.deepEqual(sent[0]!.values, [9007199254740993n, "\\x0102", null]);
   const names = sent[0]!.typeParsers!.map((p) => p.name);
   for (const name of ["numeric", "timestamptz", "interval", "int8", "date", "json", "citext"]) assert.ok(names.includes(name), name);
   // The comment naming the file ends the statement, after every placeholder.
   sent.length = 0;
   await execute(client([], []), { ...q, sqlcommenter: true, source: "queries/q.sql" }, { id: 1, raw: Uint8Array.of(1) });
-  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $slonik_1 and raw = $slonik_2 and note is not distinct from $slonik_3 /*file='queries%2Fq.sql'*/");
-  // A query defined by hand without its placeholders' places is refused, rather than split where nobody found one.
+  assert.equal(sent[0]!.sql, "select n, at, iv, nums, flag, '$1.50'::money as price from t -- :x\nwhere id = $1 and raw = $2 and note is not distinct from $3 /*file='queries%2Fq.sql'*/");
+  // A query defined by hand needs no places of its placeholders.
   sent.length = 0;
-  await assert.rejects(() => execute(client([], []), { dialect: "postgres", sql: "select $1::int", params: ["id"], text: "select $1::int", order: ["id"] }, { id: 1 }) as Promise<unknown>, (e: Error) => e instanceof TypeError && e.message.includes("a query defined by hand needs `marks` there"));
-  assert.equal(sent.length, 0);
-  // Positional placeholders out of order bind in the order they appear.
+  await execute(client([], []), { dialect: "postgres", sql: "select $1::int", params: ["id"], text: "select $1::int", order: ["id"] }, { id: 1 });
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $1::int", [1]]);
+  // Positional placeholders out of order bind by their numbers.
   sent.length = 0;
   const positional: QueryModule<"postgres"> = { dialect: "postgres", sql: "select $2::int as b, $1::text as a", params: ["1", "2"] };
   await execute(client([], []), positional, { 1: "x", 2: 7 });
-  assert.deepEqual(sent[0]!.values, [7, "x"]);
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $2::int as b, $1::text as a", ["x", 7]]);
   // A query defined by hand, with no kinds: each column by its type's oid.
   assert.deepEqual(await execute(client([{ at: "2026-10-23 05:34:56.123456-07" }], [{ name: "at", dataTypeId: 1184 }]), { dialect: "postgres", sql: "select at from t", params: [] }), [{ at: "2026-10-23T12:34:56.123456Z" }]);
-  // A parameter used twice would be two parameters to Slonik's tag.
-  await assert.rejects(() => execute(client([], []), pg, { id: 1, name: "ada" }) as Promise<unknown>, /uses a parameter more than once, and Slonik's sql tag assigns each value its own \$n placeholder/);
+  // A parameter used twice is one value, at `$1` twice.
+  sent.length = 0;
+  await execute(client([], []), pg, { id: 1, name: "ada" });
+  assert.deepEqual([sent[0]!.sql, sent[0]!.values], ["select $1::int as id, $2 as name, $1 as again", [1, "ada"]]);
   // A value the driver converted anyway (a custom driverFactory ignores the query's parsers).
   await assert.rejects(() => execute(client([{ ...row, n: 12345678901234567000 }], fields), q, { id: 1, raw: Uint8Array.of(1) }) as Promise<unknown>, /Column "n" reached Reylo already converted by Slonik's driver \(number\)/);
   // An interceptor that rewrites rows, on a pool or a transaction, is refused before anything runs.

@@ -436,7 +436,7 @@ Pass a `mysql2` pool or connection to run `reylo migrate deploy` in-process thro
 import mysql from "mysql2/promise";
 import { migrate } from "reylo";
 
-const pool = mysql.createPool(process.env.DATABASE_URL);
+const pool = mysql.createPool(process.env.DATABASE_URL!);
 const ran = await migrate(pool);
 ```
 

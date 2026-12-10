@@ -896,7 +896,7 @@ Pass a `Pool`, a connected `Client`, or a client taken from the pool. The last c
 import pg from "pg";
 import getUser from "./pg_get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 const client = await db.connect();
@@ -918,7 +918,7 @@ Pass the `sql` function, or a transaction, savepoint or reserved connection take
 import postgres from "postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL, {
+const db = postgres(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
@@ -950,7 +950,7 @@ import pgPromise from "pg-promise";
 import getUser from "./pg_get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.task((t) => getUser.run(t, { id: 1 }));
@@ -982,8 +982,6 @@ await db.transaction(async (tx) => {
 
 Reylo's queries get their own values, whatever type parsers the pool has. This needs Slonik 49.12.0 or later. Reylo loads the app's own `slonik` at run time, so a bundled server keeps `slonik` external. An interceptor that rewrites rows, with `transformRow`, isn't supported.
 
-Statements that repeat a parameter throw before sending, because Slonik's `sql` tag binds each placeholder separately. Select the value once in a `with` clause instead.
-
 ### `Bun.sql`
 
 Pass the client, or a transaction, savepoint or reserved connection taken from it:
@@ -992,7 +990,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 import { SQL } from "bun";
 import getUser from "./pg_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL, {
+const db = new SQL(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
@@ -1034,10 +1032,10 @@ Pass the `neon()` function, which sends each query over HTTP. Or pass a `Pool` o
 import { neon, Pool } from "@neondatabase/serverless";
 import getUser from "./pg_get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL);
+const sql = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(sql, { id: 1 });
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
 const client = await pool.connect();
 await client.query("begin");
 await getUser.run(client, { id: 1 });
@@ -1068,7 +1066,7 @@ Pass its `Pool`, a `Connection`, or a transaction or savepoint taken from one:
 import { Pool } from "drizzle-orm/postgres/client";
 import getUser from "./pg_get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -1093,7 +1091,7 @@ Pass a Drizzle connection made over `pg`, postgres.js, Neon, PGlite, `Bun.sql` o
 import { drizzle } from "drizzle-orm/node-postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -1112,7 +1110,7 @@ Pass a Knex instance over `pg`, or a transaction or savepoint taken from it. Eac
 import knex from "knex";
 import getUser from "./pg_get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (trx) => {

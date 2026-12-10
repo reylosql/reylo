@@ -25,7 +25,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { users } from "./schema";
 import renameUser from "./rename_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 
 await db.transaction(async (tx) => {
   const user = await renameUser.run(tx, { id: "u_1", name: "Bob" });

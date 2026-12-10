@@ -86,8 +86,8 @@ const sessions = new Map<string, Session>();
  * The project a directory belongs to, its file read by the engine's core, and the engine of its own
  * database (or of the one `url` names in its place), or why that cannot be run.
  */
-async function openProject(dir: string, env: Record<string, string | undefined>, url?: string): Promise<{ project: ResolvedProject; engine: Engine | MissingEngine }> {
-  const project = resolveProject(await anyEngine(), dir, env, url === undefined ? {} : { url: { value: url, source: "--url" } });
+async function openProject(dir: string, env: Record<string, string | undefined>, url?: string, from = dir): Promise<{ project: ResolvedProject; engine: Engine | MissingEngine }> {
+  const project = resolveProject(await anyEngine(), dir, env, { from, ...(url === undefined ? {} : { url: { value: url, source: "--url" } }) });
   const own = await engine(project.dialect).catch((e: unknown) => (e instanceof MissingEngine ? e : new MissingEngine((e as Error).message)));
   return { project, engine: own };
 }
@@ -101,8 +101,9 @@ export class Session {
   #engine!: Engine | MissingEngine;
   #engineFingerprint!: string;
   readonly #idle: number;
-  /** Where the project was resolved from, and with what environment, for `#reread`. */
+  /** Where the project was resolved from, the directory of the file it was resolved for, and with what environment, for `#reread`. */
   readonly #dir: string;
+  readonly #from: string;
   readonly #env: Record<string, string | undefined>;
   /** The URL the caller named in place of the project's, if any. */
   readonly #given: string | undefined;
@@ -118,10 +119,11 @@ export class Session {
   /** The fingerprint and stamp read last, or the unverified value that stood in for them, which a spell offline leaves in place: the engine's answers are of that schema. */
   #known: string | undefined;
 
-  private constructor(engine: Engine | MissingEngine, project: ResolvedProject, idle: number, dir: string, env: Record<string, string | undefined>, given?: string) {
+  private constructor(engine: Engine | MissingEngine, project: ResolvedProject, idle: number, dir: string, env: Record<string, string | undefined>, given?: string, from = dir) {
     this.root = project.root;
     this.#idle = idle;
     this.#dir = dir;
+    this.#from = from;
     this.#env = env;
     this.#given = given;
     this.#adopt(engine, project);
@@ -142,7 +144,7 @@ export class Session {
    */
   async #reread(): Promise<void> {
     if (!this.project.error || !this.project.refreshUrl) return;
-    const { project, engine } = await openProject(this.#dir, this.#env, this.#given);
+    const { project, engine } = await openProject(this.#dir, this.#env, this.#given, this.#from);
     if (project.error) return;
     this.#adopt(engine, project);
     this.#schema = undefined;
@@ -153,14 +155,15 @@ export class Session {
    * connection) and process. `url` names a database to read in place of the project's.
    */
   static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string): Promise<Session> {
-    // From the package's directory, so that a message names a file as the project sees it.
+    // From the package's directory, so that a message names a file as the project sees it, and from
+    // the file's own, where a project file below the manifest is refused as every host refuses it.
     const dir = packageDir(from, env);
-    const { project, engine } = await openProject(dir, env, url);
+    const { project, engine } = await openProject(dir, env, url, from);
     // A setting the build step reads (`sqlcommenter`, `allow_nested_arrays`, `js.drivers`, and `dir`, which places the
     // cache) is part of the key, so a change to it in the project file reaches a running watch process.
     const key = JSON.stringify([project.root, project.url ?? null, project.error ?? null, project.sqlcommenter, project.allowNestedArrays, project.drivers ?? null, project.cache, engine instanceof MissingEngine ? engine.message : null]);
     let session = sessions.get(key);
-    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url)));
+    if (!session) sessions.set(key, (session = new Session(engine, project, BUILD_IDLE, dir, env, url, from)));
     return session;
   }
 

@@ -211,6 +211,38 @@ test("reylo generate typescript refuses a query file that is not UTF-8, as the b
   await closeSessions();
 });
 
+test("each .sql file's project is its own directory's, in reylo generate rust-sqlx and typescript, and a project file below its manifest is refused", () => {
+  // A crate (and a package) whose own database types id as an integer, holding a Go module whose .env names one that types it as text.
+  const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id from users where id = :id\n", "svc/go.mod": "module example.com/svc\n", "svc/.env": "DATABASE_URL=file:./svc.db\n", "svc/q/get_svc_user.sql": "select id from users where id = :id\n" }, { sqlite: "create table users (id integer primary key)" });
+  const svc = new DatabaseSync(join(root, "svc", "svc.db"));
+  svc.exec("create table users (id text primary key)");
+  svc.close();
+  const ts = reylo(root, ["generate", "typescript", ".", "--out", "queries.ts"]);
+  assert.equal(ts.status, 0, ts.err);
+  const module = readFileSync(join(root, "queries.ts"), "utf8");
+  assert.match(module, /type Params = \{ id: number \}/);
+  assert.match(module, /type Params = \{ id: string \}/);
+  const rust = reylo(root, ["generate", "rust-sqlx", ".", "--out", "queries.rs"]);
+  assert.equal(rust.status, 0, rust.err);
+  const items = readFileSync(join(root, "queries.rs"), "utf8");
+  assert.match(items, /\bid: i64\b/);
+  assert.match(items, /\bid: String\b/);
+  // A relative REYLO_CONFIG is read from the working directory, wherever the .sql files are: here it names the Go module's database for every file.
+  writeFileSync(join(root, "dev.yaml"), "direct_url: file:./svc/svc.db\n");
+  for (const [generator, out, typed] of [["typescript", "named.ts", /type Params = \{ id: number \}/], ["rust-sqlx", "named.rs", /\bid: i64\b/]] as const) {
+    const r = spawnSync(process.execPath, [CLI, "generate", generator, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);
+  }
+  // A project file nearer the file than its manifest would never be read: each generator says so.
+  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
+  for (const generator of ["typescript", "rust-sqlx"]) {
+    const r = reylo(root, ["generate", generator, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
+    assert.notEqual(r.status, 0, generator);
+    assert.match(r.err + r.out, /\.reylo\.yaml is not read: Reylo reads the project file beside [^ ]*go\.mod; move it there, or name it in REYLO_CONFIG\./, generator);
+  }
+});
+
 test("a directory's search and a glob leave out the project's Reylo directory, which holds its schema and migrations, unless it is named", () => {
   const root = project(
     {

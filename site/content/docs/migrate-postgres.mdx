@@ -612,7 +612,7 @@ import postgres from "postgres";
 import { migrate } from "reylo";
 
 // postgres.js 4 or later
-const sql = postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL!);
 await migrate(sql);
 ```
 
@@ -620,7 +620,7 @@ await migrate(sql);
 import pg from "pg";
 import { migrate } from "reylo";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 await migrate(pool);
 ```
 

@@ -28,7 +28,7 @@ Import the queries from that file:
 import postgres from "postgres";
 import { getUser } from "./queries.ts";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 

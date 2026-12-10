@@ -551,6 +551,14 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   overflow-x: auto;
 }
 
+/* A table's name in the query, dotted underneath: hovering it shows the table's statement. */
+#nd-page.play .play-editor .play-table-name {
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, var(--color-fd-muted-foreground) 75%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
 #nd-page.play .play-table-tip pre span {
   color: var(--shiki-light);
 }

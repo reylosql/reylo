@@ -425,7 +425,7 @@ To read a new row's id, select `last_insert_id()` on the connection that ran the
 import mysql from "mysql2/promise";
 import lastInsertId from "./my_last_insert_id.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const conn = await db.getConnection();
 // … run an insert on conn, then:
 const { id } = await lastInsertId.run(conn);
@@ -613,7 +613,7 @@ import mysql from "mysql2/promise";
 import mysqlCallbacks from "mysql2";
 import getUser from "./my_get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -622,7 +622,7 @@ await getUser.run(conn, { id: 1 });
 await conn.commit();
 conn.release();
 
-const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL);
+const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL!);
 await getUser.run(callbackPool, { id: 1 });
 ```
 
@@ -642,7 +642,7 @@ import mariadb from "mariadb";
 import mariadbCallbacks from "mariadb/callback";
 import getUser from "./my_get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 const conn = await db.getConnection();
@@ -651,7 +651,7 @@ await getUser.run(conn, { id: 1 });
 await conn.commit();
 await conn.release();
 
-const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL);
+const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL!);
 await getUser.run(callbackPool, { id: 1 });
 ```
 
@@ -695,7 +695,7 @@ Pass a connection, or the transaction it hands its callback:
 import { connect } from "@planetscale/database";
 import getUser from "./my_get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction((tx) => getUser.run(tx, { id: 1 }));
@@ -713,7 +713,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 import { SQL } from "bun";
 import getUser from "./my_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.begin(async (tx) => {
@@ -736,7 +736,7 @@ Pass a Drizzle connection made over `mysql2` or PlanetScale, or a transaction or
 import { drizzle } from "drizzle-orm/mysql2";
 import getUser from "./my_get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL);
+const db = drizzle(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (tx) => {
@@ -753,7 +753,7 @@ Pass a Knex instance over `mysql2` or `mariadb`, or a transaction or savepoint t
 import knex from "knex";
 import getUser from "./my_get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 const user = await getUser.run(db, { id: 1 });
 
 await db.transaction(async (trx) => {
