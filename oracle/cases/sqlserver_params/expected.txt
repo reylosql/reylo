@@ -12,6 +12,10 @@ nullable_insert.sql: none (id: int, email: nvarchar(≤200 units, UTF-16, ill-fo
 repeated.sql: many (name: unknown) -> {  } !! reylo3: The parameter :name is nvarchar(≤100 units, UTF-16, ill-formed) here and int at its first use: cast each use to one type, as in :name::nvarchar or :name::int, or select it once in a with and read it from there.
 repeated_agree.sql: many (c: int) -> { id: bigint }
 repeated_cast.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
+repeated_lengths.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is nvarchar(≤4000 units, UTF-16, ill-formed) here, and the statement binds it as nvarchar(UTF-16, ill-formed): select it once in a with and read it from there.
+repeated_lengths_reversed.sql: one (q: nvarchar(≤20 units, UTF-16, ill-formed)) -> { bytes: int?, wide: nvarchar(UTF-16, ill-formed)? }
 repeated_variable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
 repeated_variable_nullable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)?) -> { id: int }
+repeated_widths.sql: one (x: bigint(-2147483648..2147483647)) -> { wide: bigint?, next: bigint? }
+repeated_widths_reversed.sql: one (x: int) -> { next: int?, wide: bigint? }
 top_param.sql: many (n: bigint) -> { id: int }
