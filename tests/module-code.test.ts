@@ -82,7 +82,7 @@ test("a Postgres module with an array column and no hold of its dimensions is re
 
 test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {
   const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
-  const doc = { kind: "json", label: "json", schema: { type: "object", properties: { n: { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } }, required: ["n"], additionalProperties: false } } as EngineType;
+  const doc = { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { n: { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } }, required: ["n"], additionalProperties: false } } as EngineType;
   const emit = async (dialect: ModuleInput["dialect"], codecs: object) => (await engine(dialect)).emit({ ...template, dialect, codecs, analysis: { ...template.analysis, columns: [{ name: "doc", type: doc }], params: [] } as ModuleInput["analysis"] });
   const plain = await emit("postgres", {});
   assert.match(plain.code, /nonFinite: \[\{"keys":\[\["n","decimal"\]\]\}\], jsonNumbers/);
