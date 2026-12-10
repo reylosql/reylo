@@ -330,6 +330,23 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// An error, before the statement runs, where a document it builds holds a value its database
+    /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's
+    /// or parameter's, unless the statement has an error already.
+    fn refuse_unwritten(&mut self, sql: &str, dialect: Dialect) {
+        if !self.diagnostics.is_empty() {
+            return;
+        }
+        let domains = &self.domains;
+        let bases = |name: &str| domains.get(name).cloned();
+        let columns = self.columns.iter().map(|c| ("Column", &c.name, &c.ty));
+        let params = self.params.iter().map(|p| ("Parameter", &p.name, &p.ty));
+        let found = columns.chain(params).find_map(|(what, name, ty)| Some(format!("{what} \"{name}\": {}", crate::schema::refused(ty, dialect, &bases)?)));
+        if let Some(message) = found {
+            self.diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: crate::schema::UNWRITTEN, server_code: None });
+        }
+    }
+
     /// Each document the statement builds, in its columns and parameters, as JSON Schema of what
     /// `dialect`'s database writes there ([`Type::with_documents_written`]): what the format
     /// carries, where the engine's own reading of it is not. An analysis that leaves this engine
@@ -364,6 +381,7 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>) -> R
 /// document the statement builds as the JSON Schema of what the database writes there.
 fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
+    analysis.refuse_unwritten(sql, dialect);
     analysis.write_documents(dialect);
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);

@@ -248,8 +248,8 @@ func reyloWallClockText[T time.Time | *time.Time](v T, layout string) any {
 	return nil
 }
 `},
-	"JSONBytes": {imports: []string{"encoding/hex", "encoding/json", "fmt", "strings"}, src: `// JSONBytes is a bytea inside a JSON document Postgres builds or reads: the text \x and its hex,
-// as Postgres writes it there and reads it back.
+	"JSONBytes": {imports: []string{"encoding/hex", "encoding/json", "fmt", "strings"}, src: `// JSONBytes is a bytea inside a JSON document Postgres builds or reads: its text in the
+// session's bytea_output, \x and its hex by default, or octal escapes, which Postgres reads back.
 type JSONBytes []byte
 
 func (b *JSONBytes) UnmarshalJSON(data []byte) error {
@@ -257,12 +257,30 @@ func (b *JSONBytes) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(s, "\\x") {
-		return fmt.Errorf("reylo: %q is no bytea in hex", s)
+	if strings.HasPrefix(s, "\\x") {
+		v, err := hex.DecodeString(s[2:])
+		*b = v
+		return err
 	}
-	v, err := hex.DecodeString(s[2:])
+	// bytea_output = escape: a backslash doubled, any other byte that is no printable ASCII as
+	// three octal digits, and the rest as they are.
+	v := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] != '\\':
+			v = append(v, s[i])
+		case i+1 < len(s) && s[i+1] == '\\':
+			v = append(v, '\\')
+			i++
+		case i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '3' && s[i+2] >= '0' && s[i+2] <= '7' && s[i+3] >= '0' && s[i+3] <= '7':
+			v = append(v, (s[i+1]-'0')<<6|(s[i+2]-'0')<<3|(s[i+3]-'0'))
+			i += 3
+		default:
+			return fmt.Errorf("reylo: %q is no bytea's text", s)
+		}
+	}
 	*b = v
-	return err
+	return nil
 }
 
 func (b JSONBytes) MarshalJSON() ([]byte, error) {

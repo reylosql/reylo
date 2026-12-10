@@ -939,7 +939,7 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &HashSet<String>, host: 
     // Per probe, the JSON Schema a CHECK holds each JSON column it reads to.
     let mut documents: Vec<Vec<Option<Value>>> = Vec::with_capacity(plan.probes.len());
     // Per probe, the columns MySQL may write into a document unconverted.
-    let mut unconverted: Vec<Vec<bool>> = Vec::with_capacity(plan.probes.len());
+    let mut unconverted: Vec<Vec<Unconverted>> = Vec::with_capacity(plan.probes.len());
     for probe in &plan.probes {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
@@ -3066,7 +3066,7 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// length for a CHAR or VARCHAR whose bytes MySQL may write into the document ([`unconverted`]).
 /// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], unconverted: &[Vec<bool>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
+fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], unconverted: &[Vec<Unconverted>], views: &HashSet<String>, inside: bool) -> (Type, bool) {
     match shape {
         Shape::Object { fields, non_null } => {
             let fields = fields
@@ -3088,7 +3088,13 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), c.flags & 1 != 0),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
-                let ty = if unconverted.get(*probe).and_then(|u| u.get(*index)) == Some(&true) { column_type(c) } else { defined_type(c, Some(views), None) };
+                let unconverted = unconverted.get(*probe).and_then(|u| u.get(*index)).copied().unwrap_or_default();
+                let ty = if unconverted.sized { column_type(c) } else { defined_type(c, Some(views), None) };
+                // Text MySQL writes as its bytes, which core's table of JSON writers refuses.
+                let ty = match unconverted.wide {
+                    Some(encoding) => crate::mysql_types::in_encoding(ty, encoding),
+                    None => ty,
+                };
                 // A TINYINT the server computes may merge a YEAR, which MySQL before 9.2 prepares as
                 // a TINYINT and a document holds whole (2026): inside one it is the SMALLINT MySQL 9.2
                 // merges them into.
@@ -3333,23 +3339,27 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
     Some(out)
 }
 
-/// Per result column, whether it is a table's CHAR or VARCHAR column that may store its values in a
-/// character set MySQL writes into a document unconverted
-/// ([`crate::mysql_types::unconverted_in_json`]), where they hold more characters than its length.
-/// The session's own columns of the tables the probe reads, at any depth, say which
-/// ([`session_charsets`]): none where none of them holds a column of such a set. Else the column's
-/// own set decides where the prepare's origin of the column is the column itself
-/// ([`crate::mysql_params::traced_from`]), and any column may elsewhere: through a derived table or
-/// a WITH query the origin names the derived column, and may name an alias in place of the table. A
-/// table named by its schema or one the session will not show is one whose columns are not read,
-/// and a probe the engine does not read may read any. A `TEXT`'s capacity is in bytes, which bound
-/// the characters a document holds of them too.
-fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashSet<String>, host: &Host) -> Lazy<Vec<bool>> {
-    let sized: Vec<bool> = raw.columns.iter().map(|c| stored_column(c, Some(views)) && matches!(column_type(c).label.as_deref(), Some("char" | "varchar"))).collect();
-    if !sized.contains(&true) {
-        return Some(sized);
+/// Per result column, what MySQL may write of it into a document unconverted
+/// ([`crate::mysql_types::unconverted_in_json`]): whether it is a table's CHAR or VARCHAR column
+/// that may store its values in such a set, where they hold more characters than its length, and
+/// the encoding of the set a table's string column (a CHAR, a VARCHAR, a TEXT, an ENUM or a SET)
+/// is known to store them in, where it is one. The session's own columns of the tables the probe
+/// reads, at any depth, say which ([`session_charsets`]): none where none of them holds a column
+/// of such a set. Else the column's own set decides where the prepare's origin of the column is
+/// the column itself ([`crate::mysql_params::traced_from`]), and any column may elsewhere: through
+/// a derived table or a WITH query the origin names the derived column, and may name an alias in
+/// place of the table. A table named by its schema or one the session will not show is one whose
+/// columns are not read, and a probe the engine does not read may read any. A `TEXT`'s capacity
+/// is in bytes, which bound the characters a document holds of them too.
+fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashSet<String>, host: &Host) -> Lazy<Vec<Unconverted>> {
+    let label = |c: &crate::api::MysqlColumn| column_type(c).label;
+    let strings: Vec<bool> = raw.columns.iter().map(|c| stored_column(c, Some(views)) && matches!(label(c).as_deref(), Some("char" | "varchar" | "text" | "enum" | "set"))).collect();
+    let sized = |i: usize| strings[i] && matches!(label(&raw.columns[i]).as_deref(), Some("char" | "varchar"));
+    let none = || vec![Unconverted::default(); raw.columns.len()];
+    if !strings.contains(&true) {
+        return Some(none());
     }
-    let Some(statement) = statement else { return Some(sized) };
+    let Some(statement) = statement else { return Some((0..raw.columns.len()).map(|i| Unconverted { sized: sized(i), wide: None }).collect()) };
     let mut tables = crate::mysql_params::tables(statement).read;
     tables.sort();
     tables.dedup();
@@ -3379,7 +3389,7 @@ fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashS
     let wide = |charset: &String| crate::mysql_types::unconverted_in_json(charset);
     let every_one_read = !crate::mysql_params::reads_by_schema(statement) && charsets.iter().all(|(_, columns)| columns.is_some());
     if every_one_read && !charsets.iter().flat_map(|(_, columns)| columns.iter().flat_map(HashMap::values)).any(wide) {
-        return Some(vec![false; raw.columns.len()]);
+        return Some(none());
     }
     // The table the prepare names: the one of that name, else the one name that differs from it in
     // case alone, as a server that folds names reports it.
@@ -3396,16 +3406,30 @@ fn unconverted(statement: Option<&Statement>, raw: &MysqlDescribe, views: &HashS
     Some(
         raw.columns
             .iter()
-            .zip(sized)
-            .map(|(c, sized)| {
-                let Some(table) = c.org_table.as_deref().filter(|_| sized) else { return false };
+            .enumerate()
+            .map(|(i, c)| {
+                let Some(table) = c.org_table.as_deref().filter(|_| strings[i]) else { return Unconverted::default() };
                 if !own.iter().any(|t| t.eq_ignore_ascii_case(table)) {
-                    return true;
+                    return Unconverted { sized: sized(i), wide: None };
                 }
-                c.org_name.as_deref().and_then(|name| named(table)?.get(&name.to_ascii_lowercase())).is_none_or(wide)
+                match c.org_name.as_deref().and_then(|name| named(table)?.get(&name.to_ascii_lowercase())) {
+                    Some(charset) if wide(charset) => Unconverted { sized: sized(i), wide: crate::mysql_types::character_set(charset).map(|(encoding, ..)| encoding) },
+                    Some(_) => Unconverted::default(),
+                    None => Unconverted { sized: sized(i), wide: None },
+                }
             })
             .collect(),
     )
+}
+
+/// What MySQL may write of a result column into a document unconverted ([`unconverted`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Unconverted {
+    /// A CHAR or VARCHAR column that may store its values in such a set, whose length then
+    /// bounds no document's text.
+    sized: bool,
+    /// The encoding of such a set a string column is known to store its values in.
+    wide: Option<&'static str>,
 }
 
 /// Each column of a table, in lower case, with its character set, empty for none, as the session's
@@ -5287,7 +5311,8 @@ mod tests {
             panic!("the analysis never settled")
         };
         assert_eq!(doc(Some("utf8mb4_0900_ai_ci")), "json { k: varchar(≤4)? }");
-        assert_eq!(doc(Some("utf32_general_ci")), "json { k: varchar? }");
+        // A column the session stores in UTF-32 is marked so, which core's table of JSON writers refuses.
+        assert_eq!(doc(Some("utf32_general_ci")), "json { k: varchar(UTF-32)? }");
         assert_eq!(doc(None), "json { k: varchar? }");
     }
 

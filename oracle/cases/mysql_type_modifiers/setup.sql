@@ -33,11 +33,12 @@ create table sized (
   span time,
   span_ms time(4)
 );
--- A CHAR or VARCHAR stored as UTF-16 or UTF-32 goes into a JSON document as its bytes, unconverted, so
--- its length does not hold there. Where a query reads a table that holds one, no CHAR or VARCHAR it
--- reads through a derived table keeps its length either, since the prepare names the derived column
--- in place of the table's, which may be another column. A TEXT's capacity, in bytes, still bounds the
--- characters of its bytes.
+-- Text stored as UTF-16 or UTF-32 (an ENUM's and a SET's too) goes into a JSON document as its bytes,
+-- unconverted, so a document that holds a column of it straight from its table is refused, and one that
+-- converts it to utf8mb4 is typed. Where a query reads such a table through a derived table, the
+-- prepare names the derived column in place of the table's, which may be another column: no CHAR or
+-- VARCHAR it reads there keeps its length. A TEXT's capacity, in bytes, still bounds the characters of
+-- its bytes.
 create table wide_sets (
   id int primary key,
   u16 varchar(4) character set utf16,
@@ -45,7 +46,9 @@ create table wide_sets (
   u32 char(4) character set utf32,
   u2 char(4) character set ucs2,
   u16_note tinytext character set utf16,
-  plain varchar(4)
+  plain varchar(4),
+  labels enum('x', 'é') character set utf32,
+  flags set('a', 'ß') character set utf16
 );
 -- A table whose name holds a `?`, which no catalog query can write as a literal.
 create table `wide?mark` (id int primary key, u16 varchar(4) character set utf16, plain varchar(4));
