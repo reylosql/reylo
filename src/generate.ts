@@ -4,6 +4,7 @@
 // typed as the content mapper declares it (src/mapper-server.ts), so code that imports the file
 // runs with no build step of Reylo's and type-checks on any TypeScript, with no content mapper.
 import { spawnSync } from "node:child_process";
+import { readSqlFile } from "./sql-text.ts";
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, extname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { styleText } from "node:util";
@@ -173,7 +174,7 @@ async function queryOf(name: string, file: string, base: string, out: string, ur
   const where = shown(base, file);
   let sql: string;
   try {
-    sql = readFileSync(file, "utf8");
+    sql = readSqlFile(file);
   } catch (e) {
     return [`${where}: cannot read it: ${(e as Error).message}`];
   }

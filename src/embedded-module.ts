@@ -14,6 +14,7 @@
 // throw rather than failing a build that may never call it.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
@@ -254,7 +255,7 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     if (missing !== undefined) return { dirs, error: refusal(`The lock lists ${missing}, which isn't in ${shown}/migrations`, "  Restore it from a database that ran it:", "    reylo migrate history pull"), watched };
     // Each entry's checksum chains its file's text to the entry before it (`links` in engine/migrate/src/commands.rs).
     for (const [k, e] of entries.entries()) {
-      const sql = readFileSync(join(migrationsDir, e.name), "utf8");
+      const sql = readSqlFile(join(migrationsDir, e.name));
       const prev = k === 0 ? "" : entries[k - 1]!.sum;
       if (lockChecksum(prev, e.name, sql) === e.sum) continue;
       // Chained after an earlier entry, or as the first: moved there from another branch's lock.
@@ -273,14 +274,14 @@ export async function projectMigrations(root: string): Promise<{ list?: Migratio
     }
     // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
     const schemaSum = read.schema;
-    if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readFileSync(schemaPath, "utf8")) !== schemaSum) {
+    if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readSqlFile(schemaPath)) !== schemaSum) {
       const error = refusal("The schema changed since the lock was written", `  The lock holds a checksum of ${shown}/schema.sql from when the migrations last matched it.`, "  If the schema changed, write and run a migration:", "    reylo migrate new <name>", dev, "  If only formatting or comments changed, update the lock:", dev);
       return { dirs, error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
     }
   } else {
     names = migrations;
   }
-  const list = names.map((name) => ({ name, sql: readFileSync(join(migrationsDir, name), "utf8") }));
+  const list = names.map((name) => ({ name, sql: readSqlFile(join(migrationsDir, name)) }));
   return { dirs, list, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
 }
 
@@ -313,13 +314,13 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">):
       continue;
     }
     try {
-      files.push([name, readFileSync(join(migrationsDir, name), "utf8")]);
+      files.push([name, readSqlFile(join(migrationsDir, name))]);
     } catch (e) {
       return { dirs, watched, error: `Cannot read ${relative(project.root, join(migrationsDir, name)).split(sep).join("/")}: ${(e as Error).message}` };
     }
   }
   return {
-    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readFileSync(schemaPath, "utf8") }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readSqlFile(schemaPath) }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
     watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
     dirs,
   };

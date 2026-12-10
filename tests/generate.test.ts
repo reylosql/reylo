@@ -201,6 +201,16 @@ test("reylo generate typescript --url types the queries by the database it names
   assert.equal(reylo(root, ["generate", "-g", "typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate: --url takes a database URL (reylo generate -g typescript --help)\n");
 });
 
+test("reylo generate typescript refuses a query file that is not UTF-8, as the binary does, and writes nothing", async () => {
+  const root = project({ "q/ok.sql": "select id from users\n" }, { sqlite: SQLITE });
+  writeFileSync(join(root, "q", "latin1.sql"), Buffer.from("select 'café' as label\n", "latin1"));
+  const result = await generate(["q/latin1.sql"], join(root, "latin1.ts"), root);
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.errors.join("\n"), /^q\/latin1\.sql: cannot read it: .*latin1\.sql is not UTF-8: save it as UTF-8$/);
+  assert.equal(existsSync(join(root, "latin1.ts")), false);
+  await closeSessions();
+});
+
 test("each .sql file's project is its own directory's, in reylo generate rust-sqlx and typescript, and a project file below its manifest is refused", () => {
   // A crate (and a package) whose own database types id as an integer, holding a Go module whose .env names one that types it as text.
   const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id from users where id = :id\n", "svc/go.mod": "module example.com/svc\n", "svc/.env": "DATABASE_URL=file:./svc.db\n", "svc/q/get_svc_user.sql": "select id from users where id = :id\n" }, { sqlite: "create table users (id integer primary key)" });
