@@ -154,6 +154,24 @@ impl Session {
             Session::Clickhouse(_) | Session::Sqlserver(_) => Ok(Default::default()),
         }
     }
+
+    pub(crate) async fn schema(&mut self) -> Result<reylo_engine::Schema, Failure> {
+        match self {
+            Session::Postgres(s) => s.schema().await,
+            Session::Mysql(s) => s.schema().await,
+            Session::Sqlite(s) => s.schema(),
+            Session::Sqlserver(s) => s.schema().await,
+            Session::Clickhouse(s) => s.schema(),
+        }
+    }
+
+    /// Analyzes `sql` against `label`, returning `(analysis, kept, after, again)` for cache safety.
+    pub(crate) async fn analyze_for(&mut self, sql: &str, label: Option<&str>) -> Result<(Analysis, bool, Option<String>, bool), Failure> {
+        match self {
+            Session::Clickhouse(s) => s.analyze_for(sql, label),
+            other => Ok((other.analyze(sql).await?, true, None, true)),
+        }
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {

@@ -463,25 +463,6 @@ impl Level {
         })
     }
 
-    /// Whether an aggregate call, as its JSON holds it, is this query's for certain, where the
-    /// queries around it are `outside`: Postgres gives an aggregate to the innermost query a
-    /// column its arguments read belongs to, so it is this one's where one it reads outside its
-    /// subqueries is a column of this FROM for certain (qualified by an item's name, or bare and
-    /// shown here, or bare and neither a column nor an item of any query around), or where it
-    /// reads no column and holds no subquery, whose reads the walk does not place.
-    pub fn surely_owns(&self, call: &Value, outside: &[Level]) -> bool {
-        let mut reads = Vec::new();
-        let mut subquery = false;
-        for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
-            subquery |= references(part, &mut reads);
-        }
-        (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
-            [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || outside.iter().all(|l| l.lacks(column) && l.items.iter().all(|i| i.name.as_deref() != Some(column.as_str()))),
-            [Some(item), _] => self.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())),
-            _ => false,
-        })
-    }
-
     fn owns_reads(&self, reads: &[Vec<Option<String>>], subquery: bool) -> bool {
         (reads.is_empty() && !subquery) || reads.iter().any(|fields| match fields.as_slice() {
             [Some(column)] => self.items.iter().any(|i| i.shown.has(column)) || self.whole_row(column),
@@ -491,6 +472,59 @@ impl Level {
             _ => false,
         })
     }
+}
+
+/// Which of `levels`, outermost first, owns an aggregate call, as its JSON holds it: Postgres gives
+/// an aggregate to the innermost query whose columns its arguments read, sublinks included, and
+/// to the query it stands in, the innermost here, where it reads none. A bare name is a column of
+/// the innermost level that shows one, every level inside it lacking one, and where none has one,
+/// the whole row of the innermost item of that name. A qualified name is the
+/// innermost level's with an item of that name, or the statement's own where no level has one and
+/// every item's name is known (a RETURNING list's `old` and `new`). `None` where a read is placed
+/// nowhere for certain, or a subquery among the arguments holds reads the walk does not place and
+/// no read makes the call the innermost level's.
+pub fn owner(call: &Value, levels: &[Level]) -> Option<usize> {
+    let innermost = levels.len().checked_sub(1)?;
+    let mut reads = Vec::new();
+    let mut subquery = false;
+    for part in ["args", "agg_order", "agg_filter"].iter().filter_map(|k| call.get(*k)) {
+        subquery |= references(part, &mut reads);
+    }
+    let placed = |fields: &Vec<Option<String>>| -> Option<usize> {
+        match fields.as_slice() {
+            [Some(item), _] => {
+                for (at, level) in levels.iter().enumerate().rev() {
+                    if level.items.iter().any(|i| i.name.as_deref() == Some(item.as_str())) {
+                        return Some(at);
+                    }
+                    if level.items.iter().any(|i| i.name.is_none()) {
+                        return None;
+                    }
+                }
+                Some(0)
+            }
+            // A bare name no level has a column of is the whole row of the innermost item of that
+            // name.
+            [Some(column)] => {
+                for (at, level) in levels.iter().enumerate().rev() {
+                    if level.shows(column) {
+                        return Some(at);
+                    }
+                    if !level.lacks(column) {
+                        return None;
+                    }
+                }
+                levels.iter().rposition(|level| level.names(column) == Some(true))
+            }
+            _ => None,
+        }
+    };
+    let mut owner = (!subquery && reads.is_empty()).then_some(innermost);
+    for fields in &reads {
+        let at = placed(fields)?;
+        owner = Some(owner.map_or(at, |o| o.max(at)));
+    }
+    owner.filter(|&o| !subquery || o == innermost)
 }
 
 /// The column references in an expression outside any subquery in it, each as its fields with

@@ -1,0 +1,6 @@
+delete_having_sub.sql: at_most_one () -> { j: jsonb { x: string? }? }
+insert_untested_sub.sql: one () -> { j: jsonb { x: string?, n: int64 } }
+update_concat_sub.sql: many () -> { j: jsonb { x: string? } }
+update_from_join.sql: many () -> { j: jsonb { x: string, y: string? } }
+update_old_new.sql: at_most_one () -> { j: jsonb { x: any, y: any, n: any } }
+update_untested_sub.sql: at_most_one () -> { j: jsonb { x: string?, n: int64 } }

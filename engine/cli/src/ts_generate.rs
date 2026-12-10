@@ -23,6 +23,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const ANALYSES: u32 = 3;
+const ENTRIES_KEPT: usize = 4;
 
 pub(crate) const USAGE: &str = "Usage: reylo generate <file.sql | directory | 'glob'> ... -g typescript
                       --out <file.ts> [--url <url>]
@@ -122,6 +126,8 @@ struct Runner {
     projects: HashMap<PathBuf, Result<Project, String>>,
     /// Keyed by `(dialect, url, base)` so every query on one database shares one connection and `AnswerCache`.
     sessions: HashMap<(Dialect, String, PathBuf), Result<Session, Failure>>,
+    /// Cached live schema fingerprint per `(dialect, url, base)`.
+    schemas: HashMap<(Dialect, String, PathBuf), Option<String>>,
     warned_unverified: HashSet<String>,
 }
 
@@ -130,7 +136,7 @@ impl Runner {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: HashMap::new(), schemas: HashMap::new(), warned_unverified: HashSet::new() }
     }
 }
 
@@ -241,7 +247,8 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
 
 async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out: &Path) -> Result<GeneratedQuery, Vec<String>> {
     let where_file = relative_posix(base, file);
-    let sql = std::fs::read_to_string(file).map_err(|e| vec![format!("{where_file}: cannot read it: {e}")])?;
+    let bytes = std::fs::read(file).map_err(|e| vec![format!("{where_file}: cannot read it: {e}")])?;
+    let sql = String::from_utf8(bytes).map_err(|_| vec![format!("{where_file}: cannot read it: {where_file} is not UTF-8: save it as UTF-8")])?;
     let dir = file.parent().unwrap_or(base);
     let project = match runner.projects.entry(dir.to_path_buf()).or_insert_with(|| Project::resolve_from(dir, &runner.cwd, runner.env.clone())) {
         Ok(p) => p,
@@ -314,37 +321,111 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
                 }
                 runner.sessions.insert(session_key.clone(), opened);
             }
+            let stmt_key = statement_key(dialect, &sql);
+            let queries_dir = cache_dir.join("queries");
+            let server = cache_server_id(dialect, &url, &url_base);
+            let own_cache = queries_dir.join(format!("{stmt_key}-{}.json", &sha256_hex(&server)[..16]));
+
             let analysis_result = match runner.sessions.get_mut(&session_key).unwrap() {
-                Ok(session) => match session.analyze(&sql).await {
-                    Ok(mut a) => {
-                        if a.diagnostics.is_empty() {
-                            if let Ok(planned) = session.scans(&sql, &a).await {
-                                reylo_engine::scans::note(&mut a, &planned.scans, dialect.title());
+                Err(failure) => Err(failure.clone()),
+                Ok(session) => {
+                    // Read live schema fingerprint once per session (re-read below if schema moves).
+                    let schema_res: Result<Option<String>, Failure> = match runner.schemas.get(&session_key) {
+                        Some(cached) => Ok(cached.clone()),
+                        None => match session.schema().await {
+                            Ok(s) => {
+                                let fp = Some(s.fingerprint);
+                                runner.schemas.insert(session_key.clone(), fp.clone());
+                                Ok(fp)
+                            }
+                            Err(Failure::Unreachable(why)) => Err(Failure::Unreachable(why)),
+                            Err(_) => {
+                                runner.schemas.insert(session_key.clone(), None);
+                                Ok(None)
+                            }
+                        },
+                    };
+                    match schema_res {
+                        Err(e) => Err(e),
+                        Ok(mut live_schema) => {
+                            // Reuse an existing cache entry matching the live schema fingerprint.
+                            let cached_hit = live_schema.as_deref().and_then(|fp| {
+                                read_cache_entry(&own_cache)
+                                    .filter(|e| e["schema"].as_str() == Some(fp))
+                                    .or_else(|| matching_schema_entry(&queries_dir, &stmt_key, fp))
+                            });
+                            if let Some(entry) = cached_hit {
+                                Ok(entry["analysis"].clone())
+                            } else {
+                                let mut final_val: Option<Value> = None;
+                                let mut err_out: Option<Failure> = None;
+                                for attempt in 1..=ANALYSES {
+                                    match session.analyze_for(&sql, live_schema.as_deref()).await {
+                                        Err(e) => {
+                                            err_out = Some(e);
+                                            break;
+                                        }
+                                        Ok((mut a, kept, after, again)) => {
+                                            if a.diagnostics.is_empty() {
+                                                if let Ok(planned) = session.scans(&sql, &a).await {
+                                                    reylo_engine::scans::note(&mut a, &planned.scans, dialect.title());
+                                                }
+                                            }
+                                            let val = serde_json::to_value(&a).unwrap_or(Value::Null);
+                                            let refused = items(&val["diagnostics"]).iter().any(|d| d["code"].as_u64().is_some_and(|c| UNTYPED.contains(&c)));
+                                            // Recheck schema fingerprint after analysis so we never store an
+                                            // analysis under a schema it wasn't checked against.
+                                            let now_schema = if dialect == Dialect::Clickhouse {
+                                                after.or_else(|| live_schema.clone())
+                                            } else if live_schema.is_some() {
+                                                match session.schema().await {
+                                                    Ok(s) => Some(s.fingerprint),
+                                                    Err(_) => None,
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            let moved = live_schema.is_some() && now_schema.is_some() && now_schema != live_schema;
+                                            if moved {
+                                                session.forget();
+                                                live_schema = now_schema;
+                                                runner.schemas.insert(session_key.clone(), live_schema.clone());
+                                                if attempt < ANALYSES && again {
+                                                    continue;
+                                                }
+                                                final_val = Some(val);
+                                                break;
+                                            }
+                                            if refused {
+                                                let _ = std::fs::remove_file(&own_cache);
+                                            } else if kept {
+                                                if let Some(ref fp) = live_schema {
+                                                    if now_schema.as_deref() == Some(fp.as_str()) {
+                                                        write_cache_entry(&cache_dir, &own_cache, &stmt_key, dialect, fp, &val);
+                                                    }
+                                                }
+                                            }
+                                            final_val = Some(val);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match (final_val, err_out) {
+                                    (Some(v), _) => Ok(v),
+                                    (_, Some(e)) => Err(e),
+                                    (None, None) => unreachable!(),
+                                }
                             }
                         }
-                        Ok(serde_json::to_value(&a).unwrap_or(Value::Null))
                     }
-                    Err(e) => Err(e),
-                },
-                Err(failure) => Err(failure.clone()),
+                }
             };
             match analysis_result {
                 Ok(val) => (dialect, val),
                 Err(Failure::Unreachable(why)) => {
-                    let allow_others = dialect == Dialect::Sqlite && !given;
-                    if let Some(entry) = offline_for_database(&cache_dir, dialect, &url, &url_base, &sql, allow_others) {
-                        let reason = cannot_connect(dialect, &url, &url_base, &url_source, &why);
-                        warn_unverified(&mut runner.warned_unverified, &reason, &project_root, &cache_dir, &entry);
-                        (dialect, entry["analysis"].clone())
-                    } else {
-                        let cache_name = relative_posix(&project_root, &cache_dir);
-                        let elsewhere = offline_for_database(&cache_dir, dialect, &url, &url_base, &sql, true).is_some();
-                        let next = if elsewhere {
-                            format!("{cache_name} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL")
-                        } else {
-                            format!("{cache_name} has no analysis of this statement, so run the type check or a build where the database can be reached first")
-                        };
-                        return Err(vec![format!("{where_file}: {}; {next}.", cannot_connect(dialect, &url, &url_base, &url_source, &why))]);
+                    match offline_fallback(runner, &cache_dir, &project_root, dialect, &url, &url_base, &url_source, given, &sql, &where_file, &why) {
+                        Ok(val) => (dialect, val),
+                        Err(err) => return Err(vec![err]),
                     }
                 }
                 Err(other) => return Err(vec![format!("{where_file}: {other}")]),
@@ -488,13 +569,17 @@ fn indent(ty: &str) -> String {
 }
 
 fn write_output(path: &Path, text: &str, name: &str) -> Result<bool, Vec<String>> {
-    if let Ok(old) = std::fs::read_to_string(path) {
-        if old == text {
-            return Ok(false);
+    match std::fs::read(path) {
+        Ok(old) => {
+            if old == text.as_bytes() {
+                return Ok(false);
+            }
+            if !old.starts_with(MARK.as_bytes()) {
+                return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
+            }
         }
-        if !old.starts_with(MARK) {
-            return Err(vec![format!("{name} exists and reylo generate did not write it: move it, or name another file with --out")]);
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(vec![format!("{name}: cannot read it: {e}")]),
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| vec![format!("{name}: cannot create directory: {e}")])?;
@@ -564,14 +649,113 @@ fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> 
     best.map(|(_, d, v)| (d, v))
 }
 
-fn offline_for_database(cache_dir: &Path, dialect: Dialect, url: &str, base: &Path, sql: &str, others: bool) -> Option<Value> {
-    let queries_dir = cache_dir.join("queries");
-    let key = statement_key(dialect, sql);
-    let server = if dialect == Dialect::Sqlite {
+fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {
+    if dialect == Dialect::Sqlite {
         project::sqlite_path(url, base).unwrap_or_default()
     } else {
         server_name(url, dialect)
-    };
+    }
+}
+
+fn matching_schema_entry(queries_dir: &Path, key: &str, schema: &str) -> Option<Value> {
+    let prefix = format!("{key}-");
+    for entry in std::fs::read_dir(queries_dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(val) = read_cache_entry(&entry.path()) {
+            if val["schema"].as_str() == Some(schema) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn write_cache_entry(cache_dir: &Path, own: &Path, stmt_key: &str, dialect: Dialect, schema: &str, analysis: &Value) {
+    let queries_dir = cache_dir.join("queries");
+    if std::fs::create_dir_all(&queries_dir).is_err() {
+        return;
+    }
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let payload = json!({
+        "version": 1,
+        "dialect": dialect.name(),
+        "schema": schema,
+        "analysis": analysis,
+        "at": at,
+    });
+    let tmp = own.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, payload.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, own);
+        prune_cache_entries(&queries_dir, stmt_key, own);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn prune_cache_entries(queries_dir: &Path, stmt_key: &str, written: &Path) {
+    let prefix = format!("{stmt_key}-");
+    let Ok(entries) = std::fs::read_dir(queries_dir) else { return };
+    let mut others: Vec<(f64, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p != written
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+        })
+        .map(|p| {
+            let at = read_cache_entry(&p).and_then(|v| v["at"].as_f64()).unwrap_or(f64::NEG_INFINITY);
+            (at, p)
+        })
+        .collect();
+    if others.len() < ENTRIES_KEPT {
+        return;
+    }
+    others.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let drop_count = others.len() - ENTRIES_KEPT + 1;
+    for (_, path) in others.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn offline_fallback(
+    runner: &mut Runner,
+    cache_dir: &Path,
+    project_root: &Path,
+    dialect: Dialect,
+    url: &str,
+    url_base: &Path,
+    url_source: &str,
+    given: bool,
+    sql: &str,
+    where_file: &str,
+    why: &str,
+) -> Result<Value, String> {
+    let allow_others = dialect == Dialect::Sqlite && !given;
+    if let Some(entry) = offline_for_database(cache_dir, dialect, url, url_base, sql, allow_others) {
+        let reason = cannot_connect(dialect, url, url_base, url_source, why);
+        warn_unverified(&mut runner.warned_unverified, &reason, project_root, cache_dir, &entry);
+        Ok(entry["analysis"].clone())
+    } else {
+        let cache_name = relative_posix(project_root, cache_dir);
+        let elsewhere = offline_for_database(cache_dir, dialect, url, url_base, sql, true).is_some();
+        let next = if elsewhere {
+            format!("{cache_name} has this statement's analysis from another database only, which a build reads where no database URL is set: run the type check or a build where this database can be reached, or build with no URL")
+        } else {
+            format!("{cache_name} has no analysis of this statement, so run the type check or a build where the database can be reached first")
+        };
+        Err(format!("{where_file}: {}; {next}.", cannot_connect(dialect, url, url_base, url_source, why)))
+    }
+}
+
+fn offline_for_database(cache_dir: &Path, dialect: Dialect, url: &str, base: &Path, sql: &str, others: bool) -> Option<Value> {
+    let queries_dir = cache_dir.join("queries");
+    let key = statement_key(dialect, sql);
+    let server = cache_server_id(dialect, url, base);
     let own = queries_dir.join(format!("{key}-{}.json", &sha256_hex(&server)[..16]));
     if let Some(entry) = read_cache_entry(&own) {
         return Some(entry);
@@ -740,5 +924,16 @@ mod tests {
     fn format_utc_date_matches_iso_dates() {
         assert_eq!(format_utc_date(0), "1970-01-01");
         assert_eq!(format_utc_date(1_794_009_600), "2026-11-07");
+    }
+
+    #[test]
+    fn write_output_refuses_non_utf8_existing_file() {
+        let path = std::env::temp_dir().join(format!("reylo-utf16-{}.ts", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // UTF-16LE BOM + "export {}"
+        std::fs::write(&path, [0xff, 0xfe, b'e', 0, b'x', 0, b'p', 0]).unwrap();
+        let err = write_output(&path, &format!("{MARK} from a.sql\n"), "out.ts").unwrap_err();
+        assert!(err[0].contains("exists and reylo generate did not write it"), "{err:?}");
+        std::fs::remove_file(&path).unwrap();
     }
 }

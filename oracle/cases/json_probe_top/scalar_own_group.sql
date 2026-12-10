@@ -1,0 +1,1 @@
+select jsonb_build_object('v', (select jsonb_extract_path_text('{}', 'a') || count(g.id)::text from other g group by g.a limit 1), 'n', count(*)) as j from docs join other on jsonb_extract_path_text('{}', 'a') is not null

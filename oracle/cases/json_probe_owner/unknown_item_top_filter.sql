@@ -1,0 +1,1 @@
+select jsonb_build_object('xs', jsonb_agg(z) filter (where z is not null), 'v', jsonb_extract_path_text('{}', 'a')) as j from srf2('q') s join other f on jsonb_extract_path_text('{}', 'a') is not null

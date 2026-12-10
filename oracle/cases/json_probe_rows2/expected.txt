@@ -1,0 +1,13 @@
+both_levels.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }?, f: { id: int32?, a: string?, b: string? }? }? }
+cte_left_inner.sql: many () -> { j: jsonb { c: { id: int32?, a: string?, b: string? }? }? }
+derived_left_row.sql: many () -> { j: jsonb { s: { id: int32?, a: string?, b: string? }? }? }
+filter_outer_row.sql: many () -> { j: jsonb { qs: ({ id: int32, a: string, b: string }?)[]? }? }
+filter_outer_row_present.sql: many () -> { j: jsonb { qs: ({ id: int32, a: string, b: string })[]? }? }
+lateral_filter_row.sql: many () -> { j: jsonb { qs: ({ q: { id: int32, a: string, b: string }?, e: int32 })[]? } }
+lateral_filter_row_present.sql: many () -> { j: jsonb { qs: ({ q: { id: int32, a: string, b: string }, e: int32 })[]? } }
+narrow_inner_left.sql: many () -> { j: jsonb { f: { id: int32, a: string, b: string }? }? }
+right_inner.sql: many () -> { j: jsonb { e: { id: int32, a: string?, b: string }? }? }
+untested_on_row.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }? } }
+untested_where_row.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }
+window_filter_row.sql: many () -> { j: jsonb ({ id: int32, a: string, b: string })[]? }
+wrapped_inner_left.sql: many () -> { j: jsonb { f: { id: int32, a: string?, b: string }? }? }

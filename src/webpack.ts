@@ -7,6 +7,7 @@
 // `migrate` runs from the bundle (src/embedded-migrations.ts); `withReylo` gives Next.js both rules.
 import { dirname } from "node:path";
 import { isPlaceholder } from "./placeholder.ts";
+import { readSqlFile } from "./sql-text.ts";
 import { tooling } from "./tooling-loader.ts";
 
 type LoaderContext = {
@@ -57,7 +58,15 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
     );
     return;
   }
-  tooling(dirname(this.resourcePath)).then((t) => t.sqlModule(this.resourcePath, source, root)).then(
+  // The file's own bytes, read strictly (src/sql-text.ts), rather than the host's text of it, which
+  // has put U+FFFD in place of a byte that isn't UTF-8.
+  let sql: string;
+  try {
+    sql = readSqlFile(this.resourcePath);
+  } catch (error) {
+    return done(error as Error);
+  }
+  tooling(dirname(this.resourcePath)).then((t) => t.sqlModule(this.resourcePath, sql, root)).then(
     ({ code, entry, watched }) => {
       // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
       // and so does a change to the project file or a `.env` file, which the module's text reads.

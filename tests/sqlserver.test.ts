@@ -167,6 +167,14 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     assert.deepEqual(await wide.run(db.pool, { d: "12.5" }), { d: "12.5000000000" });
     if (exact) assert.deepEqual(await wide.run(db.pool, { d: "1234567890123456789.0123456789" }), { d: "1234567890123456789.0123456789" });
     else await assert.rejects(wide.run(db.pool, { d: "1234567890123456789.0123456789" }), /Parameter "d" is a SQL Server decimal, which tedious would write as 1234567890123456800: Reylo binds its exact text, which tedious writes with the pool's options\.decimalAsString set to true\./);
+    // A day, a time or an offset the calendar lacks is refused, as SQL Server refuses its text, rather than rolled onto another and stored.
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, day: "2026-02-30" }), /Parameter "day" is a SQL Server date, and "2026-02-30" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, at: "24:00:00" }), /Parameter "at" is a SQL Server time, and "24:00:00" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, stamp: "2026-02-30T03:04:05" }), /Parameter "stamp" is a SQL Server datetime2, and "2026-02-30T03:04:05" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, zoned: "2026-02-30T03:04:05Z" }), /Parameter "zoned" is a SQL Server datetimeoffset, and "2026-02-30T03:04:05Z" is not its text/);
+    await assert.rejects(q.run(db.pool, { ...values, id: 4, zoned: "2026-01-02T03:04:05+05:60" }), /Parameter "zoned" is a SQL Server datetimeoffset/);
+    const leap = await built(root, "leap", "select cast(:day as date) as day");
+    assert.deepEqual(plain(await leap.run(db.pool, { day: "2024-02-29" })), { day: "2024-02-29" });
     // A text or binary value longer than its column is the server's to meet: no match, or error 2628 on a write
     // (a binary's trailing zeros are cut without one, as a text's trailing spaces are).
     const byLabel = await built(root, "by_label", "select id from t where label = :label");

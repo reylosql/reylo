@@ -529,29 +529,75 @@ fn collect_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Glob matching over `/`-separated path segments (`*`, `?`, `**`, matching Node's `matchesGlob`
-/// for workspace patterns like `packages/*`, `apps/**`).
+/// Glob matching over `/`-separated path segments (`*`, `?`, `**`, `{a,b}`), matching Node's
+/// `matchesGlob` for workspace patterns like `packages/*`, `apps/**`, `packages/{api,worker}`.
 fn glob_matches(path: &str, pattern: &str) -> bool {
-    let p_segs: Vec<&str> = pattern.split('/').collect();
     let s_segs: Vec<&str> = path.split('/').collect();
-    fn match_segs(s: &[&str], p: &[&str]) -> bool {
-        if p.is_empty() {
-            return s.is_empty();
-        }
-        if p[0] == "**" {
-            for k in 0..=s.len() {
-                if match_segs(&s[k..], &p[1..]) {
-                    return true;
+    expand_braces(pattern).iter().any(|expanded| {
+        let p_segs: Vec<&str> = expanded.split('/').collect();
+        match_segs(&s_segs, &p_segs)
+    })
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let Some(open) = bytes.iter().position(|&b| b == b'{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0usize;
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut part_start = open + 1;
+    let mut close = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    parts.push((part_start, i));
+                    close = Some(i);
+                    break;
                 }
             }
-            return false;
+            b',' if depth == 1 => {
+                parts.push((part_start, i));
+                part_start = i + 1;
+            }
+            _ => {}
         }
-        if s.is_empty() {
-            return false;
-        }
-        seg_matches(s[0], p[0]) && match_segs(&s[1..], &p[1..])
     }
-    match_segs(&s_segs, &p_segs)
+    let Some(close_idx) = close else {
+        return vec![pattern.to_string()];
+    };
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close_idx + 1..];
+    let mut out = Vec::new();
+    for (s, e) in parts {
+        for mid in expand_braces(&pattern[s..e]) {
+            for tail in expand_braces(suffix) {
+                out.push(format!("{prefix}{mid}{tail}"));
+            }
+        }
+    }
+    out
+}
+
+fn match_segs(s: &[&str], p: &[&str]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p[0] == "**" {
+        for k in 0..=s.len() {
+            if match_segs(&s[k..], &p[1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if s.is_empty() {
+        return false;
+    }
+    seg_matches(s[0], p[0]) && match_segs(&s[1..], &p[1..])
 }
 
 fn seg_matches(text: &str, pat: &str) -> bool {
@@ -712,5 +758,13 @@ mod tests {
         assert_eq!(relative_posix(Path::new("/a/b"), Path::new("/a/b")), ".");
         assert_eq!(relative_posix(Path::new("/a/b"), Path::new("/a/b/src/q.sql")), "src/q.sql");
         assert_eq!(relative_posix(Path::new("/a/b/c"), Path::new("/a/b/src/q.sql")), "../src/q.sql");
+    }
+
+    #[test]
+    fn workspace_glob_supports_brace_alternation() {
+        assert!(glob_matches("packages/api/package.json", "packages/{api,worker}/package.json"));
+        assert!(glob_matches("packages/worker/package.json", "packages/{api,worker}/package.json"));
+        assert!(!glob_matches("packages/web/package.json", "packages/{api,worker}/package.json"));
+        assert!(glob_matches("apps/a/b/package.json", "{apps,libs}/**/package.json"));
     }
 }

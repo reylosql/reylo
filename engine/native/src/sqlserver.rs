@@ -148,6 +148,12 @@ impl Session {
             Err(answer) => Err(Failure::of(&answer)),
         }
     }
+
+    /// The schema's fingerprint ([`crate::engines::sqlserver::schema_fingerprint`]).
+    pub async fn schema(&mut self) -> Result<crate::Schema, Failure> {
+        let rows = self.query(crate::engines::sqlserver::schema_fingerprint::QUERY).await?;
+        Ok(crate::Schema::of(&rows, None))
+    }
 }
 
 /// Runs [`LOCK_WAIT`] on a connection that analyzes, and keeps it as what a connection that

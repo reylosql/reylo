@@ -1,0 +1,1 @@
+select o.j from docs p left join other q on q.a = p.d cross join lateral (select jsonb_build_object('y', o2.k) as j from other e cross join lateral (select jsonb_build_object('q', to_jsonb(q)) as k from other g) o2) o
