@@ -1403,6 +1403,14 @@ pub fn shown_url(url: &str) -> String {
     }
     let Some((scheme, rest)) = url.split_once("://") else { return url[..url.find('?').unwrap_or(url.len())].to_string() };
     let before_query = &rest[..rest.find('?').unwrap_or(rest.len())];
+    // An `@` past a `?` but before the query's first setting ends a login whose password holds the `?`;
+    // and SQL Server's `;key=value` settings, which Reylo refuses, may hold one anywhere. Neither shows
+    // anything past its scheme.
+    let first_setting = rest.get(before_query.len() + 1..).map(|q| &q[..q.find(['=', '&']).unwrap_or(q.len())]);
+    let sqlserver = matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver));
+    if first_setting.is_some_and(|s| s.contains('@')) || (sqlserver && rest.contains(';')) {
+        return format!("{scheme}://…");
+    }
     let (user, rest) = match before_query.rfind('@') {
         Some(at) => {
             let login = &rest[..at];
@@ -3258,6 +3266,9 @@ mod url_tests {
         assert_eq!(shown_url("postgres://u:pa/ss@host/app"), "postgres://host/app");
         assert_eq!(shown_url("postgres://u:pa?ss@host/app?options=x"), "postgres://…");
         assert_eq!(shown_url("postgres://u:pa?s=s@host/app"), "postgres://…");
+        assert_eq!(shown_url("postgres://admin:20261209?Zq@host/app"), "postgres://…");
+        assert_eq!(shown_url("postgres://u:x@LongSecretTail?z@host/app"), "postgres://…");
+        assert_eq!(shown_url("sqlserver://h:1433;database=app;user=a@b;password=S3cret"), "sqlserver://…");
         // An @ in the query is a value's, which neither hides the host nor shows what follows it.
         assert_eq!(shown_url("postgres://host/db?user=me@tenant&password=S3cret"), "postgres://host/db?user=me@tenant");
         assert_eq!(shown_url("postgres://host/db?password=p@ssw0rd"), "postgres://host/db");
