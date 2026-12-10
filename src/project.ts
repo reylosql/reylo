@@ -92,13 +92,21 @@ export const PROJECT_FILE = ".reylo.yaml";
 export const PROJECT_FILES = [PROJECT_FILE, ".reylo.yml"] as const;
 const DEFAULT_ENV_FILES = [".env.local", ".env"];
 
-/** The package directory: the nearest one at or above `from`, below the home directory (`HOME`, or `USERPROFILE` on Windows, in `env`), that holds a `package.json` or a `Cargo.toml` (a Rust crate's, which is a project of its own), else `from`. A home directory is no project's, though a stray `package.json` can sit there, and taking it would make every directory below it one project (engine/native/src/project.rs). */
+/** The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go module's. The engine (`MANIFESTS` in engine/native/src/project.rs) and the Go module's search (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to engine/native/src/project-cases.json. */
+export const MANIFESTS = ["package.json", "Cargo.toml", "go.mod"] as const;
+
+/** Whether `dir` holds one of `MANIFESTS`. */
+export function isPackage(dir: string): boolean {
+  return MANIFESTS.some((name) => existsSync(join(dir, name)));
+}
+
+/** The package directory: the nearest one at or above `from`, below the home directory (`HOME`, or `USERPROFILE` on Windows, in `env`), that holds one of `MANIFESTS`, so that a crate or a Go module inside a JavaScript repository is a project of its own, else `from`. A home directory is no project's, though a stray `package.json` can sit there, and taking it would make every directory below it one project (engine/native/src/project.rs). */
 export function packageDir(from: string, env: Record<string, string | undefined> = process.env): string {
   const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
   // As written, or with its links resolved, as a working directory has them.
   const stops = home ? [resolve(home), realOr(home)] : [];
   for (let dir = resolve(from); !stops.includes(dir); dir = dirname(dir)) {
-    if (existsSync(join(dir, "package.json")) || existsSync(join(dir, "Cargo.toml"))) return dir;
+    if (isPackage(dir)) return dir;
     if (dirname(dir) === dir) break;
   }
   return resolve(from);
@@ -122,7 +130,7 @@ export function sourceName(path: string, env: Record<string, string | undefined>
   return relative(file ? dirname(file) : packageDir(dir, env), path).split(sep).join("/");
 }
 
-/** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the package's `package.json`. */
+/** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the nearest manifest (`packageDir`). */
 export function findProjectFile(from: string, env: Record<string, string | undefined> = process.env): string | undefined {
   if (env.REYLO_CONFIG) return resolve(env.REYLO_CONFIG);
   const dir = packageDir(from, env);
@@ -453,9 +461,12 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   // Reylo never reads `url`; a file that sets `direct_url` beside it has named Reylo's connection, and is fine.
   const urlAlone = config.url !== undefined && config.direct_url === undefined;
   const notice = urlAlone ? `${shown(file!)}: Reylo does not read url; set direct_url to the dev database Reylo reads your types from (it uses DATABASE_URL meanwhile)` : undefined;
+  // The env files it read, and where the project file is or would go, so a .env elsewhere shows why it was not read.
+  const read = envFiles.map(shown);
+  const files = read.length ? `, ${read.length > 1 ? `${read.slice(0, -1).join(", ")} or ` : ""}${read.at(-1)}` : "";
   const missingUrl = urlAlone
-    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment, .env.local or .env.`
-    : `No database URL: set DATABASE_URL in the environment, .env.local or .env, or "direct_url" in ${file ? shown(file) : PROJECT_FILE}.`;
+    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.`
+    : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.`;
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.

@@ -1,7 +1,7 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
-//! nearest `package.json` at or above the working directory; with no `package.json` there, which no
-//! project the type check reads lacks, the nearest project file at or above it. A `${VAR}` in a URL
+//! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
+//! working directory; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
 //! comes from the process environment, then the `.env` files the project file names under `env`
 //! (`.env.local`, then `.env`, beside it, by default); a `$(command)` in `direct_url` is replaced by
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
@@ -12,6 +12,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
+/// The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go
+/// module's. The type check (`MANIFESTS` in src/project.ts) and the Go module's search
+/// (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to
+/// project-cases.json.
+pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "go.mod"];
 const DEFAULT_ENV_FILES: &[&str] = &[".env.local", ".env"];
 /// How long a `$(command)` in `direct_url` may run, as the type check allows it: a password
 /// manager's prompt is answered in that time.
@@ -58,11 +63,16 @@ fn ancestors<'a>(from: &'a Path, env: &'a HashMap<String, String>) -> impl Itera
     from.ancestors().take_while(move |d| !is_home(d, env))
 }
 
-/// The nearest directory at or above `from`, below the home directory, that holds a `package.json`
-/// or a `Cargo.toml`: a package's, or a Rust crate's, whichever is nearer, so that a crate inside a
-/// JavaScript repository is a project of its own.
+/// Whether `dir` holds one of [`MANIFESTS`].
+pub fn is_package(dir: &Path) -> bool {
+    MANIFESTS.iter().any(|m| dir.join(m).exists())
+}
+
+/// The nearest directory at or above `from`, below the home directory, that holds one of
+/// [`MANIFESTS`], whichever is nearer, so that a crate or a Go module inside a JavaScript repository
+/// is a project of its own.
 pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
-    ancestors(from, env).find(|d| d.join("package.json").exists() || d.join("Cargo.toml").exists()).map(Path::to_path_buf)
+    ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
@@ -92,8 +102,8 @@ pub fn sqlite_engines(from: &Path, env: &HashMap<String, String>) -> SqliteEngin
 }
 
 /// The project file for the directory `from`: `REYLO_CONFIG`, from the working directory `cwd`,
-/// else the one beside the package's `package.json`, else, outside any package, the nearest one at
-/// or above it, below the home directory.
+/// else the one beside the nearest manifest ([`package_dir`]), else, outside any package, the
+/// nearest one at or above it, below the home directory.
 pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(file) = env.get("REYLO_CONFIG").filter(|f| !f.is_empty()) {
         return Some(cwd.join(file));
@@ -248,12 +258,19 @@ impl Project {
         (self.config.url.is_some() && self.config.direct_url.is_none()).then(|| format!("{}: Reylo does not read url; set direct_url to the dev database Reylo reads your types from (it uses DATABASE_URL meanwhile)", self.shown_file()))
     }
 
-    /// What a run with no connection is told: where to set one.
+    /// What a run with no connection is told: where to set one, naming the env files it read and
+    /// where the project file is (or would be), from the working directory.
     pub fn missing_url(&self) -> String {
+        let shown_files: Vec<String> = self.env_files.iter().map(|p| shown(&self.cwd, p)).collect();
+        let files = match shown_files.split_last() {
+            None => String::new(),
+            Some((last, [])) => format!(", {last}"),
+            Some((last, rest)) => format!(", {} or {last}", rest.join(", ")),
+        };
         if self.config.url.is_some() && self.config.direct_url.is_none() {
-            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment, .env.local or .env.", self.shown_file())
+            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.", self.shown_file())
         } else {
-            format!("No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in {}.", self.shown_file())
+            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.", self.shown_file())
         }
     }
 
@@ -284,8 +301,9 @@ impl Project {
         self.env_files.iter().find_map(|p| read_env_file(p).remove(name).map(|v| (v, format!("{name} in {}", shown(&self.cwd, p)))))
     }
 
+    /// The project file, or where one would go: beside the project's root.
     fn shown_file(&self) -> String {
-        self.file.as_deref().map(|f| shown(&self.cwd, f)).unwrap_or_else(|| ".reylo.yaml".into())
+        shown(&self.cwd, &self.file.clone().unwrap_or_else(|| self.root.join(PROJECT_FILES[0])))
     }
 
     /// Each `${VAR}` replaced, or the variables nothing sets: a `migrate` setting's value.
@@ -861,6 +879,41 @@ mod tests {
         let p = Project::resolve(&dir, HashMap::from([(ANALYSIS_URL.to_string(), String::new())])).unwrap();
         assert!(p.analysis_url().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_project_as_project_cases_says() {
+        // The type check (tests/project.test.ts) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
+        let table: serde_json::Value = serde_json::from_str(include_str!("project-cases.json")).unwrap();
+        let manifests: Vec<&str> = table["manifests"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(MANIFESTS, manifests.as_slice());
+        let base = std::env::temp_dir().join(format!("reylo-project-cases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Each manifest makes the directory holding it a project's root.
+        for (i, manifest) in MANIFESTS.iter().enumerate() {
+            let dir = base.join(format!("manifest-{i}"));
+            std::fs::create_dir_all(dir.join("db")).unwrap();
+            std::fs::write(dir.join(manifest), "").unwrap();
+            assert_eq!(package_dir(&dir.join("db"), &HashMap::new()), Some(dir.clone()), "{manifest}");
+        }
+        for (i, case) in table["cases"].as_array().unwrap().iter().enumerate() {
+            let name = case["case"].as_str().unwrap();
+            let root = base.join(format!("case-{i}"));
+            for (path, text) in case["tree"].as_object().unwrap() {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), text.as_str().unwrap()).unwrap();
+            }
+            let from = root.join(case["from"].as_str().unwrap());
+            assert_eq!(package_dir(&from, &HashMap::new()), case["package"].as_str().map(|p| root.join(p)), "{name}");
+            assert_eq!(find(&from, &from, &HashMap::new()), case["file"].as_str().map(|f| root.join(f)), "{name}");
+            let project = Project::resolve(&from, HashMap::new()).unwrap();
+            let found = project.type_check_url().unwrap();
+            assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
+            if let Some(missing) = case["missing"].as_str() {
+                assert_eq!(project.missing_url(), missing, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

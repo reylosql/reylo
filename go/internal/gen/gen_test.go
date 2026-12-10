@@ -279,3 +279,60 @@ func TestReyloConfig(t *testing.T) {
 		t.Errorf("read %v", got)
 	}
 }
+
+// TestProjectCases finds each case's package directory and project file as the engine and the type
+// check do, held to engine/native/src/project-cases.json (which they read too); its env files are
+// theirs to read, and none of this package's.
+func TestProjectCases(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "native", "src", "project-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Manifests []string `json:"manifests"`
+		Cases     []struct {
+			Case    string            `json:"case"`
+			Tree    map[string]string `json:"tree"`
+			From    string            `json:"from"`
+			Package *string           `json:"package"`
+			File    *string           `json:"file"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(text, &table); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(manifests, table.Manifests) {
+		t.Fatalf("manifests are %v, and project-cases.json says %v", manifests, table.Manifests)
+	}
+	p := &projects{of: map[string]string{}}
+	at := func(root string, rel *string) string {
+		if rel == nil {
+			return ""
+		}
+		return filepath.Join(root, filepath.FromSlash(*rel))
+	}
+	// Each manifest makes the directory holding it a project's root.
+	for _, m := range manifests {
+		root := t.TempDir()
+		os.MkdirAll(filepath.Join(root, "db"), 0o755)
+		os.WriteFile(filepath.Join(root, m), nil, 0o644)
+		if got := p.packageDir(filepath.Join(root, "db")); got != root {
+			t.Errorf("%s: the package directory is %q", m, got)
+		}
+	}
+	for _, c := range table.Cases {
+		root := t.TempDir()
+		for f, body := range c.Tree {
+			path := filepath.Join(root, filepath.FromSlash(f))
+			os.MkdirAll(filepath.Dir(path), 0o755)
+			os.WriteFile(path, []byte(body), 0o644)
+		}
+		from := filepath.Join(root, filepath.FromSlash(c.From))
+		if got, want := p.packageDir(from), at(root, c.Package); got != want {
+			t.Errorf("%s: the package directory is %q, want %q", c.Case, got, want)
+		}
+		if got, want := p.find(from), at(root, c.File); got != want {
+			t.Errorf("%s: the project file is %q, want %q", c.Case, got, want)
+		}
+	}
+}
