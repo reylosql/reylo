@@ -43,13 +43,13 @@ defineGenerator((params) => {
 
 test("runGenerator handles generate, unknown methods, parse errors and handler throws", async () => {
   const lines = [
-    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: 2, reylo_version: "0.12.0", dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: "preview", reylo_version: "0.12.0", dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "unknownMethod", params: {} }),
     "not json at all",
     "null",
     "123",
     "[]",
-    JSON.stringify({ id: 3, method: "generate", params: { version: 2 } }),
+    JSON.stringify({ id: 3, method: "generate", params: { version: "preview" } }),
     JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 1 } }),
   ].join("\n") + "\n";
 
@@ -62,7 +62,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   });
   await runGenerator(
     (params) => {
-      assert.equal(params.version, 2);
+      assert.equal(params.version, "preview");
       return { files: ["out.ts"], warnings: ["note"] };
     },
     Readable.from([lines]),
@@ -83,7 +83,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   assert.equal(responses[6]!.error.code, -32600);
   assert.equal(responses[7]!.id, 4);
   assert.equal(responses[7]!.error.code, -32602);
-  assert.match(responses[7]!.error.message, /expected 2/);
+  assert.match(responses[7]!.error.message, /expected "preview"/);
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];
@@ -91,7 +91,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     () => {
       throw new Error("cannot write");
     },
-    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: 2 } }) + "\n"]),
+    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: "preview" } }) + "\n"]),
     new Writable({
       write(chunk, _enc, cb) {
         errChunks.push(chunk.toString());
@@ -184,7 +184,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
 
   const payloadA = JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams;
   const payloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
-  assert.equal(payloadA.version, 2);
+  assert.equal(payloadA.version, "preview");
   assert.equal(payloadA.dialect.name, "sqlite");
   assert.equal(payloadA.scoped, undefined);
   assert.equal(payloadB.dialect.name, "sqlite");
@@ -396,7 +396,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(run.status, 0, run.err + run.out);
     const payload = JSON.parse(readFileSync(join(root, "pg-out.json"), "utf8")) as GenerateParams;
 
-    assert.equal(payload.version, 2);
+    assert.equal(payload.version, "preview");
     assert.equal(payload.dialect.name, "postgres");
     assert.equal(payload.schema.default_schema, "public");
     assert.ok(payload.schema.schemas?.includes("pgboss"));
@@ -625,7 +625,7 @@ defineGenerator((params) => {
   };
   assert.deepEqual(unscopedData.argv, []);
   assert.equal(realpathSync(unscopedData.cwd), realpathSync(root));
-  assert.equal(unscopedData.params.version, 2);
+  assert.equal(unscopedData.params.version, "preview");
   assert.equal(unscopedData.params.scoped, undefined);
   assert.equal("options" in unscopedData.params, false);
   assert.equal(unscopedData.params.schema.tables.map((t) => t.name).join(","), "accounts");

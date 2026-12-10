@@ -23,8 +23,8 @@ export type * from "../spec/index.ts";
 
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request. */
 export interface GenerateParams {
-  /** Protocol major version. */
-  version: 2;
+  /** Protocol version (`"preview"` while in preview; numbered from 1.0.0). */
+  version: "preview";
   /** Reylo CLI version (e.g. "0.12.0"). */
   reylo_version: string;
   /** Database dialect and server version (RTD `Dialect`). */
@@ -331,14 +331,14 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
     }
     if (request.method === "generate") {
       const params = request.params as { version?: unknown } | null | undefined;
-      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== 2) {
+      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== "preview") {
         if (id !== undefined) {
           await writeLine(output, {
             jsonrpc: "2.0",
             id,
             error: {
               code: -32602,
-              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected 2)`,
+              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected "preview")`,
             },
           });
         }

@@ -353,14 +353,14 @@ Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo 
 Reylo writes one JSON-RPC request line to stdin and closes stdin:
 
 ```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":2,"reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"preview","reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
 Each field of `params`:
 
 | Field | What it holds |
 | --- | --- |
-| `version` | Protocol major version (`2`) |
+| `version` | Protocol version (`"preview"` while in preview) |
 | `reylo_version` | Reylo CLI version |
 | `dialect` | Database name and server version |
 | `root` | Absolute path to your project root |
