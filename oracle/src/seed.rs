@@ -2214,7 +2214,7 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<r
     } else if t.contains("blob") {
         out.extend([Blob(vec![0]), Blob(Vec::new())]);
         // Blobs whose first byte is a JSONB header, which SQLite's JSON functions read as JSONB:
-        // `true`, `{}`, and an array whose element is a raw NUL, which is no JSON.
+        // `true`, `{}`, and an INT whose text is a raw NUL, which is no JSON.
         if edges {
             out.extend([Blob(vec![0x01]), Blob(vec![0x0c]), Blob(vec![0x13, 0x00])]);
         }

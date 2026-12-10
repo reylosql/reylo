@@ -274,7 +274,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // Text in a character set of two bytes or more a character (`ucs2`, `utf16`,
             // `utf16le`, `utf32`) MySQL writes as its bytes, unconverted, which a client reads as
             // UTF-8: an `ENUM`'s or a `SET`'s too.
-            _ if mysql_unconverted(ty) => Refused("MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII, and this text is in one or, read through a derived table or a view beside a column in one, may be: convert it first, as in CONVERT(name USING utf8mb4)".into()),
+            _ if mysql_unconverted(ty) => Refused("MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII, and this text is in one or, read through a derived table beside a column in one, may be: convert it first, as in CONVERT(name USING utf8mb4)".into()),
             // A SET is its members joined by commas.
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64.
@@ -299,7 +299,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         // `x'01'`, and as text that isn't JSON for many others.
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Written(json!({"type": "number"})),
-            Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a JSONB document".into()),
+            Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
             Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => Parts,
             Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
             _ => Written(json!({})),
