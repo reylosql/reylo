@@ -1,8 +1,10 @@
 //! A parameter written more than once. Each use is typed as a parameter written once is: by its
-//! cast where it has one, and otherwise by the database. Every use must come out with the same
-//! type and the same nullability, and where one differs from the first, the statement is refused
-//! at it, with the cast that makes them agree. Nothing is picked: no use's type is taken over
-//! another's, no union is made of them, and the statement is not rewritten. A repeated `:name`
+//! cast where it has one, and otherwise by the database. The parameter takes the narrowest of its
+//! uses' types, the one whose values every other use takes (a `varchar(10)` beside `text`), and
+//! null only where every use takes null, so the value it is given fits every use. Where two uses'
+//! types each hold values the other doesn't, no type fits both, and the statement is refused at
+//! the later one, with the cast that makes them agree. No union is made of the types, and the
+//! statement is not rewritten. A repeated `:name`
 //! expands only in its own text, to the database's form at each use: `$1` twice on Postgres and
 //! `@p_1` twice on SQL Server, which bind it once, and `?` at each use on MySQL and SQLite, which
 //! bind the value at each ([`crate::lex::Rewritten::order`]).
@@ -19,9 +21,9 @@ use crate::api::{Analysis, Describe, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
-use crate::types::Type;
+use crate::types::{IntegerType, Kind, TextType, Type};
 
-/// The diagnostic code of a use of a parameter that differs from its first use.
+/// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
 pub const CODE: u32 = 3;
 
 /// How the database types the uses of one parameter.
@@ -37,8 +39,8 @@ pub enum Typing<'a> {
 }
 
 /// The analysis of `sql`, whose parameters may repeat: what `analyze` answers for it where none
-/// does, and otherwise, where every use of each agrees with its first, with each parameter as its
-/// uses type it.
+/// does, and otherwise, where each repeated parameter has a narrowest type, with each parameter as
+/// its uses type it.
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typing: Typing, analyze: &dyn Fn(&str) -> Lazy<Analysis>) -> Lazy<Analysis> {
     let Some(text) = crate::structured::reading(sql, dialect, host)? else { return analyze(sql) };
     let Ok(lexed) = crate::structured::read_as(sql, dialect, text) else { return analyze(sql) };
@@ -205,54 +207,52 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
         // others takes their one type, and no null.
         let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
-        let Some(first) = typed[0].clone() else { continue };
-        let first_ty = &first.ty;
-        for (&k, use_) in uses.iter().zip(&typed).skip(1) {
-            let Some(here) = use_ else { continue };
-            let (ty, p) = (&here.ty, &lexed.placeholders[k]);
+        let typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
+        if typed.is_empty() {
+            continue;
+        }
+        // The parameter takes the narrowest of its uses' types, the one whose values every other
+        // use takes, and null only where every use does. Two uses where neither type holds the
+        // other's values have no such type, and the later of them is an error.
+        let narrowest = typed.iter().find(|(_, p)| typed.iter().all(|(_, other)| within(&p.ty, &other.ty)));
+        let Some((_, narrowest)) = narrowest else {
+            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !within(&typed[i].1.ty, &typed[j].1.ty) && !within(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
+            let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
+            let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
-            if !same(ty, first_ty) {
-                // A cast to one of the types makes the uses agree where their names tell them apart;
-                // two types of one kind and name differ in what the name leaves out, as a size,
-                // which a cast may not carry (MySQL's text casts are the bare placeholder). Reading
-                // the value once in a `with` makes them one use either way.
-                let with = "select it once in a with and read it from there";
-                let labels: Vec<&String> = [&ty.label, &first_ty.label].into_iter().flatten().collect();
-                let fix = match labels.as_slice() {
-                    [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
-                    [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
-                    _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&first_ty.kind) => format!("cast each use to one type, or {with}"),
-                    _ => with.to_string(),
-                };
-                differ.push(diag(format!("The parameter {written} is {} here and {} at its first use: {fix}.", ty.short(), first_ty.short()), p.start, p.end - p.start, CODE));
-            } else if here.schema != first.schema || here.optional != first.optional {
-                differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at its first use: write one schema at each use, or {}.", "select it once in a with and read it from there"), p.start, p.end - p.start, CODE));
-            } else if here.nullable != first.nullable {
-                // Either way makes them agree, unless the use made nullable is written to a column
-                // that refuses null, which only the other way avoids.
-                let (nullable, alone) = match &first_ty.label {
-                    Some(label) => (format!(", as in {written}::nullable({label})"), format!(", as in {written}::{label}")),
-                    None => (String::new(), String::new()),
-                };
-                let message = if first.nullable {
-                    format!("The parameter {written} takes null at its first use and not here: cast it here to nullable(…){nullable}, or its first use to its type alone.")
-                } else {
-                    format!("The parameter {written} takes null here and not at its first use: cast it here to its type alone{alone}, or its first use to nullable(…).")
-                };
-                differ.push(diag(message, p.start, p.end - p.start, CODE));
-            }
+            let at = if i == 0 { "its first use" } else { "an earlier use" };
+            // A cast to one of the types makes the uses agree where their names tell them apart;
+            // two types of one kind and name differ in what the name leaves out, as a pattern,
+            // which a cast may not carry. Reading the value once in a `with` makes them one use
+            // either way.
+            let with = "select it once in a with and read it from there";
+            let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().collect();
+            let fix = match labels.as_slice() {
+                [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
+                [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
+                _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&there.kind) => format!("cast each use to one type, or {with}"),
+                _ => with.to_string(),
+            };
+            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {fix}.", ty.short(), there.short()), p.start, p.end - p.start, CODE));
+            continue;
+        };
+        // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
+        // whatever type each schema reads as: every use must give the same.
+        if let Some((k, _)) = typed.iter().find(|(_, p)| p.schema != narrowest.schema || p.optional != narrowest.optional) {
+            let p = &lexed.placeholders[*k];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there."), p.start, p.end - p.start, CODE));
+            continue;
         }
-        param.nullable = first.nullable;
-        if matches!(typing, Typing::Apart) {
-            // The first use's parameter, with what any use adds: the comment of a column it is
-            // written to, and a cast the run time checks the value against.
-            let mut first = first.clone();
-            for here in typed[1..].iter().flatten() {
-                first.comment = first.comment.or_else(|| here.comment.clone());
-                first.cast = first.cast.or_else(|| here.cast.clone());
-            }
-            *param = Param { name: param.name.clone(), ..first };
+        // The narrowest use's parameter, with what any use adds: the comment of a column it is
+        // written to, and a cast the run time checks the value against.
+        let mut taken = narrowest.clone();
+        taken.nullable = typed.iter().all(|(_, p)| p.nullable);
+        for (_, p) in &typed {
+            taken.comment = taken.comment.or_else(|| p.comment.clone());
+            taken.cast = taken.cast.or_else(|| p.cast.clone());
         }
+        *param = Param { name: param.name.clone(), ..taken };
     }
     if !differ.is_empty() {
         return bare(sql, lexed, dialect, differ);
@@ -296,6 +296,85 @@ fn same(a: &Type, b: &Type) -> bool {
     a.kind == b.kind && a.label == b.label
 }
 
+/// Whether every value of `a` is a value of `b`: the same type, or one whose limits fall inside
+/// the other's, as a `varchar(10)` inside `text`, an `int4` inside an `int8` or an unbounded
+/// `numeric`, an enum's labels inside text, or anything inside an untyped use. A pair it cannot
+/// tell apart that way is not.
+fn within(a: &Type, b: &Type) -> bool {
+    // A use the database leaves untyped takes any value.
+    if same(a, b) || b.is_unknown() {
+        return true;
+    }
+    match (&a.kind, &b.kind) {
+        (Kind::Text(a), Kind::Text(b)) => text_within(a, b),
+        (Kind::Integer(a), Kind::Integer(b)) => match (integer_range(a, false), integer_range(b, true)) {
+            (Some((alo, ahi)), Some((blo, bhi))) => alo >= blo && ahi <= bhi && (b.multiple_of.is_none() || a.multiple_of == b.multiple_of),
+            _ => false,
+        },
+        // A decimal of precision p and scale s holds every integer of up to p - s digits.
+        (Kind::Integer(a), Kind::Decimal(b)) => {
+            let digits = integer_range(a, false).map(|(lo, hi)| lo.unsigned_abs().max(hi.unsigned_abs()).to_string().len() as i64);
+            let room = b.precision.map(|p| i64::from(p) - i64::from(b.max_scale.unwrap_or(0).max(0)));
+            // The decimal's bounds hold the integer's range: a bound read as a float, one that
+            // reads as none fitting nothing.
+            let range = integer_range(a, false);
+            let bound = |text: &Option<String>, holds: &dyn Fn(f64, f64) -> bool| text.as_deref().is_none_or(|t| t.parse::<f64>().is_ok_and(|bound| range.is_some_and(|(lo, hi)| holds(lo as f64, bound) && holds(hi as f64, bound))));
+            let bounded = bound(&b.bounds.min, &|v, b| v >= b) && bound(&b.bounds.exclusive_min, &|v, b| v > b) && bound(&b.bounds.max, &|v, b| v <= b) && bound(&b.bounds.exclusive_max, &|v, b| v < b);
+            bounded && b.multiple_of.is_none() && digits.is_some_and(|digits| room.is_none_or(|room| digits <= room))
+        }
+        (Kind::Enum(e), _) => e.values.iter().all(|v| b.holds(&v.value)),
+        _ => false,
+    }
+}
+
+/// Whether every value of the text `a` is one of the text `b`'s.
+fn text_within(a: &TextType, b: &TextType) -> bool {
+    let encoding = b.encoding.is_none() || a.encoding == b.encoding;
+    let ill_formed = !a.ill_formed || b.ill_formed;
+    let code_points = match (&a.code_points, &b.code_points) {
+        (_, None) => true,
+        (Some(a), Some(b)) => a.iter().all(|[lo, hi]| b.iter().any(|[blo, bhi]| lo >= blo && hi <= bhi)),
+        (None, Some(_)) => false,
+    };
+    let size = match (&a.size, &b.size) {
+        (_, None) => true,
+        (Some(a), Some(b)) => {
+            let (amin, amax) = (a.exact.or(a.min).unwrap_or(0), a.exact.or(a.max));
+            let (bmin, bmax) = (b.exact.or(b.min).unwrap_or(0), b.exact.or(b.max));
+            a.unit == b.unit && amin >= bmin && bmax.is_none_or(|bmax| amax.is_some_and(|amax| amax <= bmax))
+        }
+        (None, Some(_)) => false,
+    };
+    let pattern = b.pattern.is_none() || a.pattern == b.pattern;
+    let media_type = b.media_type.is_none() || a.media_type == b.media_type;
+    encoding && ill_formed && code_points && size && pattern && media_type
+}
+
+/// The least and the greatest value of an integer type, by its width and its bounds; a bound that
+/// is no integer narrows nothing, or with `strict` leaves the range unknown.
+fn integer_range(i: &IntegerType, strict: bool) -> Option<(i128, i128)> {
+    let (mut lo, mut hi) = match (i.bits, i.unsigned) {
+        (bits, _) if bits >= 127 => (i128::MIN, i128::MAX),
+        (bits, true) => (0, (1i128 << bits) - 1),
+        (bits, false) => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
+    };
+    for (bound, low, exclusive) in [(&i.bounds.min, true, false), (&i.bounds.exclusive_min, true, true), (&i.bounds.max, false, false), (&i.bounds.exclusive_max, false, true)] {
+        let Some(text) = bound else { continue };
+        let Ok(n) = text.parse::<i128>() else {
+            if strict {
+                return None;
+            }
+            continue;
+        };
+        if low {
+            lo = lo.max(if exclusive { n + 1 } else { n });
+        } else {
+            hi = hi.min(if exclusive { n - 1 } else { n });
+        }
+    }
+    Some((lo, hi))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +403,25 @@ mod tests {
         assert_eq!(Apart::of(sql, &lexed, &[false, true, false, false]).unwrap().sql, "select :a, :a_2::int, :b, :a");
         assert_eq!(Apart::of(sql, &lexed, &[true, true, false, false]).unwrap().sql, "select :a_2, :a_3::int, :b, :a");
         assert_eq!(Apart::of(sql, &lexed, &[false, false, true, false]), None);
+    }
+
+    #[test]
+    fn a_type_is_within_another_whose_values_hold_all_of_its() {
+        use crate::types::{EnumType, EnumValue, Size};
+        let text = |size: Option<u64>| Type::from(Kind::Text(TextType { code_points: Some(vec![[1, 1114111]]), size: size.map(Size::at_most), ..TextType::default() }));
+        let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits, ..IntegerType::default() }));
+        assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
+        assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
+        assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
+        assert!(within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
+        let decimal = |precision: u32, scale: i32| Type::from(Kind::Decimal(crate::types::DecimalType { precision: Some(precision), max_scale: Some(scale), ..Default::default() }));
+        assert!(within(&int(32), &decimal(12, 2)) && !within(&int(32), &decimal(10, 2)));
+        let unsized_numeric = Type::from(Kind::Decimal(crate::types::DecimalType { max_scale: Some(16383), bounds: crate::types::Bounds { exclusive_min: Some("-1e131072".into()), exclusive_max: Some("1e131072".into()), ..Default::default() }, ..Default::default() }));
+        assert!(within(&int(64), &unsized_numeric));
+        let mood = Type::from(Kind::Enum(EnumType { ty: Box::new(text(None)), values: vec![EnumValue::from("sad".to_string()), EnumValue::from("happy".to_string())] }));
+        assert!(within(&mood, &text(None)) && !within(&mood, &text(Some(3))) && !within(&text(None), &mood));
+        assert!(!within(&int(32), &text(None)) && !within(&text(None), &int(32)));
+        assert!(within(&int(32), &Type::unknown()) && !within(&Type::unknown(), &int(32)));
     }
 
     #[test]

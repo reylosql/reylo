@@ -1,5 +1,5 @@
 cast_both_null_test.sql: many (min: int4) -> { id: int4 } key (id)
-cast_differs.sql: many (action: unknown) -> {  } !! reylo3: The parameter :action is public.audit_action('create' | 'delete') here and text(¬NUL) at its first use: cast each use to one type, as in :action::public.audit_action or :action::text, or select it once in a with and read it from there.
+cast_differs.sql: many (action: public.audit_action('create' | 'delete')) -> { id: int4 } key (id)
 cast_then_null_test.sql: many (min: unknown) -> {  } !! reylo3: The uses of the parameter :min cannot each be typed on their own here: cast each use to one type, or select it once in a with and read it from there.
 coalesce_twice.sql: many (age: int4?) -> { id: int4 } key (id)
 coalesce_with.sql: many (age: int4?) -> { id: int4 } key (id)
@@ -8,17 +8,18 @@ guard_bare.sql: many (min: int4) -> { id: int4 } key (id)
 guard_nullable.sql: many (min: int4?) -> { id: int4 } key (id)
 guard_with.sql: many (min: int4?) -> { id: int4 } key (id)
 guard_with_alias.sql: many (min: int4) -> { id: int4 } key (id)
-json_defaults_differ.sql: many (p: unknown) -> {  } !! reylo3: The parameter :p is checked against another JSON Schema here than at its first use: write one schema at each use, or select it once in a with and read it from there.
+json_defaults_differ.sql: many (p: unknown) -> {  } !! reylo3: The parameter :p is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there.
 key_with.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
-merge_converts.sql: many (n: unknown) -> {  } !! reylo3: The parameter :n is int4 here and numeric at its first use: cast each use to one type, as in :n::int4 or :n::numeric, or select it once in a with and read it from there.
+merge_converts.sql: none (n: int4) -> {  }
 pattern_twice.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
 pattern_with.sql: many (q: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
 positional_repeated.sql: many (1: int4) -> { id: int4 } key (id)
 server_refuses.sql: many (q: unknown) -> {  } !! reylo6: operator does not exist: text = integer (42883)
-set_and_compare.sql: many (n: unknown, id: unknown) -> {  } !! reylo3: The parameter :n takes null at its first use and not here: cast it here to nullable(…), as in :n::nullable(int4), or its first use to its type alone.
-set_converts.sql: many (q: unknown, id: unknown) -> {  } !! reylo3: The parameter :q is numeric here and int4 at its first use: cast each use to one type, as in :q::numeric or :q::int4, or select it once in a with and read it from there.
+set_and_compare.sql: none (n: int4, id: int4) -> {  }
+set_and_compare_varchar.sql: none (n: varchar(≤20, ¬NUL)) -> {  }
+set_converts.sql: none (q: int4, id: int4) -> {  }
 written_and_cast_nullable.sql: none (email: text(¬NUL)?, id: int4) -> {  }
-written_and_compared.sql: many (email: unknown, id: unknown) -> {  } !! reylo3: The parameter :email takes null at its first use and not here: cast it here to nullable(…), as in :email::nullable(text), or its first use to its type alone.
-written_to_two_columns.sql: many (id: unknown, name: unknown) -> {  } !! reylo3: The parameter :name takes null here and not at its first use: cast it here to its type alone, as in :name::text, or its first use to nullable(…).
+written_and_compared.sql: none (email: text(¬NUL), id: int4) -> {  }
+written_to_two_columns.sql: none (id: int4, name: text(¬NUL)) -> {  }
 written_twice_cast.sql: one (id: int4, name: text(¬NUL)) -> { email: text(¬NUL) }
-written_two_lengths.sql: many (name: unknown) -> {  } !! reylo3: The parameter :name is varchar(≤50, ¬NUL) here and varchar(≤20, ¬NUL) at its first use: select it once in a with and read it from there.
+written_two_lengths.sql: none (name: varchar(≤20, ¬NUL)) -> {  }
