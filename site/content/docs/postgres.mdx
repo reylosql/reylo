@@ -405,7 +405,7 @@ PostGIS converts `geometry` to GeoJSON with a few changes:
 | Coordinate precision | rounded to 15 decimal places; use `ST_AsGeoJSON(g, 17)::json` to keep exact digits |
 | Non-zero SRID | written as a `crs` member |
 | `TIN` and `TRIANGLE` | written as `GeometryCollection` and `Polygon` |
-| `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface` | refused at type check, since PostGIS has no GeoJSON for them; use `ST_CurveToLine(c)` or `ST_AsText(c)` |
+| `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface` | refused at type check, since PostGIS has no GeoJSON for them; use `ST_CurveToLine(c)` for a curve, or `ST_AsText(c)` |
 | `NaN` coordinate | written bare, which isn't valid JSON, so `.run()` throws |
 
 A 4D point drops its M coordinate, and `ST_AsGeoJSON` with 17 digits keeps full precision:

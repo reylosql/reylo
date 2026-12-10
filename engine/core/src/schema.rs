@@ -245,8 +245,10 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // A curve or a polyhedral surface, which GeoJSON has no form for: PostGIS's cast to JSON
             // fails on every row that holds one.
             Kind::Geometry(GeometryType { subtype: Some(subtype), .. }) if bare_name(ty) == "geometry" && no_geojson(*subtype).is_some() => Refused(format!(
-                "PostGIS writes no GeoJSON for a {} and fails as the statement runs: write ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text",
-                no_geojson(*subtype).unwrap_or_default()
+                "PostGIS writes no GeoJSON for a {} and fails as the statement runs: write {}",
+                no_geojson(*subtype).unwrap_or_default(),
+                // A polyhedral surface has no lines to stroke it into.
+                if *subtype == GeometrySubtype::Polyhedralsurface { "ST_AsText(shape) for its text" } else { "ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text" },
             )),
             // PostGIS writes a geometry through its cast to JSON, as GeoJSON: a TIN as a
             // GeometryCollection and a triangle as a Polygon.
@@ -1087,7 +1089,7 @@ mod tests {
         // PostGIS writes no GeoJSON for a curve or a polyhedral surface, and writes a TIN and a triangle.
         let geometry = |subtype| Type::new(Kind::Geometry(GeometryType { subtype: Some(subtype), ..GeometryType::default() })).named("public.geometry");
         assert!(refused(&inside(geometry(GeometrySubtype::Circularstring)), Dialect::Postgres, &none).unwrap().contains("CircularString"));
-        assert!(refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres, &none).is_some());
+        assert!(!refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres, &none).unwrap().contains("ST_CurveToLine"));
         for subtype in [GeometrySubtype::Point, GeometrySubtype::Tin, GeometrySubtype::Triangle] {
             assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres, &none), None, "{subtype:?}");
         }
