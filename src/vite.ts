@@ -10,6 +10,7 @@
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { readSqlFile } from "./sql-text.ts";
 import { isPlaceholder } from "./placeholder.ts";
 import { releaseConnections, tooling } from "./tooling-loader.ts";
 
@@ -86,7 +87,7 @@ export default function reylo() {
           }
           return { code, map: null };
         }
-        const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readFileSync(id, "utf8"), root);
+        const { code, entry, watched } = await (await tooling(dirname(id))).sqlModule(id, readSqlFile(id), root);
         // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
         // and so does a change to the project file or a `.env` file, which the module's text reads.
         for (const file of [entry, ...watched]) this.addWatchFile(file);

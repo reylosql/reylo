@@ -201,6 +201,16 @@ test("reylo generate typescript --url types the queries by the database it names
   assert.equal(reylo(root, ["generate", "typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate: --url takes a database URL (reylo generate typescript --help)\n");
 });
 
+test("reylo generate typescript refuses a query file that is not UTF-8, as the binary does, and writes nothing", async () => {
+  const root = project({ "q/ok.sql": "select id from users\n" }, { sqlite: SQLITE });
+  writeFileSync(join(root, "q", "latin1.sql"), Buffer.from("select 'café' as label\n", "latin1"));
+  const result = await generate(["q/latin1.sql"], join(root, "latin1.ts"), root);
+  assert.equal(result.ok, false);
+  assert.match(result.ok ? "" : result.errors.join("\n"), /^q\/latin1\.sql: cannot read it: .*latin1\.sql is not UTF-8: save it as UTF-8$/);
+  assert.equal(existsSync(join(root, "latin1.ts")), false);
+  await closeSessions();
+});
+
 test("a directory's search and a glob leave out the project's Reylo directory, which holds its schema and migrations, unless it is named", () => {
   const root = project(
     {
