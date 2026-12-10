@@ -1387,22 +1387,40 @@ pub fn with_database(url: &str, name: &str) -> String {
     format!("{}://{authority}/{name}{query}{fragment}", &url[..scheme_end])
 }
 
-/// A URL as a heading says it: no credentials and no settings. Whatever is before the last `@` is
-/// taken for credentials, so that a password never shows, even in a form no driver reads; but a
-/// SQLite file's URL holds none, and is shown whole: an `@` in it is part of the file's name.
+/// A URL as a heading says it: where it connects, and nothing that signs in. It keeps the user, the
+/// host and port, the database, and the settings of its query that say where a connection goes
+/// (`host`, `hostaddr`, `port`, `dbname`, `database`, `user` and `options`, by which a server or a
+/// pooler may send one URL somewhere another of the same host and database isn't), as written; no
+/// password, token or other setting. Whatever is before the last `@` ahead of the query is taken for
+/// the login, or where none stands there, the first one after it, as a password holding a `?` would
+/// leave it: hiding too much shows no secret, and a login that may hold a password's `/` or `?` shows
+/// no user. A SQLite file's URL holds none, and is shown whole: an `@` in it is part of the file's name.
 pub fn shown_url(url: &str) -> String {
+    const ROUTING: [&str; 7] = ["host", "hostaddr", "port", "dbname", "database", "user", "options"];
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("sqlite:") || lower.starts_with("file:") {
         return url.to_string();
     }
-    let bare = &url[..url.find('?').unwrap_or(url.len())];
-    match bare.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-            format!("{scheme}://{}", &host[..host.find('#').unwrap_or(host.len())])
+    let Some((scheme, rest)) = url.split_once("://") else { return url[..url.find('?').unwrap_or(url.len())].to_string() };
+    let query_at = rest.find('?').unwrap_or(rest.len());
+    let (user, rest) = match rest[..query_at].rfind('@').or_else(|| rest.find('@')) {
+        Some(at) => {
+            let login = &rest[..at];
+            let user = login.split(':').next().unwrap_or_default();
+            (if login.contains(['/', '?']) || user.contains('#') { "" } else { user }, &rest[at + 1..])
         }
-        None => bare.to_string(),
-    }
+        None => ("", rest),
+    };
+    let end = rest.find('?').unwrap_or(rest.len());
+    let place = &rest[..end];
+    // A Postgres URL's query runs to its end, as libpq reads it; another's stops at a fragment.
+    let query = rest[end..].strip_prefix('?').unwrap_or_default();
+    let query = if crate::postgres_scheme(url) { query } else { &query[..query.find('#').unwrap_or(query.len())] };
+    let place = &place[..if crate::postgres_scheme(url) { place.len() } else { place.find('#').unwrap_or(place.len()) }];
+    let kept: Vec<&str> = query.split('&').filter(|pair| ROUTING.contains(&crate::percent_decode(pair.split('=').next().unwrap_or_default()).to_ascii_lowercase().as_str())).collect();
+    let user = if user.is_empty() { String::new() } else { format!("{user}@") };
+    let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
+    format!("{scheme}://{user}{place}{query}")
 }
 
 /// The database a URL names.
@@ -1728,7 +1746,7 @@ impl Owned {
 /// Reylo makes no role itself: a role is the whole server's, and outlives every run, so the shadows'
 /// server, often the target's own, is given one only by whoever runs it.
 #[cfg(feature = "cli")]
-async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, version: i64) -> Result<Owned, Error> {
+async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url: &str, server_url: &str, create: &str, version: i64) -> Result<Owned, Error> {
     use crate::catalog::{beyond_reach, in_project_schema, not_extension, not_platform_schema, user_ns, PLATFORM_ROLES, SHADOW_PLATFORM_ROLE};
     let user_ns = user_ns();
     let named = PLATFORM_ROLES.iter().map(|r| literal(r)).collect::<Vec<_>>().join(", ");
@@ -1756,28 +1774,76 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
         return Ok(Owned::default());
     }
     let of = |k: &'static str| rows.iter().filter(move |r| r.text("k") == k);
-    let schemas: Vec<String> = of("s").map(|r| r.text("a").to_string()).collect();
-    let mut owners: Vec<String> = rows.iter().map(|r| r.text("owner").to_string()).collect();
-    owners.sort();
-    owners.dedup();
-    let extensions = of("x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
     let role = SHADOW_PLATFORM_ROLE;
     let may = format!("select pg_has_role(current_user, oid, case when current_setting('server_version_num')::int >= 160000 then 'SET' else 'MEMBER' end)::text as may from pg_roles where rolname = {}", literal(role));
     if pg_rows(admin, &may).await?.first().is_some_and(|r| r.text("may") == "true") {
+        let schemas: Vec<String> = of("s").map(|r| r.text("a").to_string()).collect();
+        let extensions = of("x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
         let (mut statements, note) = if schemas.is_empty() { (vec![], None) } else { platform_ddl(target, url, version, &schemas).await? };
         statements.extend(schema_grants(target, &schemas).await?);
         statements.extend(of("f").map(|r| r.text("a").to_string()));
         return Ok(Owned { statements, extensions, role: Some(role.to_string()), note });
     }
+    // What a new shadow holds before Reylo makes anything in it, it doesn't leave out: a server may
+    // put extensions of its own in every database it makes, a shadow included.
+    let rows = not_in_fresh(rows, &fresh_database(admin, server_url, create).await);
+    if rows.is_empty() {
+        return Ok(Owned::default());
+    }
+    let mut owners: Vec<String> = rows.iter().map(|r| r.text("owner").to_string()).collect();
+    owners.sort();
+    owners.dedup();
+    let extensions = rows.iter().filter(|r| r.text("k") == "x").map(|r| (r.text("a").to_string(), r.text("b").to_string())).collect();
     // The role the shadows are made as, which takes on the role to make it: `shadow_url`'s, else
     // the target's.
     let user = pg_rows(admin, "select current_user as u").await?.first().map(|r| r.text("u").to_string()).unwrap_or_default();
     let note = format!(
-        "· {LEFT_OUT} what {} {} here, the platform's, so a migration that uses it fails in them: a role {role} on their server that {user}, the role they are made as, may SET ROLE to lets them make it",
+        "· {LEFT_OUT} what {} {} here, the platform's, so a migration that uses it fails in them. To let them make it, create a role {role} on their server and grant it to {user}, the role they are made as",
         owners.join(", "),
         if owners.len() == 1 { "owns" } else { "own" }
     );
     Ok(Owned { statements: vec![], extensions, role: None, note: Some(note) })
+}
+
+/// What a new shadow holds before Reylo makes anything in it, as [`owned_by_platform`] reads the
+/// target: its schemas (`s`), extensions (`x`, with their schema) and routines outside the system's
+/// schemas (`f`). Read from a database made on the shadows' server as a shadow is, then dropped;
+/// none where none can be made.
+#[cfg(feature = "cli")]
+async fn fresh_database(admin: &tokio_postgres::Client, server_url: &str, create: &str) -> Vec<Row> {
+    let name = random_name();
+    // Held as a shadow's is, so that another run's sweep leaves it until it is dropped.
+    let lock = format!("hashtextextended('{name}', 0)");
+    if admin.batch_execute(&format!("select pg_advisory_lock({lock})")).await.is_err() {
+        return vec![];
+    }
+    let mut rows = vec![];
+    if admin.batch_execute(&format!("create database \"{name}\"{create}")).await.is_ok() {
+        if let Ok(client) = crate::db::open_postgres(&with_database(server_url, &name)).await {
+            rows = pg_rows(
+                &client,
+                "select 's' as k, nspname::text as a, null::text as b from pg_namespace
+                union all
+                select 'x', x.extname, n.nspname from pg_extension x join pg_namespace n on n.oid = x.extnamespace
+                union all
+                select 'f', pg_get_functiondef(p.oid), null from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                  where p.prokind in ('f', 'p') and n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema'",
+            )
+            .await
+            .unwrap_or_default();
+        }
+        let _ = admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)")).await;
+    }
+    let _ = admin.batch_execute(&format!("select pg_advisory_unlock({lock})")).await;
+    rows
+}
+
+/// The rows of what the target's platform owns (`k`, `a`, `b`, as [`owned_by_platform`] reads them)
+/// that a new shadow doesn't already hold (`fresh`): an extension in the same schema, a schema of
+/// the same name or a routine of the same definition is there already.
+#[cfg(feature = "cli")]
+fn not_in_fresh(owned: Vec<Row>, fresh: &[Row]) -> Vec<Row> {
+    owned.into_iter().filter(|r| !fresh.iter().any(|f| f.text("k") == r.text("k") && f.text("a") == r.text("a") && f.get("b") == r.get("b"))).collect()
 }
 
 /// A privilege one of Supabase's Data API roles may have by default on what `postgres` makes in
@@ -2223,7 +2289,7 @@ impl Server {
                 let (environment, left_out) = if environment_role.is_some() { platform_ddl(target, url, version, &platform).await? } else { (vec![], None) };
                 let schemas: Vec<String> = std::iter::once("public".to_string()).chain(extensions.iter().map(|(_, s)| s.clone())).filter(|s| !platform.contains(s)).collect();
                 let schema_grants = schema_grants(target, &schemas).await?;
-                let mut owned = owned_by_platform(target, &admin, url, version).await?;
+                let mut owned = owned_by_platform(target, &admin, url, server_url, &create, version).await?;
                 // What every shadow leaves out, said once.
                 owned.note = [left_out, owned.note.take()].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"));
                 // On Supabase, the default privileges its Data API's roles have, the target's own,
@@ -3124,16 +3190,50 @@ mod url_tests {
         let url = "postgres://postgres:pa#ss@localhost:5432/app?sslmode=require";
         assert_eq!(with_database(url, "shadow"), "postgres://postgres:pa#ss@localhost:5432/shadow?sslmode=require");
         assert_eq!(database_of(url), "app");
-        assert_eq!(shown_url(url), "postgres://localhost:5432/app");
+        assert_eq!(shown_url(url), "postgres://postgres@localhost:5432/app");
+    }
+
+    /// What a server puts in every database it makes, a new shadow has: no shadow leaves it out.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn what_a_new_shadow_holds_is_not_left_out() {
+        let row = |k: &str, a: &str, b: Option<&str>| Row::new(["k", "a", "b", "owner"].map(String::from).to_vec(), vec![Some(k.into()), Some(a.into()), b.map(String::from), Some("postgres".into())]);
+        let owned = vec![row("x", "kyber", Some("kyber")), row("s", "kyber", None), row("x", "timescaledb", Some("public")), row("s", "timescale_functions", None), row("f", "create function public.f() …", None)];
+        let fresh = vec![row("x", "kyber", Some("kyber")), row("s", "kyber", None), row("s", "public", None), row("x", "timescaledb", Some("other")), row("f", "create function public.g() …", None)];
+        let left: Vec<(String, String)> = not_in_fresh(owned, &fresh).iter().map(|r| (r.text("k").to_string(), r.text("a").to_string())).collect();
+        // The same extension in another schema is no copy of it.
+        assert_eq!(left, [("x", "timescaledb"), ("s", "timescale_functions"), ("f", "create function public.f() …")].map(|(k, a)| (k.to_string(), a.to_string())));
+        assert!(not_in_fresh(vec![row("x", "kyber", Some("kyber"))], &[row("x", "kyber", Some("kyber"))]).is_empty());
     }
 
     #[test]
-    fn a_heading_never_shows_credentials_or_settings() {
-        assert_eq!(shown_url("postgres://u:p@db.example.com/app"), "postgres://db.example.com/app");
-        assert_eq!(shown_url("mysql://root@127.0.0.1:3306/app?ssl=true"), "mysql://127.0.0.1:3306/app");
-        assert_eq!(shown_url("postgres://u:pa/ss@host/app"), "postgres://host/app");
-        assert_eq!(shown_url("postgres://host/app?password=secret"), "postgres://host/app");
+    fn a_heading_shows_where_a_url_goes_and_no_secret() {
+        assert_eq!(shown_url("postgres://u:p@db.example.com/app"), "postgres://u@db.example.com/app");
+        assert_eq!(shown_url("mysql://root@127.0.0.1:3306/app?ssl=true"), "mysql://root@127.0.0.1:3306/app");
+        assert_eq!(shown_url("postgres://host/app?password=secret&sslpassword=secret&sslmode=require"), "postgres://host/app");
         assert_eq!(shown_url("libsql://app-acme.turso.io?authToken=secret"), "libsql://app-acme.turso.io");
+        assert_eq!(shown_url("sqlserver://sa:secret@h:1433/app?trustServerCertificate=true"), "sqlserver://sa@h:1433/app");
+        // Two targets on one host and database, told apart by what the query routes by, are shown apart.
+        let main = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require");
+        let preview = shown_url("postgres://app:secret@34.24.111.16/kirby?sslmode=require&options=branch:preview/note,data:true");
+        assert_eq!(main, "postgres://app@34.24.111.16/kirby");
+        assert_eq!(preview, "postgres://app@34.24.111.16/kirby?options=branch:preview/note,data:true");
+        assert_eq!(shown_url("postgres://h/app?dbname=other&application_name=x"), "postgres://h/app?dbname=other");
+        assert_eq!(shown_url("postgres://u@/app?host=/var/run/postgresql&port=5433"), "postgres://u@/app?host=/var/run/postgresql&port=5433");
+        // Supabase's pooler tells its projects apart by the user.
+        assert_eq!(shown_url("postgres://postgres.abc:secret@aws-1-us-east-1.pooler.supabase.com:5432/postgres"), "postgres://postgres.abc@aws-1-us-east-1.pooler.supabase.com:5432/postgres");
+        // A Postgres URL's query runs to its end; another's stops at its fragment.
+        assert_eq!(shown_url("postgres://h/app?sslmode=require#x&options=a"), "postgres://h/app?options=a");
+        assert_eq!(shown_url("mysql://h/app#frag?database=x"), "mysql://h/app");
+        // A password holding an @, a / or a ? of its own, unescaped, never shows, nor any user beside it
+        // that could be part of it.
+        assert_eq!(shown_url("postgres://u:p@ss@host/app"), "postgres://u@host/app");
+        assert_eq!(shown_url("postgres://u:pa/ss@host/app"), "postgres://host/app");
+        assert_eq!(shown_url("postgres://u:pa?ss@host/app?options=x"), "postgres://host/app?options=x");
+        for url in ["postgres://u:pa/ss@host/app", "postgres://u:pa?ss@host/app", "postgres://u:p@ss@host/app", "mysql://u:pa#ss@host/app", "postgres://h/app?password=pass"] {
+            let shown = shown_url(url);
+            assert!(!shown.contains("ss") && !shown.contains(":p"), "{url}: {shown}");
+        }
         // A SQLite file's URL is shown whole, an @ in its file's name included.
         assert_eq!(shown_url("sqlite://team@prod.db"), "sqlite://team@prod.db");
         assert_eq!(shown_url("file:team@prod.db?mode=ro"), "file:team@prod.db?mode=ro");
