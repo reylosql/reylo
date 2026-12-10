@@ -205,6 +205,16 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(none.is_none() && format!("{some:?}").contains("[1,2,-3]"), "{none:?} {some:?}");
     let shown = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&pool).await?.shown;
     assert!(format!("{shown:?}").contains("[1,2]"), "{shown:?}");
+    // Statements of the same text on one connection, which sqlx keeps prepared by their text: a value
+    // and a text bound to each, in both orders, each declared the parameter's own type.
+    let mut conn = pool.acquire().await?;
+    let from_values = halfvec_text::Query { near: pgvector::HalfVector::from_f32_slice(&[1.0, 2.0]) }.run(&mut *conn).await?.shown;
+    let from_text = halfvec_from_text::Query { v: "[1,2]".to_string() }.run(&mut *conn).await?.shown;
+    assert_eq!(format!("{from_values:?}"), format!("{from_text:?}"));
+    let from_text = vector_from_text::Query { v: "[1,2]".to_string() }.run(&mut *conn).await?.shown;
+    let from_values = vector_text::Query { near: vec![1.0, 2.0] }.run(&mut *conn).await?.near;
+    assert_eq!(format!("{from_values:?}"), format!("{from_text:?}"));
+    drop(conn);
     println!("29. halfvec     {:?}", half.to_vec());
 
     let d = get_domained::Query { id: 1 }.run(&pool).await?.expect("domained 1");

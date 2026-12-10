@@ -54,7 +54,7 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
-    pub use crate::vector::{PgHalfVector, PgVector};
+    pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
     pub use crate::network::PgCidr;
 
