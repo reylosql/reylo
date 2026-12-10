@@ -1,0 +1,18 @@
+agg_of_lateral.sql: one () -> { js: jsonb ({ q: { id: int32, a: string, b: string }? })[]? }
+array_to_json.sql: many () -> { j: json ({ q: { id: int32, a: string, b: string }? })[] }
+cte_row.sql: many () -> { j: jsonb { s: { id: int32, a: string }? }? }
+derived_row.sql: many () -> { j: jsonb { s: { id: int32, a: string }? }? }
+full_join.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string?, j: any, n: int32? }? }? }
+jsonb_agg_row_in_lateral.sql: many () -> { j: jsonb { qs: ({ q: { id: int32, a: string, b: string }?, e: int32 })[]? } }
+lateral_in_lateral.sql: many () -> { j: jsonb { y: { q: { id: int32, a: string, b: string }? } } }
+lateral_tested.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }
+lateral_tested_limit.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }
+nested_object.sql: many () -> { j: jsonb { q: { r: { id: int32, a: string, b: string }? } }? }
+right_join.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string, j: any, n: int32? }? }? }
+row_to_json.sql: many () -> { j: json { q: { id: int32, a: string, b: string }? }? }
+scalar.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? }? }
+scalar_count.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }?, n: int64 } }
+scalar_no_from.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }
+scalar_where_outer.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }?, n: int64 } }
+star_value.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? }? }
+update_from_left.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? }? }

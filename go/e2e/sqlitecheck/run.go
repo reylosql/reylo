@@ -43,6 +43,10 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, `insert into posts (user_id, title, body) values (?, 'P1', 'b')`, a.ID); err != nil {
 		t.Fatal(err)
 	}
+	// A parameter written twice binds its one value at each use.
+	if rows, err := (sqlitedb.UserActivityQuery{UserID: a.ID, Pattern: "P%"}).Run(ctx, db); err != nil || len(rows) != 2 || rows[0].Title != "P1" || rows[1].Title != "Ada" {
+		t.Fatalf("activity %v %v", rows, err)
+	}
 	ga, err := sqlitedb.GetUserQuery{ID: a.ID}.Run(ctx, db)
 	if err != nil || ga == nil || *ga.Bio != "hi" || *ga.Score != 2.5 || string(ga.Avatar) != "\x00\xff" || *ga.Prefs != `{"k":1}` || ga.Active != 1 {
 		j, _ := json.Marshal(ga)

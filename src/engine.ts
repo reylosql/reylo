@@ -97,16 +97,28 @@ export async function anyEngine(): Promise<Engine | MissingEngine> {
   return engine("postgres").catch((e: unknown) => (e instanceof MissingEngine ? e : new MissingEngine((e as Error).message)));
 }
 
+/** The TypeScript module emitted by the native `reylo` binary (`engine/cli/src/ts_module.rs`). */
+export type EmittedModule = {
+  code: string;
+  imports: string[];
+  libraries: string[];
+  pieces: string[];
+  checked: boolean;
+  coded: boolean;
+  typed: boolean;
+};
+
 /**
  * What each request answers where it succeeds, by its `op`: the core's requests, which need no
- * database (engine/core/src/api.rs, `Response`), and a connection's (engine/native/src/postgres.rs,
- * mysql.rs and sqlite.rs; `describe` on Postgres alone).
+ * database (engine/core/src/api.rs, `Response`), the CLI's module emitter (`emit`), and a
+ * connection's (engine/native/src/postgres.rs, mysql.rs and sqlite.rs; `describe` on Postgres alone).
  */
 type Replies = {
   ping: Extract<Response, { status: "ok" }> & { cache: string };
   lex: Extract<Response, { status: "lexed" }>;
   analyze: Extract<Response, { status: "need" | "analysis" }>;
   config: Extract<Response, { status: "config" | "configError" }>;
+  emit: { status: "emitted" } & EmittedModule;
   open: { status: "opened"; conn: number; version: string };
   /** `kept`, `after` and `again` are ClickHouse's alone, for a request that names a `label` (`Connection.analyzeFor`). */
   run: { status: "analysis"; analysis: Analysis; kept?: boolean; after?: string | null; again?: boolean };
@@ -144,6 +156,7 @@ const COMPLETE: { readonly [O in Op]: (reply: Record<string, unknown>) => boolea
   lex: (r) => r.status === "lexed" && isObject(r.lexed),
   analyze: (r) => (r.status === "need" && Array.isArray(r.needs)) || (r.status === "analysis" && isObject(r.analysis)),
   config: (r) => (r.status === "config" && isObject(r.config)) || (r.status === "configError" && isObject(r.error)),
+  emit: (r) => r.status === "emitted" && typeof r.code === "string" && Array.isArray(r.imports) && Array.isArray(r.libraries) && Array.isArray(r.pieces),
   open: (r) => r.status === "opened" && typeof r.conn === "number" && typeof r.version === "string",
   run: (r) => r.status === "analysis" && isObject(r.analysis),
   query: (r) => r.status === "rows" && Array.isArray(r.rows),
@@ -281,6 +294,14 @@ export class Engine extends EngineCore {
     if (this.#kept.size >= KEPT_ANSWERS) this.#kept.delete(this.#kept.keys().next().value!);
     this.#kept.set(key, answer);
     return answer;
+  }
+
+  /** Emits a `.sql` module's JavaScript source through the long-lived child (`engine/cli/src/ts_module.rs`). */
+  async emit(input: object, computeMarks = false): Promise<EmittedModule> {
+    if (this.#core.ended) this.#core = new Channel(this.binary, this.dialect);
+    const reply = await this.#core.ask({ op: "emit", input, ...(computeMarks ? { computeMarks: true } : {}) });
+    const emitted = answerTo("emit", reply);
+    return { code: emitted.code, imports: emitted.imports, libraries: emitted.libraries, pieces: emitted.pieces, checked: emitted.checked, coded: emitted.coded, typed: emitted.typed };
   }
 
   /** A request that needs no database, through this database's long-lived child: the rounds of an analysis whose needs this process answers, and the lexer for a caller that can wait. */
@@ -434,7 +455,7 @@ class Channel {
     return this.#ended !== undefined;
   }
 
-  ask(request: { op: Op }): Promise<Reply> {
+  ask(request: { op: Op } & Record<string, unknown>): Promise<Reply> {
     if (this.#ended) return Promise.resolve({ status: "unreachable", message: this.#ended });
     const id = this.#next++;
     return new Promise<Reply>((resolve) => {

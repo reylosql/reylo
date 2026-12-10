@@ -65,7 +65,7 @@ import postgres from "postgres";
 import getNote from "./get_note.sql";
 
 // the transaction pooler, on port 6543
-const db = postgres(process.env.DATABASE_URL, { prepare: false });
+const db = postgres(process.env.DATABASE_URL!, { prepare: false });
 const note = await getNote.run(db, { id: noteId });
 ```
 
@@ -76,7 +76,7 @@ import pg from "pg";
 import getNote from "./get_note.sql";
 
 // any of supabase's connections, with no setting
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 const note = await getNote.run(db, { id: noteId });
 ```
 
@@ -186,7 +186,7 @@ declare const userId: string;
 import postgres from "postgres";
 import listNotes from "./list_notes.sql";
 
-const db = postgres(process.env.DATABASE_URL, { prepare: false });
+const db = postgres(process.env.DATABASE_URL!, { prepare: false });
 
 const notes = await db.begin(async (tx) => {
   await tx`set local role authenticated`;

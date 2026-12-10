@@ -13,6 +13,12 @@ const SET: u32 = 2048;
 /// The character set of binary strings.
 pub(crate) const BINARY: u32 = 63;
 
+/// Whether a protocol type code is a string's: a CHAR, a VARCHAR, a TEXT or a BLOB, and the ENUM
+/// and SET an expression of one is ([`of`]), each text or bytes by its character set.
+pub(crate) fn string(code: u32) -> bool {
+    matches!(code, 15 | 247..=254)
+}
+
 /// A whole number of `bits`, unsigned where the flags say so.
 fn integer(bits: u32, flags: u32, name: &str) -> Type {
     Type::new(Kind::Integer(IntegerType { bits, unsigned: flags & UNSIGNED != 0, ..IntegerType::default() })).named(name)
@@ -155,10 +161,18 @@ pub(crate) fn of(code: u32, flags: u32, charset: u32, length: Option<u32>) -> Ty
         242 => Type::array(Slot::non_null(Type::single())).named("vector"),
         16 => bits(length),
         249..=252 if charset == BINARY => Type::bytes().named("blob"),
+        // An ENUM or a SET of a binary character set is its label's bytes, or its members', at
+        // most as many as its longest label, or all its members joined, which its length counts.
+        247 | 248 if charset == BINARY => Type::bytes().named("varbinary"),
+        254 if charset == BINARY && flags & (ENUM | SET) != 0 => Type::bytes().named("varbinary"),
         254 if charset == BINARY => Type::bytes().named("binary"),
         253 | 15 if charset == BINARY => Type::bytes().named("varbinary"),
         254 if flags & ENUM != 0 => Type::text().named("enum"),
         254 if flags & SET != 0 => set(),
+        // The protocol's own ENUM and SET, which a prepare reports for an expression of one (a
+        // CASE whose results are one ENUM's, LAG and LEAD of a column): one label, or members.
+        247 => Type::text().named("enum"),
+        248 => set(),
         254 => Type::text().named("char"),
         253 | 15 => Type::text().named("varchar"),
         249..=252 => Type::text().named("text"),
@@ -430,8 +444,22 @@ mod tests {
         // A DATE and a DATETIME hold year 0000, which the default sql_mode takes.
         assert_eq!(serde_json::to_value(of(10, 0, 0, None)).unwrap(), serde_json::json!({"kind": "date", "min": "0000-01-01", "label": "date"}));
         assert_eq!(serde_json::to_value(of(12, 0, 0, None)).unwrap()["min"], "0000-01-01T00:00:00");
-        for code in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 242, 245, 246, 249, 250, 251, 252, 253, 254, 255] {
-            of(code, 0, 0, Some(5)).check().unwrap_or_else(|e| panic!("{code}: {e}"));
+        assert_eq!(of(247, 0, 255, None).short(), "enum");
+        assert_eq!(of(248, 0, 255, None).short(), "set{text}");
+        assert_eq!(of(247, 0, BINARY, None).short(), "varbinary");
+        assert_eq!(of(248, 0, BINARY, None).short(), "varbinary");
+        assert_eq!(of(254, ENUM, BINARY, None).short(), "varbinary");
+        assert_eq!(of(254, SET, BINARY, None).short(), "varbinary");
+        assert_eq!(of(254, 0, BINARY, None).short(), "binary");
+        // Every type code a server sends a client (`enum_field_types` in MySQL's
+        // include/field_types.h, but for NULL's and those only the server and replication use) is
+        // a type of its values, in a text and in a binary character set.
+        for code in (0..=16).filter(|&c| c != 6).chain([242]).chain(245..=255) {
+            for charset in [255, BINARY] {
+                let ty = of(code, 0, charset, Some(5));
+                assert!(!matches!(ty.kind, Kind::Unknown), "{code} in {charset} is unknown");
+                ty.check().unwrap_or_else(|e| panic!("{code}: {e}"));
+            }
         }
     }
 

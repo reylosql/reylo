@@ -157,7 +157,7 @@ fn migrations() -> syn::Result<TokenStream2> {
 /// shown in an editor would show what it holds.
 fn tracked() -> Vec<LitStr> {
     let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else { return Vec::new() };
-    reylo_build::analysis::watched(std::path::Path::new(&manifest))
+    reylo_build::analysis::watched(std::path::Path::new(&manifest), std::path::Path::new(&manifest))
         .into_iter()
         .filter(|path| path.is_file() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".env")))
         .map(|path| LitStr::new(&path.to_string_lossy(), proc_macro2::Span::call_site()))

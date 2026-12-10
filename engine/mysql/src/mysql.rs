@@ -110,7 +110,10 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 /// placeholder by default and one without escapes; `"email"` is a string or a column), the mode
 /// decides, asked of the session, and both the placeholders and the parser's tree are read by it.
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    // MySQL types each `?` on its own.
+    crate::uses::analyze(sql, Dialect::Mysql, host, crate::uses::Typing::Apart, &|sql| {
+        crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
@@ -147,10 +150,6 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
         let first = lexed.placeholders.iter().find(|p| lex::is_positional(&p.name)).expect("a mixed statement has a positional placeholder");
         let d = Diagnostic { message: "Named and positional parameters cannot be mixed in one statement.".into(), start: first.start, length: (first.end - first.start).max(1), code: 2, server_code: None };
         return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, vec![d]));
-    }
-    let repeated = crate::analysis::repeated(sql, &lexed);
-    if !repeated.is_empty() {
-        return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, repeated));
     }
     analyze(sql, &lexed, text, host, marked, written).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
 }
@@ -359,6 +358,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             unique: Vec::new(),
             order: Vec::new(),
             ordered: false,
+            outer: None,
             value: false,
             rewritten: vectors_as_text(rewritten, &raw),
             sql_mode: None,
@@ -640,7 +640,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // What it does beside its rows, off the tree as the session reads it, where the engine reads
     // the statement as the server does: its errors, whether it writes nothing and its capabilities
     // read it.
-    let does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options())).map(|read| read.does(kind));
+    let read_does = parsed.as_ref().and_then(|_| crate::does::read(&reading, dialect.options()));
+    // A lock anywhere in the statement, a subquery's too, locks rows before a query around it filters
+    // them; a statement whose locks the reading could not give takes no clauses.
+    let locks = read_does.as_ref().map(|read| read.locks);
+    let does = read_does.map(|read| read.does(kind));
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
         kind,
@@ -653,6 +657,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: match (&parsed, locks) {
+            (Some(Statement::Query(q)), Some(locks)) => Some(reylo_engine_core::api::Outer { lock: locks || outer(q).lock, ..outer(q) }),
+            _ => None,
+        },
         value: false,
         rewritten,
         sql_mode: None,
@@ -2659,6 +2667,20 @@ fn assigns(q: &ast::Query) -> bool {
     }
 }
 
+/// What about a query a query written around it would undo or could not take
+/// ([`reylo_engine_core::api::Outer`]): its outermost ORDER BY, its LIMIT or FETCH, and its locking clause,
+/// its parentheses' own included.
+fn outer(q: &ast::Query) -> reylo_engine_core::api::Outer {
+    let own = reylo_engine_core::api::Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), lock: !q.locks.is_empty(), ..Default::default() };
+    match q.body.as_ref() {
+        SetExpr::Query(inner) => {
+            let inner = outer(inner);
+            reylo_engine_core::api::Outer { order: own.order || inner.order, limit: own.limit || inner.limit, lock: own.lock || inner.lock, ..Default::default() }
+        }
+        _ => own,
+    }
+}
+
 /// The kind of statement the analysis says it is.
 fn kind(read: Option<&Statement>) -> Option<StatementKind> {
     Some(match read? {
@@ -2838,6 +2860,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     }
     let mut sql = String::with_capacity(rewritten.sql.len() + 11 * raw.params.len());
     let mut spans = Vec::with_capacity(rewritten.spans.len());
+    let mut tokens = Vec::with_capacity(rewritten.tokens.len());
     let mut from = 0;
     for (i, &(os, oe, rs, re)) in rewritten.spans.iter().enumerate() {
         sql.push_str(&rewritten.sql[from..rs]);
@@ -2846,7 +2869,11 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
         if vector {
             sql.push_str("to_vector(");
         }
+        let inner_start = sql.len();
         sql.push_str(&rewritten.sql[rs..re]);
+        if let Some(tok) = rewritten.tokens.get(i) {
+            tokens.push(lex::Token { start: inner_start + (tok.start - rs), end: inner_start + (tok.end - rs), name: tok.name.clone() });
+        }
         if vector {
             sql.push(')');
         }
@@ -2857,7 +2884,7 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     // Each text the rewrite added moved with the wraps before it.
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
-    lex::Rewritten { sql, order: rewritten.order, spans, inserted }
+    lex::Rewritten { sql, order: rewritten.order, spans, tokens, inserted }
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's
@@ -2928,7 +2955,7 @@ fn error_name(code: u16) -> Option<&'static str> {
 /// and the text one as text, are the ones it types. A CASE whose NULL types no column, as one the
 /// server types as text, leaves its parameters as they are.
 fn typed_by_null(sql: &str, raw: &MysqlDescribe, dialect: &SessionDialect, host: &Host) -> Lazy<HashSet<usize>> {
-    let binary = |code: u32, charset: u32| charset == 63 && matches!(code, 15 | 249..=254);
+    let binary = |code: u32, charset: u32| charset == crate::mysql_types::BINARY && crate::mysql_types::string(code);
     if raw.params.is_empty() {
         return Some(HashSet::new());
     }

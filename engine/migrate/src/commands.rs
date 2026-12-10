@@ -692,6 +692,35 @@ async fn has_history(db: &mut Db) -> Result<bool, Error> {
     Ok(db.rows(&sql).await?.first().is_some_and(|r| r.flag("ok")))
 }
 
+/// The statements that forget the history's rows named `forgotten` (every row, where `None`), to run
+/// ahead of a plan that takes the database from the catalog `live` to `target`, so that a run cut off
+/// leaves them to run again: the history table itself where the plan drops the schema it sits in, in
+/// the plan's own transaction, and the history keeps no row, since Postgres drops no schema that still
+/// holds a table, and the migrations that run next make it again where a new database's goes
+/// ([`history_table`]); else the rows. A history sits in a schema of the project's where 0.11.0 made
+/// it there, or the connection's `search_path` led with that schema. On Aurora DSQL, which commits
+/// each statement and keeps its run's lock beside the history ([`run_table`]), the rows go alone.
+async fn forgetting(db: &mut Db, forgotten: Option<&[&str]>, live: &[String], target: &[String]) -> Result<Vec<String>, Error> {
+    let history = history_table(db).await?;
+    let quoted = |name: &str| format!("'{}'", name.replace('\'', "''"));
+    let rows = match forgotten {
+        None => vec![format!("delete from {history};")],
+        Some(names) => names.iter().map(|n| format!("delete from {history} where name = {};", quoted(n))).collect(),
+    };
+    if db.dialect() != Dialect::Postgres || commits_each_statement(db) {
+        return Ok(rows);
+    }
+    let found = db.rows(&format!("select n.nspname as s from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = to_regclass({})", history_text(&history))).await?;
+    let Some(schema) = found.first().map(|r| r.text("s").to_string()) else { return Ok(rows) };
+    let line = format!("schema {schema}");
+    let dropped = live.contains(&line) && !target.contains(&line);
+    let every = match forgotten {
+        None => true,
+        Some(names) => read_history(db).await?.iter().all(|r| names.contains(&r.name.as_str())),
+    };
+    Ok(if dropped && every { vec![format!("drop table if exists {history};")] } else { rows })
+}
+
 async fn read_history(db: &mut Db) -> Result<Vec<HistoryRow>, Error> {
     if !has_history(db).await? {
         return Ok(vec![]);
@@ -1177,7 +1206,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
             let canonical = if crate::libsql::is_url(&opts.url) {
                 crate::libsql::identity(&opts.url).to_ascii_lowercase()
             } else {
-                let path = crate::db::sqlite_path(&opts.url, &opts.root);
+                let path = crate::db::sqlite_path(&opts.url, &opts.root)?;
                 if path == ":memory:" {
                     return Ok(Ok(Held::Session));
                 }
@@ -1455,16 +1484,95 @@ async fn analyze_retyped(db: &mut Db, before: &ColumnStats) {
     }
 }
 
+/// The settings a session holds, which each migration leaves as it found them ([`run_undone`]):
+/// one run of several files on one session (a deploy, a reset, a shadow's replay, an app's own
+/// connection) would otherwise start each file with the settings the file before it set, where
+/// `migrate dev`, which runs a file a session, starts each with the session's own. A `set` still
+/// holds for the rest of its own file. On Postgres, the built-in settings set on the session
+/// (`search_path`, any `set` or `set_config` of one) and the role, which `pg_settings` leaves out;
+/// a custom setting (`myapp.tenant`) is listed nowhere, so it isn't. On MySQL, the session's
+/// variables (`sql_mode`, `foreign_key_checks`), and its user variables where the account may list
+/// them. Elsewhere, and where the session's variables can't be listed, none.
+struct Settings(std::collections::BTreeMap<String, Option<String>>);
+
+/// MySQL session variables the server changes by itself as statements run, which no migration sets.
+const MYSQL_MOVING: &[&str] = &["timestamp", "last_insert_id", "identity", "insert_id", "rand_seed1", "rand_seed2", "warning_count", "error_count"];
+
+impl Settings {
+    async fn read(db: &mut Db) -> Option<Settings> {
+        // The settings, then those an account may not be allowed to list, which are left out alone.
+        let (needed, optional): (&[&str], &[&str]) = match db.dialect() {
+            Dialect::Postgres if !db.is_dsql() => (&["select name, setting from pg_settings where source = 'session' union all select 'role', current_setting('role')"], &[]),
+            Dialect::Mysql => (
+                &["select lower(variable_name) as name, variable_value as setting from performance_schema.session_variables"],
+                &["select concat('@', variable_name) as name, cast(variable_value as char) as setting from performance_schema.user_variables_by_thread where thread_id = ps_current_thread_id()"],
+            ),
+            _ => return None,
+        };
+        let mut held = std::collections::BTreeMap::new();
+        for (sql, required) in needed.iter().map(|s| (s, true)).chain(optional.iter().map(|s| (s, false))) {
+            let rows = match db.rows(sql).await {
+                Ok(rows) => rows,
+                // A server that can't list them (MySQL with performance_schema off) leaves them as they are.
+                Err(_) if required => return None,
+                Err(_) => continue,
+            };
+            for row in rows {
+                let name = row.text("name").to_string();
+                if !MYSQL_MOVING.contains(&name.as_str()) {
+                    held.insert(name, row.get("setting").map(str::to_string));
+                }
+            }
+        }
+        Some(Settings(held))
+    }
+
+    /// Sets back each setting the migration changed, and takes off each it added.
+    async fn restore(&self, db: &mut Db) {
+        let Some(now) = Settings::read(db).await else { return };
+        let names: std::collections::BTreeSet<&String> = self.0.keys().chain(now.0.keys()).collect();
+        for name in names {
+            let (was, is) = (self.0.get(name), now.0.get(name));
+            if was == is {
+                continue;
+            }
+            let sql = match (db.dialect(), was) {
+                (Dialect::Postgres, Some(Some(role))) if name == "role" => {
+                    if role == "none" { "reset role".to_string() } else { format!("set role \"{}\"", role.replace('"', "\"\"")) }
+                }
+                (Dialect::Postgres, Some(Some(value))) => format!("select set_config({}, {}, false)", crate::db::literal(name), crate::db::literal(value)),
+                (Dialect::Postgres, _) => format!("select set_config(name, reset_val, false) from pg_settings where name = {}", crate::db::literal(name)),
+                // A user variable can't be dropped, so one the migration made is NULL, as an unset one reads.
+                (Dialect::Mysql, Some(Some(value))) if name.starts_with('@') => format!("set {name} = {}", crate::db::literal(value)),
+                (Dialect::Mysql, _) if name.starts_with('@') => format!("set {name} = null"),
+                // A number is set as one: MySQL refuses a string for an integer variable.
+                (Dialect::Mysql, Some(Some(value))) if !value.contains('\\') => match value.parse::<i64>() {
+                    Ok(n) => format!("set session `{name}` = {n}"),
+                    Err(_) => format!("set session `{name}` = {}", crate::db::literal(value)),
+                },
+                _ => continue,
+            };
+            let _ = db.exec(&sql).await;
+        }
+    }
+}
+
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
 /// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
 /// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
 /// have left part of itself, or finished before its row could be written.
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
     let undone = db.dialect() != Dialect::Mysql;
+    let settings = Settings::read(db).await;
     let mut tries = 1;
     loop {
         match run_once(db, m, record, applied).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if let Some(settings) = &settings {
+                    settings.restore(db).await;
+                }
+                return Ok(());
+            }
             Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
             Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
             Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
@@ -5277,8 +5385,8 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    if let Some(note) = server.note() {
-        log(&paint("dim", note));
+    for line in server.note().into_iter().flat_map(str::lines) {
+        log(&note(line));
     }
 }
 
@@ -9139,7 +9247,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
     let (path, which) = match Dialect::of_url(url)? {
         // A libSQL server's database is there for as long as the server is.
         Dialect::Sqlite if crate::libsql::is_url(url) => return Ok(None),
-        Dialect::Sqlite => (crate::db::sqlite_path(url, root), "SQLite"),
+        Dialect::Sqlite => (crate::db::sqlite_path(url, root)?, "SQLite"),
         Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => return Ok(None),
     };
     Ok((path != ":memory:" && !Path::new(&path).exists()).then(|| (PathBuf::from(path), which)))
@@ -9575,15 +9683,17 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         });
     }
     let had_history = has_history(db).await? && !read_history(db).await?.is_empty();
+    let mut forget = vec![];
     if has_history(db).await? {
-        let forget = format!("delete from {}", history_table(db).await?);
-        if commits_each_statement(db) {
-            db.exec(&forget).await?;
-        } else {
-            then.push(forget);
+        let live = catalog(db).await?;
+        forget = forgetting(db, None, &live, &lines).await?;
+    }
+    if commits_each_statement(db) {
+        for statement in forget.drain(..) {
+            db.exec(&statement).await?;
         }
     }
-    match take_to(db, &target, &then, &lines, None).await? {
+    match take_to(db, &target, &forget, &then, &lines, None).await? {
         Err(Unreached::Refused(problems)) => return Ok(refuse(&problems, log)),
         Err(Unreached::Differs(now, expect)) => {
             let problem = Problem::new("reset-incomplete", "Reylo can't drop everything on this database").lines(describe_diff("this database", &now, "an empty database", &expect));
@@ -9748,6 +9858,12 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
         std::fs::write(&file, text)?;
         written.push(shown(&file));
     }
+    // A project's first migration starts its lock, empty, as init does on an empty database, for
+    // `migrate dev` to fill. Only a lock deleted later leaves a project lock-free.
+    let starts_lock = files.is_empty() && !written.is_empty() && lock_free(opts);
+    if starts_lock {
+        lock::write(&opts.lock, &lock::Lock::default())?;
+    }
     match written.as_slice() {
         // With schema.sql, any schema change goes there, so an empty migration is for data; with
         // none, it is as much for a schema change written by hand.
@@ -9775,6 +9891,9 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     for note in &drafted.notes {
         log(note);
+    }
+    if starts_lock {
+        log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));
     }
     Ok(drafted.code)
 }
@@ -13029,15 +13148,15 @@ pub async fn db_introspect(opts: &Options, schemas: &[String], log: Log<'_>) -> 
 // The development commands: `dev`, a database taken to its migrations; `db push`, one at its migrations
 // taken to schema.sql.
 
-/// Runs statements the diff engine wrote on the database, with `then` (statements of the history's own),
-/// and keeps the result only if the database then reads as `expect`; `Ok(Err(lines))` says how it
-/// differs. Where the database has transactional DDL, it is all one transaction, rolled back on a
-/// difference, so nothing has changed; on MySQL, which commits each statement, it is checked after.
-async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]) -> Result<Result<(), Vec<String>>, Error> {
+/// Runs statements the diff engine wrote on the database, after `forget` (the history's own, from
+/// [`forgetting`]), and keeps the result only if the database then reads as `expect`; `Ok(Err(lines))`
+/// says how it differs. Where the database has transactional DDL, it is all one transaction, rolled
+/// back on a difference, so nothing has changed; on MySQL, which commits each statement, it is checked after.
+async fn run_to(db: &mut Db, plan: &[String], forget: &[String], expect: &[String]) -> Result<Result<(), Vec<String>>, Error> {
     let d = db.dialect();
     let expect = crate::catalog::without_comments(expect);
     let expect = &expect[..];
-    let statements: Vec<String> = plan.iter().filter(|s| !s.starts_with("--")).map(|s| crate::sql::ended(s)).chain(then.iter().cloned()).collect();
+    let statements: Vec<String> = forget.iter().cloned().chain(plan.iter().filter(|s| !s.starts_with("--")).map(|s| crate::sql::ended(s))).collect();
     let differs = |now: &[String]| describe_diff("this database", now, "the target", expect);
     if commits_each_statement(db) || statements.iter().any(|s| runs_alone(s, d)) {
         for s in &statements {
@@ -13087,13 +13206,13 @@ enum Unreached {
 }
 
 /// Takes the database to `target`: a table that goes while one of its columns comes renamed first,
-/// keeping its rows, then the diff engine's plan from there, then `then` (statements of the
-/// history's own). Kept only if the database then reads as `expect`, all in one transaction where
+/// keeping its rows, then `forget` (the history's own statements, from [`forgetting`]), the diff
+/// engine's plan from there, and `then`. Kept only if the database then reads as `expect`, all in one transaction where
 /// the database has transactional DDL, so nothing has changed otherwise; on MySQL, which commits
 /// each statement, checked after. Gives the renames and the plan it ran. With `asking`, a plan that
 /// drops what wasn't stated is refused before any of it runs (`settle`).
 #[cfg(feature = "cli")]
-async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String], asking: Option<(&Push, &Asked)>) -> Result<Result<(Vec<String>, crate::diff::Plan), Unreached>, Error> {
+async fn take_to(db: &mut Db, target: &Target, forget: &[String], then: &[String], expect: &[String], asking: Option<(&Push, &Asked)>) -> Result<Result<(Vec<String>, crate::diff::Plan), Unreached>, Error> {
     let d = db.dialect();
     let expect = crate::catalog::without_comments(expect);
     let expect = &expect[..];
@@ -13123,7 +13242,7 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
             }
         }
         let mut committed = false;
-        for s in statements.iter().chain(then) {
+        for s in forget.iter().chain(&statements).chain(then) {
             if let Err(e) = db.script(&crate::diff::ended(s)).await {
                 return Err(if committed { Error::new(format!("{}\n{COMMITTED}", e.message)) } else { e });
             }
@@ -13927,9 +14046,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let counts = if rewind_rows.is_empty() && (base == at_kept || pending.is_empty()) { Default::default() } else { table_rows(db).await? };
     if !rewind_rows.is_empty() {
         ensure_history(db).await?;
-        let quoted = |name: &str| format!("'{}'", name.replace('\'', "''"));
-        let history = history_table(db).await?;
-        let mut forget: Vec<String> = rewind_rows.iter().map(|r| format!("delete from {history} where name = {};", quoted(&r.name))).collect();
+        let rewound: Vec<&str> = rewind_rows.iter().map(|r| r.name.as_str()).collect();
+        let mut forget = forgetting(db, Some(&rewound), live, &at_kept).await?;
         if commits_each_statement(db) {
             // MySQL and Aurora DSQL commit each statement: the rows go first, so a rewind cut off leaves the
             // migrations it undid unrecorded, to run again, never recorded over a schema without them.
@@ -13964,7 +14082,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         // undoes the changes no migration made too.
         let plan = match undone {
             Some(plan) => plan,
-            None => match take_to(db, &k_target, &forget, &at_kept, None).await {
+            None => match take_to(db, &k_target, &forget, &[], &at_kept, None).await {
                 Err(e) => return fail("Rewinding this database failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Rewinding this database wouldn't reach what its migrations make", describe_diff("this database", &now, "its migrations", &expect), log),
@@ -14063,7 +14181,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
                 return fail("This database's history fails when it runs from scratch", e, log);
             }
             let target = read_target(shadows.db(lane), None).await?;
-            match take_to(db, &target, &[], &expect, None).await {
+            match take_to(db, &target, &[], &[], &expect, None).await {
                 Err(e) => return fail("Undoing changes no migration made failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Undoing changes no migration made wouldn't reach what the migrations make", describe_diff("this database", &now, "the migrations", &expect), log),
@@ -14358,7 +14476,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
     if now != wanted {
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
-        let (renames, plan) = match take_to(db, &target, &[], &wanted, Some((push, asked))).await {
+        let (renames, plan) = match take_to(db, &target, &[], &[], &wanted, Some((push, asked))).await {
             Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {

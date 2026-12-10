@@ -48,6 +48,10 @@ func mysqlRun(t *testing.T, dsn string) {
 	if err != nil || len(list) != 2 {
 		t.Fatalf("list: %v %v", err, list)
 	}
+	// A parameter written twice binds its one value at each use.
+	if rows, err := (mysqldb.UserActivityQuery{UserID: list[0].ID, Pattern: "P%"}).Run(ctx, db); err != nil || len(rows) != 2 || rows[0].Title != "P1" || rows[1].Title != "Ada" {
+		t.Fatalf("activity %v %v", rows, err)
+	}
 	a, err := mysqldb.GetUserQuery{ID: list[0].ID}.Run(ctx, db)
 	if err != nil || a == nil {
 		t.Fatalf("get a: %v", err)

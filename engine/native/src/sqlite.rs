@@ -31,7 +31,10 @@ struct Connection {
 
 /// A database file as a connection reads it (`File::open`).
 struct File {
+    /// The file's path, which its copies are made from.
     path: String,
+    /// The SQLite URI it opens by, where its URL sets options ([`reylo_engine_core::url::sqlite_target`]).
+    uri: Option<String>,
     /// Whether another process held the file the last time: the next request reads a copy at once.
     #[cfg(not(target_family = "wasm"))]
     held: std::cell::Cell<bool>,
@@ -50,10 +53,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// The database file at `path`, resolved as the project names it (`sqlitePath` in src/project.ts),
-    /// for the app of the project at or above `project`.
-    pub fn open(path: &str, project: &std::path::Path) -> Result<Session, crate::Failure> {
-        let file = File::new(path);
+    /// The database file `target` names, as the project's URL names it (`sqliteTarget` in
+    /// src/project.ts), for the app of the project at or above `project`.
+    pub fn open(target: &str, project: &std::path::Path) -> Result<Session, crate::Failure> {
+        let file = File::new(target);
         file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
         Ok(Session { connection: Connection { file, answers: AnswerCache::until_cleared(), functions: engine_functions(project) }, version: crate::engines::sqlite::sqlite_tree::version().to_string() })
     }
@@ -85,6 +88,20 @@ impl Session {
     pub fn scans(&mut self, analysis: &reylo_engine_core::api::Analysis) -> Result<crate::scans::Planned, crate::Failure> {
         let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
         Ok(crate::scans::Planned { scans: sqlite_scans(&db, &analysis.rewritten.sql).unwrap_or_default(), unchecked: None })
+    }
+
+    /// The schema's fingerprint, with the project's SQLite engine functions folded in as `Op::Schema` does.
+    pub fn schema(&mut self) -> Result<crate::Schema, crate::Failure> {
+        let db = self.connection.file.open().map_err(|e| crate::Failure::Unreachable(e.to_string()))?;
+        let s = schema(&db).map_err(|e| crate::Failure::Error(e.to_string()))?;
+        if self.connection.functions.is_empty() {
+            Ok(s)
+        } else {
+            Ok(crate::Schema::of(
+                &[vec![json!(s.fingerprint)], vec![Value::from(self.connection.functions.iter().map(|row| Value::from(row.clone())).collect::<Vec<_>>())]],
+                s.stamp,
+            ))
+        }
     }
 }
 
@@ -197,7 +214,7 @@ impl Program for Sqlite {
         let id = request["conn"].as_u64().unwrap_or(0);
         let sql = request["sql"].as_str().unwrap_or_default();
         Some(match op {
-            // The host passes the file's path, resolved as the project names it (`sqlitePath` in src/project.ts).
+            // The host passes the file the project names, a path or a SQLite URI with options (`sqliteTarget` in src/project.ts).
             crate::Op::Open => {
                 let file = File::new(request["url"].as_str().unwrap_or_default());
                 match file.open() {
@@ -282,8 +299,9 @@ fn closed(id: u64) -> Value {
 pub struct ReadableFile(File);
 
 impl ReadableFile {
-    pub fn new(path: &str) -> ReadableFile {
-        ReadableFile(File::new(path))
+    /// The file `target` names: its path, or a SQLite URI with options ([`reylo_engine_core::url::sqlite_target`]).
+    pub fn new(target: &str) -> ReadableFile {
+        ReadableFile(File::new(target))
     }
 
     pub fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
@@ -292,9 +310,12 @@ impl ReadableFile {
 }
 
 impl File {
-    fn new(path: &str) -> File {
+    fn new(target: &str) -> File {
+        // A URI is one `sqlite_target` wrote, of an absolute path.
+        let uri = target.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")).then(|| target.to_string());
         File {
-            path: path.to_string(),
+            path: uri.as_deref().and_then(|uri| reylo_engine_core::url::sqlite_path(uri, std::path::Path::new("/")).ok()).unwrap_or_else(|| target.to_string()),
+            uri,
             #[cfg(not(target_family = "wasm"))]
             held: std::cell::Cell::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -307,7 +328,7 @@ impl File {
         if self.path == ":memory:" {
             return Db::open_in_memory();
         }
-        let db = Db::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
+        let db = Db::open_with_flags(self.uri.as_deref().unwrap_or(&self.path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
         // A database in WAL mode keeps its index in shared memory, the `-shm` file mapped, which
         // WebAssembly cannot map: in exclusive locking mode SQLite keeps the index in its own memory
         // and reads the log whole. WASI's file locks are no-ops, so the mode holds nothing against the
@@ -565,6 +586,24 @@ mod tests {
         }
         // A UNIQUE that aborts deletes nothing.
         assert_eq!(reached("abort", "unique"), (vec!["p".to_string()], false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_urls_options_reach_sqlite_and_a_mode_that_writes_reads() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reylo-sqlite-options-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Db::open(dir.join("my app.db")).unwrap().execute_batch("create table users (id integer primary key); insert into users values (1);").unwrap();
+        let open = |url: &str| File::new(&reylo_engine_core::url::sqlite_target(url, &dir).unwrap()).open().and_then(|db| db.query_row("select count(*) from users", [], |r| r.get::<_, i64>(0)));
+        assert_eq!(open("sqlite:./my%20app.db").unwrap(), 1);
+        assert_eq!(open("sqlite:./my%20app.db?immutable=1").unwrap(), 1);
+        // sqlx's `mode=rwc` reads, and creates no missing file.
+        assert_eq!(open("sqlite://my%20app.db?mode=rwc").unwrap(), 1);
+        assert!(open("sqlite://missing.db?mode=rwc").is_err());
+        assert!(!dir.join("missing.db").exists());
+        // An option SQLite reads reaches it: a VFS it lacks is refused by name.
+        assert!(open("sqlite:./my%20app.db?vfs=no-such-vfs").unwrap_err().to_string().contains("no-such-vfs"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

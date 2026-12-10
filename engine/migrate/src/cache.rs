@@ -233,7 +233,7 @@ impl Cache {
         h.part(state.as_bytes());
         let target = match d {
             Dialect::Sqlite if crate::libsql::is_url(url) => crate::libsql::identity(url),
-            Dialect::Sqlite => crate::db::sqlite_path(url, root),
+            Dialect::Sqlite => crate::db::sqlite_path(url, root).ok()?,
             Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => crate::redact(url),
         };
         // MySQL has no copy of a database to start from.
@@ -889,7 +889,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "4a6bc016fd00";
+    const READER_CODE: &str = "8aceb964a817";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

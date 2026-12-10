@@ -1,0 +1,3 @@
+outer_only_column.sql: many () -> { x: text(UTF-8, ill-formed)? }
+rows_passed.sql: many () -> { x: TEXT(text(UTF-8, ill-formed) | bytes)? }
+unknown_columns_item.sql: many () -> { x: text(UTF-8, ill-formed)? }

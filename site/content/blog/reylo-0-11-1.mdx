@@ -1,0 +1,117 @@
+---
+title: "Reylo v0.11.1"
+description: "Ad-hoc code generators, JSON Schema type descriptors, MySQL spatial shapes and SRIDs, whole-database Postgres migrations, and bindClient and bindParams."
+date: 2026-12-09
+release: v0.11.1
+---
+
+Reylo v0.11.1 adds ad-hoc generator runs, switches JSON type descriptors to JSON Schema alone, types MySQL spatial columns by shape and SRID, removes v0.11.0's schema-scoped Postgres migrations, and renames `.with()` and `.bind()` to `.bindClient()` and `.bindParams()` ([Upgrading from v0.11.0](#upgrading-from-v0110)).
+
+- [Ad-hoc code generators](#ad-hoc-code-generators) via `reylo generate -- <command>` without `.reylo.yaml`
+- [JSON Schema descriptors](#json-schema-descriptors) replacing `content` on every `kind: "json"` type
+- [MySQL spatial shapes and SRIDs](#mysql-spatial-shapes-and-srids) matching PostGIS column and parameter inference
+- [Upgrading from v0.11.0](#upgrading-from-v0110) covering whole-database Postgres migrations, `.bindClient()` / `.bindParams()`, `template0` shadows, and SQLite 3.54.1
+
+## Ad-hoc code generators
+
+The `reylo generate` command now accepts a command after `--` to run any one-shot code generator without `.reylo.yaml` or a `generators:` entry ([#808](https://github.com/reylosql/reylo/pull/808)).
+
+```sh
+reylo generate 'src/queries/**/*.sql' -- node scripts/gen-zod.ts
+```
+
+Ad-hoc runs send the same `SchemaDescriptor` and analyzed `QueryEntry[]` JSON-RPC payload as configured generators, read the database from `DATABASE_URL` or `--url`, execute from your current working directory, and forward every flag after `--` verbatim to the child command.
+
+## JSON Schema descriptors
+
+In `reylo analyze` and [Reylo Type Defs](https://reylo.dev/docs/typedefs), `kind: "json"` descriptors now describe both checked JSON columns and query-built JSON documents with JSON Schema (`schema`) alone, removing `content` ([#815](https://github.com/reylosql/reylo/pull/815)).
+
+```json
+{
+  "kind": "json",
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "id": { "type": "integer", "format": "int64" },
+      "total": { "anyOf": [{ "type": "number" }, { "enum": ["NaN", "Infinity", "-Infinity"] }] }
+    },
+    "required": ["id", "total"],
+    "additionalProperties": false
+  }
+}
+```
+
+Each database's built JSON schema reflects the exact JSON that engine writes — non-finite float and decimal strings and `\\x`-hex `bytea` on Postgres, space-separated `DATETIME` and base64 binary on MySQL, `9e999` infinities and JSONB blobs on SQLite, and `FOR JSON` rules on SQL Server — alongside a canonical value-to-JSON encoding (rule 9) for every other descriptor kind.
+
+## MySQL spatial shapes and SRIDs
+
+MySQL spatial columns now infer the geometry shape and SRID declared on the column, matching PostGIS ([#799](https://github.com/reylosql/reylo/pull/799)).
+
+| Column definition | Type with `js.codecs.geometry: GeoJSON` | Parameter without `srid` |
+| --- | --- | --- |
+| `point srid 4326` | `Point & { srid: number }` | Defaults to SRID 4326 |
+| `linestring` | `LineString & { srid: number }` | Requires `LineString` |
+| `geomcollection` | `GeoJSON & { srid: number }` | Any geometry shape |
+
+## Upgrading from v0.11.0
+
+These are the breaking changes upgrading projects can hit. Smaller typing refinements and fixes are listed in [Changelog](#changelog).
+
+### Reylo Engine
+
+- [`#823`](https://github.com/reylosql/reylo/pull/823) Query methods `.with(client)` and `.bind(params)` were renamed to `.bindClient(client)` and `.bindParams(params)` with no aliases kept. Rename existing call sites; TypeScript flags every call site at type-check time.
+- [`#815`](https://github.com/reylosql/reylo/pull/815) Type descriptors for `kind: "json"` now emit `schema` (JSON Schema) alone and no longer emit `content`. In TypeScript, Postgres floats and decimals that can be non-finite inside built JSON now type as `number | "NaN" | "Infinity" | "-Infinity"` and stay strings at runtime instead of converting to numbers, and `allow_nested_arrays: true` now types every array inside JSON as `NestedArray<T>`.
+- [`#799`](https://github.com/reylosql/reylo/pull/799) On MySQL, `point`, `linestring`, and `polygon` columns and parameters written to them are now typed by their declared shape and SRID, so passing another geometry shape now fails the type check.
+
+### Reylo Migrate
+
+- [`#821`](https://github.com/reylosql/reylo/pull/821) Schema-scoped Postgres migrations from v0.11.0 were removed, so every Reylo Migrate command owns the whole database again. List other apps' schemas under `migrate.exclude`, or give projects that shared one database under v0.11.0 separate databases. Existing `version: 2` lockfiles still read (ignoring `schemas:`) and write `version: 1` on the next `reylo migrate dev`. The first `reylo migrate status` or `deploy` prints `"Couldn't check whether this database still matches its migrations"` once until the next `deploy` stores the updated fingerprint.
+- [`#813`](https://github.com/reylosql/reylo/pull/813) On Postgres, every shadow database is now copied from `template0` instead of `template1`. Objects added to `template1` by hand now show up as drift in `deploy --dry-run` and `dev` (list them under `migrate.exclude` or manage them in `schema.sql`), non-superuser roles relying on untrusted extensions pre-installed in `template1` need a `shadow_url` where the role can create them, and Postgres 14 non-superuser setups with a hardened `public` schema in `template1` surface that grant difference.
+- [`#796`](https://github.com/reylosql/reylo/pull/796) On SQLite, the `reylo` CLI now bundles SQLite 3.54.1, which refuses in-place `alter table` statements that add, drop, or rename a column named `rowid`, `_rowid_`, or `oid`. Migration histories containing those statements can no longer replay without squashing (see the SQLite Migrate docs); new migrations rebuild the table instead.
+
+## Changelog
+
+Every substantive change since v0.11.0, grouped by area.
+
+### Core and runtime
+
+- [`#823`](https://github.com/reylosql/reylo/pull/823) Rename `.with(client)` to `.bindClient(client)` and `.bind(params)` to `.bindParams(params)` across the runtime, types, docs, and skills.
+- [`#808`](https://github.com/reylosql/reylo/pull/808) Add `reylo generate [<paths>...] [--url <url>] -- <command> [<args>...]` to run one-shot code generators without `.reylo.yaml`.
+- [`#815`](https://github.com/reylosql/reylo/pull/815) [`#829`](https://github.com/reylosql/reylo/pull/829) Describe every `kind: "json"` type descriptor with JSON Schema (`schema`) alone, remove `content`, define canonical JSON encoding (rule 9) for all descriptor kinds, and run replay `finish` on the engine's 128 MB stack so deep statements do not overflow Windows' main-thread stack.
+- [`#822`](https://github.com/reylosql/reylo/pull/822) [`#828`](https://github.com/reylosql/reylo/pull/828) Stop Vitest 5 from caching the embedded-migrations virtual module and watch the migrations directory in Vite dev, Vitest watch, and esbuild watch across Linux, macOS, and Windows (closes [#818](https://github.com/reylosql/reylo/issues/818)).
+- [`#802`](https://github.com/reylosql/reylo/pull/802) Map targets before, after, and across `*` expansions to their true column ranges in engine core so `WITH` and derived-table JSON shapes and nullability stay aligned across Postgres and MySQL.
+- [`#809`](https://github.com/reylosql/reylo/pull/809) Keep the selected value's own nullability for scalar subqueries and `LEFT JOIN [LATERAL] (…) ON true` subqueries that return exactly one row across Postgres, MySQL, and SQLite.
+- [`#810`](https://github.com/reylosql/reylo/pull/810) Narrow immutable expressions tested strictly in `WHERE` and `HAVING` (such as `j->>'name'` and `max(b)`) when repeated as written in the select list across Postgres, MySQL, and SQLite, and restrict `WHERE` narrowing to expressions reading the query's own `FROM`.
+
+### Postgres
+
+- [`#800`](https://github.com/reylosql/reylo/pull/800) Carry `SELECT *` across multiple `WITH` queries or subqueries, preserve non-empty `GROUPING SETS` aggregate nullability, and match grouping keys by analyzed expression rather than text spelling.
+- [`#806`](https://github.com/reylosql/reylo/pull/806) Keep nested JSON shapes and nullability through bare `*` over joins, `(row).*`, and `LATERAL` subqueries.
+- [`#812`](https://github.com/reylosql/reylo/pull/812) Probe cast operands whose type static rules cannot name (such as `current_setting` and user-defined functions) so non-`jsonb` casts to numbers and booleans infer non-null.
+- [`#801`](https://github.com/reylosql/reylo/pull/801) Update the Postgres docs and skill to recommend `postgres.js` 4.3.0 or later when cancelling running queries with `{ signal }`.
+
+### MySQL
+
+- [`#799`](https://github.com/reylosql/reylo/pull/799) Type MySQL spatial columns and their parameters by declared geometry shape and SRID, defaulting omitted parameter SRIDs to the column's declared SRID.
+
+### SQLite and Turso
+
+- [`#796`](https://github.com/reylosql/reylo/pull/796) Bundle SQLite 3.54.1 in the `reylo` CLI and rebuild tables in Reylo Migrate when renaming columns to or from `rowid`, `_rowid_`, or `oid`.
+
+### Reylo Migrate
+
+- [`#821`](https://github.com/reylosql/reylo/pull/821) Remove Postgres schema-scoped migrations from v0.11.0 and return every Migrate command to owning the whole database, keeping `version: 2` lockfile read compatibility.
+- [`#825`](https://github.com/reylosql/reylo/pull/825) Fix `reylo db reset` refusing Postgres databases whose `__reylo_migrations` table sits in a project schema, and drop `__reylo_migrations` ahead of dropping its schema during `db reset` and `reylo migrate dev` rewinds (closes [#817](https://github.com/reylosql/reylo/issues/817)).
+- [`#813`](https://github.com/reylosql/reylo/pull/813) Copy every Postgres shadow database from `template0` and remove `template1` from the shadow cache key so autovacuum in `template1` no longer invalidates cached shadows.
+
+## Contributors
+
+Thanks to everyone outside the core repository who filed reports that shipped in v0.11.1.
+
+Issue reports:
+
+- [@aniravi24](https://github.com/aniravi24) — [#817](https://github.com/reylosql/reylo/issues/817)
+- [@wujekbogdan](https://github.com/wujekbogdan) — [#818](https://github.com/reylosql/reylo/issues/818)
+
+**Full Changelog:** [v0.11.0...v0.11.1](https://github.com/reylosql/reylo/compare/v0.11.0...v0.11.1)

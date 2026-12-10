@@ -6,13 +6,13 @@
 // one it holds, in one transaction, so DDL that fails leaves the previous schema as it was; then it
 // sends what the editor completes from the new one and analyzes the last statement again.
 import type { Extension, PGlite } from '@electric-sql/pglite';
-import { AnswerCache, type EngineCore, type EngineIo } from '../../../src/engine-core.ts';
+import { AnswerCache, type EngineIo } from '../../../src/engine-core.ts';
 import pgliteWasmUrl from '../../.live/pglite.wasm?url';
 import pgliteDataUrl from '../../.live/pglite-data.tar?url';
 import snapshotUrl from '../../.live/postgres.tar?url';
 import { analyzeStatement } from './analyze.ts';
 import type { FromChannel, ToChannel } from './app.tsx';
-import { instantiateEngine } from './engine.ts';
+import { instantiateEngine, type LiveEngine } from './engine.ts';
 import { pgliteIo, readCatalog, replaceSchema, serverVersion } from './pg-io.ts';
 import { pgJsonschemaStub } from './pg-stub.ts';
 
@@ -22,7 +22,7 @@ export type FromWorker = FromChannel;
 // directory loaded from the snapshot never runs initdb.
 const EMPTY_MODULE = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 
-type Loaded = { engine: EngineCore; io: EngineIo; cache: AnswerCache; pg: PGlite; version: string };
+type Loaded = { engine: LiveEngine; io: EngineIo; cache: AnswerCache; pg: PGlite; version: string };
 
 // The engine component's core modules (lib/live/engine-dir.ts), by their file names, which jco's
 // output asks for by name.

@@ -8,7 +8,7 @@ use crate::lexical::Rules;
 use crate::types::{Cardinality, Kind, Type};
 
 /// The statement's placeholders, or the bare analysis that reports why they cannot be read: a
-/// lex error, named and positional parameters mixed, or a parameter used more than once.
+/// lex error, or named and positional parameters mixed.
 pub fn lexed(sql: &str, dialect: Dialect) -> Result<Lexed, Analysis> {
     let lexed = match lex::lex(sql, dialect) {
         Ok(l) => l,
@@ -19,16 +19,7 @@ pub fn lexed(sql: &str, dialect: Dialect) -> Result<Lexed, Analysis> {
         let d = diag("Named and positional parameters cannot be mixed in one statement.", first.start, first.end - first.start, 2);
         return Err(bare(sql, &lexed, dialect, vec![d]));
     }
-    let repeated = repeated(sql, &lexed);
-    if !repeated.is_empty() {
-        return Err(bare(sql, &lexed, dialect, repeated));
-    }
     Ok(lexed)
-}
-
-/// Each later use of a parameter, as the diagnostic at its place ([`lex::repeated`]).
-pub fn repeated(sql: &str, lexed: &Lexed) -> Vec<Diagnostic> {
-    lex::repeated(sql, lexed).into_iter().map(|r| diag(r.message, r.start, r.end - r.start, 3)).collect()
 }
 
 /// A call of a JSON object constructor, as the dialect's parse tree holds it: how many arguments it
@@ -440,6 +431,7 @@ pub fn bare(sql: &str, lexed: &Lexed, dialect: Dialect, diagnostics: Vec<Diagnos
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
+        outer: None,
         value: false,
         rewritten,
         sql_mode: None,

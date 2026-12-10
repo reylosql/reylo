@@ -2,12 +2,12 @@
 title: "Codegen"
 ---
 
-## Codegen
+## Codegen [preview]
 
 Reylo can write your queries to one TypeScript file instead.
 
 ```sh
-npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
+npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
 ```
 
 Each `.sql` file becomes an export, named after the file in camelCase:
@@ -28,11 +28,17 @@ Import the queries from that file:
 import postgres from "postgres";
 import { getUser } from "./queries.ts";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
 The file needs no TypeScript 7.1, content mapper, bundler plugin or preload. It includes only the drivers declared in its package or elsewhere in its workspace, or listed in [`js.drivers`](/docs/configuration#jsdrivers). Generate it again when your drivers change.
+
+Directory walks and globs skip `node_modules`, git-ignored paths, and your `reylo/` folder. Pass `--url` to type queries against another database instead of the project's default:
+
+```sh
+npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts --url "$STAGING_DATABASE_URL"
+```
 
 ### Types
 
@@ -50,7 +56,7 @@ const user: getUser.Row | null = await getUser.run(db, params);
 Two `.sql` files with the same name fail, whatever folders they're in:
 
 ```terminal
-$ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
+$ npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts
 ✗ src/queries/admin/get-user.sql and src/queries/users/get_user.sql are both the export getUser: rename one
 ```
 
@@ -59,7 +65,7 @@ $ npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts
 Generate again in CI, against its database, and fail when the file changed:
 
 ```sh
-npx reylo generate typescript 'src/queries/**/*.sql' --out src/queries.ts && git diff --exit-code
+npx reylo generate 'src/queries/**/*.sql' -g typescript --out src/queries.ts && git diff --exit-code
 ```
 
 An edited query runs its old SQL until the file is written again.

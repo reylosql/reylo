@@ -695,6 +695,8 @@ for_each_dialect!(
     dev_says_schema_sql_is_ahead_once_a_changed_object_is_pushed,
     deploy_refuses_any_schema_with_no_history,
     init_on_an_empty_database_writes_an_empty_schema_and_lock,
+    new_starts_the_lock_with_a_projects_first_migration,
+    files_saved_with_a_byte_order_mark_run_as_their_sql,
     a_broken_draft_keeps_what_sync_made,
     a_migrations_directory_that_isnt_there_is_refused,
     a_run_cut_off_goes_on_where_its_schema_is_unchanged,
@@ -3802,6 +3804,48 @@ async fn init_on_an_empty_database_writes_an_empty_schema_and_lock(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "t", &Default::default(), log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     assert_eq!(p.history().await.len(), 1);
+}
+
+async fn new_starts_the_lock_with_a_projects_first_migration(mut p: P) {
+    let int = p.t.int;
+    // The commands alone write the lock, never the harness.
+    p.strict = true;
+    let lock = p.dir.join(reylo_migrate::lock::LOCK);
+    // A project begun from schema.sql: its first migration writes the lock, empty, and dev fills it.
+    p.schema(&format!("create table a (id {int});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "a", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"✓ Wrote \S*reylo\.lock");
+    assert!(p.locked().is_empty());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert_eq!(p.locked(), p.files());
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"The migration files match \S*reylo\.lock");
+    // Deleting it is lock-free mode, which the next migration keeps.
+    std::fs::remove_file(&lock).unwrap();
+    p.schema(&format!("create table a (id {int});\ncreate table b (id {int});"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "b", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert!(!lock.exists(), "a deleted lock stays deleted");
+}
+
+async fn files_saved_with_a_byte_order_mark_run_as_their_sql(mut p: P) {
+    let int = p.t.int;
+    // An editor's mark before the first word, which Postgres and MySQL would read as part of it.
+    p.schema(&format!("\u{feff}create table t (id {int});"));
+    p.file("20261027100000_t.sql", &format!("\u{feff}create table t (id {int});"));
+    // Locked as a release before this one wrote it: the checksum reads the file's text, mark and all.
+    p.strict = true;
+    p.lock(&["20261027100000_t.sql"]);
+    let entries = |p: &P| match reylo_migrate::lock::read(&p.dir.join(reylo_migrate::lock::LOCK)) {
+        reylo_migrate::lock::State::Lock(l) => l.entries,
+        other => panic!("the lock reads {other:?}"),
+    };
+    let before = entries(&p);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    assert_eq!(p.history().await, ["20261027100000_t.sql"]);
+    assert_eq!(entries(&p), before, "the checksum doesn't move");
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"The migration files match \S*reylo\.lock");
 }
 
 async fn deploy_refuses_any_schema_with_no_history(mut p: P) {
@@ -7779,12 +7823,12 @@ mod adversarial {
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Shadow databases leave out what \S+ owns here, the platform's, so a migration that uses it fails in them: a role reylo_platform on their server that madv_rolemaker, the role they are made as, may SET ROLE to lets them make it");
+        assert_has!(p.output(), r"Shadow databases leave out what \S+ owns here, the platform's, so a migration that uses it fails in them. To let them make it, create a role reylo_platform on their server and grant it to madv_rolemaker, the role they are made as");
         // Shadows made on shadow_url's server, as its role: that role is the one named.
         let shadowed = Options { shadow_url: Some(as_role(&p.url, "madv_hosted")), ..p.opts() };
         let mut out = Vec::new();
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
-        assert_has!(out.join("\n"), r"a role reylo_platform on their server that madv_hosted, the role they are made as, may SET ROLE to lets them make it");
+        assert_has!(out.join("\n"), r"create a role reylo_platform on their server and grant it to madv_hosted, the role they are made as");
         assert_eq!(roles(&p).await, before, "a run made or granted a role");
     }
 
@@ -8924,13 +8968,13 @@ mod adversarial {
     }
 
     pub async fn a_migrations_session_setting_is_never_carried_by_the_cache(mut p: P) {
-        // The first migration leaves its session's search_path on app, which puts the second's
-        // table there in a replay; the second sets it back. A shadow copied from a cache opens a new
-        // session, without it.
+        // The first migration sets its session's search_path to app, which stays in its own file:
+        // the second's table is in public in a replay, and in a shadow copied from a cache, which
+        // opens a new session, alike.
         p.file("20261027100000_app.sql", "create schema app; set search_path = app, public;");
         p.file("20261027110000_t.sql", "create table t (id int); reset search_path;");
         p.file("20261027120000_u.sql", "create table u (id int);");
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         assert_eq!(p.check_every_way().await.0, 0);
         // The target applies the first alone, so the check's history stops in the middle.
         let later = ["20261027110000_t.sql", "20261027120000_u.sql"].map(|f| (f, std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()));
@@ -8943,7 +8987,7 @@ mod adversarial {
         for (f, sql) in &later {
             p.file(f, sql);
         }
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         p.check_every_way().await;
     }
 
@@ -12407,6 +12451,48 @@ async fn a_reset_refuses_a_schema_holding_an_excluded_table() {
     forget(&url).await;
 }
 
+/// A history in a schema of the project's, as 0.11.0 made it and a `search_path` may: a reset drops it
+/// with the schema, and so does dev, rewinding the migration that made the schema, and the migrations
+/// make it again where a new database's goes. A push, which keeps the history, drops no such schema.
+#[tokio::test(flavor = "current_thread")]
+async fn a_history_in_a_schema_of_the_projects_goes_with_it() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    let v1 = "create schema brain; create table brain.notes (id integer primary key);";
+    p.schema(v1);
+    p.file("20261209100000_brain.sql", v1);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into brain.notes values (1); alter table __reylo_migrations set schema brain").await;
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"Dropped [^\n]*brain\.notes \(1 row\)[^\n]* and cleared the migration history");
+    assert_has!(&out, r"✓ 20261209100000_brain\.sql +applied");
+    assert_eq!(p.history().await, ["20261209100000_brain.sql"]);
+    assert!(p.rows("select 1 from brain.notes").await.is_empty());
+    // Dev, rewinding the migration that made the schema once it changed.
+    p.exec("alter table __reylo_migrations set schema brain").await;
+    let v2 = "create schema brain; create table brain.notes (id integer primary key, body text);";
+    p.schema(v2);
+    p.file("20261209100000_brain.sql", v2);
+    p.output();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, r"↺ 20261209100000_brain\.sql");
+    assert_has!(&out, r"✓ 20261209100000_brain\.sql +applied");
+    assert_eq!(p.history().await, ["20261209100000_brain.sql"]);
+    assert!(p.rows("select body from brain.notes").await.is_empty());
+    // A push that would drop it refuses, and changes nothing.
+    p.exec("alter table __reylo_migrations set schema brain").await;
+    p.schema("create schema other; create table other.notes (id integer primary key);");
+    p.output();
+    assert_eq!(p.db_push_with(&reylo_migrate::Push { force: true, ..Default::default() }).await, 1, "{}", p.peek());
+    assert_has!(p.output(), r"cannot drop schema brain because other objects depend on it");
+    assert_eq!(p.rows("select name from brain.__reylo_migrations").await.len(), 1);
+    assert!(p.try_rows("select 1 from other.notes").await.is_err());
+    forget(&url).await;
+}
+
 /// What of the project's uses a table in a schema the project file excludes, a type there (an
 /// extension's, which goes with the schema, or an array of a left-out table's rows), or a function it
 /// excludes: a view, a column, a domain, a trigger, a default.
@@ -12630,9 +12716,10 @@ async fn a_dry_run_reads_the_session_as_the_deploy_does(mut p: P) {
     assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "3");
 }
 
-/// A Postgres migration that changes how its session reads text, which the next migration's text then
-/// reads by in the deploy: the shadow keeps the setting, and refuses what it can't read as the deploy does.
-async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
+/// A Postgres migration that changes how its session reads text: the next migration's text is read
+/// by the session's own setting, in the shadow as in the deploy, since each migration leaves the
+/// session's settings as it found them.
+async fn a_dry_run_reads_the_next_file_by_the_sessions_own_settings(mut p: P) {
     if p.d != Dialect::Postgres {
         return;
     }
@@ -12641,9 +12728,16 @@ async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
     p.file("20990101010000_off.sql", "set standard_conforming_strings = off;");
     p.file("20990101020000_d.sql", "create table d (s text default 'x\\ny');");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let dry = p.dry_run().await;
+    let out = p.output();
     // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
-    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+    if dry == 1 {
+        assert_has!(out, r"20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+        return;
+    }
+    assert_eq!(dry, 0, "{out}");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select column_default from information_schema.columns where table_name = 'd'").await[0].text("column_default"), "'x\\ny'::text");
 }
 
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {
@@ -12776,7 +12870,7 @@ for_each_dialect!(
     a_dry_run_that_refuses_runs_no_command,
     a_dry_run_changes_nothing_outside_its_shadow,
     a_dry_run_reads_the_session_as_the_deploy_does,
-    a_dry_run_keeps_a_session_setting_the_deploy_keeps,
+    a_dry_run_reads_the_next_file_by_the_sessions_own_settings,
     a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses,
     a_first_deploys_sqlite_file_is_left_to_the_command,
 );
@@ -12824,4 +12918,38 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
     assert_eq!(prod.rows("select name from app.__reylo_migrations where applied_at is not null").await.len(), 2);
     forget(&dev).await;
     forget(&prod.url).await;
+}
+
+/// A setting one migration changes is the session's own again for the next, on a run of several
+/// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
+/// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
+/// turns it off. A `set` still holds for the rest of its own file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    for d in [Dialect::Postgres, Dialect::Mysql] {
+        let Some(mut p) = P::new(d).await else { continue };
+        let url = p.url.clone();
+        p.linear();
+        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+        let (setting, files): (&str, &[&str]) = match d {
+            // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
+            // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
+            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
+            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
+        };
+        p.schema("create table inside (v text);\ncreate table seen (v text);");
+        for (k, sql) in files.iter().enumerate() {
+            p.file(&format!("2026120100000{k}_step.sql"), sql);
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+        }
+        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+        assert_eq!(seen, own, "{setting} after the first file, in a reset");
+        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        forget(&url).await;
+    }
 }

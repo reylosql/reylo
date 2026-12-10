@@ -409,8 +409,10 @@ export interface StatementDescriptor {
   /** The format the descriptor is written in, as the URL of its JSON Schema, which a validator or an editor reads. Until 1.0.0 the format is a preview, which changes in place and has no version number; from 1.0.0 the URL names the version. */
   $schema: "https://reylo.dev/typedefs/preview.json";
   dialect: Dialect;
-  /** The statement as the database runs it, with its own placeholders (`$1` on Postgres, `?` on MySQL and SQLite), in the order `params` lists them. */
+  /** The statement as the database runs it, with its own placeholders (`$1` on Postgres, `?` on MySQL and SQLite), in the order `params` lists them, or `binds` where it is present. */
   sql: string;
+  /** The parameter each `?` of `sql` binds, by name, in text order. Present only where a parameter is written more than once on MySQL or SQLite, whose `?` then no longer follows `params` one for one. */
+  binds?: string[];
   /** `select` for any query, a `VALUES` list and a set operation included; `other` for any statement that is none of the five: a `CALL`, whose procedure may write, an `EXPLAIN`, a `SHOW` or a SQLite `PRAGMA`, and DDL. Absent when the statement does not parse. */
   kind?: "select" | "insert" | "update" | "delete" | "merge" | "other";
   /** The prose written in comments before the statement: its summary, as an editor's hover shows it. */

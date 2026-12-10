@@ -599,7 +599,7 @@ pub const COLUMNS_QUERY: &str = concat!(
 /// overload, has a user's or an extension's `language sql` overload not labelled volatile, has an
 /// overload of a user's or an extension's, has an overload not immutable or one of a user's or an
 /// extension's with a default, which a call may run for an argument it leaves out and which may be
-/// volatile (`sample float8 DEFAULT random()`), has aggregates alone)`, an
+/// volatile (`sample float8 DEFAULT random()`), has aggregates alone, has an aggregate)`, an
 /// aggregate volatile where a function it runs is, whatever its own label, which Postgres writes as
 /// immutable for every aggregate. The label of a `language sql` function is only its author's word,
 /// which its body may belie ([`crate::bodies::belied_labels`]).
@@ -615,7 +615,8 @@ pub const FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
         ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
         WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\")), \
-    NOT pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.<>) 'a'::pg_catalog.\"char\") \
+    NOT pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.<>) 'a'::pg_catalog.\"char\"), \
+    pg_catalog.bool_or(p.prokind OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\") \
     FROM pg_catalog.pg_proc p WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) GROUP BY p.proname";
 
 /// Every operator some set-returning function implements.
@@ -3139,6 +3140,24 @@ fn ordered_select(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(
     }
     let Some(from) = from else { return false };
     from_ordered(s, &from, &sorted_inputs, trust, catalog)
+}
+
+/// What about a SELECT a query written around it would undo or could not take
+/// ([`reylo_engine_core::api::Outer`]): its outermost sort clause, its LIMIT or OFFSET (a FETCH is
+/// parsed as a LIMIT), a lock anywhere in it (`locks`, the parse's own reading: a WITH's or a
+/// subquery's lock takes rows before a query around it filters them too), and a WITH query that
+/// writes. None for any other statement, one that does not parse, and one whose locks were not read,
+/// which takes no clauses rather than lock rows a query around it would not have kept.
+pub fn outer(sql: &str, locks: Option<bool>) -> Option<reylo_engine_core::api::Outer> {
+    let locks = locks?;
+    crate::stack::run(|| {
+        let s = one_select(sql, Dialect::Postgres).ok()?;
+        let writes = s.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| match c.node.as_ref() {
+            Some(NodeEnum::CommonTableExpr(cte)) => !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_))),
+            _ => false,
+        }));
+        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: locks || !s.locking_clause.is_empty(), writes, ..Default::default() })
+    })
 }
 
 /// The columns of one rewritten SELECT's result its ORDER BY sorts on, in order, with each one's

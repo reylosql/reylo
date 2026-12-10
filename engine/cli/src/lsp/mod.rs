@@ -104,7 +104,9 @@ pub fn run(args: &[String]) -> i32 {
     let locator = Locator { events: events.clone(), forced, allow_commands, analyze: analyze.clone(), read: read.clone(), places: HashMap::new() };
     std::thread::spawn(move || locator.run(locate_jobs));
     let analyzer = Analyzer { events: events.clone(), places: HashMap::new() };
-    std::thread::spawn(move || analyzer.run(analyze_jobs));
+    // The analyzer walks each analysis it gets back, as deep as the statement nests, so it works
+    // on the engine's stack, as the command itself does.
+    std::thread::spawn(move || reylo_engine_core::stack::host(|| analyzer.run(analyze_jobs)));
     let reader = Reader { events, places: HashMap::new() };
     std::thread::spawn(move || reader.run(read_jobs));
     Server { locate, analyze, read, docs: HashMap::new(), places: HashMap::new(), pending: HashMap::new(), retrying: HashSet::new(), initialized: false, shutting_down: false }.serve(inbox)
@@ -462,7 +464,7 @@ impl Reader {
             match job {
                 ReadJob::Register { place, dialect, database, base } => {
                     let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
-                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_path(url, &base).ok()).map(|path| reylo_engine::sqlite::ReadableFile::new(&path));
+                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
                     self.places.insert(place, ReadPlace { dialect, database, base, db, file });
                 }
                 ReadJob::Schema { place } => self.read(&runtime, place),

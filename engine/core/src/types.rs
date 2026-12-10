@@ -664,8 +664,13 @@ pub struct StatementDescriptor {
     pub schema: String,
     pub dialect: DialectVersion,
     /// The statement as the database runs it, with its own placeholders, in the order `params`
-    /// lists them.
+    /// lists them, or `binds` where it is present.
     pub sql: String,
+    /// The parameter each `?` of `sql` binds, by name, in text order: only where a parameter is
+    /// written more than once on MySQL or SQLite, whose `?` then no longer follows `params` one
+    /// for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binds: Option<Vec<String>>,
     /// Absent when the statement does not parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<StatementKind>,
