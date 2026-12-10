@@ -19,7 +19,7 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo uses the nearest `package.json` at or above the directory it runs in. One in your home directory doesn't count.
+For a `.sql` file, Reylo uses the nearest `package.json` at or above that file. Workspace packages keep their own `.reylo.yaml` even when commands run from the root. Inline SQL (`--sql` or standard input) uses the working directory instead. A `package.json` in your home directory doesn't count.
 
 ## `direct_url`
 
@@ -170,7 +170,7 @@ The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [mig
 dir: db
 ```
 
-## `js.drivers`
+## `js.drivers` [preview]
 
 The JavaScript drivers kept in bundled queries and generated files, in place of the ones Reylo detects. On SQLite, it also sets which drivers the type check prepares statements on:
 
@@ -196,13 +196,7 @@ Use npm driver names such as `pg` or `better-sqlite3`, adapters like `@prisma/ad
 
 Leave wrappers like Drizzle, Knex, and Effect out of `js.drivers`. Reylo keeps them when `package.json` lists them. An unknown name fails the type check and lists the valid names. ClickHouse and SQL Server refuse `js.drivers`, since each uses one client. Preload and Jest always include every driver.
 
-## `js.codecs`
-
-<Callout title="Preview">
-
-Codecs are in preview, so their options and the types they give may still change.
-
-</Callout>
+## `js.codecs` [preview]
 
 The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](/docs/inference#primitives):
 
@@ -305,7 +299,7 @@ Sent as JSON, a typed array or an address is an object of its fields. Spread the
 
 A 64-bit integer is always a `bigint`, its one exact type. Cast it in the query where you want a `number`, as `count(*)::int`.
 
-## `generators`
+## `generators` [preview]
 
 Third-party code generators run by [`reylo generate`](/docs/reylo/cli#reylo-generate). Each key names a generator and maps to a command list:
 
@@ -343,7 +337,7 @@ shadow_url: ${SHADOW_URL}
 
 On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
 
-## `migrate.schema`
+## `migrate.schema` [preview]
 
 The desired schema's SQL for [migrations](/docs/migrate), read in place of `reylo/schema.sql`. It interpolates `${VAR}`, `${VAR:-fallback}` and `$(command)` just like [`direct_url`](#direct_url), keeping output in memory:
 
@@ -377,7 +371,7 @@ How `migrate.schema` behaves across commands:
 - **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
 - **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
 
-## `migrate.exclude`
+## `migrate.exclude` [preview]
 
 The objects [migrations](/docs/migrate) leave out of your database, as they leave out [other tools' objects](/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
 
@@ -404,7 +398,7 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 
 Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
 
-## `migrate.strict_checks`
+## `migrate.strict_checks` [preview]
 
 On Postgres, `reylo migrate new` prepends a non-blocking pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
 

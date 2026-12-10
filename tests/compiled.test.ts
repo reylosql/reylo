@@ -399,6 +399,66 @@ test("SQLite: an error in a .sql file leaves the project's type errors in tsc's 
   assert.deepEqual(tsc(), ["get_user.sql(1,12): error reylo6: no such column: nope", "other.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."]);
 });
 
+test("SQLite: a query nothing typed reports its own error alone, not one at each read of its result, while a typed query's errors stay", () => {
+  const files = {
+    "get_user.sql": "select id, nmae from users where id = :id\n",
+    "list_users.sql": "select id, name from users order by id\n",
+    "main.ts": [
+      `import getUser, { type Row } from "./get_user.sql";`,
+      `import listUsers from "./list_users.sql";`,
+      `declare const db: never;`,
+      `export const one: string = getUser.runSync(db, { id: 1 }).name;`,
+      `export const tried = (await getUser.try(db, { id: 1 })).value?.name;`,
+      `declare const row: Row;`,
+      `export const read = row.email;`,
+      `export const count: "many" | "one" | "maybeOne" | "none" = getUser.cardinality;`,
+      `export const bad: number = listUsers.runSync(db)[0]!.name;`,
+      `export const absent = listUsers.runSync(db)[0]!.nope;`,
+      ``,
+    ].join("\n"),
+  };
+  const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
+  assert.deepEqual(tsc(), [
+    "get_user.sql(1,12): error reylo6: no such column: nmae",
+    "main.ts(10,49): error TS2339: Property 'nope' does not exist on type '{ id: number; name: string; }'.",
+    "main.ts(9,14): error TS2322: Type 'string' is not assignable to type 'number'.",
+  ]);
+});
+
+test("SQLite: a query that takes no parameters takes them left out, {} or undefined, and refuses a key or a value that is no object", () => {
+  const taken = [
+    `await listUsers.run(db);`,
+    `await listUsers.run(db, {});`,
+    `await listUsers.run(db, undefined, {});`,
+    `listUsers.runSync(db, {});`,
+    `await listUsers.try(db);`,
+    `listUsers.trySync(db, undefined);`,
+    `await listUsers.bindClient(db)();`,
+    `listUsers.bindParams({});`,
+    `await getUser.run(db, { id: 1 });`,
+    `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => q.run(db, p);`,
+    `await exec(listUsers, {});`,
+  ];
+  const refused = [
+    `await listUsers.run(db, { id: 1 });`,
+    `await listUsers.run(db, 1);`,
+    `listUsers.runSync(db, "x");`,
+    `await listUsers.try(db, { id: 1 }, {});`,
+    `listUsers.trySync(db, { id: 1 });`,
+    `await listUsers.bindClient(db)({ id: 1 });`,
+    `listUsers.bindParams({ id: 1 });`,
+    `await exec(listUsers, { id: 1 });`,
+  ];
+  const files = {
+    "list_users.sql": "select id, name from users order by id\n",
+    "get_user.sql": "select id, name from users where id = :id\n",
+    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: never;`, ...taken, ...refused, ``].join("\n"),
+  };
+  const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
+  const lines = tsc().map((line) => Number(/^main\.ts\((\d+),/.exec(line)?.[1]));
+  assert.deepEqual(lines.sort((a, b) => a - b), refused.map((_, i) => 4 + taken.length + i));
+});
+
 test("SQLite: an incremental tsc checks a query and the files that import it again once the schema changes", () => {
   const files = {
     "get_user.sql": "select id, name from users where id = :id\n",

@@ -862,11 +862,13 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Scalar { name } if name == "bool" => stored("numeric").named(declared.unwrap_or("BOOLEAN")),
         Ty::Scalar { name } => match (declared, name.as_str()) {
             (Some(d), "integer" | "int8") if exact => int64().named(d),
+            (Some(d), WIDE) => int64().named(d),
             (Some(d), "real") if exact => real().named(d),
             (Some(d), "text") if exact => text().named(d),
             (Some(d), "blob") if exact => Type::bytes().named(d),
             (Some(d), aff) => stored(if aff == "int8" { "integer" } else { aff }).named(d),
             (None, "integer") => int64(),
+            (None, WIDE) => int64().named("BIGINT"),
             (None, LAX) => stored("integer").named("INTEGER"),
             // A 64-bit column's value passed on holds what a read of the column does.
             (None, "int8") => stored("integer").named("BIGINT"),
@@ -986,7 +988,7 @@ fn scalar_name(t: &Ty) -> Option<&str> {
 }
 
 fn is_numeric(t: &Ty) -> bool {
-    matches!(scalar_name(t), Some("integer" | "int8" | "real" | "numeric" | LAX | "number"))
+    matches!(scalar_name(t), Some("integer" | "int8" | WIDE | "real" | "numeric" | LAX | "number"))
 }
 
 /// The type of the number SQLite computes from a value of type `t` where it converts the value to
@@ -995,7 +997,7 @@ fn is_numeric(t: &Ty) -> bool {
 /// or text that reads as a number (`'9007199254740993'`), may become either, which `number` is.
 fn as_number(t: &Ty) -> Ty {
     let name = match scalar_name(t) {
-        Some("integer") => "integer",
+        Some("integer" | WIDE) => "integer",
         Some("int8" | LAX) => LAX,
         Some("real") => "real",
         _ => "number",
@@ -1012,20 +1014,53 @@ fn as_number(t: &Ty) -> Ty {
 /// INTEGER's ([`unlax`]).
 const LAX: &str = "lax_integer";
 
+/// An INTEGER the statement writes past ±(2^53 − 1), where a JavaScript number stops being exact
+/// ([`wide`]): exactly that INTEGER, under `BIGINT`, which the run time reads as a BigInt. Unlike a
+/// 64-bit column's `int8`, it never holds a REAL, and a parameter beside one is an INTEGER's.
+const WIDE: &str = "wide_integer";
+
 /// A value of an INTEGER column outside a STRICT table, or of one of its subqueries' or views', as
 /// [`LAX`]; any other type as it is.
 fn lax(t: Ty) -> Ty {
     if scalar_name(&t) == Some("integer") { Ty::Scalar { name: LAX.into() } } else { t }
 }
 
-/// A parameter's type beside a [`LAX`] value: the INTEGER it is bound as.
+/// The type a parameter is bound as where the statement gives it `ty`: one compared with built JSON
+/// as the text it is compared with, one where an INTEGER or a REAL serves (`coalesce(:n, 1.5)`) as
+/// a REAL's number, and one beside a [`LAX`] or [`WIDE`] value as an INTEGER's.
+fn bound_as(ty: &Ty) -> Ty {
+    if scalar_name(ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(ty)) }
+}
+
+/// The type the arguments of a call other than `i` share ([`shared`]), which a parameter written at
+/// `i` of `coalesce`, `min` and their kind takes ([`Analyzer::argument`]).
+fn others_type(args: &[Fact], i: usize) -> Ty {
+    shared(&args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, f)| f).collect::<Vec<_>>())
+}
+
+/// The values of a call that hands back one of its arguments (`coalesce`, `ifnull`, `nullif`), a
+/// parameter's of the type it is bound as, the one the others give it ([`others_type`]):
+/// `coalesce(:x, 'none')` is text, though `'none'` is never reached where `:x` is never NULL. Beside
+/// a 64-bit column's value the parameter stays of no type: its number may be bound as a REAL, which
+/// that value, a BigInt, does not hold.
+fn handed(n: &Node, args: &[Fact]) -> Vec<Fact> {
+    args.iter()
+        .enumerate()
+        .map(|(i, a)| match others_type(args, i) {
+            ty if matches!(a.ty, Ty::Unknown) && n.args.get(i).is_some_and(|x| x.op == "variable") && !matches!(ty, Ty::Unknown) && scalar_name(&ty) != Some("int8") => Fact { ty: bound_as(&ty), non_null: a.non_null },
+            _ => a.clone(),
+        })
+        .collect()
+}
+
+/// A parameter's type beside a [`LAX`] or [`WIDE`] value: the INTEGER it is bound as.
 fn unlax(t: Ty) -> Ty {
-    if scalar_name(&t) == Some(LAX) { Ty::Scalar { name: "integer".into() } } else { t }
+    if matches!(scalar_name(&t), Some(LAX | WIDE)) { Ty::Scalar { name: "integer".into() } } else { t }
 }
 
 /// Whether a type is an integer's: SQLite's INTEGER, or a column declared 64 bits wide.
 fn is_integral(t: &Ty) -> bool {
-    matches!(scalar_name(t), Some("integer" | "int8"))
+    matches!(scalar_name(t), Some("integer" | "int8" | WIDE))
 }
 
 /// The type several arms share: one type when they agree, `int8` for a mix of integers of which
@@ -1058,6 +1093,10 @@ fn shared(facts: &[&Fact]) -> Ty {
     }
     // A [`LAX`] beside an INTEGER may still be a REAL; beside a 64-bit column's it is a BigInt,
     // which the run time refuses a REAL as.
+    // INTEGERs one of which the statement writes past 2^53 are read as BigInts, which hold them all.
+    if known.iter().all(|t| matches!(scalar_name(t), Some("integer" | WIDE))) {
+        return Ty::Scalar { name: WIDE.into() };
+    }
     if known.iter().all(|t| is_integral(t) || scalar_name(t) == Some(LAX)) {
         let wide = known.iter().any(|t| scalar_name(t) == Some("int8"));
         return Ty::Scalar { name: if wide { "int8" } else { LAX }.into() };
@@ -1203,6 +1242,7 @@ fn in_json(t: &Ty) -> Ty {
     match scalar_name(t) {
         // Nothing refuses a 64-bit column's REAL inside a document.
         Some("int8") => Ty::Scalar { name: LAX.into() },
+        Some(WIDE) => Ty::Scalar { name: "integer".into() },
         Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => t.clone(),
         _ => Ty::Unknown,
     }
@@ -2011,7 +2051,7 @@ impl Analyzer<'_> {
     }
 
     fn type_of(&self, n: &Node, scope: &ScopeStack) -> Fact {
-        let fact = self.type_here(n, scope);
+        let fact = wide(n, self.type_here(n, scope));
         if fact.non_null || n.op == "column" || !self.tested_here(n) {
             return fact;
         }
@@ -2179,12 +2219,12 @@ impl Analyzer<'_> {
         }
         // A number for SQLite's math functions: a value of INTEGER or REAL type. Any other gives
         // NULL, text that reads as no number included (`sqrt('abc')`, `sign('')`).
-        let numbers = all_non_null && args.iter().all(|a| matches!(scalar_name(&a.ty), Some("integer" | "int8" | "real" | LAX | "number")));
+        let numbers = all_non_null && args.iter().all(|a| matches!(scalar_name(&a.ty), Some("integer" | "int8" | WIDE | "real" | LAX | "number")));
         match name {
             // An argument after one that is never NULL is never reached: `coalesce((select
             // json_group_array(…) …), '[]')` is the array.
-            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(args)).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) },
-            "nullif" => Fact { ty: first.ty.clone(), non_null: false },
+            "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args))).collect::<Vec<_>>()), non_null: args.iter().any(|a| a.non_null) },
+            "nullif" => Fact { ty: handed(n, args).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
             // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
             // an even count of arguments.
             "iif" | "if" => {
@@ -2870,12 +2910,27 @@ impl Analyzer<'_> {
                     self.walk(v, Ctx::Typed(target), &scope, &mut found);
                 }
             }
+            // An UPDATE ... FROM resolves its SET values and its WHERE only on the SELECT SQLite
+            // builds for it, of the target and the FROM's items (`updateFromSelect`), so they are
+            // typed there. Its last columns are the SET values, in order, each typed as its column;
+            // a virtual table's lists every column in its place instead (`updateVirtualTable`), so
+            // its SET values are typed as written, and only its WHERE there.
+            let from = t.update_from.as_ref();
+            let in_order = from.filter(|sel| !sel.from.first().is_some_and(|f| f.virtual_) && sel.columns.len() >= dml.set.len());
             for item in dml.set.iter().chain(dml.upserts.iter().flat_map(|u| u.set.iter())) {
                 let target = item.column.as_deref().and_then(|c| self.table_column(&dml.table, c));
                 fill(&item.expr, &target, item.column.as_deref());
-                self.walk(&item.expr, Ctx::Typed(target), &scope, &mut found);
+                if in_order.is_none() {
+                    self.walk(&item.expr, Ctx::Typed(target), &scope, &mut found);
+                }
             }
-            if let Some(w) = &dml.where_ {
+            if let Some(sel) = in_order {
+                let keys = sel.columns.len() - dml.set.len();
+                let targets: Vec<Option<Fact>> = std::iter::repeat_n(None, keys).chain(dml.set.iter().map(|item| item.column.as_deref().and_then(|c| self.table_column(&dml.table, c)))).collect();
+                self.walk_select(sel, &scope, &targets, &mut found);
+            } else if let Some(sel) = from {
+                self.walk_select(sel, &scope, &[], &mut found);
+            } else if let Some(w) = &dml.where_ {
                 self.walk(w, Ctx::Bool, &scope, &mut found);
             }
             for w in dml.upserts.iter().filter_map(|u| u.where_.as_ref()) {
@@ -2901,9 +2956,8 @@ impl Analyzer<'_> {
             .map(|(k, name)| {
                 let numbered = format!("?{}", k + 1);
                 let fact = typed.get(numbered.as_str()).map(|f| (*f).clone()).unwrap_or_else(Fact::unknown);
-                // A parameter compared with built JSON is bound as the text it is compared with, and
-                // one where an INTEGER or a REAL serves (`coalesce(:n, 1.5)`) as a REAL's number.
-                let ty = if scalar_name(&fact.ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(&fact.ty)) };
+                // As it is bound ([`bound_as`]), which is what its value is wherever the statement hands it back.
+                let ty = bound_as(&fact.ty);
                 bound.insert(numbered.clone(), ty.clone());
                 let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
@@ -3186,9 +3240,8 @@ impl Analyzer<'_> {
         let integer = || Ctx::Typed(Some(Fact::new("integer", true)));
         let real = || Ctx::Typed(Some(Fact::new("real", true)));
         let others = || {
-            let facts: Vec<Fact> = n.args.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| self.type_of(a, scope)).collect();
-            let refs: Vec<&Fact> = facts.iter().collect();
-            let ty = shared(&refs);
+            let facts: Vec<Fact> = n.args.iter().enumerate().map(|(j, a)| if j == i { Fact::unknown() } else { self.type_of(a, scope) }).collect();
+            let ty = others_type(&facts, i);
             Ctx::Typed(if matches!(ty, Ty::Unknown) { None } else { Some(Fact { ty, non_null: true }) })
         };
         match name {
@@ -4221,7 +4274,7 @@ fn cursors(n: &Node) -> Option<Vec<i64>> {
 fn arithmetic(l: &Ty, r: &Ty) -> Ty {
     match (scalar_name(l), scalar_name(r)) {
         (Some("integer"), Some("integer")) => Ty::Scalar { name: "integer".into() },
-        (Some("integer" | "int8" | LAX), Some("integer" | "int8" | LAX)) => Ty::Scalar { name: LAX.into() },
+        (Some("integer" | "int8" | WIDE | LAX), Some("integer" | "int8" | WIDE | LAX)) => Ty::Scalar { name: LAX.into() },
         (Some("real"), _) | (_, Some("real")) => Ty::Scalar { name: "real".into() },
         _ => Ty::Scalar { name: "number".into() },
     }
@@ -4238,11 +4291,31 @@ fn overflowing(n: &Node, ty: Ty) -> Ty {
     Ty::Scalar { name: LAX.into() }
 }
 
-/// The value of an expression of integer literals alone, where every step fits 64 bits.
+/// An INTEGER the statement writes, as a literal or literals folded ([`folded`]), is that INTEGER,
+/// [`WIDE`] where a JavaScript number cannot hold it exactly, past ±(2^53 − 1): `9007199254740993`
+/// and `-9007199254740993` come back BigInts.
+fn wide(n: &Node, fact: Fact) -> Fact {
+    const SAFE: u64 = (1 << 53) - 1;
+    match folded(n) {
+        Some(v) => Fact { ty: Ty::Scalar { name: if v.unsigned_abs() > SAFE { WIDE } else { "integer" }.into() }, ..fact },
+        None => fact,
+    }
+}
+
+/// The value of an expression of integer literals alone, where every step fits 64 bits. A
+/// hexadecimal literal is the 64-bit two's complement integer its digits write, and the literal
+/// 2^63 under a minus is the least INTEGER, as SQLite reads them.
 fn folded(n: &Node) -> Option<i64> {
     let side = |x: &Option<Box<Node>>| x.as_deref().and_then(folded);
     match n.op.as_str() {
-        "integer" => n.value.as_deref()?.parse::<i64>().ok(),
+        "integer" => {
+            let v = n.value.as_deref()?;
+            match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok().map(|bits| bits as i64),
+                None => v.parse::<i64>().ok(),
+            }
+        }
+        "neg" if n.left.as_deref().is_some_and(is_two_to_the_63) => Some(i64::MIN),
         "pos" => side(&n.left),
         "neg" => side(&n.left)?.checked_neg(),
         "+" => side(&n.left)?.checked_add(side(&n.right)?),

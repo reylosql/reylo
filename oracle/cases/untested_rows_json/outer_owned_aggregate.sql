@@ -1,0 +1,1 @@
+select p.id, (select jsonb_agg((select jsonb_build_object('a', p.a, 'v', jsonb_extract_path_text('{}', 'a')))) from docs d join other e on jsonb_extract_path_text('{}', 'a') is not null having true) as j from docs p group by p.id

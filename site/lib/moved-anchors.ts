@@ -223,11 +223,11 @@ export const movedAnchorsScript = `(function(){var h=location.hash.slice(1);if(!
  */
 const MIGRATE_MOVED: Record<string, string> = {
   "workflows": "/docs/migrate/usage#workflows",
-  "trying-a-change": "/docs/migrate/usage#trying-a-change",
-  "dropping-and-renaming": "/docs/migrate/usage#dropping-and-renaming",
+  "trying-a-change": "/docs/migrate/usage#developing-locally",
+  "dropping-and-renaming": "/docs/migrate/usage#drops",
   "switching-branches": "/docs/migrate/usage#switching-branches",
   "deploying": "/docs/migrate/usage#deploying",
-  "starting-over": "/docs/migrate/usage#starting-over",
+  "starting-over": "/docs/migrate/usage#resetting-the-database",
   "adopting-a-hotfix": "/docs/migrate/usage#adopting-a-hotfix",
   "schema-schemasql": "/docs/migrate/usage#schema-schemasql",
   "enums-and-domains": "/docs/migrate/postgres#enums-and-domains",
@@ -240,7 +240,7 @@ const MIGRATE_MOVED: Record<string, string> = {
   "grants-and-comments": "/docs/migrate/postgres#grants-and-comments",
   "schemaless-mode": "/docs/migrate/usage#schemaless-mode",
   "ordering": "/docs/migrate/usage#ordering",
-  "lockfile": "/docs/migrate/usage#lockfile",
+  "lockfile": "/docs/migrate/usage#ordering",
   "lock-free-mode": "/docs/migrate/usage#lock-free-mode",
   "cli-reylo-migrate": "/docs/migrate/cli",
   "init": "/docs/migrate/cli#init",

@@ -18,7 +18,7 @@ const about = {
 // The one line a reader arriving from a link reads first, centred in the bar.
 const pitch = (
   <>
-    SQL type inference for Postgres, MySQL, SQLite, and ClickHouse <span aria-hidden="true">·</span> <a href={githubUrl}>GitHub</a>
+    SQL type inference for Postgres, MySQL, SQLite, and ClickHouse <span aria-hidden="true">·</span> <a href={githubUrl}>View repo</a>
   </>
 );
 

@@ -5,12 +5,6 @@ description: How Reylo types SQL queries on SQL Server. Each column's type in Ty
 
 <p className="dk-subheader">How Reylo types queries on SQL Server</p>
 
-<Callout title="Preview">
-
-SQL Server support is in preview, so its types and parameter syntax may still change.
-
-</Callout>
-
 [Reylo](/) is an engine that infers the types of SQL queries from your live database, for TypeScript.
 
 | | |
@@ -232,6 +226,43 @@ select @n::int + 1 as next, cast(@label as nvarchar(40)) as label
 ```
 
 Reylo writes `::int` as `cast(… as int)`. A `::text` cast maps to `nvarchar(max)`, `::boolean` to `bit`, and `::timestamptz` to `datetimeoffset(7)`.
+
+### Parameters that may be null
+
+A parameter accepts `null` in two places. Such a parameter is optional in `.run()`, and leaving it out passes `null`.
+
+<Rules>
+
+**Cast to `nullable(…)`**
+
+A cast to `nullable(type)` makes the parameter that type or `null`. Read it into a variable to filter only when a value is given:
+
+<InferenceCard>
+
+```sql file="ss_param_nullable.sql" dialect="sqlserver"
+declare @e nvarchar(255) = @email::nullable(nvarchar(255));
+
+select id, name from users where @e is null or email = @e
+```
+
+</InferenceCard>
+
+**Written to a nullable column**
+
+A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+
+<InferenceCard>
+
+```sql file="ss_param_insert.sql" dialect="sqlserver"
+insert into orders (user_id, total, ships_on)
+values (@user_id, @total, @ships_on)
+```
+
+</InferenceCard>
+
+</Rules>
+
+Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
 
 ## Batches
 

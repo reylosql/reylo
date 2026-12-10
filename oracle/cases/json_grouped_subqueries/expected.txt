@@ -35,7 +35,7 @@ json_agg_variants.sql: one () -> { j: json { a: string?[], b: string?[], o: { in
 lateral_carrier.sql: many () -> { id: int8, j: jsonb { a: int64[], m: int32 }? } key (id)
 lateral_grouped.sql: many () -> { j: jsonb { n: any, t: any, a: any[]? } }
 lateral_rollup_outer.sql: many () -> { j: jsonb { k: any, c: any }? }
-lateral_ungrouped_top_grouped.sql: many () -> { id: int8, j: jsonb { a: any[]?, c: any }? }
+lateral_ungrouped_top_grouped.sql: many () -> { id: int8, j: jsonb { a: int64[]?, c: int64 }? }
 left_join_group_nullable_key.sql: one () -> { j: jsonb { k: string?, kk: string?, a: int64[], n: int64 }? }
 left_join_outer.sql: many () -> { j: jsonb { k: any, t: any, c: any }? }
 left_join_sub.sql: one () -> { j: jsonb { n: int64, m: string?, a: string?[], aa: int32?[], s: int64?, ba: boolean?, sa: string? }? }

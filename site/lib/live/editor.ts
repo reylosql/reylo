@@ -1,5 +1,6 @@
 // The playground's editor: CodeMirror with Postgres's SQL grammar, completing what fits where the
-// cursor is (lib/live/complete.ts), closing and matching brackets, drawn as
+// cursor is (lib/live/complete.ts), closing and matching brackets, showing a table's `create table`
+// statement over its name (lib/live/table-definition.ts), drawn as
 // the page draws a code block. Shiki colours the text (lib/live/highlight.ts), and a diagnostic is
 // drawn as the page draws every Reylo error, a squiggle under its range and the pinned card under
 // its last line (Darjeeling's `.dk-error` and `.dk-error-line`), in space the card opens there, so it
@@ -10,11 +11,12 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { PostgreSQL, sql } from '@codemirror/lang-sql';
 import { bracketMatching } from '@codemirror/language';
 import { Compartment, EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, type Extension, type Range } from '@codemirror/state';
-import { Decoration, EditorView, keymap, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view';
+import { Decoration, EditorView, hoverTooltip, keymap, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view';
 import type { HighlighterCore } from 'shiki/core';
 import type { Catalog } from '../../../src/play-catalog.ts';
 import { sqlCompletions } from './complete.ts';
 import { tokens } from './highlight.ts';
+import { tableDefinition } from './table-definition.ts';
 
 export type Diagnostic = { message: string; code: number; line: number; column: number; endLine: number; endColumn: number; /** What the card names as the error's source, `reylo(<code>)` when none is given. */ source?: string };
 
@@ -177,7 +179,40 @@ function takeCompletion(view: EditorView): boolean {
 
 export type Editor = { view: EditorView; setDiagnostics(diagnostics: Diagnostic[]): void; setText(text: string): void; completing(): boolean; setCatalog(catalog: Catalog): void };
 
-export function createEditor(parent: HTMLElement, doc: string, highlighter: HighlighterCore, catalog: Catalog, onChange: (text: string) => void): Editor {
+/** Over a table's name in the query, its `create table` statement from `schema()`, the schema the tab's database holds, coloured as the page colours SQL. */
+function tableHover(highlighter: HighlighterCore, schema: () => string): Extension {
+  return hoverTooltip(
+    (view, pos) => {
+      const word = view.state.wordAt(pos);
+      if (!word) return null;
+      const ddl = tableDefinition(schema(), view.state.sliceDoc(word.from, word.to));
+      if (!ddl) return null;
+      return {
+        pos: word.from,
+        end: word.to,
+        create: () => {
+          const dom = document.createElement('div');
+          dom.className = 'play-table-tip';
+          const pre = document.createElement('pre');
+          tokens(highlighter, ddl, 'sql').forEach((line, n) => {
+            if (n) pre.append('\n');
+            for (const t of line) {
+              const span = document.createElement('span');
+              span.textContent = t.content;
+              if (t.style) span.setAttribute('style', t.style);
+              pre.append(span);
+            }
+          });
+          dom.append(pre);
+          return { dom };
+        },
+      };
+    },
+    { hoverTime: 200 },
+  );
+}
+
+export function createEditor(parent: HTMLElement, doc: string, highlighter: HighlighterCore, catalog: Catalog, schema: () => string, onChange: (text: string) => void): Editor {
   // The completions, replaced when the reader's own schema replaces the one the page opened with.
   const completions = new Compartment();
   const complete = (catalog: Catalog) => autocompletion({ selectOnOpen: false, filterStrict: true, override: [sqlCompletions(catalog)] });
@@ -201,6 +236,7 @@ export function createEditor(parent: HTMLElement, doc: string, highlighter: High
         shikiColours(highlighter),
         lineIndents,
         diagnosticsField,
+        tableHover(highlighter, schema),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChange(update.state.doc.toString());
         }),

@@ -1,9 +1,9 @@
 ---
 title: CLI
-description: Commands for analyzing queries, generating code, running ad-hoc SQL, and starting the local playground, plus the programmatic analyze API.
+description: Commands for analyzing and linting queries, generating code, running ad-hoc SQL, and starting the local playground, plus the programmatic analyze API.
 ---
 
-<p className="dk-subheader">The commands for analyzing, generating and running SQL</p>
+<p className="dk-subheader">The commands for analyzing, linting, generating, and running SQL</p>
 
 Run these commands with `npx reylo`, or install the [`reylo` CLI](/docs/cli) globally. Each command reads the database your project names, as the type check does.
 
@@ -72,7 +72,7 @@ Each field of the result:
 | `dialect` | The database, and its server's version |
 | `sql` | The statement as the database runs it, with the database's own placeholders |
 | `binds` | Parameter name for each `?` in `sql`, in text order; present only when a MySQL or SQLite parameter repeats |
-| `kind` | What the statement does: `select`, `insert`, `update`, `delete`, `merge` or `other` |
+| `kind` | What the statement does: `select`, `insert`, `update`, `delete`, `merge`, or `other` |
 | `comment` | The comment before the statement |
 | `params` | Each parameter's name and [type](/docs/typedefs) |
 | `result` | Each column's name and type, and the cardinality: how many rows the statement returns |
@@ -87,7 +87,7 @@ All type information follows the [Reylo Type Defs](/docs/typedefs) format.
 
 </Callout>
 
-Pass files, directories or globs. Use `-` for standard input, or `--sql` for one statement:
+Pass files, directories, or globs. Use `-` for standard input, or `--sql` for one statement:
 
 ```sh
 reylo analyze queries/get_user.sql
@@ -134,11 +134,105 @@ queries/broken.sql:4:7: column u.emial does not exist (42703)
 
 If Reylo cannot reach the database or read the input, it exits with 2.
 
+Filters or joins with no serving index print a warning on stderr without changing stdout or the exit code:
+
+```terminal
+$ reylo analyze q > types.json
+q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name
+  select id from users where name = :name
+                 ^^^^^
+```
+
+## `reylo lint` [preview]
+
+Checks every `.sql` statement against your dev database for errors and missing indexes. Nothing executes and no rows are needed:
+
+```terminal
+$ reylo lint queries
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+queries/post.sql:3:25: operator does not exist: text = integer (42883)
+  join users u on u.email = p.author_id
+                          ^
+
+✗ Errors in 2 of 3 statements
+```
+
+It also plans each statement with `EXPLAIN` to catch unindexed filters and joins on Postgres, MySQL, and SQLite:
+
+```terminal
+$ reylo lint q
+q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
+  select id, at from calls where status = :status
+                     ^^^^^
+q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
+  from workspaces w
+       ^^^^^^^^^^
+
+✗ Missing indexes: 2 of 4 statements read every row of a table
+```
+
+After adding indexes on `calls (status)` and `workspaces (name)`:
+
+```terminal
+$ reylo lint q
+✓ No errors or missing indexes in 4 statements
+```
+
+Pass `--watch` to check again when a `.sql` file is saved, added, or removed:
+
+```terminal
+$ reylo lint queries --watch
+Watching queries (checks on save, Ctrl-C to stop)
+
+06:39:15
+queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
+    u.emial
+    ^^^^^^^
+
+✗ Errors in 1 of 3 statements
+
+06:39:19
+✓ No errors or missing indexes in 3 statements
+```
+
+Between saves, `--watch` sends no database traffic, so idle serverless databases stay suspended. It reloads `.reylo.yaml` and `.env` on change and refuses to start under `CI`.
+
+Pass files, directories, or quoted globs. Use `-` for standard input, and `--url` to target another database:
+
+```sh
+reylo lint q/calls_by_status.sql
+reylo lint q
+reylo lint 'q/**/*.sql'
+reylo lint - < q/calls_by_status.sql
+reylo lint q --watch
+```
+
+In CI, pair `reylo lint` with Reylo Migrate to apply pending migrations to a shadow database and lint against it:
+
+```sh
+reylo migrate deploy --dry-run -- reylo lint queries
+```
+
+The command exits with 0 when every statement is clean. It exits with 1 on an error, missing index, or locked table. Exit code 2 means the database or input cannot be read.
+
+How `reylo lint` checks your queries:
+
+- **Errors.** Checks every statement against the database, including untyped parameters, using the same diagnostics as `reylo analyze`.
+- **Filters and joins.** Reports unindexed filters and joins from `EXPLAIN`, including Postgres and SQLite expression filters like `lower(name) = :name`. Unfiltered reads and `order by` sorts aren't flagged, nor are `<>` and the preserved side of an outer join. An `and` passes if any term is indexed, while `or` needs every branch indexed.
+- **Empty databases.** Postgres plans inside a rolled-back transaction with `enable_seqscan`, partition pruning, and custom plans off. Each candidate is then checked against `pg_catalog`. MySQL binds typed stand-in values and checks `information_schema.statistics`. SQLite reads `EXPLAIN` and `EXPLAIN QUERY PLAN` against its index pragmas.
+- **Dialects.** Checks errors on every dialect. Index checks run on Postgres, MySQL, and SQLite. ClickHouse and SQL Server check errors only.
+- **MySQL lookups.** MySQL plans with parameter values filled in. When an earlier key lookup finds no row, MySQL stops planning and skips joined tables after it.
+- **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
+
+Missing-index warnings also show in your editor hover and `reylo generate typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+
 ## Custom codegen
 
 Build your own code generator in any language on top of Reylo's schema and query descriptors.
 
-### Configured generators
+### Configured generators [preview]
 
 Register a generator under [`generators`](/docs/configuration#generators) in `.reylo.yaml`:
 
@@ -290,7 +384,7 @@ reylo generate --url "$STAGING_DATABASE_URL"
 How `reylo generate` runs custom generators:
 
 - **Single pass.** Reylo analyzes your schema and queries once up front, then runs each selected generator sequentially by name.
-- **Query discovery.** Auto-discovery skips `node_modules`, build folders, and git-ignored files. It also skips Reylo's `dir` folder so migrations aren't treated as queries. Projects with zero `.sql` files still run with `queries: []`.
+- **Query discovery.** Auto-discovery and explicit paths skip `node_modules`, build folders, and git-ignored files. They also skip Reylo's `dir` folder so migrations aren't treated as queries, unless targeted directly. Projects with zero `.sql` files still run with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr and exits 1 before any generator runs.
 
 Run the built-in `typescript` generator to write every query into one [TypeScript file](/docs/typescript#codegen):

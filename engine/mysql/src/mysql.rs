@@ -2950,7 +2950,7 @@ fn error_name(code: u16) -> Option<&'static str> {
 /// and the text one as text, are the ones it types. A CASE whose NULL types no column, as one the
 /// server types as text, leaves its parameters as they are.
 fn typed_by_null(sql: &str, raw: &MysqlDescribe, dialect: &SessionDialect, host: &Host) -> Lazy<HashSet<usize>> {
-    let binary = |code: u32, charset: u32| charset == 63 && matches!(code, 15 | 249..=254);
+    let binary = |code: u32, charset: u32| charset == crate::mysql_types::BINARY && crate::mysql_types::string(code);
     if raw.params.is_empty() {
         return Some(HashSet::new());
     }

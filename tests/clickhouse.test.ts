@@ -524,10 +524,10 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.deepEqual(types(out["since.sql"]!), { params: "{ since: string }", row: "{ id: bigint }" });
     assert.deepEqual(types(out["by_day.sql"]!), { params: "{ zone: string }", row: "{ day: string; n: bigint }" });
     assert.match(out["more.sql"]!, /^declare const more: Query<\{ more: number \}, bigint, "one", "clickhouse", QueryError>/m);
-    assert.deepEqual(types(out["either.sql"]!), { params: "Record<never, never>", row: "{ v: string }" });
+    assert.deepEqual(types(out["either.sql"]!), { params: "Record<string, never>", row: "{ v: string }" });
     assert.equal(types(out["variant.sql"]!).row, "{ list: string | number[] | null; named: bigint | { n: number; s: string | null } | null; pair: bigint | [number, string] | null; pairs: string | { key: string; value: number }[] | null; listed: (string | number[] | null)[]; small: bigint | number | null }");
     // One column with no name of its own is the statement's value.
-    assert.match(out["total.sql"]!, /^declare const total: Query<Record<never, never>, string, "one", "clickhouse", QueryError>/m);
+    assert.match(out["total.sql"]!, /^declare const total: Query<Record<string, never>, string, "one", "clickhouse", QueryError>/m);
 
     const user = await built(root, "user", files["user.sql"]);
     assert.deepEqual(await user.run(db.client, { id: 1 }), { id: 1n, name: "ada", email: null, age: 36, balance: "1.5", created: "2026-01-02T03:04:05.678Z", role: "admin", tags: ["a", "b"], meta: [{ key: "logins", value: 3 }], spot: { x: 1.5, y: 2.5 }, plan: "pro" });

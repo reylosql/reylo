@@ -102,6 +102,7 @@ export const migrateRows: { id: string; label: string; asks?: string }[] = [
   { id: 'data-loss', label: 'Data-loss guard', asks: 'Dropping a column that holds rows waits for you to confirm it.' },
   { id: 'view-dependencies', label: 'Dependent views', asks: 'Retyping a column that a view reads takes the view down and puts it back around the change.' },
   { id: 'non-blocking', label: 'Non-blocking indexes', asks: 'A new index on a Postgres table is built without blocking writes.' },
+  { id: 'non-blocking-checks', label: 'Non-blocking checks', asks: 'A new or changed check constraint on Postgres is validated without blocking writes.' },
   { id: 'shadow', label: 'Shadow database', asks: 'Each migration is tried on a throwaway database before it runs.' },
   { id: 'drift', label: 'Drift detection', asks: 'A deploy onto a database someone changed by hand is refused.' },
   { id: 'edited', label: 'Edited migrations', asks: 'A deploy onto a database that ran a migration since edited is refused.' },

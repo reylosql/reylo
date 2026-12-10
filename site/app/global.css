@@ -727,7 +727,7 @@
 }
 
 /* A preview section's chip, after its heading's name and its entry in the table of contents
-   (lib/rehype-preview-badges.ts): the hairline pill of a preview page's title and its sidebar entry.
+   (lib/preview-headings.ts): the hairline pill of a preview page's title and its sidebar entry.
    It is left out of a selection, so copying the heading copies the name alone. */
 .reylo-heading-badge {
   display: inline-block;
@@ -742,18 +742,34 @@
 }
 
 /* At `middle` the pill sat 2.63px below a name's capitals and 1.7px below a code name's box, which is
-   what the eye levels it with there (ink-align.mjs, 2026-12-09). */
+   what the eye levels it with there (ink-align.mjs, 2026-12-09). A name's text lands on a whole pixel,
+   so across the pages it reads up to a pixel apart; each lift centres the pill on that range. */
 #nd-page .prose h2 .reylo-heading-badge {
   margin-left: 0.75rem;
   padding: 4px 9px 3px;
   font-size: 0.75rem;
   line-height: 14px;
   vertical-align: middle;
-  translate: 0 -2.625px;
+  translate: 0 -2.125px;
 }
 
 #nd-page .prose h2 code + .reylo-heading-badge {
   translate: 0 -1.75px;
+}
+
+/* Under an h2, the pill of Setup's optional steps. At `middle` it sat 1.06 to 2.19px below an h3's
+   capitals across the pages, and 1.13px below an h4's. */
+#nd-page .prose :is(h3, h4) .reylo-heading-badge {
+  margin-left: 0.6rem;
+  padding: 3px 8px 2px;
+  font-size: 0.7rem;
+  line-height: 14px;
+  vertical-align: middle;
+  translate: 0 -1.625px;
+}
+
+#nd-page .prose h4 .reylo-heading-badge {
+  translate: 0 -1.125px;
 }
 
 /* 19px tall, as a sidebar entry's pill is, on a whole-pixel line; its margins take it out of the

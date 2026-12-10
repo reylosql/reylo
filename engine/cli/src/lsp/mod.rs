@@ -467,7 +467,7 @@ impl Reader {
             match job {
                 ReadJob::Register { place, dialect, database, base } => {
                     let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
-                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_path(url, &base).ok()).map(|path| reylo_engine::sqlite::ReadableFile::new(&path));
+                    let file = database.as_ref().filter(|(_, name)| *name == Engine::Sqlite).and_then(|(url, _)| project::sqlite_target(url, &base).ok()).map(|target| reylo_engine::sqlite::ReadableFile::new(&target));
                     self.places.insert(place, ReadPlace { dialect, database, base, db, file });
                 }
                 ReadJob::Schema { place } => self.read(&runtime, place),

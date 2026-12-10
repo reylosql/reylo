@@ -13,4 +13,5 @@ repeated.sql: many (name: unknown) -> {  } !! reylo3: The parameter :name is nva
 repeated_agree.sql: many (c: int) -> { id: bigint }
 repeated_cast.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
 repeated_variable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
+repeated_variable_nullable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)?) -> { id: int }
 top_param.sql: many (n: bigint) -> { id: int }

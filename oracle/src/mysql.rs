@@ -1440,7 +1440,7 @@ fn returned_type(code: u8, charset: u16) -> Option<&'static str> {
         11 => "time",
         245 => "json",
         16 => "bytea",
-        249..=254 | 15 => {
+        247..=254 | 15 => {
             if charset == 63 { "bytea" } else { "text" }
         }
         6 => return None,
