@@ -1104,11 +1104,12 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
                 .or_else(|| array.distinct.then(|| repeated(&array_elements(text, delimiter)?)).flatten())
         }
         // A JSON value, which its schema describes: what a statement built as its database writes
-        // it, or what a CHECK admits.
-        // A JSON value, which its schema describes: what a statement built as its database writes
         // it, or what a CHECK admits. The JSON null at the top is the column's null to the run time.
         Kind::Json(_) => {
-            let json: Value = serde_json::from_str(text).ok()?;
+            let json = match document(text.as_bytes()) {
+                Ok(json) => json?,
+                Err(why) => return Some(format!("typed as JSON holds {why}")),
+            };
             if json.is_null() && nullable {
                 return None;
             }
@@ -1142,8 +1143,8 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
     let srid = if code & 0x2000_0000 != 0 { word(5)? } else { srid.unwrap_or(0) };
     let (base, iso) = ((code & 0x0fff_ffff) % 1000, (code & 0x0fff_ffff) / 1000);
     let (z, m) = (code & 0x8000_0000 != 0 || matches!(iso, 1 | 3), code & 0x4000_0000 != 0 || matches!(iso, 2 | 3));
-    // A shape the format names, or None for one it does not, as PostGIS's curves and surfaces,
-    // which only a type that claims no shape holds.
+    // A shape the format names, by its EWKB type: PostGIS writes a polyhedral surface, a TIN and
+    // a triangle as 15, 16 and 17, where its type modifiers number them 13 to 15.
     let shape = match base {
         1 => Some(GeometrySubtype::Point),
         2 => Some(GeometrySubtype::Linestring),
@@ -1152,6 +1153,14 @@ pub(crate) fn geometry_contradiction(geometry: &GeometryType, srid: Option<u32>,
         5 => Some(GeometrySubtype::Multilinestring),
         6 => Some(GeometrySubtype::Multipolygon),
         7 => Some(GeometrySubtype::Geometrycollection),
+        8 => Some(GeometrySubtype::Circularstring),
+        9 => Some(GeometrySubtype::Compoundcurve),
+        10 => Some(GeometrySubtype::Curvepolygon),
+        11 => Some(GeometrySubtype::Multicurve),
+        12 => Some(GeometrySubtype::Multisurface),
+        15 => Some(GeometrySubtype::Polyhedralsurface),
+        16 => Some(GeometrySubtype::Tin),
+        17 => Some(GeometrySubtype::Triangle),
         _ => None,
     };
     if let Some(subtype) = geometry.subtype.filter(|subtype| shape != Some(*subtype)) {
@@ -2129,17 +2138,29 @@ fn sqlite_declared(ty: &Value) -> String {
 }
 
 /// Why a SQLite value typed as built JSON contradicts its type, if it does: it is no text, the
-/// text is no JSON, or the JSON is not of its schema, down to each value ([`schema_contradiction`]). SQLite
-/// writes an infinity as `9.0e+999`, which serde_json refuses as out of range and JSON.parse
-/// reads as one.
+/// text is no JSON ([`document`]), or the JSON is not of its schema, down to each value
+/// ([`schema_contradiction`]).
 fn built_contradiction(ty: &Value, value: &rusqlite::types::Value) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
     let rusqlite::types::Value::Text(text) = value else { return Some(format!("typed as built JSON holds {value:?}, which is no text")) };
-    let parsed = serde_json::from_str::<Value>(text).or_else(|_| serde_json::from_str::<Value>(&text.replace("9.0e+999", "1.0e308")));
-    match parsed {
-        Ok(json) => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), &json, "", false),
-        Err(e) => Some(format!("typed as built JSON holds {text:?}, which is no JSON ({e})")),
+    match document(text.as_bytes()) {
+        Ok(json) => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), &json?, "", false),
+        Err(why) => Some(format!("typed as built JSON holds {why}")),
     }
+}
+
+/// A JSON document a database wrote, as its bytes: an error naming them where they are no UTF-8
+/// or no JSON, which every JSON writer's output must be (RFC 8259 §8.1), and none where it is JSON
+/// whose numbers serde_json cannot hold, past a double's range (SQLite's infinity, `9.0e+999`,
+/// and a Postgres `numeric` of 400 digits are JSON, which JSON.parse reads), which leaves the
+/// document unchecked by its schema. SQLite's infinity is read as the largest double, which a
+/// schema of numbers admits as it does the infinity.
+pub(crate) fn document(bytes: &[u8]) -> Result<Option<Value>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("{:?}, which is no UTF-8 ({e})", String::from_utf8_lossy(bytes)))?;
+    if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(text) {
+        return Err(format!("{text:?}, which is no JSON ({e})"));
+    }
+    Ok(serde_json::from_str::<Value>(text).or_else(|_| serde_json::from_str::<Value>(&text.replace("9.0e+999", "1.0e308"))).ok())
 }
 
 
@@ -2200,8 +2221,13 @@ fn sqlite_pool(declared: &str, scenario: Scenario, autoincrement: bool) -> Vec<r
         out.extend(text());
     } else if t.contains("blob") {
         out.extend([Blob(vec![0]), Blob(Vec::new())]);
+        // Blobs whose first byte is a JSONB header, which SQLite's JSON functions read as JSONB:
+        // `true`, `{}`, and an INT whose text is a raw NUL, which is no JSON.
+        if edges {
+            out.extend([Blob(vec![0x01]), Blob(vec![0x0c]), Blob(vec![0x13, 0x00])]);
+        }
     } else if t.contains("real") || t.contains("floa") || t.contains("doub") {
-        out.extend([Real(1.5), Real(0.0), Real(-0.0)]);
+        out.extend([Real(1.5), Real(0.0), Real(-0.0), Real(0.1 + 0.2)]);
         // Past every integer, where a conversion to one saturates, and no further: SQLite answers
         // NULL for a NaN (a documented limit), which arithmetic makes of an infinity (`inf - inf`,
         // `inf * 0`), and a product of as many of these as a statement may multiply stays finite.
@@ -2395,7 +2421,7 @@ mod tests {
         // An empty CIRCULARSTRING, a curve: a geometry that claims no shape holds it, and a point's does not.
         let curve = "010800000000000000";
         assert_eq!(contradiction(&json!({ "kind": "geometry", "label": "public.geometry" }), curve, false, ','), None);
-        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a geometry of WKB type 8"));
+        assert_eq!(contradiction(&json!({ "kind": "geometry", "subtype": "point", "label": "public.geometry" }), curve, false, ',').as_deref(), Some("typed a Point holds a Circularstring"));
     }
 
     fn column(category: &str, base: &str) -> Column {

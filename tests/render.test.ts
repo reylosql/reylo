@@ -220,7 +220,7 @@ test("parameters take what every driver binds, whatever Reylo returns", () => {
   assert.equal(renderType(checked(object({ id: int4 })), "mysql"), "{ id: number }");
   // A non-finite float is the text Postgres writes inside a document (`{"n": "NaN"}`); a decimal's is a decimal column's text.
   const nonFinite = (format: string) => ({ anyOf: [{ type: "number", format }, { enum: ["NaN", "Infinity", "-Infinity"] }] });
-  assert.equal(renderType(checked(object({ b: { type: "string", format: "hex" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: string; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
+  assert.equal(renderType(checked(object({ b: { type: "string", format: "bytea" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: string; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
 });
 
 test("the run time leaves a document as its database wrote it, NaN's text included, and holds each Postgres array in it to one level", () => {

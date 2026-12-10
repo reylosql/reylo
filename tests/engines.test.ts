@@ -101,7 +101,7 @@ test("an answer that is not a whole answer to its request, or no answer at all, 
 });
 
 test("each diagnostic code keeps its number, which the type check shows as TS<code>", () => {
-  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, cannotHold: 10, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, mapperOption: 104 });
+  assert.deepEqual(DIAGNOSTIC, { unreadPlaceholders: 1, mixedPlaceholders: 2, repeatedParameter: 3, noDatabase: 4, unreachable: 5, refused: 6, noProject: 9, cannotHold: 10, project: 11, untypedParameter: 12, columnList: 20, columnListTable: 21, dateStyle: 24, unwritten: 25, mapperOption: 104 });
 });
 
 test("the reylo command's TypeScript leaves a statement untyped by the same diagnostics as the type check", () => {

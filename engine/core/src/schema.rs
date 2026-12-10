@@ -7,11 +7,12 @@
 //! unless [`SchemaOptions::int8_as_number`], `numeric` as a string, `bytea` as base64. A value
 //! the database already serialized into a JSON document ([`SchemaOptions::in_json`]) is the JSON
 //! that database's writer wrote ([`written`]): on Postgres `int8` and `numeric` as JSON numbers
-//! and `bytea` as its own `\x…` hex, on MySQL a `DATETIME` with a space and binary data as
-//! `base64:type15:…`.
+//! and `bytea` as its text (`\x…` hex by default), on MySQL a `DATETIME` with a space and binary
+//! data as `base64:type15:…`. A value the writer writes no JSON for that a type states (a SQLite
+//! blob, which it reads as JSONB) refuses the statement ([`refused`]).
 
 use crate::dialect::Dialect;
-use crate::types::{Field, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
+use crate::types::{Field, GeometrySubtype, GeometryType, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
 use serde_json::{json, Map, Value};
 
 /// Where a value stands and how the caller encodes what it decodes itself.
@@ -212,81 +213,196 @@ fn non_finite(infinity: bool, nan: bool) -> Vec<&'static str> {
     out
 }
 
-/// What `dialect` writes inside a JSON document for a value of `ty`, where that is no structure
-/// the writer walks, or none where the value is one, or is the same JSON a caller's would be: an
-/// array, a row, a tuple, an enum, a union, a table and a document answer for their parts.
-fn in_document(ty: &Type, dialect: Dialect) -> Option<Value> {
+/// The diagnostic code of a statement whose JSON document holds a value its database writes no
+/// JSON for that a type states ([`refused`]).
+pub const UNWRITTEN: u32 = 25;
+
+/// What a database's JSON writer does with a value inside a document it builds ([`in_document`]).
+enum Inside {
+    /// It writes the value as this JSON Schema says.
+    Written(Value),
+    /// It writes the value as its parts, or as the same JSON a caller's would be: an array, a row,
+    /// a tuple, an enum, a union, a table and a document answer for their parts.
+    Parts,
+    /// It writes something no type states: text that isn't JSON, another value, or an error as
+    /// the statement runs. The message says why, and what to write instead.
+    Refused(String),
+}
+
+/// What `dialect` writes inside a JSON document for a value of `ty`: the one table of each
+/// database's JSON writer, which every document an analysis carries is written by, and refused by
+/// where a value has no JSON the writer keeps ([`refused`]). The docs page of each database states
+/// the same writer's changes to a value (`site/content/docs/<database>.mdx`).
+fn in_document(ty: &Type, dialect: Dialect) -> Inside {
+    use Inside::{Parts, Refused, Written};
     match dialect {
         Dialect::Postgres => match &ty.kind {
             // A type the format structures, a geometric type among them, or one Postgres has no
             // cast to JSON for: its text.
-            _ if postgres_text_in_json(ty) => Some(text_of(ty)),
+            _ if postgres_text_in_json(ty) => Written(text_of(ty)),
             // An hstore is an object of its keys, each value text or null.
-            Kind::Map(_) if bare_name(ty) == "hstore" => Some(json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}})),
-            // PostGIS writes a geometry through its cast to JSON, as GeoJSON.
-            Kind::Geometry(_) if bare_name(ty) == "geometry" => Some(geojson()),
+            Kind::Map(_) if bare_name(ty) == "hstore" => Written(json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}})),
+            // A curve or a polyhedral surface, which GeoJSON has no form for: PostGIS's cast to JSON
+            // fails on every row that holds one.
+            Kind::Geometry(GeometryType { subtype: Some(subtype), .. }) if bare_name(ty) == "geometry" && no_geojson(*subtype).is_some() => Refused(format!(
+                "PostGIS writes no GeoJSON for a {} and fails as the statement runs: write {}",
+                no_geojson(*subtype).unwrap_or_default(),
+                // A polyhedral surface has no lines to stroke it into.
+                if *subtype == GeometrySubtype::Polyhedralsurface { "ST_AsText(shape) for its text" } else { "ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text" },
+            )),
+            // PostGIS writes a geometry through its cast to JSON, as GeoJSON: a TIN as a
+            // GeometryCollection and a triangle as a Polygon.
+            Kind::Geometry(_) if bare_name(ty) == "geometry" => Written(geojson()),
             // A row whose columns were not read (a subquery's): an object of them.
-            Kind::Opaque if bare_name(ty) == "record" => Some(json!({"type": "object"})),
+            Kind::Opaque if bare_name(ty) == "record" => Written(json!({"type": "object"})),
             // An extension's type of no form the engine knows, which may have a cast to JSON, and a
             // tagged union, which no Postgres type is: any JSON value.
-            Kind::Opaque | Kind::Geometry(_) | Kind::Map(_) => Some(json!({"$comment": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})),
-            Kind::TaggedUnion(_) => Some(json!({})),
+            Kind::Opaque | Kind::Geometry(_) | Kind::Map(_) => Written(json!({"$comment": format!("pg type {}", ty.label.as_deref().unwrap_or(ty.kind.name()))})),
+            Kind::TaggedUnion(_) => Written(json!({})),
             // JSON has no number for a non-finite value, which Postgres writes as text.
-            Kind::Float(f) => Some(beside_text(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }}), non_finite(f.infinity, f.nan))),
-            Kind::Decimal(d) => Some(beside_text(json!({"type": "number", "format": "decimal"}), non_finite(d.infinity, d.nan))),
-            Kind::Bytes(_) if !matches!(bare_name(ty), "macaddr" | "macaddr8") => Some(json!({"type": "string", "format": "hex"})),
+            Kind::Float(f) => Written(beside_text(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }}), non_finite(f.infinity, f.nan))),
+            Kind::Decimal(d) => Written(beside_text(json!({"type": "number", "format": "decimal"}), non_finite(d.infinity, d.nan))),
+            // Its text in the session's `bytea_output`: `\x` and hex by default, octal escapes
+            // under `escape`. `bytea` is the format's own name for that text, which a reader
+            // decodes in either form.
+            Kind::Bytes(_) if !matches!(bare_name(ty), "macaddr" | "macaddr8") => Written(json!({"type": "string", "format": "bytea"})),
             // A date or a timestamp in XSD's style, its year of four digits or more and ` BC` after
             // one before the year 1, its fraction where it isn't zero, an offset in hours and
             // minutes and its seconds where they aren't zero (its hours in three digits as far as a
             // POSIX zone's summer reaches, `+168:59`); an infinity as its text; a time as its
             // type's text; a UUID in lowercase. No RFC 3339 form writes all of them.
-            Kind::Date(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}( BC)?$")), d.infinity)),
-            Kind::DateTime(d) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}( BC)?$")), d.infinity)),
-            Kind::Instant(i) => Some(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?$")), i.infinity)),
-            Kind::Time(t) if t.offset => Some(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
-            Kind::Time(_) => Some(postgres_text(&format!("^{PG_TIME}$"))),
-            Kind::Uuid(_) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})),
-            _ => None,
+            Kind::Date(d) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}( BC)?$")), d.infinity)),
+            Kind::DateTime(d) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}( BC)?$")), d.infinity)),
+            Kind::Instant(i) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?$")), i.infinity)),
+            Kind::Time(t) if t.offset => Written(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
+            Kind::Time(_) => Written(postgres_text(&format!("^{PG_TIME}$"))),
+            Kind::Uuid(_) => Written(json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})),
+            _ => Parts,
         },
         Dialect::Mysql => match &ty.kind {
+            // Text in a character set of two bytes or more a character (`ucs2`, `utf16`,
+            // `utf16le`, `utf32`) MySQL writes as its bytes, unconverted, which a client reads as
+            // UTF-8: an `ENUM`'s or a `SET`'s too.
+            _ if mysql_unconverted(ty) => Refused("MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII: convert it first, as in CONVERT(name USING utf8mb4)".into()),
             // A SET is its members joined by commas.
-            Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Some(json!({"type": "string"})),
+            Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64.
-            Kind::Bytes(_) => Some(mysql_binary()),
-            Kind::Array(_) if builtin_name(ty) == "bit" => Some(mysql_binary()),
+            Kind::Bytes(_) => Written(mysql_binary()),
+            Kind::Array(_) if builtin_name(ty) == "bit" => Written(mysql_binary()),
             // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time` refuses.
-            Kind::Instant(_) | Kind::DateTime(_) => Some(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
+            Kind::Instant(_) | Kind::DateTime(_) => Written(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
             // A TIME, which runs past a day, with its fraction.
-            Kind::Time(_) | Kind::Duration(_) => Some(json!({"type": "string", "pattern": "^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
+            Kind::Time(_) | Kind::Duration(_) => Written(json!({"type": "string", "pattern": "^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
             // A DATE as its text, a zero date among them.
-            Kind::Date(_) => Some(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"})),
-            Kind::Geometry(_) => Some(geojson()),
-            Kind::Float(f) => Some(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
-            Kind::Decimal(_) => Some(json!({"type": "number", "format": "decimal"})),
+            Kind::Date(_) => Written(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"})),
+            Kind::Geometry(_) => Written(geojson()),
+            Kind::Float(f) => Written(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
+            Kind::Decimal(_) => Written(json!({"type": "number", "format": "decimal"})),
             // A type of no form the engine knows: any JSON value.
-            Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
-            _ => None,
+            Kind::Opaque | Kind::TaggedUnion(_) => Written(json!({})),
+            _ => Parts,
         },
-        // SQLite writes a value as its storage class: a number or text. A blob it reads as JSONB,
-        // and fails on one that isn't: of what a column may keep, the blob is left out, as the
-        // engine's own NUMERIC leaves it.
+        // SQLite writes a value as its storage class: a number or text. A REAL is a number of 15
+        // significant digits before SQLite 3.53, which then rounds it, so no float's width is
+        // claimed. A blob it reads as JSONB, whose header it checks only in part: as `true` for
+        // `x'01'`, and as text that isn't JSON for many others.
         Dialect::Sqlite => match &ty.kind {
-            Kind::Float(_) | Kind::Decimal(_) => Some(json!({"type": "number"})),
-            Kind::Bytes(_) => Some(Value::Bool(false)),
-            Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => None,
-            Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => None,
-            _ => Some(json!({})),
+            Kind::Float(_) | Kind::Decimal(_) => Written(json!({"type": "number"})),
+            Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
+            Kind::Integer(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Null | Kind::Unknown => Parts,
+            Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
+            _ => Written(json!({})),
         },
-        // SQL Server's floats hold no NaN, and ClickHouse builds no document; each writes a value
-        // as JSON writes it, binary data as base64 and an instant as RFC 3339.
-        // SQL Server writes a uniqueidentifier in upper case.
-        Dialect::Sqlserver if matches!(ty.kind, Kind::Uuid(_)) => Some(json!({"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"})),
-        Dialect::Sqlserver | Dialect::Clickhouse => match &ty.kind {
-            Kind::Float(f) => Some(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
-            Kind::Decimal(_) => Some(json!({"type": "number", "format": "decimal"})),
-            Kind::Opaque | Kind::TaggedUnion(_) => Some(json!({})),
-            _ => None,
+        Dialect::Sqlserver => match &ty.kind {
+            // A uniqueidentifier in upper case.
+            Kind::Uuid(_) => Written(json!({"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"})),
+            // A float of 16 significant digits, and a real of 8, a digit short of what each needs
+            // to be read back as itself: a number, of no float's width.
+            Kind::Float(_) => Written(json!({"type": "number", "$comment": "rounded to 16 significant digits, a real to 8"})),
+            Kind::Decimal(_) => Written(json!({"type": "number", "format": "decimal"})),
+            Kind::Xml(_) => Written(json!({"type": "string"})),
+            // A CLR type: SQL Server 2025 refuses one as the statement runs, and 2022 writes an
+            // empty XML element in its place.
+            Kind::Opaque if matches!(bare_name(ty), "hierarchyid" | "geometry" | "geography") => Refused(format!(
+                "SQL Server writes no JSON for a {} inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in {}",
+                bare_name(ty),
+                if bare_name(ty) == "hierarchyid" { "path.ToString()" } else { "shape.STAsText()" },
+            )),
+            Kind::Opaque | Kind::TaggedUnion(_) => Written(json!({})),
+            _ => Parts,
         },
+        // ClickHouse's JSON writers (`toJSONString`, `formatRow`) follow the session's output
+        // settings (`output_format_json_quote_64bit_integers`, `date_time_output_format`, …), which
+        // the engine does not set, and it types no document a statement builds: a value of any
+        // type but a structure is any JSON there.
+        Dialect::Clickhouse => match &ty.kind {
+            Kind::Enum(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::Null => Parts,
+            _ => Written(json!({})),
+        },
+    }
+}
+
+/// PostGIS's name for a geometry of `subtype` that has no GeoJSON form, a curve or a polyhedral
+/// surface; none for every other.
+fn no_geojson(subtype: GeometrySubtype) -> Option<&'static str> {
+    use GeometrySubtype::*;
+    match subtype {
+        Circularstring => Some("CircularString"),
+        Compoundcurve => Some("CompoundCurve"),
+        Curvepolygon => Some("CurvePolygon"),
+        Multicurve => Some("MultiCurve"),
+        Multisurface => Some("MultiSurface"),
+        Polyhedralsurface => Some("PolyhedralSurface"),
+        Point | Linestring | Polygon | Multipoint | Multilinestring | Multipolygon | Geometrycollection | Triangle | Tin => None,
+    }
+}
+
+/// Whether MySQL writes a value of `ty` into a JSON document unconverted: text, an `ENUM`'s or a
+/// `SET`'s members among it, in a set whose every character takes two bytes or more, which the
+/// engine marks by its encoding inside a document's content (its analysis carries no such type).
+fn mysql_unconverted(ty: &Type) -> bool {
+    match &ty.kind {
+        Kind::Text(t) => matches!(t.encoding.as_deref(), Some("UTF-16" | "UTF-32")),
+        Kind::Enum(e) => mysql_unconverted(&e.ty),
+        Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => mysql_unconverted(&a.element.ty),
+        _ => false,
+    }
+}
+
+/// Each type `ty` holds a value of inside it, where a writer writes it as its parts ([`Inside::Parts`]).
+fn parts(ty: &Type) -> Vec<&Type> {
+    match &ty.kind {
+        Kind::Enum(e) => vec![&e.ty],
+        Kind::Array(a) => vec![&a.element.ty],
+        Kind::Range(r) | Kind::Multirange(r) => vec![&r.subtype],
+        Kind::Tuple(t) => t.elements.iter().chain(&t.optional_elements).chain(t.rest.as_deref()).map(|s| &s.ty).collect(),
+        Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
+        Kind::Map(m) => vec![&m.key.ty, &m.value.ty],
+        Kind::Table(t) => t.columns.iter().map(|c| &c.ty).collect(),
+        Kind::Union(u) | Kind::Intersection(u) => u.members.iter().collect(),
+        Kind::TaggedUnion(t) => t.alternatives.iter().map(|a| &a.ty).collect(),
+        Kind::Json(JsonType { content: Some(content), .. }) => vec![&content.ty],
+        _ => Vec::new(),
+    }
+}
+
+/// Why `dialect` cannot write a value of `ty` inside a JSON document it builds, where it holds one
+/// it writes nothing for that a type states ([`Inside::Refused`]); none where it writes them all.
+fn refusal(ty: &Type, dialect: Dialect) -> Option<String> {
+    match in_document(ty, dialect) {
+        Inside::Refused(why) => Some(why),
+        Inside::Written(_) => None,
+        Inside::Parts => parts(ty).into_iter().find_map(|part| refusal(part, dialect)),
+    }
+}
+
+/// Why a document a value of `ty` holds, at any depth, cannot be written as `dialect` writes it
+/// ([`refusal`]), each domain inside a document read as its base ([`Type::renamed`]); none where
+/// every one can.
+pub fn refused(ty: &Type, dialect: Dialect, bases: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    match &ty.kind {
+        Kind::Json(JsonType { content: Some(content), .. }) => refusal(&content.ty.clone().renamed(bases), dialect),
+        _ => parts(ty).into_iter().find_map(|part| refused(part, dialect, bases)),
     }
 }
 
@@ -446,8 +562,11 @@ fn kind_short(kind: &str, m: &Map<String, Value>) -> String {
 impl Type {
     /// The JSON Schema of a value of this type, standing where `opts` says.
     pub fn json_schema(&self, opts: SchemaOptions) -> Value {
-        if let Some(form) = opts.in_json.and_then(|dialect| in_document(self, dialect)) {
-            return form;
+        match opts.in_json.map(|dialect| in_document(self, dialect)) {
+            Some(Inside::Written(form)) => return form,
+            // No analysis carries a document that holds such a value ([`refused`]).
+            Some(Inside::Refused(_)) => return nothing(),
+            Some(Inside::Parts) | None => {}
         }
         match &self.kind {
             Kind::Boolean(_) => json!({"type": "boolean"}),
@@ -607,8 +726,8 @@ impl Type {
             Kind::Union(_) if matches!(builtin_name(self), "inet" | "cidr") => text_of(self),
             // One of several types, the execution's or each value's; of none, no value, and every
             // value of an intersection of none.
-            // Of its members, those a value may be: inside a document, a SQLite column's blob is none.
-            Kind::Union(u) => match u.members.iter().map(|m| m.json_schema(opts)).filter(|s| *s != Value::Bool(false)).collect::<Vec<_>>() {
+            // Of its members, those a value may be.
+            Kind::Union(u) => match u.members.iter().map(|m| m.json_schema(opts)).filter(|s| *s != Value::Bool(false) && *s != nothing()).collect::<Vec<_>>() {
                 members if members.is_empty() => nothing(),
                 members => json!({"anyOf": members}),
             },
@@ -768,7 +887,7 @@ mod tests {
         // A decimal that holds no infinity, `numeric(10,2)`, writes only NaN as text.
         let sized = Type::decimal(DecimalType { precision: Some(10), min_scale: Some(2), max_scale: Some(2), nan: true, ..DecimalType::default() });
         assert_eq!(sized.json_schema(IN_JSON), json!({"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}));
-        assert_eq!(Type::bytes().json_schema(IN_JSON), json!({"type": "string", "format": "hex"}));
+        assert_eq!(Type::bytes().json_schema(IN_JSON), json!({"type": "string", "format": "bytea"}));
         assert_eq!(Type::opaque("oid").json_schema(IN_JSON)["type"], json!("string"));
         assert_eq!(Type::unsigned(32).named("oid").json_schema(IN_JSON)["type"], json!("string"));
     }
@@ -840,7 +959,7 @@ mod tests {
                 "id": int64(),
                 "title": {"type": ["string", "null"]},
                 "body": {},
-                "blob": {"type": "string", "format": "hex"},
+                "blob": {"type": "string", "format": "bytea"},
             },
             "required": ["id", "title", "body", "blob"],
             "additionalProperties": false,
@@ -930,8 +1049,52 @@ mod tests {
         assert_eq!(float8().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!({"type": "number"}));
         // SQL Server writes binary data as base64.
         assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "byte", "contentEncoding": "base64"}));
-        // A blob is no JSON value SQLite writes, so no document holds one.
-        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Sqlite)), json!(false));
+        // SQL Server rounds a float to 16 significant digits and a real to 8, which no float's width holds.
+        assert_eq!(float8().json_schema(SchemaOptions::in_json(Dialect::Sqlserver))["format"], Value::Null);
+        // ClickHouse writes by settings the engine does not set: any JSON value.
+        assert_eq!(float8().json_schema(SchemaOptions::in_json(Dialect::Clickhouse)), json!({}));
+        assert_eq!(Type::bytes().json_schema(SchemaOptions::in_json(Dialect::Clickhouse)), json!({}));
+    }
+
+    /// A value a database writes no JSON for that a type states is refused inside a document, at
+    /// any depth, and only there.
+    #[test]
+    fn a_value_no_writer_writes_is_refused_inside_a_document() {
+        use crate::types::{ArrayType, EnumType, EnumValue, TextType};
+        let none = |_: &str| None;
+        let inside = |ty: Type| Type::json_of(Slot::non_null(Type::structure(vec![field("v", ty, true)])));
+        // SQLite reads a blob as JSONB.
+        let blob = refused(&inside(Type::bytes()), Dialect::Sqlite, &none).unwrap();
+        assert!(blob.contains("hex(value)") && blob.contains("json(value)"), "{blob}");
+        assert_eq!(refused(&Type::bytes(), Dialect::Sqlite, &none), None);
+        assert_eq!(refused(&inside(Type::text()), Dialect::Sqlite, &none), None);
+        // An array of documents, and a document inside a document.
+        assert!(refused(&Type::array(Slot::non_null(inside(Type::bytes()))), Dialect::Sqlite, &none).is_some());
+        assert!(refused(&inside(inside(Type::bytes())), Dialect::Sqlite, &none).is_some());
+        // MySQL writes UTF-16 and UTF-32 text as its bytes: a string's, an ENUM's and a SET's.
+        let utf16 = Type::new(Kind::Text(TextType { encoding: Some("UTF-16".into()), ..TextType::default() }));
+        let utf32 = Type::new(Kind::Text(TextType { encoding: Some("UTF-32".into()), ..TextType::default() }));
+        let labels = Type::new(Kind::Enum(EnumType { ty: Box::new(utf32.clone()), values: vec![EnumValue { value: "x".into(), name: None }] }));
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(utf16.clone())) })).named("set");
+        for ty in [utf16.clone(), labels, set] {
+            assert!(refused(&inside(ty.clone()), Dialect::Mysql, &none).unwrap().contains("CONVERT("), "{ty:?}");
+        }
+        assert_eq!(refused(&inside(Type::text()), Dialect::Mysql, &none), None);
+        assert_eq!(refused(&utf16, Dialect::Mysql, &none), None);
+        // SQL Server writes no JSON for a CLR type.
+        for (name, fix) in [("hierarchyid", "ToString()"), ("geometry", "STAsText()"), ("geography", "STAsText()")] {
+            assert!(refused(&inside(Type::opaque(name)), Dialect::Sqlserver, &none).unwrap().contains(fix), "{name}");
+        }
+        assert_eq!(refused(&inside(Type::opaque("sql_variant")), Dialect::Sqlserver, &none), None);
+        // PostGIS writes no GeoJSON for a curve or a polyhedral surface, and writes a TIN and a triangle.
+        let geometry = |subtype| Type::new(Kind::Geometry(GeometryType { subtype: Some(subtype), ..GeometryType::default() })).named("public.geometry");
+        assert!(refused(&inside(geometry(GeometrySubtype::Circularstring)), Dialect::Postgres, &none).unwrap().contains("CircularString"));
+        assert!(!refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres, &none).unwrap().contains("ST_CurveToLine"));
+        for subtype in [GeometrySubtype::Point, GeometrySubtype::Tin, GeometrySubtype::Triangle] {
+            assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres, &none), None, "{subtype:?}");
+        }
+        // A domain is read as its base.
+        assert!(refused(&inside(Type::opaque("public.place")), Dialect::Sqlserver, &|n: &str| (n == "public.place").then(|| "geometry".to_string())).is_some());
     }
 
     /// What the TypeScript printer once held in a table of its own, now the engine's: each value
