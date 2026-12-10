@@ -142,7 +142,8 @@ where
             RawGenerator::Command(cmd) => {
                 out.insert(name, cmd);
             }
-            RawGenerator::Legacy(_) => {
+            RawGenerator::Legacy(map) => {
+                let _ = map.len();
                 return Err(serde::de::Error::custom(format!(
                     "generators.{name}: the `{{ command, options }}` form was removed; write the command as a list and pass options as CLI flags, as `{name}: [node, scripts/gen.ts, --out, src/out.ts]`"
                 )));

@@ -13,7 +13,7 @@ use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::types::{DialectVersion, StatementDescriptor};
+use reylo_engine_core::types::{DialectVersion, Kind, StatementDescriptor};
 use reylo_migrate::commands::paint;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -461,13 +461,13 @@ fn has_dynamic_mysql_rows_insert(dialect: Dialect, analysis: &Analysis) -> bool 
             if p.name != s.name {
                 return false;
             }
-            let reylo_engine::types::Kind::Json { content: Some(content), .. } = &p.ty.kind else {
+            let Kind::Json { content: Some(content), .. } = &p.ty.kind else {
                 return false;
             };
             let fields = match &content.ty.kind {
-                reylo_engine::types::Kind::Struct { fields } => fields,
-                reylo_engine::types::Kind::Array { element } => match &element.ty.kind {
-                    reylo_engine::types::Kind::Struct { fields } => fields,
+                Kind::Struct { fields } => fields,
+                Kind::Array { element } => match &element.ty.kind {
+                    Kind::Struct { fields } => fields,
                     _ => return false,
                 },
                 _ => return false,
