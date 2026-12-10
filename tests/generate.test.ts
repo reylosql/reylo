@@ -207,12 +207,12 @@ test("each .sql file's project is its own directory's, in reylo generate rust-sq
   const svc = new DatabaseSync(join(root, "svc", "svc.db"));
   svc.exec("create table users (id text primary key)");
   svc.close();
-  const ts = reylo(root, ["generate", "typescript", ".", "--out", "queries.ts"]);
+  const ts = reylo(root, ["generate", "-g", "typescript", ".", "--out", "queries.ts"]);
   assert.equal(ts.status, 0, ts.err);
   const module = readFileSync(join(root, "queries.ts"), "utf8");
   assert.match(module, /type Params = \{ id: number \}/);
   assert.match(module, /type Params = \{ id: string \}/);
-  const rust = reylo(root, ["generate", "rust-sqlx", ".", "--out", "queries.rs"]);
+  const rust = reylo(root, ["generate", "-g", "rust-sqlx", ".", "--out", "queries.rs"]);
   assert.equal(rust.status, 0, rust.err);
   const items = readFileSync(join(root, "queries.rs"), "utf8");
   assert.match(items, /\bid: i64\b/);
@@ -220,14 +220,14 @@ test("each .sql file's project is its own directory's, in reylo generate rust-sq
   // A relative REYLO_CONFIG is read from the working directory, wherever the .sql files are: here it names the Go module's database for every file.
   writeFileSync(join(root, "dev.yaml"), "direct_url: file:./svc/svc.db\n");
   for (const [generator, out, typed] of [["typescript", "named.ts", /type Params = \{ id: number \}/], ["rust-sqlx", "named.rs", /\bid: i64\b/]] as const) {
-    const r = spawnSync(process.execPath, [CLI, "generate", generator, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
+    const r = spawnSync(process.execPath, [CLI, "generate", "-g", generator, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);
   }
   // A project file nearer the file than its manifest would never be read: each generator says so.
   writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
   for (const generator of ["typescript", "rust-sqlx"]) {
-    const r = reylo(root, ["generate", generator, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
+    const r = reylo(root, ["generate", "-g", generator, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
     assert.notEqual(r.status, 0, generator);
     assert.match(r.err + r.out, /\.reylo\.yaml is not read: Reylo reads the project file beside [^ ]*go\.mod; move it there, or name it in REYLO_CONFIG\./, generator);
   }
