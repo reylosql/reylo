@@ -174,7 +174,7 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
   }
 });
 
-test("Postgres: a float or a numeric inside JSON is the number Postgres writes there, or its text for NaN and the infinities, on every driver", { skip: pgLive }, async () => {
+test("Postgres: a float inside JSON is the number Postgres writes there, a numeric its digits, and either the text Postgres writes for NaN and the infinities, on every driver", { skip: pgLive }, async () => {
   // `ratio` and `score` can hold neither NaN nor an infinity: their CHECKs keep them out. A sized
   // `total` holds NaN and no infinity.
   const setup = `create domain unit_score as float8 check (value >= 0 and value <= 1);
@@ -190,17 +190,17 @@ test("Postgres: a float or a numeric inside JSON is the number Postgres writes t
   try {
     const declared = await declarations(root, { "built.sql": built_, "whole.sql": whole });
     const nonFinite = `number | "NaN" | "Infinity" | "-Infinity" | null`;
-    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
-    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: ${nonFinite}; total: number | "NaN" | null; ratio: number | null; score: number | null }[] | null };`]);
+    assert.deepEqual(types(declared["built.sql"]!).slice(-1), [`export type Row = { id: number; doc: { rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null; pair: (${nonFinite})[] } };`]);
+    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { rows: { id: number; rate: ${nonFinite}; amount: string | null; total: string | null; ratio: number | null; score: number | null }[] | null };`]);
     await closeSessions();
-    // The module converts nothing, and holds the Postgres array inside the document to one level.
+    // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
     const { code } = await sqlModule(join(root, "built.sql"), built_);
-    assert.match(code, /nonFinite: \[null,\{"keys":\[\["pair",\{"items":false,"flat":true\}\]\]\}\]/);
+    assert.match(code, /nonFinite: \[null,\{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\]/);
     const read = await built(root, "built", built_);
     const expected = [
       { id: 1, doc: { rate: "NaN", amount: "Infinity", total: "NaN", ratio: 0.5, score: 1, pair: ["NaN", "NaN"] } },
-      { id: 2, doc: { rate: "-Infinity", amount: "NaN", total: 12.5, ratio: 0, score: 0, pair: ["-Infinity", "-Infinity"] } },
-      { id: 3, doc: { rate: 1.5, amount: 2, total: 3.25, ratio: null, score: null, pair: [1.5, 1.5] } },
+      { id: 2, doc: { rate: "-Infinity", amount: "NaN", total: "12.50", ratio: 0, score: 0, pair: ["-Infinity", "-Infinity"] } },
+      { id: 3, doc: { rate: 1.5, amount: "2", total: "3.25", ratio: null, score: null, pair: [1.5, 1.5] } },
     ];
     for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
     const rows = await built(root, "whole", whole);
@@ -217,6 +217,32 @@ test("Postgres: a float or a numeric inside JSON is the number Postgres writes t
       assert.deepEqual(row, { x: { n: "NaN" }, y: { n: "NaN" }, ["__proto__"]: { n: "NaN" }, constructor: { n: "NaN" } });
       assert.ok(Object.hasOwn(row, "__proto__"));
     }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeric column is, on every driver", { skip: pgLive }, async () => {
+  const setup = `create table prices (id int primary key, amount numeric not null, total numeric(30,20) check (total >= 0));
+    insert into prices values (1, 1.23456789012345678901, 12.5), (2, 'NaN', null)`;
+  const own = await postgresDatabase("reylo_json_decimals", setup);
+  const root = project(own.url, "pg");
+  const doc = `select id, amount, json_build_object('amount', amount, 'total', total) as doc, jsonb_build_object('amounts', array[amount]) as b from prices order by id\n`;
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, { "doc.sql": doc });
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    await closeSessions();
+    const read = await built(root, "doc", doc);
+    const expected = [
+      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] } },
+      { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] } },
+    ];
+    for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
   } finally {
     await client.end();
     await closeSessions();
@@ -336,6 +362,30 @@ select r.id, r.amount from json_table(:rounds::json('{
       assert.deepEqual({ ...((await read.run(db, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }] });
       await assert.rejects(read.run(db, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL column is, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_decimals", "create table prices (id int primary key, amount decimal(30,20) not null, total decimal(10,2)); insert into prices values (1, 1.23456789012345678901, 12.5), (2, 0, null)");
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const doc = `select id, json_object('amount', amount, 'total', total) as doc, (select json_arrayagg(amount) from prices) as amounts from prices order by id\n`;
+  try {
+    const declared = await declarations(root, { "doc.sql": doc });
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
+    await closeSessions();
+    const read = await built(root, "doc", doc);
+    const amounts = ["1.23456789012345678901", "0.00000000000000000000"];
+    const expected = [
+      { id: 1, doc: { amount: "1.23456789012345678901", total: "12.50" }, amounts },
+      { id: 2, doc: { amount: "0.00000000000000000000", total: null }, amounts },
+    ];
+    for (const db of [own.db, mariadb]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
   } finally {
     await mariadb.end();
     await closeSessions();

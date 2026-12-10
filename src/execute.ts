@@ -20,7 +20,7 @@ import type { ValueChecks } from "./value-checks.ts";
 import type { Checks } from "./checks.ts";
 import type { Members, Structured } from "./rows.ts";
 import type { RowBuilder } from "./row.ts";
-import type { CodecRuntime, Libraries, Plan } from "./codecs.ts";
+import type { Codec, CodecRuntime, Libraries, Plan } from "./codecs.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 
@@ -223,7 +223,7 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly inputs?: Inputs | undefined;
   /** Each output column's name and kind (src/values.ts), in order: what the run time gives each value (every build step puts it in the module). */
   readonly columns?: Columns | undefined;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, whose number past 2^53 - 1 the run time refuses, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds none. */
+  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, whose number past 2^53 - 1 the run time refuses, a decimal, which it reads as its digits, or a Postgres array it holds to one level (src/values.ts, `numbersInJson`); `null` for a column that holds none. */
   readonly nonFinite?: readonly (JsonNumbers | null)[] | undefined;
   /** The reading of `nonFinite`'s plans (src/values.ts, `numbersInJson`), which a build step passes where a column has one. */
   readonly jsonNumbers?: typeof numbersInJson | undefined;
@@ -357,7 +357,7 @@ export type Runtime<D extends Dialect = Dialect> = {
   /** The same at once, for the synchronous clients (`.trySync()`). */
   readErrorSync?(error: unknown): QueryError<D> | undefined;
   /** A column's raw value as `.run()` gives it, as a Standard Query's `decode` maps it (src/standard-query.ts). */
-  decoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions): (v: never) => unknown;
+  decoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions, exact?: boolean): (v: never) => unknown;
 };
 
 /** Placeholders' places in a statement: `[start, end]` for each, at JavaScript's offsets, in text order. */
@@ -657,8 +657,8 @@ function refuseBatch(query: QueryModule): TypeError {
 
 /**
  * Each JSON column's plan of what the run time reads inside its document, by name: inside JSON a
- * statement builds, Postgres writes a non-finite float or decimal as text, and JSON.parse rounds an
- * integer past 2^53 - 1, whichever driver reads it.
+ * statement builds, JSON.parse rounds an integer past 2^53 - 1, whichever driver reads it, and a
+ * decimal, whose every digit only the document's text keeps.
  */
 function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers])[] {
   return query.nonFinite !== undefined && query.columns !== undefined ? rowMasks(query.columns, query.nonFinite) : [];
@@ -667,9 +667,18 @@ function jsonPlans(query: QueryModule): (readonly [name: string, at: JsonNumbers
 /** The rows with what each JSON column's plan reads inside its document read there. */
 function inJson(query: QueryModule, rows: unknown[], plans: readonly (readonly [name: string, at: JsonNumbers])[]): unknown[] {
   if (!plans.length) return rows;
-  const read = jsonNumbersOf(query);
+  const read = jsonReaderOf(query);
   for (const row of rows as Record<string, unknown>[]) for (const [name, at] of plans) row[name] = read(row[name], at, name);
   return rows;
+}
+
+/**
+ * How a JSON column's plan is read (`numbersInJson`), with a decimal inside it given the codec
+ * `js.codecs.decimal` names, as a decimal column is (src/codecs.ts).
+ */
+export function jsonReaderOf(query: QueryModule): (v: unknown, at: JsonNumbers, name: string) => unknown {
+  const read = jsonNumbersOf(query);
+  return (v, at, name) => read(v, at, name, (codec, text) => codecsOf(query).decodePlan(codec as Codec, text, name, query.libraries));
 }
 
 /** The reading of what a JSON column's plan reads inside its document (src/values.ts, `numbersInJson`): every build step passes it where a column has a plan. */

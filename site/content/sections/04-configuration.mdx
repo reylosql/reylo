@@ -285,7 +285,7 @@ A codec refuses a value its type can't hold, and the error names the column:
 - A big.js value refuses a `numeric` that holds `NaN` or an infinity.
 - GeoJSON refuses a geometry with M coordinates or curves.
 
-A parameter takes the codec's type too. A codec reaches nested values, such as an array's elements or a row value's fields. A value inside JSON the query builds keeps its JSON type.
+A parameter takes the codec's type too. A codec reaches nested values, such as an array's elements or a row value's fields. Inside JSON the query builds, `decimal` reaches decimal values; every other value keeps its JSON type.
 
 Some codecs need more of your project:
 

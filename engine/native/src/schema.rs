@@ -1,6 +1,6 @@
-//! Structured database schema descriptor (`SchemaDescriptor`) for code generators: a shared
-//! relational core (tables, views, columns with RTD `Type`, primary keys, unique constraints,
-//! foreign keys, indexes, check constraints, named types) plus dialect-specific `extras`.
+//! Structured database schema descriptor (`SchemaDescriptor`) for code generators: tables, views,
+//! columns with RTD `Type`, primary keys, unique constraints, foreign keys, indexes, check
+//! constraints, triggers, RLS policies, named types, and routines.
 //!
 //! Column types come from each dialect's analysis engine (`SELECT * FROM <table>`), so enums,
 //! domains, validated CHECK bounds, JSON Schema CHECKs, arrays and SQLite non-STRICT affinity
@@ -10,7 +10,8 @@ use reylo_engine_core::types::{DialectVersion, Type};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
 use reylo_engine_core::types::Kind;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
+use serde_json::Value;
 #[cfg(any(feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 use std::collections::BTreeMap;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
@@ -32,17 +33,33 @@ fn unknown_type() -> Type {
     Type { kind: Kind::Unknown, label: None, comment: None, title: None, ext: None }
 }
 
-/// The full database schema as a structured descriptor.
+/// The database schema as a structured descriptor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaDescriptor {
     pub dialect: DialectVersion,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<String>,
     pub tables: Vec<SchemaTable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<SchemaNamedType>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<SchemaRoutine>,
+}
+
+/// Qualified table reference (e.g. Postgres `partition_of` parent relation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extras: Option<DialectExtras>,
+    pub schema: Option<String>,
+    pub table: String,
 }
 
 /// A table, view, materialized view or foreign table in the database.
@@ -65,8 +82,28 @@ pub struct SchemaTable {
     pub indexes: Vec<Index>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<CheckConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<SchemaTrigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<SchemaPolicy>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extras: Option<Map<String, Value>>,
+    pub partition_of: Option<TableRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub without_rowid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sorting_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_expression: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +121,8 @@ pub struct SchemaColumn {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: Type,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_type: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub nullable: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -92,12 +131,16 @@ pub struct SchemaColumn {
     pub default_sql: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated: Option<GeneratedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_expression: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub readonly: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
+    pub collation: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extras: Option<Map<String, Value>>,
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,74 +266,37 @@ pub enum NamedTypeKind {
     Range,
 }
 
-/// Dialect-specific objects outside the shared relational core.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "dialect", rename_all = "snake_case")]
-pub enum DialectExtras {
-    Postgres {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        schemas: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        extensions: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        functions: Vec<SchemaFunction>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        policies: Vec<SchemaPolicy>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        triggers: Vec<SchemaTrigger>,
-    },
-    Mysql {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        charset: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        collation: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        routines: Vec<MysqlRoutine>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        triggers: Vec<SchemaTrigger>,
-    },
-    Sqlite {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        triggers: Vec<SchemaTrigger>,
-    },
-    Sqlserver {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        schemas: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        triggers: Vec<SchemaTrigger>,
-    },
-    Clickhouse {},
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineKind {
+    Function,
+    Procedure,
 }
 
+/// A stored function or procedure in the database (Postgres, MySQL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaFunction {
-    pub schema: String,
-    pub name: String,
-    pub definition: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaPolicy {
-    pub schema: String,
-    pub table: String,
-    pub name: String,
-    pub definition: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaTrigger {
+pub struct SchemaRoutine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
-    pub table: String,
+    pub name: String,
+    pub kind: RoutineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+}
+
+/// A row-level security policy attached to a table (Postgres).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaPolicy {
     pub name: String,
     pub definition: String,
 }
 
+/// A trigger attached to a table or view (Postgres, MySQL, SQLite, SQL Server).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MysqlRoutine {
+pub struct SchemaTrigger {
     pub name: String,
-    pub kind: String,
-    pub definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -312,7 +318,7 @@ fn text_nonempty(row: &[Value], i: usize) -> Option<String> {
     text(row, i).filter(|s| !s.is_empty())
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
+#[cfg(any(feature = "postgres", feature = "sqlite", feature = "sqlserver"))]
 fn flag(row: &[Value], i: usize) -> bool {
     match row.get(i) {
         Some(Value::Bool(b)) => *b,
@@ -358,30 +364,20 @@ fn quote_bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
-/// Inserts `key` = `val` into `extras` when `val` is Some and non-empty.
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
-fn put_str(map: &mut Map<String, Value>, key: &str, val: Option<String>) {
-    if let Some(v) = val.filter(|s| !s.is_empty()) {
-        map.insert(key.into(), Value::String(v));
-    }
-}
-
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
-fn non_empty_map(map: Map<String, Value>) -> Option<Map<String, Value>> {
-    (!map.is_empty()).then_some(map)
-}
-
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse"))]
 fn is_connection_failure(err: &crate::Failure) -> bool {
     matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
-fn optional_rows(res: Result<Vec<Vec<Value>>, crate::Failure>) -> Result<Vec<Vec<Value>>, crate::Failure> {
+fn optional_rows(label: &str, res: Result<Vec<Vec<Value>>, crate::Failure>) -> Result<Vec<Vec<Value>>, crate::Failure> {
     match res {
         Ok(rows) => Ok(rows),
         Err(err) if is_connection_failure(&err) => Err(err),
-        Err(_) => Ok(Vec::new()),
+        Err(err) => {
+            eprintln!("reylo: warning: skipped reading {label}: {err}");
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -637,9 +633,12 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         .query(
             "select c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text, \
              pg_catalog.obj_description(c.oid, 'pg_class'), c.relrowsecurity, \
-             (select pn.nspname::text || '.' || pc.relname::text from pg_catalog.pg_inherits inh \
+             (select pn.nspname::text from pg_catalog.pg_inherits inh \
               join pg_catalog.pg_class pc on pc.oid = inh.inhparent \
               join pg_catalog.pg_namespace pn on pn.oid = pc.relnamespace \
+              where inh.inhrelid = c.oid and c.relispartition limit 1), \
+             (select pc.relname::text from pg_catalog.pg_inherits inh \
+              join pg_catalog.pg_class pc on pc.oid = inh.inhparent \
               where inh.inhrelid = c.oid and c.relispartition limit 1) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
@@ -658,7 +657,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         kind: TableKind,
         comment: Option<String>,
         rls: bool,
-        partition_of: Option<String>,
+        partition_of: Option<TableRef>,
     }
 
     let mut table_metas = Vec::new();
@@ -673,6 +672,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             Some("f") => TableKind::ForeignTable,
             _ => TableKind::Table,
         };
+        let partition_of = text_nonempty(&r, 7).map(|table| TableRef { schema: text_nonempty(&r, 6), table });
         table_metas.push(PgTableMeta {
             oid: int(&r, 0),
             schema: text(&r, 1).unwrap_or_default(),
@@ -680,7 +680,7 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             kind,
             comment: text_nonempty(&r, 4),
             rls: flag(&r, 5),
-            partition_of: text_nonempty(&r, 6),
+            partition_of,
         });
     }
 
@@ -871,29 +871,22 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             let default_sql = if is_generated_expr { None } else { c.default_expr.clone() };
             let has_default = default_sql.is_some() || generated.is_some();
             let readonly = matches!(generated, Some(GeneratedKind::IdentityAlways | GeneratedKind::Stored | GeneratedKind::Virtual)) || meta.kind == TableKind::MaterializedView;
-            let mut col_extras = Map::new();
-            put_str(&mut col_extras, "declared_type", c.declared_type);
-            put_str(&mut col_extras, "collation", c.collation);
-            if is_generated_expr {
-                put_str(&mut col_extras, "generated_expression", c.default_expr);
-            }
+            let generated_expression = if is_generated_expr { c.default_expr } else { None };
             columns.push(SchemaColumn {
                 name: c.name,
                 ty,
+                declared_type: c.declared_type,
                 nullable,
                 has_default,
                 default_sql,
                 generated,
+                generated_expression,
                 readonly,
+                collation: c.collation,
+                ephemeral: false,
                 comment: comment.or(c.comment),
-                extras: non_empty_map(col_extras),
             });
         }
-        let mut table_extras = Map::new();
-        if meta.rls {
-            table_extras.insert("rls".into(), Value::Bool(true));
-        }
-        put_str(&mut table_extras, "partition_of", meta.partition_of);
         tables.push(SchemaTable {
             schema: Some(meta.schema),
             name: meta.name,
@@ -905,7 +898,17 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             foreign_keys: fks.remove(&meta.oid).unwrap_or_default(),
             indexes: indexes.remove(&meta.oid).unwrap_or_default(),
             checks: checks.remove(&meta.oid).unwrap_or_default(),
-            extras: non_empty_map(table_extras),
+            triggers: Vec::new(),
+            policies: Vec::new(),
+            rls: meta.rls,
+            partition_of: meta.partition_of,
+            engine: None,
+            collation: None,
+            strict: false,
+            without_rowid: false,
+            sorting_key: None,
+            partition_key: None,
+            primary_key_expression: None,
         });
     }
 
@@ -970,36 +973,46 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
         types.push(SchemaNamedType { schema: Some(schema), name, kind, ty, base, comment });
     }
 
-    // Dialect extras: extensions, functions, RLS policies, triggers.
+    // Extensions, routines, RLS policies, and triggers.
     let ext_rows = session.query("select extname::text from pg_catalog.pg_extension where extname <> 'plpgsql' order by extname").await?;
     let extensions: Vec<String> = ext_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
     let fn_rows = optional_rows(
+        "Postgres routines",
         session
             .query(
-                "select n.nspname::text, p.proname::text, pg_catalog.pg_get_functiondef(p.oid) \
+                "select n.nspname::text, p.proname::text, p.prokind::text, pg_catalog.pg_get_functiondef(p.oid) \
                  from pg_catalog.pg_proc p \
                  join pg_catalog.pg_namespace n on n.oid = p.pronamespace \
                  where n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
                  and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
                  and p.prokind in ('f', 'p') \
                  and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype in ('e', 'i')) \
-                 order by n.nspname, p.proname, p.oid",
+                 order by n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid)",
             )
             .await,
     )?;
-    let functions: Vec<SchemaFunction> = fn_rows
+    let routines: Vec<SchemaRoutine> = fn_rows
         .into_iter()
-        .filter_map(|r| Some(SchemaFunction { schema: text(&r, 0)?, name: text(&r, 1)?, definition: text(&r, 2)? }))
+        .filter_map(|r| {
+            let kind = match text(&r, 2).as_deref() {
+                Some("p") => RoutineKind::Procedure,
+                _ => RoutineKind::Function,
+            };
+            Some(SchemaRoutine { schema: Some(text(&r, 0)?), name: text(&r, 1)?, kind, definition: text_nonempty(&r, 3) })
+        })
         .collect();
 
     let pol_rows = optional_rows(
+        "Postgres RLS policies",
         session
             .query(
                 "select n.nspname::text, c.relname::text, pol.polname::text, \
                  concat_ws(' ', \
                    case when pol.polpermissive then 'permissive' else 'restrictive' end, \
                    case pol.polcmd when 'r' then 'for select' when 'a' then 'for insert' when 'w' then 'for update' when 'd' then 'for delete' else 'for all' end, \
+                   case when pol.polroles = '{0}'::oid[] then 'to public' \
+                        else 'to ' || coalesce((select string_agg(quote_ident(ro.rolname), ', ' order by u.ord) from unnest(pol.polroles) with ordinality as u(oid, ord) join pg_catalog.pg_roles ro on ro.oid = u.oid), 'public') end, \
                    case when pol.polqual is not null then 'using (' || pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) || ')' end, \
                    case when pol.polwithcheck is not null then 'with check (' || pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) || ')' end) \
                  from pg_catalog.pg_policy pol \
@@ -1012,18 +1025,17 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             )
             .await,
     )?;
-    let policies: Vec<SchemaPolicy> = pol_rows
-        .into_iter()
-        .filter_map(|r| {
-            let table = text(&r, 1)?;
-            if is_history_table(&table) {
-                return None;
+    let mut policies_by_rel: HashMap<(String, String), Vec<SchemaPolicy>> = HashMap::new();
+    for r in pol_rows {
+        if let (Some(schema), Some(table), Some(name), Some(definition)) = (text(&r, 0), text(&r, 1), text(&r, 2), text(&r, 3)) {
+            if !is_history_table(&table) {
+                policies_by_rel.entry((schema, table)).or_default().push(SchemaPolicy { name, definition });
             }
-            Some(SchemaPolicy { schema: text(&r, 0)?, table, name: text(&r, 2)?, definition: text(&r, 3)? })
-        })
-        .collect();
+        }
+    }
 
     let trig_rows = optional_rows(
+        "Postgres triggers",
         session
             .query(
                 "select n.nspname::text, c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid) \
@@ -1038,23 +1050,39 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
             )
             .await,
     )?;
-    let triggers: Vec<SchemaTrigger> = trig_rows
-        .into_iter()
-        .filter_map(|r| {
-            let table = text(&r, 1)?;
-            if is_history_table(&table) {
-                return None;
+    let mut triggers_by_rel: HashMap<(String, String), Vec<SchemaTrigger>> = HashMap::new();
+    for r in trig_rows {
+        if let (Some(schema), Some(table), Some(name)) = (text(&r, 0), text(&r, 1), text(&r, 2)) {
+            if !is_history_table(&table) {
+                triggers_by_rel.entry((schema, table)).or_default().push(SchemaTrigger { name, definition: text_nonempty(&r, 3) });
             }
-            Some(SchemaTrigger { schema: Some(text(&r, 0)?), table, name: text(&r, 2)?, definition: text(&r, 3)? })
-        })
-        .collect();
+        }
+    }
+
+    for table in &mut tables {
+        if let Some(schema) = &table.schema {
+            let key = (schema.clone(), table.name.clone());
+            if let Some(p) = policies_by_rel.remove(&key) {
+                table.policies = p;
+            }
+            if let Some(t) = triggers_by_rel.remove(&key) {
+                table.triggers = t;
+            }
+        }
+    }
+    tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
+    types.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "postgres".into(), version: session.version.clone() },
         default_schema,
+        schemas,
+        extensions,
+        charset: None,
+        collation: None,
         tables,
         types,
-        extras: Some(DialectExtras::Postgres { schemas, extensions, functions, policies, triggers }),
+        routines,
     })
 }
 
@@ -1299,8 +1327,9 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
         fks.entry(tname).or_default().push(fk);
     }
 
-    // Check constraints.
+    // Check constraints (optional on MySQL < 8.0.16 which lacks information_schema.check_constraints).
     let chk_rows = optional_rows(
+        "MySQL check constraints",
         session
             .query(
                 "select tc.table_name, tc.constraint_name, cc.check_clause, tc.enforced \
@@ -1321,6 +1350,39 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
             expression: text(&r, 2).unwrap_or_default(),
             not_valid: text(&r, 3).as_deref().is_some_and(|s| s.eq_ignore_ascii_case("NO")),
         });
+    }
+
+    // Routines & triggers.
+    let routine_rows = optional_rows(
+        "MySQL routines",
+        session
+            .query("select routine_name, lower(routine_type), routine_definition from information_schema.routines where routine_schema = database() order by routine_name")
+            .await,
+    )?;
+    let routines: Vec<SchemaRoutine> = routine_rows
+        .into_iter()
+        .filter_map(|r| {
+            let kind = match text(&r, 1)?.as_str() {
+                "procedure" => RoutineKind::Procedure,
+                _ => RoutineKind::Function,
+            };
+            Some(SchemaRoutine { schema: None, name: text(&r, 0)?, kind, definition: text_nonempty(&r, 2) })
+        })
+        .collect();
+
+    let trig_rows = optional_rows(
+        "MySQL triggers",
+        session
+            .query("select event_object_table, trigger_name, action_statement from information_schema.triggers where trigger_schema = database() order by event_object_table, trigger_name")
+            .await,
+    )?;
+    let mut triggers_by_table: HashMap<String, Vec<SchemaTrigger>> = HashMap::new();
+    for r in trig_rows {
+        if let (Some(table), Some(name)) = (text(&r, 0), text(&r, 1)) {
+            if !is_history_table(&table) {
+                triggers_by_table.entry(table).or_default().push(SchemaTrigger { name, definition: text_nonempty(&r, 2) });
+            }
+        }
     }
 
     // Assemble tables with RTD types from the MySQL engine.
@@ -1356,25 +1418,21 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
             };
             let has_default = c.default_sql.is_some() || generated.is_some();
             let readonly = matches!(generated, Some(GeneratedKind::Stored | GeneratedKind::Virtual));
-            let mut col_extras = Map::new();
-            put_str(&mut col_extras, "declared_type", c.column_type);
-            put_str(&mut col_extras, "collation", c.collation);
-            put_str(&mut col_extras, "generated_expression", c.gen_expr);
             columns.push(SchemaColumn {
                 name: c.name,
                 ty,
+                declared_type: c.column_type,
                 nullable,
                 has_default,
                 default_sql: c.default_sql,
                 generated,
+                generated_expression: c.gen_expr,
                 readonly,
+                collation: c.collation,
+                ephemeral: false,
                 comment: comment.or(c.comment),
-                extras: non_empty_map(col_extras),
             });
         }
-        let mut table_extras = Map::new();
-        put_str(&mut table_extras, "engine", text_nonempty(&r, 3));
-        put_str(&mut table_extras, "collation", text_nonempty(&r, 4));
         tables.push(SchemaTable {
             schema: None,
             name: name.clone(),
@@ -1386,43 +1444,31 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
             foreign_keys: fks.remove(&name).unwrap_or_default(),
             indexes: indexes.remove(&name).unwrap_or_default(),
             checks: checks.remove(&name).unwrap_or_default(),
-            extras: non_empty_map(table_extras),
+            triggers: triggers_by_table.remove(&name).unwrap_or_default(),
+            policies: Vec::new(),
+            rls: false,
+            partition_of: None,
+            engine: text_nonempty(&r, 3),
+            collation: text_nonempty(&r, 4),
+            strict: false,
+            without_rowid: false,
+            sorting_key: None,
+            partition_key: None,
+            primary_key_expression: None,
         });
     }
-
-    // Routines & triggers.
-    let routine_rows = optional_rows(
-        session
-            .query("select routine_name, lower(routine_type), routine_definition from information_schema.routines where routine_schema = database() order by routine_name")
-            .await,
-    )?;
-    let routines: Vec<MysqlRoutine> = routine_rows
-        .into_iter()
-        .filter_map(|r| Some(MysqlRoutine { name: text(&r, 0)?, kind: text(&r, 1)?, definition: text(&r, 2).unwrap_or_default() }))
-        .collect();
-
-    let trig_rows = optional_rows(
-        session
-            .query("select event_object_table, trigger_name, action_statement from information_schema.triggers where trigger_schema = database() order by event_object_table, trigger_name")
-            .await,
-    )?;
-    let triggers: Vec<SchemaTrigger> = trig_rows
-        .into_iter()
-        .filter_map(|r| {
-            let table = text(&r, 0)?;
-            if is_history_table(&table) {
-                return None;
-            }
-            Some(SchemaTrigger { schema: None, table, name: text(&r, 1)?, definition: text(&r, 2)? })
-        })
-        .collect();
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "mysql".into(), version: session.version.clone() },
         default_schema,
+        schemas: Vec::new(),
+        extensions: Vec::new(),
+        charset,
+        collation,
         tables,
         types: Vec::new(),
-        extras: Some(DialectExtras::Mysql { charset, collation, routines, triggers }),
+        routines,
     })
 }
 
@@ -1436,9 +1482,25 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 
     // strict & without_rowid flags from pragma_table_list.
     let mut table_flags: HashMap<String, (bool, bool)> = HashMap::new();
-    for r in optional_rows(session.query("select name, wr, strict from pragma_table_list where schema = 'main'"))? {
+    for r in session.query("select name, wr, strict from pragma_table_list where schema = 'main'")? {
         if let Some(name) = text(&r, 0) {
             table_flags.insert(name, (flag(&r, 1), flag(&r, 2)));
+        }
+    }
+
+    let trig_rows = optional_rows(
+        "SQLite triggers",
+        session.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
+    )?;
+    let mut triggers_by_table: HashMap<String, Vec<SchemaTrigger>> = HashMap::new();
+    for r in trig_rows {
+        if let (Some(table), Some(name)) = (text(&r, 0), text(&r, 1)) {
+            if !is_history_table(&table) {
+                triggers_by_table
+                    .entry(table.to_ascii_lowercase())
+                    .or_default()
+                    .push(SchemaTrigger { name, definition: text_nonempty(&r, 2) });
+            }
         }
     }
 
@@ -1458,7 +1520,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 
         let col_rows = session.query(&format!("select cid, name, type, \"notnull\", dflt_value, pk, hidden from pragma_table_xinfo({literal_name}) order by cid"))?;
         let idx_list = if kind == TableKind::Table {
-            optional_rows(session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq")))?
+            session.query(&format!("select name, \"unique\", origin, partial from pragma_index_list({literal_name}) order by seq"))?
         } else {
             Vec::new()
         };
@@ -1501,18 +1563,19 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
             };
             let has_default = default_sql.is_some() || generated.is_some() || is_int_pk;
             let readonly = matches!(generated, Some(GeneratedKind::Stored | GeneratedKind::Virtual));
-            let mut col_extras = Map::new();
-            put_str(&mut col_extras, "declared_type", declared_type);
             columns.push(SchemaColumn {
                 name: col_name,
                 ty,
+                declared_type,
                 nullable,
                 has_default,
                 default_sql,
                 generated,
+                generated_expression: None,
                 readonly,
+                collation: None,
+                ephemeral: false,
                 comment,
-                extras: non_empty_map(col_extras),
             });
         }
         pk_cols.sort_by_key(|(ord, _)| *ord);
@@ -1527,7 +1590,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 let origin = text(&ix, 2).unwrap_or_default();
                 let partial = flag(&ix, 3);
                 let idx_lit = format!("'{}'", idx_name.replace('\'', "''"));
-                let xinfo = optional_rows(session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno")))?;
+                let xinfo = session.query(&format!("select seqno, cid, name, desc, key from pragma_index_xinfo({idx_lit}) order by seqno"))?;
                 let mut cols = Vec::new();
                 for ic in xinfo {
                     if !flag(&ic, 4) {
@@ -1538,7 +1601,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                     let desc = flag(&ic, 3);
                     cols.push(IndexColumn {
                         name: (cid >= 0).then_some(cname).flatten(),
-                        expression: (cid == -2).then(|| "<expression>".to_string()),
+                        expression: None,
                         desc,
                         nulls: None,
                     });
@@ -1553,7 +1616,8 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
                 if origin == "c" {
                     // Extract WHERE predicate for partial indexes from sqlite_schema if present.
                     let where_clause = if partial {
-                        optional_rows(session.query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}")))?
+                        session
+                            .query(&format!("select sql from sqlite_schema where type = 'index' and name = {idx_lit}"))?
                             .into_iter()
                             .next()
                             .and_then(|row| text(&row, 0))
@@ -1568,7 +1632,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         // Foreign keys.
         let mut fk_grouped: BTreeMap<i64, ForeignKey> = BTreeMap::new();
         if kind == TableKind::Table {
-            for fk in optional_rows(session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq")))? {
+            for fk in session.query(&format!("select id, seq, \"table\", \"from\", \"to\", on_update, on_delete from pragma_foreign_key_list({literal_name}) order by id, seq"))? {
                 let id = int(&fk, 0);
                 let ref_table = text(&fk, 2).unwrap_or_default();
                 let from_col = text(&fk, 3).unwrap_or_default();
@@ -1589,14 +1653,8 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         }
         let foreign_keys: Vec<ForeignKey> = fk_grouped.into_values().collect();
 
-        let mut table_extras = Map::new();
-        if strict {
-            table_extras.insert("strict".into(), Value::Bool(true));
-        }
-        if without_rowid {
-            table_extras.insert("without_rowid".into(), Value::Bool(true));
-        }
         let checks = if kind == TableKind::Table { sqlite_extract_checks(&create_sql) } else { Vec::new() };
+        let triggers = triggers_by_table.remove(&name.to_ascii_lowercase()).unwrap_or_default();
         tables.push(SchemaTable {
             schema: None,
             name,
@@ -1608,7 +1666,17 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
             foreign_keys,
             indexes,
             checks,
-            extras: non_empty_map(table_extras),
+            triggers,
+            policies: Vec::new(),
+            rls: false,
+            partition_of: None,
+            engine: None,
+            collation: None,
+            strict,
+            without_rowid,
+            sorting_key: None,
+            partition_key: None,
+            primary_key_expression: None,
         });
     }
 
@@ -1629,27 +1697,18 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
             }
         }
     }
-
-    let trig_rows = optional_rows(
-        session.query("select tbl_name, name, sql from sqlite_schema where type = 'trigger' and name not like 'sqlite!_%' escape '!' order by tbl_name, name"),
-    )?;
-    let triggers: Vec<SchemaTrigger> = trig_rows
-        .into_iter()
-        .filter_map(|r| {
-            let table = text(&r, 0)?;
-            if is_history_table(&table) {
-                return None;
-            }
-            Some(SchemaTrigger { schema: None, table, name: text(&r, 1)?, definition: text(&r, 2)? })
-        })
-        .collect();
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "sqlite".into(), version: session.version.clone() },
         default_schema: Some("main".into()),
+        schemas: Vec::new(),
+        extensions: Vec::new(),
+        charset: None,
+        collation: None,
         tables,
         types: Vec::new(),
-        extras: Some(DialectExtras::Sqlite { triggers }),
+        routines: Vec::new(),
     })
 }
 
@@ -1660,11 +1719,9 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
 pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<SchemaDescriptor, crate::Failure> {
     let default_schema = session.query("select schema_name()").await?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
 
-    let schema_rows = optional_rows(
-        session
-            .query("select name from sys.schemas where principal_id = 1 or schema_id >= 5 and schema_id < 16384 order by name")
-            .await,
-    )?;
+    let schema_rows = session
+        .query("select name from sys.schemas where principal_id = 1 or schema_id >= 5 and schema_id < 16384 order by name")
+        .await?;
     let schemas: Vec<String> = schema_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
     let table_rows = session
@@ -1727,20 +1784,18 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Indexes, PKs and UNIQUE constraints.
-    let idx_rows = optional_rows(
-        session
-            .query(
-                "select i.object_id, i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, \
-                 i.type_desc, i.filter_definition, ic.key_ordinal, c.name, ic.is_descending_key \
-                 from sys.indexes i \
-                 join sys.objects o on o.object_id = i.object_id \
-                 join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0 and ic.key_ordinal > 0 \
-                 join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
-                 where o.type in ('U', 'V') and o.is_ms_shipped = 0 and i.name is not null and i.is_disabled = 0 \
-                 order by i.object_id, i.name, ic.key_ordinal",
-            )
-            .await,
-    )?;
+    let idx_rows = session
+        .query(
+            "select i.object_id, i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, \
+             i.type_desc, i.filter_definition, ic.key_ordinal, c.name, ic.is_descending_key \
+             from sys.indexes i \
+             join sys.objects o on o.object_id = i.object_id \
+             join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0 and ic.key_ordinal > 0 \
+             join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
+             where o.type in ('U', 'V') and o.is_ms_shipped = 0 and i.name is not null and i.is_disabled = 0 \
+             order by i.object_id, i.name, ic.key_ordinal",
+        )
+        .await?;
     let mut idx_grouped: BTreeMap<(i64, String), (bool, bool, bool, Option<String>, Option<String>, Vec<IndexColumn>)> = BTreeMap::new();
     for r in idx_rows {
         let obj_id = int(&r, 0);
@@ -1765,21 +1820,19 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Foreign keys.
-    let fk_rows = optional_rows(
-        session
-            .query(
-                "select fk.parent_object_id, fk.name, pc.name, rs.name, ro.name, rc.name, \
-                 fk.delete_referential_action_desc, fk.update_referential_action_desc \
-                 from sys.foreign_keys fk \
-                 join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
-                 join sys.columns pc on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
-                 join sys.objects ro on ro.object_id = fkc.referenced_object_id \
-                 join sys.schemas rs on rs.schema_id = ro.schema_id \
-                 join sys.columns rc on rc.object_id = fkc.referenced_object_id and rc.column_id = fkc.referenced_column_id \
-                 order by fk.parent_object_id, fk.name, fkc.constraint_column_id",
-            )
-            .await,
-    )?;
+    let fk_rows = session
+        .query(
+            "select fk.parent_object_id, fk.name, pc.name, rs.name, ro.name, rc.name, \
+             fk.delete_referential_action_desc, fk.update_referential_action_desc \
+             from sys.foreign_keys fk \
+             join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
+             join sys.columns pc on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
+             join sys.objects ro on ro.object_id = fkc.referenced_object_id \
+             join sys.schemas rs on rs.schema_id = ro.schema_id \
+             join sys.columns rc on rc.object_id = fkc.referenced_object_id and rc.column_id = fkc.referenced_column_id \
+             order by fk.parent_object_id, fk.name, fkc.constraint_column_id",
+        )
+        .await?;
     let mut fk_grouped: BTreeMap<(i64, String), ForeignKey> = BTreeMap::new();
     for r in fk_rows {
         let obj_id = int(&r, 0);
@@ -1805,11 +1858,9 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
     }
 
     // Check constraints.
-    let chk_rows = optional_rows(
-        session
-            .query("select parent_object_id, name, definition, is_not_trusted from sys.check_constraints order by parent_object_id, name")
-            .await,
-    )?;
+    let chk_rows = session
+        .query("select parent_object_id, name, definition, is_not_trusted from sys.check_constraints order by parent_object_id, name")
+        .await?;
     let mut checks: HashMap<i64, Vec<CheckConstraint>> = HashMap::new();
     for r in chk_rows {
         checks.entry(int(&r, 0)).or_default().push(CheckConstraint {
@@ -1817,6 +1868,25 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
             expression: text(&r, 2).unwrap_or_default(),
             not_valid: flag(&r, 3),
         });
+    }
+
+    let trig_rows = optional_rows(
+        "SQL Server triggers",
+        session
+            .query(
+                "select tr.parent_id, tr.name, m.definition \
+                 from sys.triggers tr \
+                 join sys.objects o on o.object_id = tr.parent_id \
+                 left join sys.sql_modules m on m.object_id = tr.object_id \
+                 where tr.is_ms_shipped = 0 order by tr.parent_id, tr.name",
+            )
+            .await,
+    )?;
+    let mut triggers_by_obj: HashMap<i64, Vec<SchemaTrigger>> = HashMap::new();
+    for r in trig_rows {
+        if let Some(name) = text(&r, 1) {
+            triggers_by_obj.entry(int(&r, 0)).or_default().push(SchemaTrigger { name, definition: text_nonempty(&r, 2) });
+        }
     }
 
     let mut tables = Vec::new();
@@ -1842,20 +1912,19 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
             };
             let has_default = c.default_sql.is_some() || generated.is_some() || c.is_rowversion;
             let readonly = c.is_identity || c.is_computed || c.is_rowversion;
-            let mut col_extras = Map::new();
-            put_str(&mut col_extras, "declared_type", c.declared_type);
-            put_str(&mut col_extras, "collation", c.collation);
-            put_str(&mut col_extras, "generated_expression", c.computed_expr);
             columns.push(SchemaColumn {
                 name: c.name,
                 ty,
+                declared_type: c.declared_type,
                 nullable,
                 has_default,
                 default_sql: c.default_sql,
                 generated,
+                generated_expression: c.computed_expr,
                 readonly,
+                collation: c.collation,
+                ephemeral: false,
                 comment,
-                extras: non_empty_map(col_extras),
             });
         }
         tables.push(SchemaTable {
@@ -1869,39 +1938,31 @@ pub async fn read_sqlserver(session: &mut crate::sqlserver::Session) -> Result<S
             foreign_keys: fks.remove(&obj_id).unwrap_or_default(),
             indexes: indexes.remove(&obj_id).unwrap_or_default(),
             checks: checks.remove(&obj_id).unwrap_or_default(),
-            extras: None,
+            triggers: triggers_by_obj.remove(&obj_id).unwrap_or_default(),
+            policies: Vec::new(),
+            rls: false,
+            partition_of: None,
+            engine: None,
+            collation: None,
+            strict: false,
+            without_rowid: false,
+            sorting_key: None,
+            partition_key: None,
+            primary_key_expression: None,
         });
     }
-
-    let trig_rows = optional_rows(
-        session
-            .query(
-                "select s.name, o.name, tr.name, m.definition \
-                 from sys.triggers tr \
-                 join sys.objects o on o.object_id = tr.parent_id \
-                 join sys.schemas s on s.schema_id = o.schema_id \
-                 left join sys.sql_modules m on m.object_id = tr.object_id \
-                 where tr.is_ms_shipped = 0 order by s.name, o.name, tr.name",
-            )
-            .await,
-    )?;
-    let triggers: Vec<SchemaTrigger> = trig_rows
-        .into_iter()
-        .filter_map(|r| {
-            let table = text(&r, 1)?;
-            if is_history_table(&table) {
-                return None;
-            }
-            Some(SchemaTrigger { schema: Some(text(&r, 0)?), table, name: text(&r, 2)?, definition: text(&r, 3).unwrap_or_default() })
-        })
-        .collect();
+    tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "sqlserver".into(), version: session.version.clone() },
         default_schema,
+        schemas,
+        extensions: Vec::new(),
+        charset: None,
+        collation: None,
         tables,
         types: Vec::new(),
-        extras: Some(DialectExtras::Sqlserver { schemas, triggers }),
+        routines: Vec::new(),
     })
 }
 
@@ -1974,7 +2035,17 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
         };
         let mut columns = Vec::new();
         for c in table_cols {
-            let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), false, c.comment.clone()));
+            let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| {
+                let parsed = c.declared_type.as_deref().and_then(crate::engines::clickhouse::types::parse);
+                let (ty, nullable) = match parsed.as_ref() {
+                    Some(named) => match crate::engines::clickhouse::types::slot(named) {
+                        Ok(s) => (s.ty, s.nullable),
+                        Err(_) => (unknown_type(), crate::engines::clickhouse::types::takes_null(named)),
+                    },
+                    None => (unknown_type(), false),
+                };
+                (ty, nullable, c.comment.clone())
+            });
             let generated = match c.default_kind.as_str() {
                 "MATERIALIZED" => Some(GeneratedKind::Stored),
                 "ALIAS" => Some(GeneratedKind::Virtual),
@@ -1984,30 +2055,23 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
             let has_default = !c.default_kind.is_empty();
             let readonly = is_generated;
             let default_sql = if is_generated { None } else { c.default_expr.clone() };
-            let mut col_extras = Map::new();
-            put_str(&mut col_extras, "declared_type", c.declared_type);
-            if is_generated {
-                put_str(&mut col_extras, "generated_expression", c.default_expr);
-            } else if c.default_kind == "EPHEMERAL" {
-                col_extras.insert("default_kind".into(), Value::String("EPHEMERAL".into()));
-            }
+            let generated_expression = if is_generated { c.default_expr } else { None };
+            let ephemeral = c.default_kind == "EPHEMERAL";
             columns.push(SchemaColumn {
                 name: c.name,
                 ty,
+                declared_type: c.declared_type,
                 nullable,
                 has_default,
                 default_sql,
                 generated,
+                generated_expression,
                 readonly,
+                collation: None,
+                ephemeral,
                 comment: comment.or(c.comment),
-                extras: non_empty_map(col_extras),
             });
         }
-        let mut table_extras = Map::new();
-        put_str(&mut table_extras, "engine", (!engine.is_empty()).then_some(engine));
-        put_str(&mut table_extras, "sorting_key", text_nonempty(&r, 3));
-        put_str(&mut table_extras, "primary_key", text_nonempty(&r, 4));
-        put_str(&mut table_extras, "partition_key", text_nonempty(&r, 5));
         tables.push(SchemaTable {
             schema: None,
             name,
@@ -2019,16 +2083,31 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             checks: Vec::new(),
-            extras: non_empty_map(table_extras),
+            triggers: Vec::new(),
+            policies: Vec::new(),
+            rls: false,
+            partition_of: None,
+            engine: (!engine.is_empty()).then_some(engine),
+            collation: None,
+            strict: false,
+            without_rowid: false,
+            sorting_key: text_nonempty(&r, 3),
+            partition_key: text_nonempty(&r, 5),
+            primary_key_expression: text_nonempty(&r, 4),
         });
     }
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "clickhouse".into(), version: session.version.clone() },
         default_schema,
+        schemas: Vec::new(),
+        extensions: Vec::new(),
+        charset: None,
+        collation: None,
         tables,
         types: Vec::new(),
-        extras: Some(DialectExtras::Clickhouse {}),
+        routines: Vec::new(),
     })
 }
 
@@ -2041,6 +2120,10 @@ mod tests {
         let schema = SchemaDescriptor {
             dialect: DialectVersion { name: "sqlite".into(), version: "3.53.0".into() },
             default_schema: Some("main".into()),
+            schemas: Vec::new(),
+            extensions: Vec::new(),
+            charset: None,
+            collation: None,
             tables: vec![SchemaTable {
                 schema: None,
                 name: "users".into(),
@@ -2049,33 +2132,52 @@ mod tests {
                 columns: vec![SchemaColumn {
                     name: "id".into(),
                     ty: Type { kind: Kind::Integer(reylo_engine_core::types::IntegerType { bits: Some(64), ..Default::default() }), label: Some("INTEGER".into()), comment: None, title: None, ext: None },
+                    declared_type: Some("INTEGER".into()),
                     nullable: false,
                     has_default: true,
                     default_sql: None,
                     generated: None,
+                    generated_expression: None,
                     readonly: false,
+                    collation: None,
+                    ephemeral: false,
                     comment: None,
-                    extras: None,
                 }],
                 primary_key: Some(PrimaryKey { name: None, columns: vec!["id".into()] }),
                 unique: Vec::new(),
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 checks: Vec::new(),
-                extras: None,
+                triggers: Vec::new(),
+                policies: Vec::new(),
+                rls: false,
+                partition_of: None,
+                engine: None,
+                collation: None,
+                strict: true,
+                without_rowid: false,
+                sorting_key: None,
+                partition_key: None,
+                primary_key_expression: None,
             }],
             types: Vec::new(),
-            extras: Some(DialectExtras::Sqlite { triggers: Vec::new() }),
+            routines: Vec::new(),
         };
         let value = serde_json::to_value(&schema).unwrap();
         let col = &value["tables"][0]["columns"][0];
         // False flags and empty collections are omitted, matching RTD's convention.
         assert!(col.get("nullable").is_none());
         assert!(col.get("readonly").is_none());
+        assert!(col.get("ephemeral").is_none());
         assert_eq!(col["has_default"], Value::Bool(true));
+        assert_eq!(col["declared_type"], Value::String("INTEGER".into()));
         assert_eq!(col["type"]["kind"], Value::String("integer".into()));
         assert!(value["tables"][0].get("foreign_keys").is_none());
-        assert_eq!(value["extras"]["dialect"], Value::String("sqlite".into()));
+        assert!(value["tables"][0].get("triggers").is_none());
+        assert!(value["tables"][0].get("without_rowid").is_none());
+        assert_eq!(value["tables"][0]["strict"], Value::Bool(true));
+        assert!(value.get("extras").is_none());
+        assert!(value.get("routines").is_none());
     }
 
     #[test]
