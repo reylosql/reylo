@@ -8968,13 +8968,13 @@ mod adversarial {
     }
 
     pub async fn a_migrations_session_setting_is_never_carried_by_the_cache(mut p: P) {
-        // The first migration leaves its session's search_path on app, which puts the second's
-        // table there in a replay; the second sets it back. A shadow copied from a cache opens a new
-        // session, without it.
+        // The first migration sets its session's search_path to app, which stays in its own file:
+        // the second's table is in public in a replay, and in a shadow copied from a cache, which
+        // opens a new session, alike.
         p.file("20261027100000_app.sql", "create schema app; set search_path = app, public;");
         p.file("20261027110000_t.sql", "create table t (id int); reset search_path;");
         p.file("20261027120000_u.sql", "create table u (id int);");
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         assert_eq!(p.check_every_way().await.0, 0);
         // The target applies the first alone, so the check's history stops in the middle.
         let later = ["20261027110000_t.sql", "20261027120000_u.sql"].map(|f| (f, std::fs::read_to_string(p.dir.join("migrations").join(f)).unwrap()));
@@ -8987,7 +8987,7 @@ mod adversarial {
         for (f, sql) in &later {
             p.file(f, sql);
         }
-        p.schema("create schema app; create table app.t (id int); create table u (id int);");
+        p.schema("create schema app; create table t (id int); create table u (id int);");
         p.check_every_way().await;
     }
 
@@ -12716,9 +12716,10 @@ async fn a_dry_run_reads_the_session_as_the_deploy_does(mut p: P) {
     assert_eq!(p.rows("select count(*) as n from t").await[0].text("n"), "3");
 }
 
-/// A Postgres migration that changes how its session reads text, which the next migration's text then
-/// reads by in the deploy: the shadow keeps the setting, and refuses what it can't read as the deploy does.
-async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
+/// A Postgres migration that changes how its session reads text: the next migration's text is read
+/// by the session's own setting, in the shadow as in the deploy, since each migration leaves the
+/// session's settings as it found them.
+async fn a_dry_run_reads_the_next_file_by_the_sessions_own_settings(mut p: P) {
     if p.d != Dialect::Postgres {
         return;
     }
@@ -12727,9 +12728,16 @@ async fn a_dry_run_keeps_a_session_setting_the_deploy_keeps(mut p: P) {
     p.file("20990101010000_off.sql", "set standard_conforming_strings = off;");
     p.file("20990101020000_d.sql", "create table d (s text default 'x\\ny');");
     p.output();
-    assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+    let dry = p.dry_run().await;
+    let out = p.output();
     // Postgres 19 refuses the setting itself, in a deploy as in the shadow.
-    assert_has!(p.output(), r"20990101020000_d\.sql[\s\S]*standard_conforming_strings to off|20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+    if dry == 1 {
+        assert_has!(out, r"20990101010000_off\.sql[^\n]*\n  non-standard string literals are not supported");
+        return;
+    }
+    assert_eq!(dry, 0, "{out}");
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select column_default from information_schema.columns where table_name = 'd'").await[0].text("column_default"), "'x\\ny'::text");
 }
 
 async fn a_dry_run_that_refuses_runs_no_command(mut p: P) {
@@ -12862,7 +12870,7 @@ for_each_dialect!(
     a_dry_run_that_refuses_runs_no_command,
     a_dry_run_changes_nothing_outside_its_shadow,
     a_dry_run_reads_the_session_as_the_deploy_does,
-    a_dry_run_keeps_a_session_setting_the_deploy_keeps,
+    a_dry_run_reads_the_next_file_by_the_sessions_own_settings,
     a_dry_run_runs_no_command_for_a_schema_sql_the_deploy_refuses,
     a_first_deploys_sqlite_file_is_left_to_the_command,
 );
@@ -12922,15 +12930,16 @@ async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next(
         let Some(mut p) = P::new(d).await else { continue };
         let url = p.url.clone();
         p.linear();
-        let (setting, set, read) = match d {
-            Dialect::Postgres => ("search_path", "select pg_catalog.set_config('search_path', '', false);\ncreate table public.inside (v text);\ninsert into public.inside select current_setting('search_path');", "insert into seen select current_setting('search_path');"),
-            _ => ("foreign_key_checks", "set session foreign_key_checks = 0;\ncreate table inside (v text);\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"),
+        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+        let (setting, files): (&str, &[&str]) = match d {
+            Dialect::Postgres => ("search_path", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\ninsert into public.inside select current_setting('search_path');", "insert into seen select current_setting('search_path');"]),
+            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
         };
         p.schema("create table inside (v text);\ncreate table seen (v text);");
-        p.file("20261201000000_set.sql", set);
-        assert_eq!(p.dev().await, 0, "{}", p.peek());
-        p.file("20261201000001_seen.sql", &format!("create table seen (v text);\n{read}"));
-        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        for (k, sql) in files.iter().enumerate() {
+            p.file(&format!("2026120100000{k}_step.sql"), sql);
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+        }
         let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
         assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
         let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
