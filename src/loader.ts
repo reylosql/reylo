@@ -71,8 +71,9 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   // Each domain written as its base type, which the run time decodes its values by.
   const analysis = analysisWithBases(outcome.analysis);
   // A column list that does not read, or that disagrees with the table its insert writes, fails
-  // the build, before the database's own refusal of the insert it writes.
-  const descriptor = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.columnList || d.code === DIAGNOSTIC.columnListTable);
+  // the build, before the database's own refusal of the insert it writes; so does a document
+  // holding a value its database writes no JSON for, which would run and return another value.
+  const descriptor = analysis.diagnostics.find((d) => d.code === DIAGNOSTIC.columnList || d.code === DIAGNOSTIC.columnListTable || d.code === DIAGNOSTIC.unwritten);
   if (descriptor) throw new Error(`${path}: ${descriptor.message}`);
   // A statement nothing typed fails the build, at its line and column as the type check places it:
   // its module would run a statement with no columns and any number of rows.

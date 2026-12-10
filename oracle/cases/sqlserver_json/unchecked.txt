@@ -1,0 +1,2 @@
+clr_in_array.sql: the engine refused it
+clr_in_object.sql: the engine refused it

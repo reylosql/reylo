@@ -262,7 +262,7 @@ A date or time outside 0000–9999 uses ISO 8601's extended year, a sign and six
 
 **Times**
 
-A `time` or `timetz` is the text Postgres writes in its default `DateStyle`. If your session changes it, the text changes too. A `date`, `timestamp` or `timestamptz` is read in the ISO style only. Under another `DateStyle`, `.run()` throws rather than return a date in another format. The type check reports it too.
+A `time` or `timetz` is the text Postgres writes in its default `DateStyle`. If your session changes it, the text changes too. A `date`, `timestamp`, or `timestamptz` is read in the ISO style only. Under another `DateStyle`, `.run()` throws rather than return a date in another format. The type check reports it too. Inside JSON, bare dates and timestamps stay ISO, while a date or timestamp range or multirange is its text in the session's `DateStyle`.
 
 <Pairs>
 
@@ -369,11 +369,11 @@ Inside JSON, a value can differ from the same value in a column:
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
 | Any other number past 2^53 | rounded by `JSON.parse` |
 | `timestamptz` | the session's time zone, not UTC |
-| `bytea` | hex text |
+| `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
 | `interval` | Postgres's own text |
 | A year outside 1–9999 | Postgres's own year |
-| PostGIS `geometry` | GeoJSON |
+| PostGIS `geometry` | GeoJSON, without M coordinates, rounded to 15 decimal places |
 | A type with no JSON cast, such as `vector` | its text |
 | A non-finite float or `numeric` | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
@@ -392,6 +392,28 @@ Inside JSON, a value can differ from the same value in a column:
 - `json_build_object('o', 7::oid)` → `{ o: "7" }`
 - `json_build_object('g', 'POINT(1 2)'::geometry)` → `{ g: { type: "Point", coordinates: [1, 2] } }`
 - `json_build_object('v', '[1,2.5]'::vector)` → `{ v: "[1,2.5]" }`
+
+</Pairs>
+
+**PostGIS geometry inside JSON**
+
+PostGIS converts `geometry` to GeoJSON with a few changes:
+
+| Geometry feature | Inside JSON |
+| --- | --- |
+| M coordinates | dropped (`POINT ZM(1 2 3 4)` becomes `[1, 2, 3]`) |
+| Coordinate precision | rounded to 15 decimal places; use `ST_AsGeoJSON(g, 17)::json` to keep exact digits |
+| Non-zero SRID | written as a `crs` member |
+| `TIN` and `TRIANGLE` | written as `GeometryCollection` and `Polygon` |
+| `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface` | refused at type check, since PostGIS has no GeoJSON for them; use `ST_CurveToLine(c)` for a curve, or `ST_AsText(c)` |
+| `NaN` coordinate | written bare, which isn't valid JSON, so `.run()` throws |
+
+A 4D point drops its M coordinate, and `ST_AsGeoJSON` with 17 digits keeps full precision:
+
+<Pairs>
+
+- `json_build_object('g', 'POINT ZM(1 2 3 4)'::geometry)` → `{ g: { type: "Point", coordinates: [1, 2, 3] } }`
+- `json_build_object('g', ST_AsGeoJSON(ST_MakePoint(1.0000000000000002, 0), 17)::json)` → `{ g: { type: "Point", coordinates: [1.0000000000000002, 0] } }`
 
 </Pairs>
 

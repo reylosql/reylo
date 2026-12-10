@@ -3,7 +3,7 @@
 //! the type (`bigint`, `tinyint(1)`, `datetime`).
 
 use crate::api::MysqlColumn;
-use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, Slot, Size, TextType, Type, MICROSECOND};
+use crate::types::{ArrayType, BytesType, Bounds, DateTimeType, DateType, DecimalType, DurationType, EnumType, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, Slot, Size, TextType, Type, MICROSECOND};
 
 /// The protocol's flag for an UNSIGNED integer column.
 const UNSIGNED: u32 = 32;
@@ -323,12 +323,30 @@ pub(crate) fn character_set(name: &str) -> Option<(&'static str, u32, Option<Vec
     })
 }
 
-/// Whether MySQL writes a string stored in the character set into a JSON document as its bytes,
+/// The encoding MySQL writes a string of the collation into a JSON document in, as its bytes,
 /// unconverted, which a client then reads as UTF-8: a set whose every character takes two bytes or
-/// more (`ucs2`, `utf16`, `utf16le`, `utf32`). It converts a string of every other set (8.4.13,
-/// through `json_object`, `json_array` and their aggregates).
-pub(crate) fn unconverted_in_json(charset: &str) -> bool {
-    matches!(charset.to_ascii_lowercase().as_str(), "ucs2" | "utf16" | "utf16le" | "utf32")
+/// more (`ucs2`, `utf16`, `utf16le`, `utf32`), by its collations' numbers in MySQL 8.4. It converts a
+/// string of every other set (8.4.13, through `json_object`, `json_array` and their aggregates).
+/// `None` for every other collation.
+pub(crate) fn unconverted_in_json(collation: u32) -> Option<&'static str> {
+    match collation {
+        35 | 90 | 128..=151 | 159 | 54 | 55 | 101..=124 | 56 | 62 => Some("UTF-16"),
+        60 | 61 | 160..=183 => Some("UTF-32"),
+        _ => None,
+    }
+}
+
+/// A string column's type inside a document, whose text, an `ENUM`'s or a `SET`'s members among
+/// it, MySQL writes there as its bytes in `encoding` ([`unconverted_in_json`]): the encoding marks
+/// it for core's table of JSON writers, which refuses it. No analysis carries the type itself.
+pub(crate) fn in_encoding(ty: Type, encoding: &str) -> Type {
+    let kind = match ty.kind {
+        Kind::Text(text) => Kind::Text(TextType { encoding: Some(encoding.to_string()), ..text }),
+        Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(in_encoding(*e.ty, encoding)), ..e }),
+        Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(Slot { ty: in_encoding(a.element.ty, encoding), ..*a.element }), ..a }),
+        other => other,
+    };
+    Type { kind, ..ty }
 }
 
 /// Text stored in `charset`, holding a string column's capacity in bytes (`bytes`, a `TEXT`'s): its

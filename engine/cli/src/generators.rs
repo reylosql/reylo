@@ -29,7 +29,7 @@ fn is_false(b: &bool) -> bool {
 /// The `params` object of a JSON-RPC 2.0 `generate` request.
 #[derive(Debug, Clone, Serialize)]
 pub struct GenerateParams<'a> {
-    pub version: u32,
+    pub version: &'static str,
     pub reylo_version: &'static str,
     pub dialect: &'a DialectVersion,
     pub root: String,
@@ -236,17 +236,21 @@ fn available_generators(project: &Project) -> String {
 }
 
 /// Builds exact-token `QueryText` and driver `QueryBind` metadata from an analyzed statement.
-pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, descriptor: &StatementDescriptor) -> (QueryText, QueryBind) {
+pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, descriptor: &StatementDescriptor) -> Result<(QueryText, QueryBind), String> {
     let sql = &descriptor.sql;
     let mut strings = Vec::with_capacity(analysis.rewritten.tokens.len() + 1);
     let mut slots = Vec::with_capacity(analysis.rewritten.tokens.len());
     let mut cursor = 0;
 
     for tok in &analysis.rewritten.tokens {
-        debug_assert!(tok.start >= cursor && tok.end >= tok.start && tok.end <= sql.len());
+        if tok.start < cursor || tok.end < tok.start || tok.end > sql.len() || !sql.is_char_boundary(tok.start) || !sql.is_char_boundary(tok.end) {
+            return Err(format!("internal error: placeholder span {}..{} is out of bounds for rewritten SQL", tok.start, tok.end));
+        }
         strings.push(sql[cursor..tok.start].to_string());
         let token = &sql[tok.start..tok.end];
-        let index = descriptor.params.iter().position(|p| p.name == tok.name).unwrap_or(0);
+        let Some(index) = descriptor.params.iter().position(|p| p.name == tok.name) else {
+            return Err(format!("internal error: placeholder token `{token}` references unknown parameter `{}`", tok.name));
+        };
         let (key, native_type) = match dialect {
             Dialect::Sqlserver => (Some(token.strip_prefix('@').unwrap_or(token).to_string()), None),
             Dialect::Clickhouse => {
@@ -266,17 +270,18 @@ pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, d
     let bind = match dialect {
         Dialect::Sqlserver | Dialect::Clickhouse => QueryBind::Name,
         Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => {
-            let order = analysis
-                .rewritten
-                .order
-                .iter()
-                .filter_map(|name| descriptor.params.iter().position(|p| &p.name == name))
-                .collect();
+            let mut order = Vec::with_capacity(analysis.rewritten.order.len());
+            for name in &analysis.rewritten.order {
+                let Some(index) = descriptor.params.iter().position(|p| &p.name == name) else {
+                    return Err(format!("internal error: bind order references unknown parameter `{name}`"));
+                };
+                order.push(index);
+            }
             QueryBind::Position { order }
         }
     };
 
-    (QueryText { strings, slots }, bind)
+    Ok((QueryText { strings, slots }, bind))
 }
 
 async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
@@ -363,7 +368,14 @@ async fn run_all(
         for (domain, base) in &analysis.domains {
             referenced_domains.entry(domain.clone()).or_insert_with(|| base.clone());
         }
-        let (text, bind) = build_query_text_and_bind(dialect, &analysis, &descriptor);
+        let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
+            Ok(pair) => pair,
+            Err(message) => {
+                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
+                has_errors = true;
+                continue;
+            }
+        };
         let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
         queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
     }
@@ -397,7 +409,7 @@ async fn run_all(
     let mut failed = false;
     for target in selected {
         let params = GenerateParams {
-            version: 1,
+            version: "preview",
             reylo_version: env!("CARGO_PKG_VERSION"),
             dialect: &dialect_version,
             root: root_str.clone(),
@@ -544,7 +556,7 @@ fn resolve_windows_program(program: &str, root: &Path, env: &HashMap<String, Str
 }
 
 /// Spawns one generator command, writes a single NDJSON JSON-RPC 2.0 `generate` request line to
-/// its stdin and closes stdin (one-shot v1), reads one JSON-RPC 2.0 response line from its stdout,
+/// its stdin and closes stdin (one-shot), reads one JSON-RPC 2.0 response line from its stdout,
 /// closes stdout and waits for exit 0.
 pub(crate) fn invoke_generator(
     name: &str,
@@ -673,15 +685,19 @@ fn shown(base: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reylo_engine::schema::{DialectExtras, SchemaDescriptor};
+    use reylo_engine::schema::SchemaDescriptor;
 
     fn sample_schema() -> SchemaDescriptor {
         SchemaDescriptor {
             dialect: DialectVersion { name: "sqlite".into(), version: "3.53.0".into() },
             default_schema: Some("main".into()),
+            schemas: Vec::new(),
+            extensions: Vec::new(),
+            charset: None,
+            collation: None,
             tables: Vec::new(),
             types: Vec::new(),
-            extras: Some(DialectExtras::Sqlite { triggers: Vec::new() }),
+            routines: Vec::new(),
         }
     }
 
@@ -692,8 +708,8 @@ mod tests {
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
         let params = GenerateParams {
-            version: 1,
-            reylo_version: "0.10.0",
+            version: "preview",
+            reylo_version: "0.12.0",
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,
@@ -730,8 +746,8 @@ mod tests {
         let schema = sample_schema();
         let dialect = schema.dialect.clone();
         let params = GenerateParams {
-            version: 1,
-            reylo_version: "0.10.0",
+            version: "preview",
+            reylo_version: "0.12.0",
             dialect: &dialect,
             root: dir.to_string_lossy().into_owned(),
             scoped: false,
@@ -794,7 +810,7 @@ mod tests {
             reylo_engine_core::api::Param::new("2", Type::unknown()),
         ];
         let pg_desc = pg.descriptor(pg_sql, DialectVersion { name: "postgres".into(), version: "18".into() });
-        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &pg, &pg_desc);
+        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &pg, &pg_desc).unwrap();
         assert_eq!(join(&text), pg_desc.sql);
         assert_eq!(text.strings, ["select 'café', ", ", ", ""]);
         assert_eq!(text.slots, [
@@ -811,7 +827,7 @@ mod tests {
             reylo_engine_core::api::Param::new("2", Type::unknown()),
         ];
         let sq_desc = sq.descriptor(sq_sql, DialectVersion { name: "sqlite".into(), version: "3.53".into() });
-        let (text, bind) = build_query_text_and_bind(Dialect::Sqlite, &sq, &sq_desc);
+        let (text, bind) = build_query_text_and_bind(Dialect::Sqlite, &sq, &sq_desc).unwrap();
         assert_eq!(join(&text), sq_desc.sql);
         assert_eq!(text.slots, [
             SqlSlot { index: 1, token: "?".into(), key: None, native_type: None },
@@ -826,7 +842,7 @@ mod tests {
         // Widen `spans` as structured::analyze does around a cast, keeping `tokens` exact.
         ms.rewritten.spans[0] = (7, 23, 7, 24);
         let ms_desc = ms.descriptor(ms_sql, DialectVersion { name: "sqlserver".into(), version: "16".into() });
-        let (text, bind) = build_query_text_and_bind(Dialect::Sqlserver, &ms, &ms_desc);
+        let (text, bind) = build_query_text_and_bind(Dialect::Sqlserver, &ms, &ms_desc).unwrap();
         assert_eq!(join(&text), ms_desc.sql);
         assert_eq!(text.strings, ["select CAST(", " AS int)"]);
         assert_eq!(text.slots, [SqlSlot { index: 0, token: "@p_1".into(), key: Some("p_1".into()), native_type: None }]);
@@ -839,7 +855,7 @@ mod tests {
         ch.rewritten = lex::rewrite_with(ch_sql, &lexed, Target::Braced, &|name, _| format!("{{{name}:Int64}}"));
         ch.params = vec![reylo_engine_core::api::Param::new("id", Type::unknown())];
         let ch_desc = ch.descriptor(ch_sql, DialectVersion { name: "clickhouse".into(), version: "25".into() });
-        let (text, bind) = build_query_text_and_bind(Dialect::Clickhouse, &ch, &ch_desc);
+        let (text, bind) = build_query_text_and_bind(Dialect::Clickhouse, &ch, &ch_desc).unwrap();
         assert_eq!(join(&text), ch_desc.sql);
         assert_eq!(text.strings, ["select ", " + ", ""]);
         assert_eq!(text.slots, [
@@ -852,9 +868,18 @@ mod tests {
         let plain_sql = "select 1";
         let plain = reylo_engine_core::analysis::bare_of(plain_sql, Dialect::Postgres, Vec::new());
         let plain_desc = plain.descriptor(plain_sql, DialectVersion { name: "postgres".into(), version: "18".into() });
-        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &plain, &plain_desc);
+        let (text, bind) = build_query_text_and_bind(Dialect::Postgres, &plain, &plain_desc).unwrap();
         assert_eq!(text.strings, ["select 1"]);
         assert!(text.slots.is_empty());
         assert_eq!(bind, QueryBind::Position { order: vec![] });
+
+        // 6. Unmatched token or bind-order name fails closed instead of silently binding param 0.
+        let mut bad = reylo_engine_core::analysis::bare_of("select $1", Dialect::Postgres, Vec::new());
+        bad.params.clear();
+        let bad_desc = bad.descriptor("select $1", DialectVersion { name: "postgres".into(), version: "18".into() });
+        assert!(build_query_text_and_bind(Dialect::Postgres, &bad, &bad_desc).is_err());
+        bad.rewritten.tokens.clear();
+        bad.rewritten.order = vec!["ghost".into()];
+        assert!(build_query_text_and_bind(Dialect::Postgres, &bad, &bad_desc).is_err());
     }
 }

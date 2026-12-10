@@ -317,7 +317,7 @@ function keeps(to: Named, from: Named): boolean {
   if (enumOf(from) && enumOf(to)) return from.args.every((a) => "label" in a && to.args.some((b) => "label" in b && b.label === a.label && b.value === a.value));
   if (from.name === "DateTime" && to.name === "DateTime") return true;
   // A tick of a coarser clock is a whole number of a finer one's. A clock of nanoseconds ends in
-  // 2262, before the others' 2299, and an instant past its end wraps with no error.
+  // 2262, before the others', and an instant past its end wraps with no error.
   if (from.name === "DateTime64" && to.name === "DateTime64") {
     const [ticks, into] = [number(from, 3), number(to, 3)];
     return ticks === into || (ticks < into && into < 9);

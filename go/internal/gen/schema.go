@@ -199,8 +199,8 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		case "uuid":
 			m.file.imports["github.com/google/uuid"] = true
 			return "uuid.UUID", nil
-		case "hex":
-			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
+		case "bytea":
+			// Postgres writes a bytea as its text in bytea_output, and reads one back from it.
 			m.pkg.uses["JSONBytes"] = true
 			return "JSONBytes", nil
 		}

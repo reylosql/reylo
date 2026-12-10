@@ -2,6 +2,8 @@ add.sql: at_most_one (id: int4, location: public.geometry, shape: public.geometr
 aggregated.sql: one () -> { locations: public.geometry[]?, shapes: public.geometry[]?, collected: public.geometry?, extent: public.box2d? }
 any_geometry.sql: many (gs: public.geometry?[]) -> { id: int4 } key (id)
 by_point.sql: many (x: float8, y: float8, lng: float8, lat: float8) -> { id: int4, made: public.geometry?, point: public.geography? } key (id)
+curve_as_lines.sql: many () -> { doc: json { arc: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }?, solid: string? } }
+curve_json.sql: many () -> { doc: json { arc: never, solid: never? } } !! reylo25: Column "doc": PostGIS writes no GeoJSON for a CircularString and fails as the statement runs: write ST_CurveToLine(shape) for its lines, or ST_AsText(shape) for its text
 dump.sql: many () -> { id: int4, path: int4?[]?, geom: public.geometry? }
 dump_rows.sql: many () -> { id: int4, d: public.geometry_dump{ path: int4?[]?, geom: public.geometry? }? }
 geojson.sql: many () -> { id: int4, geojson: text(¬NUL)?, wkt: text(¬NUL)?, srid: int4?, x: float8? } key (id)

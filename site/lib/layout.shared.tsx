@@ -106,6 +106,7 @@ export const pageGroups: PageList['groups'] = [
       { title: '.reylo.yaml', href: '/docs/configuration', code: true },
       { title: 'CLI', href: '/docs/cli' },
       { title: 'Type Defs', href: '/docs/typedefs', badge: 'Preview' },
+      { title: 'Protocol', href: '/docs/protocol', badge: 'Preview' },
       { title: 'Postgres', href: '/docs/postgres' },
       { title: 'MySQL', href: '/docs/mysql' },
       { title: 'SQLite', href: '/docs/sqlite' },

@@ -43,15 +43,14 @@ defineGenerator((params) => {
 
 test("runGenerator handles generate, unknown methods, parse errors and handler throws", async () => {
   const lines = [
-    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: 1, reylo_version: "0.10.0", dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "generate", params: { version: "preview", reylo_version: "0.12.0", dialect: { name: "sqlite", version: "3.53.0" }, root: "/tmp", schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] }, queries: [] } }),
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "unknownMethod", params: {} }),
     "not json at all",
     "null",
     "123",
     "[]",
-    JSON.stringify({ id: 3, method: "generate", params: { version: 1 } }),
-    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 2 } }),
-    JSON.stringify({ jsonrpc: "2.0", id: 5, method: "generate", params: { version: 1, queries: [{ file: "q.sql", raw: "select 1", descriptor: {} }] } }),
+    JSON.stringify({ id: 3, method: "generate", params: { version: "preview" } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "generate", params: { version: 1 } }),
   ].join("\n") + "\n";
 
   const chunks: string[] = [];
@@ -63,14 +62,14 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   });
   await runGenerator(
     (params) => {
-      assert.equal(params.version, 1);
+      assert.equal(params.version, "preview");
       return { files: ["out.ts"], warnings: ["note"] };
     },
     Readable.from([lines]),
     output,
   );
   const responses = chunks.join("").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
-  assert.equal(responses.length, 9);
+  assert.equal(responses.length, 8);
   assert.deepEqual(responses[0], { jsonrpc: "2.0", id: 1, result: { files: ["out.ts"], warnings: ["note"] } });
   assert.equal(responses[1]!.id, 2);
   assert.equal(responses[1]!.error.code, -32601);
@@ -84,9 +83,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   assert.equal(responses[6]!.error.code, -32600);
   assert.equal(responses[7]!.id, 4);
   assert.equal(responses[7]!.error.code, -32602);
-  assert.equal(responses[8]!.id, 5);
-  assert.equal(responses[8]!.error.code, -32602);
-  assert.match(responses[8]!.error.message, /text.*bind/);
+  assert.match(responses[7]!.error.message, /expected "preview"/);
 
   // Thrown errors become JSON-RPC -32000 responses.
   const errChunks: string[] = [];
@@ -94,7 +91,7 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
     () => {
       throw new Error("cannot write");
     },
-    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: 1 } }) + "\n"]),
+    Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 7, method: "generate", params: { version: "preview" } }) + "\n"]),
     new Writable({
       write(chunk, _enc, cb) {
         errChunks.push(chunk.toString());
@@ -149,7 +146,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
     create index posts_published_idx on posts (title)
       where published = 1 and title != 'x where y';
     create view active_users as select id, email from users;
-    create trigger posts_touch after insert on posts begin select 1; end;
+    create trigger posts_touch after insert on POSTS begin select 1; end;
   `);
   db.close();
 
@@ -187,7 +184,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
 
   const payloadA = JSON.parse(readFileSync(join(root, "out-a.json"), "utf8")) as GenerateParams;
   const payloadB = JSON.parse(readFileSync(join(root, "out-b.json"), "utf8")) as GenerateParams;
-  assert.equal(payloadA.version, 1);
+  assert.equal(payloadA.version, "preview");
   assert.equal(payloadA.dialect.name, "sqlite");
   assert.equal(payloadA.scoped, undefined);
   assert.equal(payloadB.dialect.name, "sqlite");
@@ -211,18 +208,19 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
   const tags = payloadA.schema.tables.find((t) => t.name === "tags")!;
   assert.equal(tags.columns.find((c) => c.name === "a")?.has_default, undefined);
   const kv = payloadA.schema.tables.find((t) => t.name === "kv")!;
-  assert.equal(kv.extras?.without_rowid, true);
+  assert.equal(kv.without_rowid, true);
   assert.equal(kv.columns.find((c) => c.name === "id")?.has_default, undefined);
   const users = payloadA.schema.tables.find((t) => t.name === "users")!;
   assert.deepEqual(users.checks, [
     { expression: "age >= 0" },
     { name: "email_nonempty", expression: "length(email) > 0" },
   ]);
-  assert.equal(users.extras?.strict, true);
+  assert.equal(users.strict, true);
   assert.deepEqual(users.primary_key, { columns: ["id"] });
   assert.deepEqual(users.unique, [{ columns: ["email"] }]);
   const idCol = users.columns.find((c) => c.name === "id")!;
   assert.equal(idCol.type.kind, "integer");
+  assert.equal(idCol.declared_type?.toLowerCase(), "integer");
   assert.equal(idCol.generated, "auto_increment");
   assert.equal(idCol.has_default, true);
   const bioCol = users.columns.find((c) => c.name === "bio")!;
@@ -241,8 +239,9 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
   });
   const partialIdx = posts.indexes?.find((i) => i.name === "posts_published_idx");
   assert.equal(partialIdx?.where, "published = 1 and title != 'x where y'");
-  assert.equal(payloadA.schema.extras?.dialect, "sqlite");
-  assert.equal(payloadA.schema.extras.triggers?.length, 1);
+  assert.equal(posts.triggers?.length, 1);
+  assert.equal(posts.triggers![0]!.name, "posts_touch");
+  assert.equal("extras" in payloadA.schema, false);
 
   // Query checks: sorted, reylo/ excluded, RTD StatementDescriptor + exact text/bind intact.
   assert.deepEqual(
@@ -378,6 +377,10 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     create index posts_published_idx on posts (author_id) where published;
     alter table posts enable row level security;
     create policy posts_read on posts for select using (published);
+    create table events (id bigint not null, created_at int not null) partition by range (created_at);
+    create table events_2026 partition of events for values from (2026) to (2027);
+    create function add_one(x int) returns int language sql as $$ select x + 1 $$;
+    create procedure noop_proc() language sql as $$ select 1 $$;
     `,
   );
   try {
@@ -393,11 +396,13 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(run.status, 0, run.err + run.out);
     const payload = JSON.parse(readFileSync(join(root, "pg-out.json"), "utf8")) as GenerateParams;
 
+    assert.equal(payload.version, "preview");
     assert.equal(payload.dialect.name, "postgres");
     assert.equal(payload.schema.default_schema, "public");
+    assert.ok(payload.schema.schemas?.includes("pgboss"));
     assert.deepEqual(
       payload.schema.tables.map((t) => `${t.schema}.${t.name}`),
-      ["pgboss.jobs", "public.posts", "public.users"],
+      ["pgboss.jobs", "public.events", "public.events_2026", "public.posts", "public.users"],
     );
 
     const users = payload.schema.tables.find((t) => t.name === "users")!;
@@ -408,6 +413,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     const idCol = users.columns.find((c) => c.name === "id")!;
     assert.equal(idCol.generated, "identity_always");
     assert.equal(idCol.readonly, true);
+    assert.equal(idCol.declared_type, "bigint");
     assert.equal(idCol.type.kind, "integer");
     const emailCol = users.columns.find((c) => c.name === "email")!;
     assert.equal(emailCol.comment, "Verified email");
@@ -420,14 +426,19 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal((ageCol.type as { max?: string }).max, "150");
     const genCol = users.columns.find((c) => c.name === "age_doubled")!;
     assert.equal(genCol.generated, "stored");
+    assert.equal(genCol.generated_expression, "(age * 2)");
     assert.equal(genCol.readonly, true);
 
     const posts = payload.schema.tables.find((t) => t.name === "posts")!;
-    assert.equal(posts.extras?.rls, true);
+    assert.equal(posts.rls, true);
+    assert.ok(posts.policies?.some((p) => p.name === "posts_read" && p.definition.includes("to public")));
     assert.equal(posts.foreign_keys?.[0]?.on_delete, "cascade");
     assert.deepEqual(posts.foreign_keys?.[0]?.references, { schema: "public", table: "users", columns: ["id"] });
     const partial = posts.indexes?.find((i) => i.name === "posts_published_idx");
     assert.ok(partial?.where);
+
+    const events2026 = payload.schema.tables.find((t) => t.name === "events_2026")!;
+    assert.deepEqual(events2026.partition_of, { schema: "public", table: "events" });
 
     assert.ok(payload.schema.types?.some((t) => t.name === "role" && t.kind === "enum" && t.type.kind === "enum"));
     const emailDomain = payload.schema.types?.find((t) => t.name === "email_addr" && t.kind === "domain");
@@ -435,8 +446,9 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     // Query-referenced domain outside user schemas (`information_schema.sql_identifier`) is merged into schema.types with its base.
     const sqlIdent = payload.schema.types?.find((t) => t.schema === "information_schema" && t.name === "sql_identifier" && t.kind === "domain");
     assert.equal(sqlIdent?.base, "name");
-    assert.equal(payload.schema.extras?.dialect, "postgres");
-    assert.ok(payload.schema.extras.policies?.some((p) => p.name === "posts_read"));
+    assert.ok(payload.schema.routines?.some((r) => r.schema === "public" && r.name === "add_one" && r.kind === "function" && r.definition));
+    assert.ok(payload.schema.routines?.some((r) => r.schema === "public" && r.name === "noop_proc" && r.kind === "procedure" && r.definition));
+    assert.equal("extras" in payload.schema, false);
     assert.equal(payload.queries.length, 2);
     const userById = payload.queries.find((q) => q.file === "queries/user_by_id.sql")!;
     assert.equal(userById.descriptor.result.cardinality, "at_most_one");
@@ -496,7 +508,10 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     const activeView = payload.schema.tables.find((t) => t.name === "active_users")!;
     assert.equal(activeView.kind, "view");
     assert.equal(activeView.comment, undefined);
-    assert.equal(payload.schema.extras?.dialect, "mysql");
+    assert.ok(users.engine);
+    assert.ok(payload.schema.charset);
+    assert.ok(payload.schema.collation);
+    assert.equal("extras" in payload.schema, false);
     assert.equal(payload.queries.length, 1);
     const mysqlQ = payload.queries[0]!;
     assert.equal(mysqlQ.descriptor.result.cardinality, "at_most_one");
@@ -610,7 +625,7 @@ defineGenerator((params) => {
   };
   assert.deepEqual(unscopedData.argv, []);
   assert.equal(realpathSync(unscopedData.cwd), realpathSync(root));
-  assert.equal(unscopedData.params.version, 1);
+  assert.equal(unscopedData.params.version, "preview");
   assert.equal(unscopedData.params.scoped, undefined);
   assert.equal("options" in unscopedData.params, false);
   assert.equal(unscopedData.params.schema.tables.map((t) => t.name).join(","), "accounts");
