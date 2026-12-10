@@ -1,5 +1,6 @@
 // The playground's editor: CodeMirror with Postgres's SQL grammar, completing what fits where the
-// cursor is (lib/live/complete.ts), closing and matching brackets, drawn as
+// cursor is (lib/live/complete.ts), closing and matching brackets, showing a table's `create table`
+// statement over its name (lib/live/table-definition.ts), drawn as
 // the page draws a code block. Shiki colours the text (lib/live/highlight.ts), and a diagnostic is
 // drawn as the page draws every Reylo error, a squiggle under its range and the pinned card under
 // its last line (Darjeeling's `.dk-error` and `.dk-error-line`), in space the card opens there, so it
@@ -8,13 +9,14 @@
 import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, completionStatus, moveCompletionSelection, selectedCompletion } from '@codemirror/autocomplete';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { PostgreSQL, sql } from '@codemirror/lang-sql';
-import { bracketMatching } from '@codemirror/language';
+import { bracketMatching, syntaxTree } from '@codemirror/language';
 import { Compartment, EditorSelection, EditorState, RangeSetBuilder, StateEffect, StateField, type Extension, type Range } from '@codemirror/state';
-import { Decoration, EditorView, keymap, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view';
+import { Decoration, EditorView, hoverTooltip, keymap, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view';
 import type { HighlighterCore } from 'shiki/core';
 import type { Catalog } from '../../../src/play-catalog.ts';
 import { sqlCompletions } from './complete.ts';
 import { tokens } from './highlight.ts';
+import { tableDefinition, tableNames } from './table-definition.ts';
 
 export type Diagnostic = { message: string; code: number; line: number; column: number; endLine: number; endColumn: number; /** What the card names as the error's source, `reylo(<code>)` when none is given. */ source?: string };
 
@@ -177,9 +179,98 @@ function takeCompletion(view: EditorView): boolean {
 
 export type Editor = { view: EditorView; setDiagnostics(diagnostics: Diagnostic[]): void; setText(text: string): void; completing(): boolean; setCatalog(catalog: Catalog): void };
 
-export function createEditor(parent: HTMLElement, doc: string, highlighter: HighlighterCore, catalog: Catalog, onChange: (text: string) => void): Editor {
+/** The names of the tables `schema()` creates, worked out again only when the schema changes. */
+function tablesOf(schema: () => string): () => Set<string> {
+  let ddl: string | undefined;
+  let names = new Set<string>();
+  return () => {
+    const now = schema();
+    if (now !== ddl) [ddl, names] = [now, tableNames(now)];
+    return names;
+  };
+}
+
+/** Whether the word at `from` names one of `tables`: written as code rather than in a comment or a string, and not a name the statement gives after `as` (`array(…) as posts`). */
+function isTable(state: EditorState, from: number, word: string, tables: Set<string>): boolean {
+  if (!tables.has(word.toLowerCase())) return false;
+  if (/\bas\s+$/i.test(state.sliceDoc(Math.max(0, from - 16), from))) return false;
+  return !/Comment|String/.test(syntaxTree(state).resolveInner(from, 1).name);
+}
+
+const TABLE_NAME = Decoration.mark({ class: 'play-table-name' });
+
+/** A dotted underline under each table's name in the query, so the reader can see what the hover below shows. */
+function tableUnderline(tables: () => Set<string>): Extension {
+  const build = (view: EditorView) => {
+    const builder = new RangeSetBuilder<Decoration>();
+    const names = tables();
+    for (const { from, to } of view.visibleRanges) {
+      for (const m of view.state.sliceDoc(from, to).matchAll(/[A-Za-z_][\w$]*/g)) {
+        const at = from + m.index!;
+        if (isTable(view.state, at, m[0], names)) builder.add(at, at + m[0].length, TABLE_NAME);
+      }
+    }
+    return builder.finish();
+  };
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      names: Set<string>;
+      constructor(view: EditorView) {
+        this.names = tables();
+        this.decorations = build(view);
+      }
+      update(update: { docChanged: boolean; viewportChanged: boolean; view: EditorView }) {
+        // The schema the reader applies arrives with no change to the query: its tables are checked on every update.
+        if (update.docChanged || update.viewportChanged || tables() !== this.names) {
+          this.names = tables();
+          this.decorations = build(update.view);
+        }
+      }
+    },
+    { decorations: (plugin) => plugin.decorations },
+  );
+}
+
+/** Over a table's name in the query, its `create table` statement from `schema()`, the schema the tab's database holds, coloured as the page colours SQL. */
+function tableHover(highlighter: HighlighterCore, schema: () => string, tables: () => Set<string>): Extension {
+  return hoverTooltip(
+    (view, pos) => {
+      const word = view.state.wordAt(pos);
+      if (!word) return null;
+      const name = view.state.sliceDoc(word.from, word.to);
+      if (!isTable(view.state, word.from, name, tables())) return null;
+      const ddl = tableDefinition(schema(), name);
+      if (!ddl) return null;
+      return {
+        pos: word.from,
+        end: word.to,
+        create: () => {
+          const dom = document.createElement('div');
+          dom.className = 'play-table-tip';
+          const pre = document.createElement('pre');
+          tokens(highlighter, ddl, 'sql').forEach((line, n) => {
+            if (n) pre.append('\n');
+            for (const t of line) {
+              const span = document.createElement('span');
+              span.textContent = t.content;
+              if (t.style) span.setAttribute('style', t.style);
+              pre.append(span);
+            }
+          });
+          dom.append(pre);
+          return { dom };
+        },
+      };
+    },
+    { hoverTime: 200 },
+  );
+}
+
+export function createEditor(parent: HTMLElement, doc: string, highlighter: HighlighterCore, catalog: Catalog, schema: () => string, onChange: (text: string) => void): Editor {
   // The completions, replaced when the reader's own schema replaces the one the page opened with.
   const completions = new Compartment();
+  const tables = tablesOf(schema);
   const complete = (catalog: Catalog) => autocompletion({ selectOnOpen: false, filterStrict: true, override: [sqlCompletions(catalog)] });
   const view = new EditorView({
     parent,
@@ -201,6 +292,8 @@ export function createEditor(parent: HTMLElement, doc: string, highlighter: High
         shikiColours(highlighter),
         lineIndents,
         diagnosticsField,
+        tableUnderline(tables),
+        tableHover(highlighter, schema, tables),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChange(update.state.doc.toString());
         }),

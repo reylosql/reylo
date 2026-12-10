@@ -8,6 +8,7 @@ type Descriptor struct {
 	File        string            `json:"file"`
 	Dialect     Dialect           `json:"dialect"`
 	SQL         string            `json:"sql"`
+	Binds       []string          `json:"binds"` // the parameter each ? binds, where one is written twice
 	Kind        string            `json:"kind"`
 	Comment     string            `json:"comment"`
 	Params      []Slot            `json:"params"`

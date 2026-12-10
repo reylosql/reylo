@@ -13,7 +13,7 @@ Write a query in a `.sql` file, import it, and run it with your database driver.
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -43,7 +43,7 @@ To run a query, pass your database client and the query's parameters to `.run()`
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 //    ^?
@@ -57,7 +57,7 @@ The example above is showing usage with the postgres.js driver, but the `.run()`
 import pg from "pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -66,7 +66,7 @@ const user = await getUser.run(db, { id: 1 });
 import postgres from "postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -75,7 +75,7 @@ const user = await getUser.run(db, { id: 1 });
 import { SQL } from "bun";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -94,7 +94,7 @@ import { neon } from "@neondatabase/serverless";
 import getUser from "./get_user.sql";
 
 // a query over HTTP
-const db = neon(process.env.DATABASE_URL);
+const db = neon(process.env.DATABASE_URL!);
 const user = await getUser.run(db, { id: 1 });
 ```
 
@@ -103,7 +103,7 @@ import pgPromise from "pg-promise";
 import getUser from "./get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -129,7 +129,7 @@ const user = await getUser.run(sql, { id: 1 });
 import { Pool } from "drizzle-orm/postgres/client";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -147,7 +147,7 @@ const user = await getUser.run(db, { id: 1 });
 import knex from "knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -173,7 +173,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 import mysql from "mysql2/promise";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -183,7 +183,7 @@ const user = await getUser.run(db, { id: 1 });
 import mariadb from "mariadb";
 import getUser from "./get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -193,7 +193,7 @@ const user = await getUser.run(db, { id: 1 });
 import { connect } from "@planetscale/database";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -202,7 +202,7 @@ const user = await getUser.run(db, { id: 1 });
 import { SQL } from "bun";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -220,7 +220,7 @@ const user = await getUser.run(db, { id: 1 });
 import knex from "knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 
 const user = await getUser.run(db, { id: 1 });
 ```
@@ -434,7 +434,7 @@ Pass a transaction's client to `.run()`, as you pass the client:
 import pg from "pg";
 import createUser from "./create_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 const client = await db.connect();
@@ -455,7 +455,7 @@ try {
 import postgres from "postgres";
 import createUser from "./create_user.sql";
 
-const db = postgres(process.env.DATABASE_URL);
+const db = postgres(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -468,7 +468,7 @@ await db.begin(async (tx) => {
 import { SQL } from "bun";
 import createUser from "./create_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -495,7 +495,7 @@ import { Pool } from "@neondatabase/serverless";
 import createUser from "./create_user.sql";
 
 // a transaction takes a Pool, over a WebSocket: both inserts land, or neither
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
 const client = await pool.connect();
 try {
   await client.query("begin");
@@ -515,7 +515,7 @@ import pgPromise from "pg-promise";
 import createUser from "./create_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL);
+const db = pgp(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.tx(async (tx) => {
@@ -561,7 +561,7 @@ try {
 import { Pool } from "drizzle-orm/postgres/client";
 import createUser from "./create_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL });
+const db = new Pool({ url: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (tx) => {
@@ -587,7 +587,7 @@ await db.transaction(async (tx) => {
 import knex from "knex";
 import createUser from "./create_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL });
+const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (trx) => {
@@ -625,7 +625,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 import mysql from "mysql2/promise";
 import createUser from "./create_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 const conn = await db.getConnection();
@@ -647,7 +647,7 @@ try {
 import mariadb from "mariadb";
 import createUser from "./create_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL);
+const db = mariadb.createPool(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 const conn = await db.getConnection();
@@ -669,7 +669,7 @@ try {
 import { connect } from "@planetscale/database";
 import createUser from "./create_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL });
+const db = connect({ url: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (tx) => {
@@ -682,7 +682,7 @@ await db.transaction(async (tx) => {
 import { SQL } from "bun";
 import createUser from "./create_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL);
+const db = new SQL(process.env.DATABASE_URL!);
 
 // two inserts in one transaction: both land, or neither
 await db.begin(async (tx) => {
@@ -708,7 +708,7 @@ await db.transaction(async (tx) => {
 import knex from "knex";
 import createUser from "./create_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL });
+const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
 
 // two inserts in one transaction: both land, or neither
 await db.transaction(async (trx) => {
@@ -984,7 +984,7 @@ try {
 await tx.commit();
 ```
 
-#### Cancellation
+#### Cancellation [preview]
 
 Pass `{ signal }` as the third argument to `.run()` or `.try()` to cancel a query or set a timeout:
 

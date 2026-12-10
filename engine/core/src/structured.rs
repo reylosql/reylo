@@ -1803,7 +1803,7 @@ pub fn rewritten_only<S: serde::Serializer>(infos: &[Info], s: S) -> Result<S::O
 pub const CODE: u32 = 20;
 
 /// A statement's placeholders, a MySQL one's as a session of this reading reads its text.
-fn read_as(sql: &str, dialect: Dialect, text: lex::MysqlText) -> Result<lex::Lexed, lex::LexError> {
+pub(crate) fn read_as(sql: &str, dialect: Dialect, text: lex::MysqlText) -> Result<lex::Lexed, lex::LexError> {
     match dialect {
         Dialect::Mysql => lex::lex_mysql(sql, lex::Named::Dialect, text),
         Dialect::Postgres | Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => lex::lex(sql, dialect),
@@ -1819,6 +1819,20 @@ fn session_text<D: Describe>(host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>>
     Some(rows.ok().and_then(|rows| rows.first().and_then(|row| row.first()).and_then(as_str).map(lex::MysqlText::of_mode)))
 }
 
+/// How a session reads the statement's text: on MySQL, where its modes read the statement's
+/// strings apart, the session's own mode, or `None` where it would not say; the default anywhere
+/// else.
+pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>) -> Lazy<Option<lex::MysqlText>> {
+    let text = lex::MysqlText::default();
+    if dialect == Dialect::Mysql {
+        let first = read_as(sql, dialect, text);
+        if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
+            return session_text(host);
+        }
+    }
+    Some(Some(text))
+}
+
 /// The analysis of a statement that may have structured parameters: what `inner` answers for the
 /// statement with each one expanded, read back in the author's text, with each parameter typed by
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
@@ -1828,16 +1842,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
-    let mut text = lex::MysqlText::default();
-    if dialect == Dialect::Mysql {
-        let first = read_as(sql, dialect, text);
-        if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
-            match session_text(host)? {
-                Some(session) => text = session,
-                None => return inner(sql, &[], &[]),
-            }
-        }
-    }
+    let Some(text) = reading(sql, dialect, host)? else { return inner(sql, &[], &[]) };
     let found = match find_as(sql, dialect, &Server::default(), text) {
         Ok(found) => found,
         Err(e) => return refused(e),
@@ -3078,6 +3083,7 @@ mod tests {
                     if add {
                         a.rewritten.sql = format!("{added}{}", a.rewritten.sql);
                         a.rewritten.spans = a.rewritten.spans.iter().map(|&(os, oe, rs, re)| (os, oe, rs + added.len(), re + added.len())).collect();
+                        a.rewritten.tokens = a.rewritten.tokens.iter().map(|t| crate::lex::Token { start: t.start + added.len(), end: t.end + added.len(), name: t.name.clone() }).collect();
                         a.rewritten.inserted = vec![(0, 0, added.len())];
                     }
                     Some(a)

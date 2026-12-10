@@ -702,8 +702,8 @@ pub fn filler(c: &MysqlColumn) -> Option<&'static str> {
         10 | 14 => Some("DATE '2000-01-01'"),
         7 | 12 => Some("TIMESTAMP '2000-01-01 00:00:00'"),
         11 => Some("TIME '00:00:00'"),
-        15 | 249..=254 if c.charset == 63 => Some("X''"),
-        15 | 249..=254 => Some("''"),
+        code if crate::mysql_types::string(code) && c.charset == crate::mysql_types::BINARY => Some("X''"),
+        code if crate::mysql_types::string(code) => Some("''"),
         _ => None,
     }
 }

@@ -1,0 +1,38 @@
+aliased_join_untested.sql: many () -> { j: jsonb { x: string? } }
+coalesce_lateral.sql: many () -> { j: jsonb { x: string? } }
+grouped_lateral_agg.sql: many () -> { j: jsonb string?[] }
+grouped_lateral_array_to_json.sql: many () -> { j: json string?[] }
+grouped_lateral_distinct.sql: many () -> { j: jsonb string?[] }
+grouped_lateral_filter.sql: many () -> { j: jsonb string[]? }
+grouped_lateral_having.sql: many () -> { j: jsonb string?[] }
+grouped_lateral_left.sql: many () -> { j: jsonb string[]? }
+grouped_lateral_limit0.sql: many () -> { j: jsonb string?[] }
+grouped_lateral_max.sql: many () -> { j: jsonb { m: string } }
+grouped_lateral_max_outer.sql: many () -> { j: jsonb { m: string } }
+grouped_lateral_nested.sql: many () -> { j: jsonb { ys: string?[][] } }
+grouped_lateral_object.sql: many () -> { j: jsonb { xs: string[], k: string } }
+grouped_lateral_outer_expr.sql: many () -> { j: jsonb { x: string, n: int64 } }
+grouped_lateral_outer_key.sql: many () -> { j: jsonb string?[] }
+grouped_lateral_sublink_agg.sql: many () -> { j: jsonb { xs: string?[]? } }
+grouped_lateral_window.sql: many () -> { j: jsonb string[]? }
+join_using_untested.sql: many () -> { j: jsonb { x: string? } }
+jsonb_agg_outer_row.sql: one () -> { j: jsonb { rows: ({ x: string? })[]? } }
+k_in_filter_agg_untested.sql: one () -> { j: jsonb { xs: string[]?, v: string? } }
+natural_untested.sql: many () -> { j: jsonb { x: string? } }
+outer_agg_in_lateral_in_scalar.sql: many () -> { id: int4, j: jsonb? } key (id)
+outer_agg_lateral_where.sql: many () -> { a: text(¬NUL)?, j: jsonb? }
+outer_agg_lateral_where_plain.sql: many () -> { a: text(¬NUL)?, j: jsonb? } key (a)
+outer_filter_lost.sql: many () -> { id: int4, j: jsonb { xs: string[]? }? } key (id)
+outer_filter_untested_top.sql: many () -> { j: jsonb { xs: string[]? }? }
+paren_join_untested.sql: many () -> { j: jsonb { x: string? } }
+ref_lateral_twice.sql: many () -> { j: jsonb { x: string? }, k: jsonb { x: string? } }
+scalar_owned_by_mid.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]? } }
+scalar_owned_by_mid_k.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]?, y: string? } }
+srf_jsonb_elements_from.sql: many () -> { j: jsonb { x: any } }
+srf_strict_from.sql: many () -> { j: jsonb { x: int32? } }
+srf_tested_from.sql: many () -> { j: jsonb { x: int32? } }
+sub_where_owned_outer.sql: many () -> { id: int4, j: jsonb { v: string? }? } key (id)
+whole_row_alias_outer.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string?, j: any, n: int32? }, n: int64 } }
+whole_row_star_outer.sql: many () -> { j: jsonb { p: { id: int32, a: string?, d: string?, j: any, n: int32? }, n: int64 } }
+window_filter_top_untested.sql: many () -> { j: jsonb ({ v: string })[]? }
+window_filter_untested.sql: many () -> { j: jsonb ({ x: string })[]? }

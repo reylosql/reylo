@@ -543,6 +543,11 @@ impl Session {
     pub async fn scans(&mut self, sql: &str, analysis: &Analysis) -> Result<crate::scans::Planned, Failure> {
         self.connection.scans(sql, analysis).await.map_err(|answer| Failure::of(&answer))
     }
+
+    /// The schema's fingerprint ([`Connection::schema`]).
+    pub async fn schema(&mut self) -> Result<crate::Schema, Failure> {
+        self.connection.schema().await.map_err(|answer| Failure::of(&answer))
+    }
 }
 
 impl Program for Postgres {

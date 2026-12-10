@@ -498,14 +498,12 @@ To pick the sort order at run time, order by a `case` on a parameter:
 <InferenceCard>
 
 ```sql file="sort_users.sql" dialect="postgres,mysql,sqlite,sqlserver"
--- a parameter appears once, so one read twice comes from a with
-with input as (select :sort::text as sort)
-select u.id, u.name
-from users u, input
+select id, name
+from users
 order by
-  case when input.sort = 'name' then u.name end,
-  case when input.sort = 'newest' then u.created_at end desc,
-  u.id
+  case when :sort::text = 'name' then name end,
+  case when :sort::text = 'newest' then created_at end desc,
+  id
 ```
 
 </InferenceCard>
@@ -1661,7 +1659,7 @@ import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL);
+const db = mysql.createPool(process.env.DATABASE_URL!);
 const users = [
   {
     name: "Ada",

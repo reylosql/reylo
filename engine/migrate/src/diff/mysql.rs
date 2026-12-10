@@ -935,7 +935,9 @@ fn parse_table(ctx: &Ctx, text: &str, table: &str, infos: &BTreeMap<(String, Str
                 q: ctx.ident(&name),
                 name,
                 ty: ctx.tidy(&ty, Tidy { collapse: false, ..TABLE_TEXT }),
-                collation: info.and_then(|i| i.get("collation")).unwrap_or_default().to_string(),
+                // The catalog names no collation for an ENUM or a SET of the binary character set,
+                // which the definition still writes: the column's is the one it writes.
+                collation: info.and_then(|i| i.get("collation")).filter(|c| !c.is_empty()).map(str::to_string).or_else(|| written_collation(&after)).unwrap_or_default(),
                 rest: column_rest(&ctx.tidy(&after, TABLE_TEXT)),
             });
             continue;
@@ -1014,6 +1016,21 @@ fn parse_table(ctx: &Ctx, text: &str, table: &str, infos: &BTreeMap<(String, Str
     }
     body.options.sort();
     body
+}
+
+/// The collation a column's definition writes (`collate binary`), outside any expression.
+fn written_collation(text: &str) -> Option<String> {
+    let tokens = tokenize(text, Dialect::Mysql);
+    let mut depth = 0;
+    for (k, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ if depth == 0 && t.upper() == "COLLATE" => return tokens.get(k + 1).map(|n| n.text.trim_matches('`').to_string()),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A column's attributes with what the definition carries elsewhere taken out: its character set
@@ -2192,6 +2209,10 @@ mod tests {
         assert_eq!(stored_text(r#"json_schema_valid(_utf8mb4\'{"enum":["it\\\'s","cafÃ©"]}\',`w`)"#), r#"json_schema_valid(_utf8mb4'{"enum":["it\'s","café"]}',`w`)"#);
         assert_eq!(generated_from("int GENERATED ALWAYS AS ((`n` * 2)) VIRTUAL", "(`n` * 3)"), "int GENERATED ALWAYS AS ((`n` * 3)) VIRTUAL");
         assert_eq!(column_rest("character set latin1 collate latin1_bin default null comment 'x'"), "comment 'x'");
+        // The collation an ENUM of the binary character set writes, for which the catalog has none;
+        // a cast's inside a default is the expression's.
+        assert_eq!(written_collation("CHARACTER SET binary COLLATE binary NOT NULL").as_deref(), Some("binary"));
+        assert_eq!(written_collation("DEFAULT (cast(_utf8mb4'x' as char charset binary) collate utf8mb4_bin) NOT NULL"), None);
         assert_eq!(column_rest("collate utf8mb4_bin default (cast(_utf8mb4'foo' as char charset binary))"), "default (cast(_utf8mb4'foo' as char charset binary))");
     }
 

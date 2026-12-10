@@ -1,9 +1,9 @@
 {
- "at": "2026-11-26T20:45:18.597Z",
+ "at": "2026-12-09T17:18:40.617Z",
  "tools": {
   "reylo": {
    "name": "Reylo",
-   "version": "0.9.0",
+   "version": "0.11.0",
    "cells": {
     "no-codegen": {
      "state": "y",
@@ -87,7 +87,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -111,7 +111,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -131,7 +131,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: boolean }",
        "cardinality": "many",
        "rows": "many rows"
@@ -208,7 +208,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -230,7 +230,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -277,7 +277,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -297,7 +297,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -352,7 +352,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -373,7 +373,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -422,7 +422,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -443,7 +443,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -522,7 +522,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -544,7 +544,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -584,7 +584,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -608,7 +608,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -628,7 +628,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -706,7 +706,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -728,7 +728,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -768,7 +768,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -792,7 +792,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -812,7 +812,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -895,7 +895,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -944,7 +944,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -965,7 +965,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1045,7 +1045,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1067,7 +1067,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1113,7 +1113,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1133,7 +1133,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1183,7 +1183,7 @@
       ],
       "rows": "at most one row",
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: bigint }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -1198,7 +1198,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1220,7 +1220,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1328,7 +1328,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1378,7 +1378,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1399,7 +1399,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1434,7 +1434,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1457,7 +1457,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1482,7 +1482,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ author_id: number; v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1507,7 +1507,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ id: number; v: bigint }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1532,7 +1532,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ user_count: number; recent_posts: { id: number; title: string }[] }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -1554,7 +1554,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ n: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1570,7 +1570,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1621,7 +1621,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ kind: \"user\" | \"post\"; label: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1669,7 +1669,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1690,7 +1690,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1748,7 +1748,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1771,7 +1771,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1796,7 +1796,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ author_id: number; v: bigint | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1821,7 +1821,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ id: number; v: bigint }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1848,7 +1848,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ user_count: number; recent_posts: { id: number; title: string }[] }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -1870,7 +1870,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ n: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1886,7 +1886,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1934,7 +1934,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ status: \"open\" | \"closed\" }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1974,7 +1974,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -1990,7 +1990,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2016,7 +2016,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2039,7 +2039,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2055,7 +2055,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: bigint }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -2071,7 +2071,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ id: number; v: bigint }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2087,7 +2087,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ user_count: number; recent_posts: { id: number; title: string }[] }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -2104,7 +2104,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ n: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2120,7 +2120,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2161,7 +2161,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ kind: \"user\" | \"post\"; label: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2200,7 +2200,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; title: string | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2216,7 +2216,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: string }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2242,7 +2242,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ name: string; v: { id: number; title: string }[] }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2269,7 +2269,7 @@
        }
       ],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ payload: { x: number } }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2285,7 +2285,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ author_id: number; n: bigint }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2301,7 +2301,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ id: number; v: bigint }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2317,7 +2317,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ user_count: number; recent_posts: { id: number; title: string }[] }",
        "cardinality": "one",
        "rows": "exactly one row"
@@ -2334,7 +2334,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ n: number }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2350,7 +2350,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ v: number | null }",
        "cardinality": "many",
        "rows": "many rows"
@@ -2391,7 +2391,7 @@
       "params": [],
       "columns": [],
       "reylo": {
-       "params": "Record<never, never>",
+       "params": "Record<string, never>",
        "row": "{ kind: \"user\" | \"post\"; label: string }",
        "cardinality": "many",
        "rows": "many rows"

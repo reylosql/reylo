@@ -9,7 +9,9 @@ import { SHOW_RUST } from './languages.ts';
 import { pageFiles } from './page-files.ts';
 import { isErrorExample, renderErrors } from './sql-errors.ts';
 import { declarations, tablesMeta } from './table-hovers.ts';
+import { readQueryModule } from '../../src/query-module.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
+import { NO_PARAMS } from '../../src/query-module.ts';
 
 export { pageFiles };
 
@@ -103,6 +105,9 @@ const dialectOf = (value: unknown): Dialect | undefined => (typeof value === 'st
 
 /** The file whose blocks hold each dialect's schema, in the accordion near the top of a page. */
 export const SCHEMA_FILE = 'schema.sql';
+
+/** Whether a block's file is a schema, `schema.sql` in any directory (`reylo/schema.sql`, which Reylo Migrate reads), and so never a statement to type. */
+export const isSchemaFile = (name: string | undefined) => name === SCHEMA_FILE || !!name?.endsWith(`/${SCHEMA_FILE}`);
 /** A migration's file name, as `reylo migrate new` writes it: a file the page shows, never a statement. */
 export const MIGRATION_FILE = /^(\d{14}_[a-z0-9_]+|init)\.sql$/;
 
@@ -559,11 +564,9 @@ const TYPE_WIDTH = { side: 30, rows: 64 } as const;
 
 /** A statement's module (as `render` in scripts/capture-types.ts writes it): its parameters, row and cardinality. */
 export function moduleTypes(module: string): { params: string | undefined; row: string; cardinality: string } {
-  const params = /^export type Params = (.*);$/m.exec(module)?.[1];
-  const row = /^export type Row = (.*);$/m.exec(module)?.[1];
-  const cardinality = /declare const [\w$]+: Query<[\s\S]*, "(one|maybeOne|many|none)", "(?:postgres|mysql|sqlite|clickhouse|sqlserver)", QueryError> & \{/.exec(module)?.[1];
-  if (params === undefined || row === undefined || cardinality === undefined) throw new Error(`a module lib/remark-mapper.ts cannot read:\n${module}`);
-  return { params: params === 'Record<never, never>' ? undefined : params, row, cardinality };
+  const read = readQueryModule(module);
+  if (read === undefined) throw new Error(`a module lib/remark-mapper.ts cannot read:\n${module}`);
+  return { ...read, params: read.params === NO_PARAMS ? undefined : read.params };
 }
 
 const codeNode = (lang: string, value: string): MdNode => ({ type: 'code', lang, meta: null, value });
@@ -700,7 +703,7 @@ export function remarkMapper() {
     for (const { node } of blocks) if (node.meta) node.meta = node.meta.replace(/(?:^|\s)(?:dialect|file|strict|play|min_version)=(?:"[^"]*"|'[^']*'|\S+)/g, '').trim();
     for (const b of blocks) {
       // A statement in every dialect is one node with a block per dialect: it takes the first's tables.
-      if ((b.node.lang ?? '') !== 'sql' || b.name === SCHEMA_FILE || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;
+      if ((b.node.lang ?? '') !== 'sql' || isSchemaFile(b.name) || b.inferenceCard || /(?:^|\s)tables=/.test(b.node.meta ?? '')) continue;
       const meta = hoverMeta(pageSchema(b.dialect), b.node.value);
       if (meta) b.node.meta = `${b.node.meta ?? ''} ${meta}`.trim();
     }

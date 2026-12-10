@@ -202,6 +202,28 @@ test("lint --watch follows the env files a changed project file names, before th
   }
 });
 
+test("lint --watch checks a package once the last file of another whose database can't be reached is removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-lint-workspace-"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ private: true, workspaces: ["packages/*"] }));
+  for (const [name, url] of [["up", "sqlite:./app.db"], ["down", "postgres://postgres@127.0.0.1:1/down"]] as const) {
+    mkdirSync(join(root, "packages", name), { recursive: true });
+    writeFileSync(join(root, "packages", name, "package.json"), "{}");
+    writeFileSync(join(root, "packages", name, ".reylo.yaml"), `direct_url: ${url}\n`);
+    writeFileSync(join(root, "packages", name, "q.sql"), "select id from calls\n");
+  }
+  const db = new DatabaseSync(join(root, "packages/up/app.db"));
+  db.exec("create table calls (id integer primary key) strict");
+  db.close();
+  const run = watching(root, ["packages"]);
+  try {
+    await run.until(/\n\d\d:\d\d:\d\d( UTC)?\n✗ /);
+    rmSync(join(root, "packages/down/q.sql"));
+    await run.until(/✓ No errors or missing indexes in 1 statement\n$/);
+  } finally {
+    run.child.kill();
+  }
+});
+
 test("lint --watch refuses to run in CI, where nothing stops it", () => {
   const root = project(undefined, "create table calls (id integer primary key)");
   const run = spawnSync(nativeBinary(), ["lint", "--watch", "q"], { cwd: root, env: { ...inherited(), CI: "true" }, encoding: "utf8" });

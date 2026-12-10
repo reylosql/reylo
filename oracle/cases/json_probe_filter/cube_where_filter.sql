@@ -1,0 +1,1 @@
+select jsonb_build_object('xs', jsonb_agg(docs.a) filter (where docs.id > 0), 'v', jsonb_extract_path_text('{}', 'a')) as j from docs where docs.a is not null and jsonb_extract_path_text('{}', 'a') is not null group by cube (docs.d)

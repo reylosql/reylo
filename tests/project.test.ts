@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { engine } from "../src/engine.ts";
-import { dialectOf, findProjectFile, packageDir, readEnvFile, resolveProject } from "../src/project.ts";
+import { dialectOf, findProjectFile, MANIFESTS, packageDir, readEnvFile, resolveProject, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { Session } from "../src/analyze.ts";
 
 // The engine's core reads the project file, whichever database's engine is asked.
@@ -34,6 +34,57 @@ test("a URL names its database as the binary reads it", () => {
   // The binary's reader is held to the same cases (engine/native/src/project.rs).
   const cases: { url: string; dialect: string | null }[] = JSON.parse(readFileSync(new URL("../engine/native/src/url-dialect-cases.json", import.meta.url), "utf8"));
   for (const c of cases) assert.equal(dialectOf(c.url) ?? null, c.dialect, c.url);
+});
+
+test("a SQLite URL names its file as the binary reads it", { skip: process.platform === "win32" && "the cases are POSIX paths, which Windows reads otherwise" }, () => {
+  // The binary's reader is held to the same cases (engine/core/src/url.rs).
+  const cases: { url: string; path: string | null; target?: string }[] = JSON.parse(readFileSync(new URL("../engine/core/src/sqlite-url-cases.json", import.meta.url), "utf8"));
+  for (const c of cases) {
+    if (c.path === null) {
+      assert.throws(() => sqlitePath(c.url, "/app"), /Cannot read the SQLite URL/, c.url);
+      continue;
+    }
+    assert.equal(sqlitePath(c.url, "/app"), c.path, c.url);
+    // What the analysis opens: the URL's options carried in a SQLite URI, which names the same file.
+    const target = sqliteTarget(c.url, "/app");
+    assert.equal(target, c.target ?? c.path, c.url);
+    if (c.target) assert.equal(sqlitePath(target, "/elsewhere"), c.path, c.url);
+  }
+});
+
+test("a SQLite file written back as a URL reads as itself, its options kept", () => {
+  for (const path of ["/tmp/C#/app/dev.db", "/cwd/a?b.db", "/x%20y/dev.db", "/plain/dev.db"]) {
+    assert.equal(sqlitePath(sqliteUrl(path, ""), "/"), path);
+    const url = sqliteUrl(path, "immutable=1");
+    assert.match(url, /^sqlite:/);
+    assert.equal(sqlitePath(url, "/"), path);
+    assert.equal(urlQuery(url), "immutable=1");
+  }
+});
+
+test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
+  // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
+  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; source?: string | null; missing?: string; error?: string };
+  const table: { manifests: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
+  assert.deepEqual([...MANIFESTS], table.manifests);
+  // Each manifest makes the directory holding it a project's root.
+  for (const manifest of MANIFESTS) {
+    const root = tree({ [manifest]: "", "db/q.sql": "select 1" });
+    assert.equal(packageDir(join(root, "db"), {}), root, manifest);
+  }
+  const e = await engine("postgres");
+  for (const c of table.cases) {
+    const root = tree(c.tree);
+    const from = join(root, c.from);
+    // Outside any package, the package directory is the directory itself.
+    assert.equal(packageDir(from, {}), c.package === null ? from : join(root, c.package), c.case);
+    assert.equal(findProjectFile(from, {}), c.file === null ? undefined : join(root, c.file), c.case);
+    const project = resolveProject(e, from, {});
+    assert.equal(project.error, c.error, c.case);
+    if (c.error !== undefined) continue;
+    assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
+    if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
+  }
 });
 
 test("an env file reads as dotenv reads it, and as the binary reads it", () => {

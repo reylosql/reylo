@@ -1206,7 +1206,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Result<Held, Problem>, Erro
             let canonical = if crate::libsql::is_url(&opts.url) {
                 crate::libsql::identity(&opts.url).to_ascii_lowercase()
             } else {
-                let path = crate::db::sqlite_path(&opts.url, &opts.root);
+                let path = crate::db::sqlite_path(&opts.url, &opts.root)?;
                 if path == ":memory:" {
                     return Ok(Ok(Held::Session));
                 }
@@ -1484,16 +1484,95 @@ async fn analyze_retyped(db: &mut Db, before: &ColumnStats) {
     }
 }
 
+/// The settings a session holds, which each migration leaves as it found them ([`run_undone`]):
+/// one run of several files on one session (a deploy, a reset, a shadow's replay, an app's own
+/// connection) would otherwise start each file with the settings the file before it set, where
+/// `migrate dev`, which runs a file a session, starts each with the session's own. A `set` still
+/// holds for the rest of its own file. On Postgres, the built-in settings set on the session
+/// (`search_path`, any `set` or `set_config` of one) and the role, which `pg_settings` leaves out;
+/// a custom setting (`myapp.tenant`) is listed nowhere, so it isn't. On MySQL, the session's
+/// variables (`sql_mode`, `foreign_key_checks`), and its user variables where the account may list
+/// them. Elsewhere, and where the session's variables can't be listed, none.
+struct Settings(std::collections::BTreeMap<String, Option<String>>);
+
+/// MySQL session variables the server changes by itself as statements run, which no migration sets.
+const MYSQL_MOVING: &[&str] = &["timestamp", "last_insert_id", "identity", "insert_id", "rand_seed1", "rand_seed2", "warning_count", "error_count"];
+
+impl Settings {
+    async fn read(db: &mut Db) -> Option<Settings> {
+        // The settings, then those an account may not be allowed to list, which are left out alone.
+        let (needed, optional): (&[&str], &[&str]) = match db.dialect() {
+            Dialect::Postgres if !db.is_dsql() => (&["select name, setting from pg_settings where source = 'session' union all select 'role', current_setting('role')"], &[]),
+            Dialect::Mysql => (
+                &["select lower(variable_name) as name, variable_value as setting from performance_schema.session_variables"],
+                &["select concat('@', variable_name) as name, cast(variable_value as char) as setting from performance_schema.user_variables_by_thread where thread_id = ps_current_thread_id()"],
+            ),
+            _ => return None,
+        };
+        let mut held = std::collections::BTreeMap::new();
+        for (sql, required) in needed.iter().map(|s| (s, true)).chain(optional.iter().map(|s| (s, false))) {
+            let rows = match db.rows(sql).await {
+                Ok(rows) => rows,
+                // A server that can't list them (MySQL with performance_schema off) leaves them as they are.
+                Err(_) if required => return None,
+                Err(_) => continue,
+            };
+            for row in rows {
+                let name = row.text("name").to_string();
+                if !MYSQL_MOVING.contains(&name.as_str()) {
+                    held.insert(name, row.get("setting").map(str::to_string));
+                }
+            }
+        }
+        Some(Settings(held))
+    }
+
+    /// Sets back each setting the migration changed, and takes off each it added.
+    async fn restore(&self, db: &mut Db) {
+        let Some(now) = Settings::read(db).await else { return };
+        let names: std::collections::BTreeSet<&String> = self.0.keys().chain(now.0.keys()).collect();
+        for name in names {
+            let (was, is) = (self.0.get(name), now.0.get(name));
+            if was == is {
+                continue;
+            }
+            let sql = match (db.dialect(), was) {
+                (Dialect::Postgres, Some(Some(role))) if name == "role" => {
+                    if role == "none" { "reset role".to_string() } else { format!("set role \"{}\"", role.replace('"', "\"\"")) }
+                }
+                (Dialect::Postgres, Some(Some(value))) => format!("select set_config({}, {}, false)", crate::db::literal(name), crate::db::literal(value)),
+                (Dialect::Postgres, _) => format!("select set_config(name, reset_val, false) from pg_settings where name = {}", crate::db::literal(name)),
+                // A user variable can't be dropped, so one the migration made is NULL, as an unset one reads.
+                (Dialect::Mysql, Some(Some(value))) if name.starts_with('@') => format!("set {name} = {}", crate::db::literal(value)),
+                (Dialect::Mysql, _) if name.starts_with('@') => format!("set {name} = null"),
+                // A number is set as one: MySQL refuses a string for an integer variable.
+                (Dialect::Mysql, Some(Some(value))) if !value.contains('\\') => match value.parse::<i64>() {
+                    Ok(n) => format!("set session `{name}` = {n}"),
+                    Err(_) => format!("set session `{name}` = {}", crate::db::literal(value)),
+                },
+                _ => continue,
+            };
+            let _ = db.exec(&sql).await;
+        }
+    }
+}
+
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
 /// in place: never on MySQL, which commits each DDL statement, but for one statement whose rows broke
 /// a constraint, which the server undoes whole; nor where a statement run outside a transaction may
 /// have left part of itself, or finished before its row could be written.
 async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
     let undone = db.dialect() != Dialect::Mysql;
+    let settings = Settings::read(db).await;
     let mut tries = 1;
     loop {
         match run_once(db, m, record, applied).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if let Some(settings) = &settings {
+                    settings.restore(db).await;
+                }
+                return Ok(());
+            }
             Err(Ran::Failed(error)) => return Err(Failure { error, undone, breach: None }),
             Err(Ran::Broke(error, breach)) => return Err(Failure { error, undone: undone || split_statements(&m.sql, Dialect::Mysql).len() == 1, breach: Some(breach) }),
             Err(Ran::Partly(error)) => return Err(Failure { error, undone: false, breach: None }),
@@ -5306,8 +5385,8 @@ fn swept_note(server: &Server, swept: usize, log: Log<'_>) {
 
 #[cfg(feature = "cli")]
 fn left_out_note(server: &Server, log: Log<'_>) {
-    if let Some(note) = server.note() {
-        log(&paint("dim", note));
+    for line in server.note().into_iter().flat_map(str::lines) {
+        log(&note(line));
     }
 }
 
@@ -9168,7 +9247,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
     let (path, which) = match Dialect::of_url(url)? {
         // A libSQL server's database is there for as long as the server is.
         Dialect::Sqlite if crate::libsql::is_url(url) => return Ok(None),
-        Dialect::Sqlite => (crate::db::sqlite_path(url, root), "SQLite"),
+        Dialect::Sqlite => (crate::db::sqlite_path(url, root)?, "SQLite"),
         Dialect::Postgres | Dialect::Mysql | Dialect::Sqlserver => return Ok(None),
     };
     Ok((path != ":memory:" && !Path::new(&path).exists()).then(|| (PathBuf::from(path), which)))
@@ -9779,6 +9858,12 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
         std::fs::write(&file, text)?;
         written.push(shown(&file));
     }
+    // A project's first migration starts its lock, empty, as init does on an empty database, for
+    // `migrate dev` to fill. Only a lock deleted later leaves a project lock-free.
+    let starts_lock = files.is_empty() && !written.is_empty() && lock_free(opts);
+    if starts_lock {
+        lock::write(&opts.lock, &lock::Lock::default())?;
+    }
     match written.as_slice() {
         // With schema.sql, any schema change goes there, so an empty migration is for data; with
         // none, it is as much for a schema change written by hand.
@@ -9806,6 +9891,9 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     for note in &drafted.notes {
         log(note);
+    }
+    if starts_lock {
+        log(&format!("{} Wrote {}", paint("green", "✓"), shown(&opts.lock)));
     }
     Ok(drafted.code)
 }

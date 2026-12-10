@@ -56,6 +56,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 
 	var params []string // "Field Type" lines
 	var args []string
+	argOf := map[string]string{}
 	seen := map[string]string{}
 	for i, prm := range q.desc.Params {
 		field := exported(prm.Name)
@@ -83,6 +84,18 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			arg = fmt.Sprintf("sql.Named(%q, %s)", fmt.Sprintf("p_%d", i+1), arg)
 		}
 		args = append(args, arg)
+		argOf[prm.Name] = arg
+	}
+	if q.desc.Binds != nil {
+		// A parameter written twice on MySQL or SQLite is a ? at each use, bound at each.
+		args = args[:0]
+		for _, name := range q.desc.Binds {
+			arg, ok := argOf[name]
+			if !ok {
+				return nil, fmt.Errorf("the statement binds :%s, which is not one of its parameters", name)
+			}
+			args = append(args, arg)
+		}
 	}
 
 	if card != "none" && len(slots) == 0 {

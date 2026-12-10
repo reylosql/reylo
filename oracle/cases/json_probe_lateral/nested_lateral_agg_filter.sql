@@ -1,0 +1,1 @@
+select o.j from docs p cross join lateral (select jsonb_build_object('xs', jsonb_agg(o2.k) filter (where e.id > 0), 'y', p.d) as j from other e join other f on f.a = p.d cross join lateral (select jsonb_build_object('x', p.d) as k) o2) o

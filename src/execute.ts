@@ -235,6 +235,8 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly key?: readonly string[] | undefined;
   /** Whether the statement's ORDER BY orders its rows totally, where the analysis proves it. */
   readonly ordered?: boolean | undefined;
+  /** For a statement the engine read as a query, what about it a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which `.extend()`'s clauses refuse (src/clauses.ts); absent for any other statement. */
+  readonly outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number } | undefined;
   /** How many rows the statement returns, which a query's Standard Query says beside its `decode`. */
   readonly cardinality?: "many" | "one" | "maybeOne" | "none" | undefined;
   /** Whether the engine finds nothing in the statement that could write: the query's `readOnly`, which lets a driver whose cancel rejects before the database answers take a signal. */
@@ -265,6 +267,10 @@ export type QueryModule<D extends Dialect = Dialect> = {
   readonly runtime: Runtime<D>;
   /** The drivers the statement runs on, which a build step passes for the ones the project installs (src/loader.ts, `moduleDrivers`), in the order they are tried. */
   readonly drivers?: readonly DriverClient<D, any>[] | undefined;
+  /** Values the statement binds beside the caller's, by name in `order`: its clauses' (src/clauses.ts). */
+  readonly fixed?: Readonly<Record<string, unknown>> | undefined;
+  /** The module the statement's clauses were first given to, and every clause it holds, in order, which a later `.extend()` adds to (src/clauses.ts). */
+  readonly composed?: { readonly base: QueryModule; readonly clauses: readonly import("./clauses.ts").Clause[] } | undefined;
 };
 
 /**
@@ -828,8 +834,16 @@ function statement(query: QueryModule, params: ParamsInput, run = true) {
   if (query.codecs !== undefined && Object.keys(query.codecs).length) codecsOf(query);
   // The build step already compiled the statement; only the values need ordering.
   const compiled = compile(query);
-  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => value(params, name)), names: compiled.order, marks: compiled.marks };
+  const fixed = query.fixed;
+  const bound: Bound = { text: compiled.text, values: compiled.order.map((name) => (fixed !== undefined && Object.hasOwn(fixed, name) ? fixed[name] : value(params, name))), names: compiled.order, marks: compiled.marks };
   bound.names.forEach((name, i) => {
+    // A parameter written twice (a `?` at each use, on MySQL and SQLite) binds at each the value
+    // its first place took, checked and written once.
+    const first = bound.names.indexOf(name);
+    if (first < i) {
+      bound.values[i] = bound.values[first];
+      return;
+    }
     const input = query.inputs?.[name];
     const type = input?.type;
     // A typed JSON parameter (`:p::jsonb('…')`): a value left out takes the schema's default, a

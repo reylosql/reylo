@@ -18,10 +18,8 @@ import type { Built, Example, PlayData } from './app.tsx';
 import { loadHighlighter, tokens } from './highlight.ts';
 import { HARD_EXAMPLES } from './hard-examples.ts';
 import { inferenceStatements, START } from './inference.ts';
-import { pgliteIo, readCatalog, replaceSchema, serverVersion } from './pg-io.ts';
-import { pgJsonschemaStub } from './pg-stub.ts';
-import { EDITS, FEATURED, made, type Edit } from './showcase.ts';
-import type { Extension, PGlite as PGliteDb } from '@electric-sql/pglite';
+import { pgliteIo, readCatalog, serverVersion } from './pg-io.ts';
+import { FEATURED } from './showcase.ts';
 
 export type { Example, PlayData } from './app.tsx';
 
@@ -35,9 +33,7 @@ export function playData(): Promise<PlayData> {
 async function compute(): Promise<PlayData> {
   const site = process.cwd();
   const { PGlite } = await import('@electric-sql/pglite');
-  // The stub's files, as the worker loads it, so an edit to the schema can be made here too.
-  const extensions = { pgJsonschemaStub: pgJsonschemaStub as unknown as Extension };
-  const pg = (await PGlite.create({ loadDataDir: new Blob([readFileSync(path.join(site, '.live', 'postgres.tar'))]), extensions } as never)) as PGliteDb;
+  const pg = await PGlite.create({ loadDataDir: new Blob([readFileSync(path.join(site, '.live', 'postgres.tar'))]) });
   try {
     const dir = engineDir(site);
     const cores = Object.fromEntries(await Promise.all(readdirSync(dir).filter((n) => n.endsWith('.wasm')).map(async (n) => [n, await WebAssembly.compile(readFileSync(path.join(dir, n)))] as const)));
@@ -87,39 +83,9 @@ async function compute(): Promise<PlayData> {
     // The schema's comments follow their code by two spaces, where the docs line them up in a
     // column: the playground's pane is narrower than that column.
     const schema = pagePostgresSchema().replace(/(\S)[ \t]{2,}--/g, '$1  --');
-    // Each edit of an example the page shows, typed: a query's edit drawn complete, as its example
-    // is; a schema's checked against a database holding the edited schema, then the sample again.
-    const variants: Built[] = [];
-    const edits: Edit[] = [];
-    const typesOf = (r: LiveResult) => `${r.params ?? ''}\n${r.returns}`;
-    for (const edit of EDITS) {
-      const base = examples.find((e) => e.slug === edit.example);
-      if (!base) {
-        console.warn(`lib/live/showcase.ts: the edit "${edit.label}" is left out with its example "${edit.example}"`);
-        continue;
-      }
-      const where = `lib/live/showcase.ts: the edit "${edit.label}" of "${base.title}"`;
-      const text = edit.target === 'query' ? base.sql : schema;
-      const next = made(edit, text);
-      if (next === undefined) throw new Error(`${where} no longer finds its text exactly once in the ${edit.target}`);
-      let result: LiveResult;
-      if (edit.target === 'query') result = await analyze(next);
-      else {
-        await replaceSchema(pg, next);
-        try {
-          result = await analyze(base.sql);
-        } finally {
-          await replaceSchema(pg, schema);
-        }
-      }
-      if (result.diagnostics.length) throw new Error(`${where} makes an error: ${result.diagnostics[0]!.message}`);
-      if (typesOf(result) === typesOf(base.result)) throw new Error(`${where} leaves its types as they were`);
-      if (edit.target === 'query') variants.push(built(next, result));
-      edits.push(edit);
-    }
     const featured = FEATURED.filter((slug) => examples.some((e) => e.slug === slug));
     const apiAnswer = answerJson(await analyzeStatement(engine, io, new AnswerCache(), REYLO_API.example));
-    return { schema: tokens(h, schema, 'sql'), examples, variants, edits, featured, start, catalog: await readCatalog(io), apiAnswer };
+    return { schema: tokens(h, schema, 'sql'), examples, featured, start, catalog: await readCatalog(io), apiAnswer };
   } finally {
     await pg.close();
   }

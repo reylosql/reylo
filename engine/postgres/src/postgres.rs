@@ -567,7 +567,11 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
 }
 
 fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+    // Postgres types every use of `$1` as one parameter, which a cast or a column converts.
+    let typing = crate::uses::Typing::Shared(&analyze::converted_at);
+    crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked), &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+    })
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
@@ -596,8 +600,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let Some((text, order)) = crate::bodies::renumbered(&expanded.sql) else { return Some(analysis) };
     // An argument the body reads as a parameter of its own may be null.
     let inner_marked: Vec<String> = order.iter().enumerate().filter(|(_, old)| nullable.contains(*old) || expanded.fresh.contains(*old)).map(|(i, _)| (i + 1).to_string()).collect();
-    // An argument a body reads twice is one value, written twice here: this statement is prepared
-    // and never run, and the rule against a repeated parameter is for what an author writes.
+    // An argument a body reads twice is one value, written twice here.
     let Ok(inner_lexed) = lex::lex(&text, Dialect::Postgres) else { return Some(analysis) };
     let inner = Engine::new(host);
     let read = inner.run(&text, &inner_lexed, &inner_marked)?;
@@ -899,6 +902,11 @@ fn immutable(host: &Host, functions: &[String]) -> Lazy<infer::Immutable> {
         if flag(6) == Some(true) {
             immutable.aggregates.insert(name.to_string());
         }
+        // Without the eighth column, any overload may be an aggregate.
+        if flag(7) != Some(false) {
+            immutable.some_aggregate.insert(name.to_string());
+        }
+        immutable.listed.insert(name.to_string());
     }
     Some(immutable)
 }
@@ -1332,6 +1340,7 @@ impl<'a> Engine<'a> {
             unique,
             order,
             ordered,
+            outer: cardinality::outer(&rewritten.sql, parsed.as_ref().map(|p| p.has_locking)),
             value: false,
             rewritten,
             sql_mode: None,
@@ -1455,6 +1464,7 @@ impl<'a> Engine<'a> {
             unique: Vec::new(),
             order: Vec::new(),
             ordered: false,
+            outer: None,
             value: false,
             rewritten,
             sql_mode: None,
@@ -1861,13 +1871,15 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for (probe, ((text, one), present)) in plan.probes.iter().zip(described.into_iter().zip(present)) {
+        for ((text, one), present) in described.into_iter().zip(present) {
             let Some(Some(d)) = one else {
                 outcomes.push(None);
                 continue;
             };
             let present = present.filter(|p| p.columns.len() == d.columns.len()).map(|p| p.columns.iter().map(|c| c.nullable).collect());
-            let outer_join = analyze::analyze(&probe.sql).map(|a| a.has_outer_join).unwrap_or(true);
+            // The probe described, which may be the wider one: its FROMs around hold the outer joins
+            // that can null a row the narrow one reads.
+            let outer_join = analyze::analyze(text).map(|a| a.has_outer_join).unwrap_or(true);
             let built = match self.built(text, &d.columns, trust, columns, params, depth) {
                 Some(built) => built,
                 None => {
@@ -3208,7 +3220,7 @@ impl<'a> Engine<'a> {
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         // Per column: whether it is non-null, and what the statement says of an array's elements.
         let mut reads: Vec<Option<infer::JsonRead>> = Vec::new();
-        let facts: Vec<Option<(bool, Option<bool>, Option<infer::Nesting>)>> = match &plan.set_op {
+        let facts: Vec<Option<(bool, Option<bool>, Option<infer::Nesting>, Option<bool>)>> = match &plan.set_op {
             Some(set) => {
                 let left = self.probe(&set.left, trust);
                 let right = self.probe(&set.right, trust);
@@ -3216,8 +3228,11 @@ impl<'a> Engine<'a> {
                 let (Some(mut left), Some(mut right)) = (left, right) else { return Some(()) };
                 infer::convert_arms(&mut left.columns, &mut right.columns, trust);
                 let Some(facts) = infer::combine(set.kind, &left.columns, &right.columns) else { return Some(()) };
-                // A set operation's array is one of an arm's, and an INTERSECT's is one of each.
+                // A set operation's array is one of an arm's, and an INTERSECT's is one of each. An
+                // arm's elements are its innermost ones where it nests ([`crate::postgres::nest`]),
+                // so the arms' say something together only where they nest alike.
                 let items = left.columns.iter().zip(&right.columns).map(|(l, r)| match set.kind {
+                    infer::SetKind::Union | infer::SetKind::Intersect if l.nested != r.nested => None,
                     infer::SetKind::Union => match (l.nullable_items, r.nullable_items) {
                         (Some(true), _) | (_, Some(true)) => Some(true),
                         (Some(false), Some(false)) => Some(false),
@@ -3236,7 +3251,7 @@ impl<'a> Engine<'a> {
                     _ if l.nested == r.nested => l.nested,
                     _ => None,
                 });
-                facts.into_iter().zip(items).zip(nested).map(|((f, items), nested)| Some((f.non_null, items, nested))).collect()
+                facts.into_iter().zip(items).zip(nested).map(|((f, items), nested)| Some((f.non_null, items, nested, items))).collect()
             }
             None => {
                 let claims = plan.claims(described.columns.len());
@@ -3263,7 +3278,15 @@ impl<'a> Engine<'a> {
                 // Elements nest only where their type is read: one not read says nothing.
                 let surely_array = |o: u32| registry.get(registry.resolve_domain(o)).map(|t| t.kind == crate::pgtypes::TypeKind::Array);
                 reads = claims.iter().map(|claim| claim.and_then(|e| infer::json_read(e, leaves.as_deref()))).collect();
-                claims.iter().map(|claim| claim.map(|e| (infer::resolve(e, leaves.as_deref()).non_null, infer::items_nullable(e, leaves.as_deref(), &is_array), infer::nesting(e, leaves.as_deref(), &surely_array)))).collect()
+                claims
+                    .iter()
+                    .map(|claim| {
+                        claim.map(|e| {
+                            let leaves = leaves.as_deref();
+                            (infer::resolve(e, leaves).non_null, infer::items_nullable(e, leaves, &is_array), infer::nesting(e, leaves, &surely_array), infer::collected_items(e, leaves, &is_array))
+                        })
+                    })
+                    .collect()
             }
         };
         if facts.len() != described.columns.len() {
@@ -3279,12 +3302,16 @@ impl<'a> Engine<'a> {
             })
         };
         for (col, fact) in described.columns.iter_mut().zip(facts) {
-            if let Some((non_null, items, nested)) = fact {
+            if let Some((non_null, items, nested, collected)) = fact {
                 if non_null {
                     col.nullable = false;
                 }
-                col.nullable_items = items;
                 col.nested = nested.filter(|_| !of_array_domains(col.type_oid));
+                // An array that collects arrays holds their elements ([`infer::collected_items`]).
+                col.nullable_items = match col.nested {
+                    Some(infer::Nesting { element: Some(_), .. }) => collected,
+                    _ => items,
+                };
             }
         }
         drop(registry);
@@ -4833,8 +4860,8 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
 
 /// A described column's type, a built array of arrays at its depth ([`infer::Nesting`]) under the
 /// result's name: its levels of rows over the innermost arrays, each of which collects arrays of
-/// the element type, each flat as a column's array is, or else holds the result's elements, as
-/// `nullable_items` says ([`with_items`]), and no arrays. Each level is non-null, and of the depth
+/// the element type, each flat as a column's array is, or else holds the result's elements and no
+/// arrays. Either way the elements are as `nullable_items` says ([`with_items`]). Each level is non-null, and of the depth
 /// it shows. The column's type modifier is its elements', which the arrays it collects share,
 /// since Postgres reports one only where every element has it.
 pub fn nest(col: &DescribedColumn, registry: &crate::pgtypes::TypeRegistry) -> Type {
@@ -4849,7 +4876,7 @@ pub fn nest(col: &DescribedColumn, registry: &crate::pgtypes::TypeRegistry) -> T
             let base = |oid: u32| registry.get(registry.resolve_domain(oid)).and_then(|t| t.elem);
             let element = element.map(|oid| if base(oid) == base(col.type_oid) { oid } else { col.type_oid });
             let mut inner = match element {
-                Some(oid) => named(TyKind::Array(level(registry.render_typmod(oid, col.typmod)))),
+                Some(oid) => named(TyKind::Array(level(with_items(registry.render_typmod(oid, col.typmod), col.nullable_items)))),
                 None => with_items(named(TyKind::Array(array)), col.nullable_items),
             };
             for _ in 0..rows {
@@ -5684,20 +5711,20 @@ mod tests {
     }
 
     #[test]
-    fn each_parameter_appears_once() {
-        // Every later use is an error at its place, before the server is asked anything, and the
-        // parameters stay listed, each once, untyped.
-        let sql = "select id, name from users where name like :q or email like :q or nick like :q";
+    fn a_repeated_parameter_is_described_as_written_and_with_each_use_apart() {
+        // Both in the first round: the statement as the server runs it, and the one with each use
+        // that converts the value a parameter of its own ([`crate::uses`]).
         let none = HashMap::new();
         let host = Host::new(&none);
-        let a = analyze(sql, &host).expect("refused without a round trip");
-        assert!(host.needs().is_empty());
-        let second = sql.find(":q or nick").unwrap();
-        assert_eq!(a.diagnostics.iter().map(|d| (d.code, d.start, d.length)).collect::<Vec<_>>(), [(3, second, 2), (3, sql.rfind(":q").unwrap(), 2)]);
-        assert!(a.diagnostics[0].message.starts_with("The parameter :q appears more than once; use each parameter once"));
-        assert_eq!(a.params.iter().map(|p| (p.name.as_str(), &p.ty)).collect::<Vec<_>>(), [("q", &Type::unknown())]);
-        let a = analyze("select $1::int + $1", &host).unwrap();
-        assert_eq!(a.diagnostics.iter().map(|d| (d.code, d.start)).collect::<Vec<_>>(), [(3, 17)]);
+        assert!(analyze("select :q::text as q from users where email like :q", &host).is_none());
+        let needs = format!("{:?}", host.needs());
+        assert!(needs.contains("select $1::text as q from users where email like $1"), "{needs}");
+        assert!(needs.contains("select $1::text as q from users where email like $2"), "{needs}");
+        // Uses the server types as one, with nothing to convert them, are not split.
+        let host = Host::new(&none);
+        assert!(analyze("select id from users where name like :q or email like :q", &host).is_none());
+        let needs = format!("{:?}", host.needs());
+        assert!(needs.contains("where name like $1 or email like $1") && !needs.contains("email like $2"), "{needs}");
     }
 
     #[test]

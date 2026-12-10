@@ -18,6 +18,8 @@ export function descriptor(sql: string, dialect: Database, version: string, a: A
     $schema: SCHEMA,
     dialect: { name: dialect, version },
     sql: a.rewritten.sql,
+    // A name the binding order holds twice is a `?` at each use of a parameter.
+    ...(a.rewritten.order.some((n, k) => a.rewritten.order.indexOf(n) < k) && { binds: [...a.rewritten.order] }),
     ...(a.kind !== undefined && { kind: a.kind }),
     ...(a.comment !== undefined && { comment: a.comment }),
     params: a.params.map((p) => ({ name: p.name, type: p.type, ...(p.nullable && { nullable: true }), ...(p.optional && { optional: true }), ...(p.comment !== undefined && { comment: p.comment }) })),

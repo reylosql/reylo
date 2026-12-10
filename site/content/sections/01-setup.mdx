@@ -82,7 +82,15 @@ While the Content Mapper API lets Reylo integrate with the TypeScript compiler, 
 <Tabs items={["Node", "Bun", "Nub", "Vite / Rollup", "Next.js", "esbuild", "webpack", "Rspack", "Jest"]}>
 <Tab value="Node" id="setup-node">
 
-Load Reylo's preload with `--import`:
+Set `"type": "module"` in `package.json` so Node and `tsc` treat `.ts` files as ES modules:
+
+```jsonc title="package.json"
+{
+  "type": "module" // [!code ++]
+}
+```
+
+Then load Reylo's preload with `--import`:
 
 ```sh
 node --env-file=.env --import reylo/register main.ts
@@ -417,7 +425,7 @@ $ tsc --noEmit --runExternalCode
 Found 1 error in get_user.sql[90m:1[0m
 ```
 
-While a `.sql` file has an error, `tsc` holds back the TypeScript errors, so fix the SQL first.
+While the database refuses a `.sql` file, `tsc` types that query as `any`, so fix the SQL first.
 
 Set up your editor:
 

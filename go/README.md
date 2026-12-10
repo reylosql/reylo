@@ -20,7 +20,7 @@ go get -tool github.com/reylosql/reylo/go/cmd/reylo
 
 Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
-The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`.
+The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. Put `.reylo.yaml` and `.env` beside `go.mod`.
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
-A package is written whole, so a path to one `.sql` file writes its whole directory. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
+A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
 
 ## Types
 

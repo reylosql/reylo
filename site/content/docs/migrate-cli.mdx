@@ -151,6 +151,7 @@ Writes the next migration, from your change to `schema.sql`.
 - It first checks that your development database ran each migration as it now reads. An edited or deleted one, such as another branch's, is refused until `reylo migrate dev` settles it.
 - With no `schema.sql`, it writes what your development database has that your migrations don't. That's [schemaless mode](/docs/migrate/usage#schemaless-mode).
 - Edit the file freely, and add any data changes.
+- In a project with no migrations yet, it also writes an empty `reylo.lock` for `reylo migrate dev` to fill.
 - On Postgres, new constraints and indexes never block writes while they read every row. Some, such as an exclusion constraint or a deferrable key, need `--blocking`. So do a table rewrite and an identity added to a column no index serves. A statement gives up a busy lock after half a second, and its migration runs again from the start.
 - On Postgres, split `CHECK` and `SET NOT NULL` migrations prepend a non-blocking row pre-check by default. Pass `--no-strict-checks` or set `migrate.strict_checks: false` to skip it, and use `--strict-checks` to turn it back on.
 - On Postgres, a changed index or key is built beside the old one, then takes its place.
@@ -160,7 +161,7 @@ Writes the next migration, from your change to `schema.sql`.
 - On MySQL, a partition added at the end of a range or list table is added in place. No row is copied.
 - On MySQL, a partition taken out of a table drops its rows, as on Postgres. It's refused until `--drop` names it, as `--drop measurements.p2026`.
 
-A change it could read two ways is refused until you answer with a flag ([Disambiguation](/docs/migrate/usage#disambiguation)):
+A change it could read two ways is refused until you answer with a flag ([Drops](/docs/migrate/usage#drops) and [renames](/docs/migrate/usage#column-renames)):
 
 ```terminal
 $ reylo migrate new drop_bio --drop users.bio
@@ -231,7 +232,7 @@ When nothing changed since its last run, it skips the shadow databases.
 
 ### `deploy`
 
-Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
+Runs the lock's pending migrations, each in one transaction with its history row (including `GO`-separated batches on SQL Server). On Postgres and MySQL, session settings reset between files, so every migration starts with the session's own settings, except a custom Postgres setting such as `myapp.tenant`. On MySQL, a schema change commits on its own, so each migration holds one change. A statement in MySQL's executable comments, such as `/*!50001 … */`, runs as written. It's checked both with and without each comment's text.
 
 ```terminal
 $ reylo migrate deploy

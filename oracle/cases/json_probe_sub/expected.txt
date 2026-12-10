@@ -1,0 +1,15 @@
+array_concat_on.sql: many () -> { j: json ({ x: string? })[] }
+coalesce_on.sql: many () -> { j: jsonb { x: string? } }
+concat_on.sql: many () -> { j: jsonb { x: string? } }
+corr_sublink_in_on.sql: many () -> { j: jsonb { x: any, n: any } }
+exists_in_on.sql: many () -> { j: jsonb { x: any }? }
+lateral_in_scalar_untested.sql: many () -> { j: jsonb { y: { x: any }, n: int64 }? }
+nested_tested_in_untested.sql: many () -> { j: jsonb { y: { x: any }?, n: int64 } }
+outer_agg_grouped.sql: many () -> { id: int4, j: jsonb { x: any }? } key (id)
+outer_jsonagg_filter.sql: many () -> { id: int4, j: jsonb { xs: string[]? }? } key (id)
+outer_jsonagg_having.sql: many () -> { id: int4, j: jsonb { xs: string?[]? }? } key (id)
+outer_jsonagg_rollup.sql: many () -> { d: text(¬NUL)?, j: jsonb { xs: string?[]? }? }
+outer_jsonagg_tested.sql: many () -> { id: int4, j: jsonb { xs: string?[]? }? } key (id)
+outer_jsonagg_ungrouped.sql: many () -> { j: jsonb { xs: string?[]? }? }
+outer_jsonagg_untested.sql: many () -> { id: int4, j: jsonb { xs: string?[]?, n: int64 } } key (id)
+outer_jsonagg_where_sub.sql: many () -> { j: jsonb { xs: string?[]? }? }

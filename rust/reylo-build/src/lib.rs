@@ -54,6 +54,9 @@ pub use builder::{rust_sqlx, RustSqlx};
 pub mod place;
 /// The items as a file shows them, the prelude's names written short.
 pub mod readable;
+/// A statement's Rust types as the docs' inference cards and the playground show them.
+#[cfg(feature = "shown")]
+pub mod shown;
 
 pub use names::variants;
 pub use types::{enum_impl, enum_tokens, postgres_enum_tokens, postgres_impls, text_impls, SharedEnum, Types};

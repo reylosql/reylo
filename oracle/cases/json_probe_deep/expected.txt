@@ -1,0 +1,11 @@
+deep_sublink_in_agg.sql: many () -> { j: jsonb { xs: ({ e: int32, y: { x: any } })[]? } }
+inner_lateral_mid_join.sql: many () -> { j: jsonb { y: { x: string } } }
+inner_lateral_reads_mid.sql: many () -> { j: jsonb { y: { x: string? } } }
+lateral_filter_lateral.sql: one () -> { js: jsonb ({ x: any })[]? }
+lateral_filter_lateral_on.sql: one () -> { js: jsonb ({ x: any, y: any })[]? }
+lateral_in_scalar_in_lateral.sql: many () -> { j: jsonb { y: { x: any }?, n: int64 } }
+mid_untested_inner_agg.sql: many () -> { j: jsonb { ys: ({ x: string?, z: string? })[]?, y: string? } }
+scalar_in_scalar_in_lateral.sql: many () -> { j: jsonb { y: { x: any }?, n: int64 } }
+three_laterals.sql: many () -> { j: jsonb { y: { x: any } } }
+top_agg_of_untested.sql: one () -> { js: jsonb ({ x: string })[]? }
+untested_outer_tested_inner.sql: many () -> { j: jsonb { ys: ({ x: any })[]?, n: int64 } }

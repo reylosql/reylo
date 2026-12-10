@@ -1,7 +1,7 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
-//! nearest `package.json` at or above the working directory; with no `package.json` there, which no
-//! project the type check reads lacks, the nearest project file at or above it. A `${VAR}` in a URL
+//! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
+//! working directory; with no manifest there, the nearest project file at or above it. A `${VAR}` in a URL
 //! comes from the process environment, then the `.env` files the project file names under `env`
 //! (`.env.local`, then `.env`, beside it, by default); a `$(command)` in `direct_url` is replaced by
 //! what the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
@@ -12,6 +12,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
+/// The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go
+/// module's. The type check (`MANIFESTS` in src/project.ts) and the Go module's search
+/// (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to
+/// project-cases.json.
+pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "go.mod"];
 const DEFAULT_ENV_FILES: &[&str] = &[".env.local", ".env"];
 /// How long a `$(command)` in `direct_url` may run, as the type check allows it: a password
 /// manager's prompt is answered in that time.
@@ -58,11 +63,16 @@ fn ancestors<'a>(from: &'a Path, env: &'a HashMap<String, String>) -> impl Itera
     from.ancestors().take_while(move |d| !is_home(d, env))
 }
 
-/// The nearest directory at or above `from`, below the home directory, that holds a `package.json`
-/// or a `Cargo.toml`: a package's, or a Rust crate's, whichever is nearer, so that a crate inside a
-/// JavaScript repository is a project of its own.
+/// Whether `dir` holds one of [`MANIFESTS`].
+pub fn is_package(dir: &Path) -> bool {
+    MANIFESTS.iter().any(|m| dir.join(m).exists())
+}
+
+/// The nearest directory at or above `from`, below the home directory, that holds one of
+/// [`MANIFESTS`], whichever is nearer, so that a crate or a Go module inside a JavaScript repository
+/// is a project of its own.
 pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
-    ancestors(from, env).find(|d| d.join("package.json").exists() || d.join("Cargo.toml").exists()).map(Path::to_path_buf)
+    ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
@@ -91,18 +101,27 @@ pub fn sqlite_engines(from: &Path, env: &HashMap<String, String>) -> SqliteEngin
     }
 }
 
-/// The project file for the working directory: `REYLO_CONFIG`, else the one beside the package's
-/// `package.json`, else, outside any package, the nearest one at or above it, below the home
-/// directory.
-pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+/// The project file for the directory `from`: `REYLO_CONFIG`, from the working directory `cwd`,
+/// else the one beside the nearest manifest ([`package_dir`]), else, outside any package, the
+/// nearest one at or above it, below the home directory.
+pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(file) = env.get("REYLO_CONFIG").filter(|f| !f.is_empty()) {
         return Some(cwd.join(file));
     }
     let beside = |d: &Path| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists());
-    match package_dir(cwd, env) {
+    match package_dir(from, env) {
         Some(dir) => beside(&dir),
-        None => ancestors(cwd, env).find_map(beside),
+        None => ancestors(from, env).find_map(beside),
     }
+}
+
+/// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
+/// manifest: the project's file sits beside its manifest, so one below it would otherwise be
+/// passed over without a word.
+fn misplaced(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, PathBuf)> {
+    let dir = package_dir(from, env)?;
+    let file = ancestors(from, env).take_while(|d| *d != dir).find_map(|d| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists()))?;
+    Some((file, MANIFESTS.iter().map(|m| dir.join(m)).find(|m| m.exists())?))
 }
 
 /// The database a URL's scheme names, as the type check reads it (`dialectOf` in src/project.ts;
@@ -115,74 +134,8 @@ pub fn dialect_of(url: &str) -> Option<Dialect> {
     Dialect::of_scheme(scheme)
 }
 
-/// `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path, a relative one
-/// resolved against `root` (`sqlitePath` in src/project.ts). A `file://` URL is read as Node's
-/// `fileURLToPath` reads it, or refused where it refuses it, with why (`sqliteUrlProblem`).
-pub fn sqlite_path(url: &str, root: &Path) -> Result<String, String> {
-    if url == ":memory:" || url == "file::memory:" {
-        return Ok(":memory:".into());
-    }
-    let raw = match url.strip_prefix("file://") {
-        Some(rest) => file_url_path(rest, cfg!(windows))?,
-        None => {
-            let rest = url.strip_prefix("file:").or_else(|| url.strip_prefix("sqlite:")).unwrap_or(url);
-            rest.strip_prefix("//").unwrap_or(rest).to_string()
-        }
-    };
-    let path = Path::new(&raw);
-    Ok(if path.is_absolute() { raw } else { root.join(path).to_string_lossy().into_owned() })
-}
-
-/// The path of a `file://` URL, `rest` being what follows `file://`: its host empty or
-/// `localhost`, else on Windows a share (`\\host\path`); on Windows `/C:/x` is `C:\x`. Its
-/// query and fragment are no part of the path.
-fn file_url_path(rest: &str, windows: bool) -> Result<String, String> {
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (host, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let host = if host.eq_ignore_ascii_case("localhost") { "" } else { host };
-    if path.to_ascii_lowercase().contains("%2f") || (windows && path.to_ascii_lowercase().contains("%5c")) {
-        return Err("its path encodes a separator".into());
-    }
-    let path = percent_decode(path);
-    if !windows {
-        if !host.is_empty() {
-            return Err(format!("its host must be localhost or empty, not {host}"));
-        }
-        return Ok(path);
-    }
-    let path = path.replace('/', "\\");
-    if !host.is_empty() {
-        return Ok(format!("\\\\{host}{path}"));
-    }
-    let b = path.as_bytes();
-    if b.len() >= 3 && b[0] == b'\\' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        Ok(path[1..].to_string())
-    } else {
-        Err("its path must be absolute, with a drive letter".into())
-    }
-}
-
-fn percent_decode(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+/// The file a SQLite URL names, and what an analysis opens for it: [`reylo_engine_core::url`].
+pub use reylo_engine_core::url::{sqlite_path, sqlite_target};
 
 /// The variables an env file sets, none when it is missing or cannot be read: [`parse_env`]. A byte
 /// that is not UTF-8 reads as U+FFFD, as Node reads it.
@@ -269,9 +222,22 @@ fn place(text: &str, offset: usize) -> String {
 }
 
 impl Project {
+    /// The project of the working directory `cwd`.
     pub fn resolve(cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
-        let file = find(cwd, &env);
-        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(cwd, &env)).unwrap_or_else(|| cwd.to_path_buf());
+        Project::resolve_from(cwd, cwd, env)
+    }
+
+    /// The project of the directory `from`, as the type check finds a `.sql` file's from the
+    /// file's own directory, with `REYLO_CONFIG` and every path a message names read from the
+    /// working directory `cwd`.
+    pub fn resolve_from(from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Project, String> {
+        let file = find(from, cwd, &env);
+        if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
+            if let Some((unread, manifest)) = misplaced(from, &env) {
+                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)));
+            }
+        }
+        let root = file.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| package_dir(from, &env)).unwrap_or_else(|| from.to_path_buf());
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
         // REYLO_CONFIG names no file, as `find` reads it.
@@ -306,12 +272,19 @@ impl Project {
         (self.config.url.is_some() && self.config.direct_url.is_none()).then(|| format!("{}: Reylo does not read url; set direct_url to the dev database Reylo reads your types from (it uses DATABASE_URL meanwhile)", self.shown_file()))
     }
 
-    /// What a run with no connection is told: where to set one.
+    /// What a run with no connection is told: where to set one, naming the env files it read and
+    /// where the project file is (or would be), from the working directory.
     pub fn missing_url(&self) -> String {
+        let shown_files: Vec<String> = self.env_files.iter().map(|p| shown(&self.cwd, p)).collect();
+        let files = match shown_files.split_last() {
+            None => String::new(),
+            Some((last, [])) => format!(", {last}"),
+            Some((last, rest)) => format!(", {} or {last}", rest.join(", ")),
+        };
         if self.config.url.is_some() && self.config.direct_url.is_none() {
-            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment, .env.local or .env.", self.shown_file())
+            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.", self.shown_file())
         } else {
-            format!("No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in {}.", self.shown_file())
+            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.", self.shown_file())
         }
     }
 
@@ -342,8 +315,9 @@ impl Project {
         self.env_files.iter().find_map(|p| read_env_file(p).remove(name).map(|v| (v, format!("{name} in {}", shown(&self.cwd, p)))))
     }
 
+    /// The project file, or where one would go: beside the project's root.
     fn shown_file(&self) -> String {
-        self.file.as_deref().map(|f| shown(&self.cwd, f)).unwrap_or_else(|| ".reylo.yaml".into())
+        shown(&self.cwd, &self.file.clone().unwrap_or_else(|| self.root.join(PROJECT_FILES[0])))
     }
 
     /// Each `${VAR}` replaced, or the variables nothing sets: a `migrate` setting's value.
@@ -736,15 +710,19 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         // Outside any package, the nearest project file at or above.
         std::fs::write(root.join(".reylo.yaml"), "").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
+        assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
         // Inside one, the file beside its package.json alone, as src/project.ts finds it.
         std::fs::write(root.join("app/package.json"), "{}").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), None);
+        assert_eq!(find(&sub, &sub, &HashMap::new()), None);
         std::fs::write(root.join("app/.reylo.yml"), "").unwrap();
-        assert_eq!(find(&sub, &HashMap::new()), Some(root.join("app/.reylo.yml")));
+        assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join("app/.reylo.yml")));
         assert_eq!(Project::resolve(&sub, HashMap::new()).unwrap().root, root.join("app"));
         // REYLO_CONFIG names it outright, from the working directory.
-        assert_eq!(find(&sub, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(sub.join("x.yaml")));
+        assert_eq!(find(&sub, &sub, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(sub.join("x.yaml")));
+        assert_eq!(find(&sub, &root, &HashMap::from([("REYLO_CONFIG".to_string(), "x.yaml".to_string())])), Some(root.join("x.yaml")));
+        // A directory's project is found from that directory, and its paths are said from the working one.
+        let from_root = Project::resolve_from(&sub, &root, HashMap::new()).unwrap();
+        assert_eq!((from_root.root.clone(), from_root.shown_file()), (root.join("app"), "app/.reylo.yml".to_string()));
         // Both names beside one package.json are one too many.
         std::fs::write(root.join("app/.reylo.yaml"), "").unwrap();
         assert!(Project::resolve(&sub, HashMap::new()).err().unwrap().ends_with("are both project files; keep one."));
@@ -827,7 +805,7 @@ mod tests {
         std::fs::write(home.join("package.json"), "{}").unwrap();
         std::fs::write(home.join(".reylo.yaml"), "").unwrap();
         let env = HashMap::from([(if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_string(), home.display().to_string())]);
-        assert_eq!(find(&app, &env), None);
+        assert_eq!(find(&app, &app, &env), None);
         assert_eq!(Project::resolve(&app, env.clone()).unwrap().root, app);
         // A package below it is found from any depth, as without a home directory.
         std::fs::write(home.join("scratch/package.json"), "{}").unwrap();
@@ -843,27 +821,6 @@ mod tests {
             let url = case["url"].as_str().unwrap();
             assert_eq!(dialect_of(url).map(Dialect::name), case["dialect"].as_str(), "{url}");
         }
-        assert_eq!(sqlite_path(":memory:", Path::new("/app")).unwrap(), ":memory:");
-        if cfg!(unix) {
-            let root = Path::new("/app");
-            assert_eq!(sqlite_path("file:./dev.db", root).unwrap(), "/app/./dev.db");
-            assert_eq!(sqlite_path("sqlite:dev.db", root).unwrap(), "/app/dev.db");
-            assert_eq!(sqlite_path("file:///var/my%20db.db", root).unwrap(), "/var/my db.db");
-            assert_eq!(sqlite_path("file://localhost/var/app.db", root).unwrap(), "/var/app.db");
-            assert!(sqlite_path("file://db.example/var/app.db", root).is_err());
-        }
-    }
-
-    #[test]
-    fn a_file_url_is_read_as_node_reads_it_on_each_platform() {
-        assert_eq!(file_url_path("/var/app.db", false).unwrap(), "/var/app.db");
-        assert_eq!(file_url_path("localhost/var/app.db?mode=ro", false).unwrap(), "/var/app.db");
-        assert!(file_url_path("host/var/app.db", false).is_err());
-        assert!(file_url_path("/var/a%2Fb.db", false).is_err());
-        assert_eq!(file_url_path("/C:/app/my%20app.db", true).unwrap(), "C:\\app\\my app.db");
-        assert_eq!(file_url_path("localhost/C:/app.db", true).unwrap(), "C:\\app.db");
-        assert_eq!(file_url_path("server/share/app.db", true).unwrap(), "\\\\server\\share\\app.db");
-        assert!(file_url_path("/app.db", true).is_err());
     }
 
     #[cfg(unix)]
@@ -936,6 +893,46 @@ mod tests {
         let p = Project::resolve(&dir, HashMap::from([(ANALYSIS_URL.to_string(), String::new())])).unwrap();
         assert!(p.analysis_url().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_project_as_project_cases_says() {
+        // The type check (tests/project.test.ts) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
+        let table: serde_json::Value = serde_json::from_str(include_str!("project-cases.json")).unwrap();
+        let manifests: Vec<&str> = table["manifests"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(MANIFESTS, manifests.as_slice());
+        let base = std::env::temp_dir().join(format!("reylo-project-cases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Each manifest makes the directory holding it a project's root.
+        for (i, manifest) in MANIFESTS.iter().enumerate() {
+            let dir = base.join(format!("manifest-{i}"));
+            std::fs::create_dir_all(dir.join("db")).unwrap();
+            std::fs::write(dir.join(manifest), "").unwrap();
+            assert_eq!(package_dir(&dir.join("db"), &HashMap::new()), Some(dir.clone()), "{manifest}");
+        }
+        for (i, case) in table["cases"].as_array().unwrap().iter().enumerate() {
+            let name = case["case"].as_str().unwrap();
+            let root = base.join(format!("case-{i}"));
+            for (path, text) in case["tree"].as_object().unwrap() {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), text.as_str().unwrap()).unwrap();
+            }
+            let from = root.join(case["from"].as_str().unwrap());
+            assert_eq!(package_dir(&from, &HashMap::new()), case["package"].as_str().map(|p| root.join(p)), "{name}");
+            assert_eq!(find(&from, &from, &HashMap::new()), case["file"].as_str().map(|f| root.join(f)), "{name}");
+            let resolved = Project::resolve(&from, HashMap::new());
+            if let Some(expected) = case["error"].as_str() {
+                assert_eq!(resolved.err().as_deref(), Some(expected), "{name}");
+                continue;
+            }
+            let project = resolved.unwrap();
+            let found = project.type_check_url().unwrap();
+            assert_eq!(found.map(|(_, source)| source).as_deref(), case["source"].as_str(), "{name}");
+            if let Some(missing) = case["missing"].as_str() {
+                assert_eq!(project.missing_url(), missing, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

@@ -1,0 +1,1 @@
+SELECT count() BETWEEN {p1:Int64} AND max(1) AS c0 FROM t1_1097

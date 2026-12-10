@@ -1,7 +1,8 @@
 # Reylo's engine as a WebAssembly component (`wasm32-wasip2`), which the docs site's playground
 # runs for Postgres: the native program (engine/native) behind two exports, `call` and `serve`, run
-# through jco's preview2-shim, whose WASI sockets would open the engine's own connections. The
-# playground calls only `call` and answers the engine's needs itself.
+# through jco's preview2-shim, whose WASI sockets would open the engine's own connections, and a
+# third, `rust`, which prints an analysis's Rust types as the docs show them (rust/reylo-build). The
+# playground calls `call` and `rust`, and answers the engine's needs itself.
 #
 # A workspace of its own, so that its release profile (small code, no LTO) reaches no native build.
 # Build it with engine/build.sh.
@@ -14,7 +15,7 @@ name = "reylo-engine-wasip2"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Reylo's engine as a WebAssembly component per database: the native program's requests, answered by the exports `call` and `serve`, over connections it opens itself through WASI sockets."
+description = "Reylo's engine as a WebAssembly component per database: the native program's requests, answered by the exports `call` and `serve`, over connections it opens itself through WASI sockets, and an analysis's Rust types, by the export `rust`."
 
 [lib]
 crate-type = ["cdylib"]
@@ -29,6 +30,7 @@ reylo-engine-build = { path = "../build-support" }
 
 [dependencies]
 reylo-engine = { path = "../native", default-features = false }
+reylo-build = { path = "../../rust/reylo-build", default-features = false, features = ["shown"] }
 tokio = { version = "1.51", features = ["rt", "time", "net"] }
 serde_json = "1"
 wit-bindgen = "0.63"
