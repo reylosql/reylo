@@ -14,4 +14,6 @@ repeated_agree.sql: many (c: int) -> { id: bigint }
 repeated_cast.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
 repeated_variable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
 repeated_variable_nullable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)?) -> { id: int }
+repeated_widths.sql: one (x: bigint(-2147483648..2147483647)) -> { wide: bigint?, next: bigint? }
+repeated_widths_reversed.sql: one (x: int) -> { next: int?, wide: bigint? }
 top_param.sql: many (n: bigint) -> { id: int }

@@ -1,10 +1,12 @@
 //! A parameter written more than once. Each use is typed as a parameter written once is: by its
 //! cast where it has one, and otherwise by the database. The parameter takes the narrowest of its
-//! uses' types, the one whose values every other use takes (a `varchar(10)` beside `text`), and
-//! null only where every use takes null, so the value it is given fits every use. Where two uses'
-//! types each hold values the other doesn't, no type fits both, and the statement is refused at
-//! the later one, with the cast that makes them agree. No union is made of the types, and the
-//! statement is not rewritten. A repeated `:name`
+//! uses' types, the one whose values every other use takes (a `varchar(10)` beside `varchar(50)`),
+//! and null only where every use takes null, so the value it is given fits every use. It is bound
+//! once, as the type the database reads the statement with, so the narrowest type is that type
+//! with tighter limits, never another. Where two uses' types each hold values the other doesn't,
+//! no type fits both, and the statement is refused at the later one, with the cast that makes them
+//! agree; so it is where the narrowest is another type than the one bound. No union is made of the
+//! types, and the statement is not rewritten. A repeated `:name`
 //! expands only in its own text, to the database's form at each use: `$1` twice on Postgres and
 //! `@p_1` twice on SQL Server, which bind it once, and `?` at each use on MySQL and SQLite, which
 //! bind the value at each ([`crate::lex::Rewritten::order`]).
@@ -215,25 +217,23 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error.
         let narrowest = typed.iter().find(|(_, p)| typed.iter().all(|(_, other)| within(&p.ty, &other.ty)));
-        let Some((_, narrowest)) = narrowest else {
+        let Some((nk, narrowest)) = narrowest else {
             let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !within(&typed[i].1.ty, &typed[j].1.ty) && !within(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
             let at = if i == 0 { "its first use" } else { "an earlier use" };
-            // A cast to one of the types makes the uses agree where their names tell them apart;
-            // two types of one kind and name differ in what the name leaves out, as a pattern,
-            // which a cast may not carry. Reading the value once in a `with` makes them one use
-            // either way.
-            let with = "select it once in a with and read it from there";
-            let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().collect();
-            let fix = match labels.as_slice() {
-                [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
-                [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
-                _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&there.kind) => format!("cast each use to one type, or {with}"),
-                _ => with.to_string(),
-            };
-            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {fix}.", ty.short(), there.short()), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {}.", ty.short(), there.short(), fix(written, ty, there)), p.start, p.end - p.start, CODE));
+            continue;
+        };
+        // The parameter is bound once, as the type the database reads the statement with, and a
+        // client that binds by type names it (sqlx's argument types, SQL Server's declaration),
+        // which can change what the statement does and returns. So it is that type, limited to
+        // the narrowest's values.
+        let Some(ty) = bound_as(&narrowest.ty, &param.ty) else {
+            let p = &lexed.placeholders[*nk];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), param.ty.short(), fix(written, &narrowest.ty, &param.ty)), p.start, p.end - p.start, CODE));
             continue;
         };
         // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
@@ -257,7 +257,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         // The narrowest use's parameter, with what any use adds: the comment of a column it is
         // written to, and the cast.
-        let mut taken = narrowest.clone();
+        let mut taken = Param { ty, ..narrowest.clone() };
         taken.nullable = typed.iter().all(|(_, p)| p.nullable);
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());
@@ -287,6 +287,41 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         Typing::Shared(_) => whole.diagnostics.clone(),
     };
     Analysis { params, diagnostics, ..whole }
+}
+
+/// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
+/// a type within it: `narrowest` itself where it is `bound` or the database leaves the parameter
+/// untyped, else text under `bound`'s name, or `bound`'s integer within `narrowest`'s range. A
+/// type of another kind than `bound`'s, as an enum beside text, has no such form.
+fn bound_as(narrowest: &Type, bound: &Type) -> Option<Type> {
+    if bound.is_unknown() || (std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label) {
+        return Some(narrowest.clone());
+    }
+    match (&narrowest.kind, &bound.kind) {
+        (Kind::Text(_), Kind::Text(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
+        (Kind::Integer(n), Kind::Integer(b)) => {
+            let (lo, hi) = integer_range(n, true)?;
+            let bounds = crate::types::Bounds { min: Some(lo.to_string()), max: Some(hi.to_string()), ..Default::default() };
+            let kind = Kind::Integer(IntegerType { bounds, multiple_of: n.multiple_of.clone().or_else(|| b.multiple_of.clone()), ..b.clone() });
+            Some(Type { kind, ..bound.clone() })
+        }
+        _ => None,
+    }
+}
+
+/// What makes two uses typed `ty` and `there` agree. A cast to one of the types does where their
+/// names tell them apart; two types of one kind and name differ in what the name leaves out, as a
+/// pattern, which a cast may not carry. Reading the value once in a `with` makes them one use
+/// either way.
+fn fix(written: &str, ty: &Type, there: &Type) -> String {
+    let with = "select it once in a with and read it from there";
+    let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().collect();
+    match labels.as_slice() {
+        [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
+        [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
+        _ if std::mem::discriminant(&ty.kind) != std::mem::discriminant(&there.kind) => format!("cast each use to one type, or {with}"),
+        _ => with.to_string(),
+    }
 }
 
 /// Each parameter written more than once, with its uses' indexes in [`Lexed::placeholders`].
@@ -435,6 +470,14 @@ mod tests {
         assert!(within(&action, &mood) && !within(&mood, &action));
         let slug = Type::from(Kind::Text(TextType { pattern: Some("^[a-z]+$".into()), ..TextType::default() }));
         assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
+        // Bound as the statement binds it, with the narrowest's values.
+        let labeled = |t: Type, l: &str| Type { label: Some(l.into()), ..t };
+        assert_eq!(bound_as(&labeled(text(Some(20)), "varchar"), &labeled(text(None), "text")), Some(labeled(text(Some(20)), "text")));
+        let wide = bound_as(&labeled(int(32), "int4"), &labeled(int(64), "int8")).unwrap();
+        assert_eq!(wide.label.as_deref(), Some("int8"));
+        assert!(matches!(&wide.kind, Kind::Integer(i) if i.bits == 64 && i.bounds.min.as_deref() == Some("-2147483648") && i.bounds.max.as_deref() == Some("2147483647")));
+        assert_eq!(bound_as(&mood, &labeled(text(None), "text")), None);
+        assert_eq!(bound_as(&mood, &Type::unknown()), Some(mood.clone()));
         assert!(!within(&int(32), &text(None)) && !within(&text(None), &int(32)));
         assert!(within(&int(32), &Type::unknown()) && !within(&Type::unknown(), &int(32)));
     }
