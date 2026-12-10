@@ -456,9 +456,9 @@ On SQLite, Drizzle decodes booleans, timestamps and JSON in JavaScript over plai
 | `text({ mode: "json" }).$type<…>()` | `string \| null` | SQLite has no JSON column type; call `JSON.parse()` in TypeScript |
 | `text({ enum: [...] })` | `string` | SQLite `CHECK` constraints do not narrow column types |
 | `blob({ mode: "bigint" })` | `Uint8Array \| null` | Drizzle stores decimal text in a `BLOB`, so Reylo returns raw bytes |
-| `numeric({ mode: "bigint" })` | `number \| string` | Declare `bigint` on a non-`STRICT` table to infer `bigint`, exact past 2^53; otherwise a stored integer past 2^53 makes `.run()` throw an error naming the column |
+| `numeric({ mode: "bigint" })` | `number \| string` | Declare `bigint` on a non-`STRICT` table to infer `bigint`, exact past 2^53 on [most drivers](/docs/sqlite#drivers) (libSQL needs `intMode: "bigint"`); otherwise a stored integer past 2^53 makes `.run()` throw an error naming the column. On D1 and Durable Objects, select `cast(amount as text)` |
 | `numeric()`, `numeric({ mode: "number" })` | `number \| string` | SQLite has no decimal type (`NUMERIC` stores `"12.50"` as `12.5`). Store exact amounts as integers of the smallest unit ([Decimals](/docs/sqlite#decimals)) |
-| `blob()`, `blob({ mode: "json" })` | `Uint8Array \| null` | Drizzle stores JSON text bytes in a `BLOB`. Select `cast(settings as text)` for a `string`, then call `JSON.parse()` in TypeScript |
+| `blob({ mode: "json" })`, and `blob()` from Drizzle 1.0 | `Uint8Array \| null` | Drizzle stores JSON text bytes in a `BLOB`. Select `cast(settings as text)` for a `string`, then call `JSON.parse()` in TypeScript |
 
 When you change declared column types or add defaults in SQLite, Reylo Migrate writes the table-rebuild migration automatically.
 
