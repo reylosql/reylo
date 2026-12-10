@@ -249,8 +249,15 @@ func inputs(args []string) ([]*dir, error) {
 			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules" {
 				return filepath.SkipDir
 			}
-			if abs, err := filepath.Abs(p); err == nil && proj.isReyloDir(abs) {
-				return filepath.SkipDir
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return err
+			}
+			if home, err := proj.isReyloDir(abs); err != nil || home {
+				if err == nil {
+					err = filepath.SkipDir
+				}
+				return err
 			}
 			return add(p)
 		})

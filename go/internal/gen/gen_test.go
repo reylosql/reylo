@@ -226,9 +226,9 @@ func TestReyloDirectory(t *testing.T) {
 	t.Setenv("REYLO_CONFIG", "")
 	ran := 0
 	for _, c := range spec.Cases {
-		// The cases of the Reylo directory: the trees whose project a manifest or a project file names.
+		// The cases of the Reylo directory: those that read a tree holding a reylo directory.
 		top, _, _ := strings.Cut(c.Paths[0], "/")
-		if !slices.Contains([]string{"home", "custom", "loose", "spaced", "bom", "blank"}, top) || strings.ContainsAny(strings.Join(c.Paths, ""), "*?[") {
+		if strings.ContainsAny(strings.Join(c.Paths, ""), "*?[") || !slices.ContainsFunc(spec.Tree, func(f string) bool { return strings.HasPrefix(f, top+"/") && strings.Contains(f, "/reylo/") }) {
 			continue
 		}
 		ran++
@@ -252,36 +252,8 @@ func TestReyloDirectory(t *testing.T) {
 			t.Errorf("%s: read %v, want %v", c.Case, got, c.Files)
 		}
 	}
-	if ran < 7 {
+	if ran < 9 {
 		t.Errorf("ran %d of the Reylo directory's cases", ran)
-	}
-}
-
-// TestDirKey reads the project file's dir as YAML reads a scalar, and names none where YAML gives null.
-func TestDirKey(t *testing.T) {
-	for text, want := range map[string]string{
-		"dir: db\n":                   "db",
-		"dir: db # a comment\n":       "db",
-		"dir: a#b\n":                  "a#b",
-		"dir : db\r\n":                "db",
-		"\"dir\": 'my db' # quoted\n": "my db",
-		"dir: \"\"\n":                 "",
-		"js:\n  dir: x\ndir: db\n":    "db",
-		"\ufeffdir: db\n":             "db",
-		"dir: ~\n":                    "<none>",
-		"dir: null\n":                 "<none>",
-		"dir:\n":                      "<none>",
-		"dir: # nothing\n":            "<none>",
-		"dirs: x\n":                   "<none>",
-		"direct_url: postgres://x\n":  "<none>",
-	} {
-		got, ok := dirKey(text)
-		if !ok {
-			got = "<none>"
-		}
-		if got != want {
-			t.Errorf("dirKey(%q) = %q, want %q", text, got, want)
-		}
 	}
 }
 

@@ -1,11 +1,13 @@
 package gen
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"strings"
+
+	"github.com/reylosql/reylo/go/internal/engine"
 )
 
 // manifests are the files that make a directory a package's, a JavaScript package's or a Rust
@@ -22,10 +24,13 @@ type projects struct {
 	config string            // REYLO_CONFIG, from the working directory
 	stops  []string          // the home directory, as written and with its links resolved
 	of     map[string]string // a project file or package directory, and its Reylo directory ("" for none)
+	// dir reads a project file's text as the engine does: its dir, nil where it names none, and
+	// whether the file is one the engine reads.
+	dir func(text string) (*string, bool, error)
 }
 
 func newProjects() *projects {
-	p := &projects{of: map[string]string{}}
+	p := &projects{of: map[string]string{}, dir: engineDir}
 	if c := os.Getenv("REYLO_CONFIG"); c != "" {
 		p.config, _ = filepath.Abs(c)
 	}
@@ -106,7 +111,7 @@ func (p *projects) find(from string) string {
 // isReyloDir says whether dir, an absolute path, is the Reylo directory of its parent's project. A
 // directory is a project's only where a project file or a manifest names one, so a folder named
 // reylo in a tree with neither is read.
-func (p *projects) isReyloDir(dir string) bool {
+func (p *projects) isReyloDir(dir string) (bool, error) {
 	parent := filepath.Dir(dir)
 	file := p.find(parent)
 	key := file
@@ -114,69 +119,62 @@ func (p *projects) isReyloDir(dir string) bool {
 		key = p.packageDir(parent)
 	}
 	if key == "" {
-		return false
+		return false, nil
 	}
 	home, ok := p.of[key]
 	if !ok {
-		home = p.reyloDir(file, parent)
+		var err error
+		if home, err = p.reyloDir(file, parent); err != nil {
+			return false, err
+		}
 		p.of[key] = home
 	}
-	return home == dir
+	return home == dir, nil
 }
 
 // reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
 // beside the project file, else the package's manifest, named by the file's dir, else reylo. A
-// project file that can't be read, or one beside another of the other name, names none.
-func (p *projects) reyloDir(file, from string) string {
+// project file the engine doesn't read, one that can't be read, or one beside another of the other
+// name, names none, as its project then has no files of its own to leave out.
+func (p *projects) reyloDir(file, from string) (string, error) {
 	root, name := p.packageDir(from), "reylo"
 	if file != "" {
 		root = filepath.Dir(file)
 		if p.config == "" && exists(filepath.Join(root, projectFiles[0])) && exists(filepath.Join(root, projectFiles[1])) {
-			return ""
+			return "", nil
 		}
 		text, err := os.ReadFile(file)
 		if err != nil {
-			return ""
+			return "", nil
 		}
-		if d, ok := dirKey(string(text)); ok {
-			name = d
+		dir, read, err := p.dir(string(text))
+		if err != nil || !read {
+			return "", err
+		}
+		if dir != nil {
+			name = *dir
 		}
 	}
 	if filepath.IsAbs(name) {
-		return filepath.Clean(name)
+		return filepath.Clean(name), nil
 	}
-	return filepath.Join(root, name)
+	return filepath.Join(root, name), nil
 }
 
-// dirLine is a top-level dir key and what follows its colon.
-var dirLine = regexp.MustCompile(`^(?:dir|"dir"|'dir')[ \t]*:(?:[ \t]+(.*))?$`)
-
-// dirKey is the project file's top-level dir, read as YAML reads a plain or quoted scalar, and whether
-// it names one: a dir that is absent, or null, names none, so the directory is reylo.
-func dirKey(text string) (string, bool) {
-	for _, line := range strings.Split(strings.TrimPrefix(text, "\ufeff"), "\n") {
-		m := dirLine.FindStringSubmatch(strings.TrimSuffix(line, "\r"))
-		if m == nil {
-			continue
-		}
-		v := strings.TrimSpace(m[1])
-		if v != "" && (v[0] == '"' || v[0] == '\'') {
-			if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
-				return v[1 : end+1], true
-			}
-		}
-		// A comment starts at a # with a blank before it, or at the value's start.
-		for i := 0; i < len(v); i++ {
-			if v[i] == '#' && (i == 0 || v[i-1] == ' ' || v[i-1] == '\t') {
-				v = strings.TrimSpace(v[:i])
-				break
-			}
-		}
-		switch v {
-		case "", "~", "null", "Null", "NULL":
-			return "", false
-		}
-		return v, true
+// engineDir reads a project file's dir through the engine's config request.
+func engineDir(text string) (*string, bool, error) {
+	out, err := engine.Call("sqlite", map[string]string{"op": "config", "text": text})
+	if err != nil {
+		return nil, false, err
 	}
-	return "", false
+	var answer struct {
+		Status string `json:"status"`
+		Config struct {
+			Dir *string `json:"dir"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(out, &answer); err != nil {
+		return nil, false, fmt.Errorf("reading the engine's answer to a project file: %w", err)
+	}
+	return answer.Config.Dir, answer.Status == "config", nil
 }
