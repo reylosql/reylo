@@ -79,3 +79,24 @@ test("a Postgres module with an array column and no hold of its dimensions is re
   // Nor does an array a later column of its name hides.
   definePostgresQuery({ ...def, columns: [["tags", "text[]"], ["tags", "text"]] } as never);
 });
+
+test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {
+  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
+  const doc = { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { n: { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } }, required: ["n"], additionalProperties: false } } as EngineType;
+  const emit = async (dialect: ModuleInput["dialect"], codecs: object) => (await engine(dialect)).emit({ ...template, dialect, codecs, analysis: { ...template.analysis, columns: [{ name: "doc", type: doc }], params: [] } as ModuleInput["analysis"] });
+  const plain = await emit("postgres", {});
+  assert.match(plain.code, /nonFinite: \[\{"keys":\[\["n","decimal"\]\]\}\], jsonNumbers/);
+  assert.deepEqual([plain.coded, plain.libraries], [false, []]);
+  const coded = await emit("postgres", { decimal: "decimal.js" });
+  assert.match(coded.code, /nonFinite: \[\{"keys":\[\["n","decimal:decimal\.js"\]\]\}\]/);
+  assert.deepEqual([coded.coded, coded.libraries], [true, ["decimal.js"]]);
+  assert.match(coded.code, /libraries: \{ decimal: ReyloDecimal \}, codecRuntime/);
+  // A document that is a lone number, alone or as a jsonb[]'s element, is that JSON number: nothing to read.
+  const lone = { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } } as EngineType;
+  for (const type of [lone, array(lone)]) {
+    const emitted = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns: [{ name: "doc", type }], params: [] } as ModuleInput["analysis"] });
+    assert.doesNotMatch(emitted.code, /nonFinite: \[/);
+  }
+  // A SQLite decimal is a number, inside a document too.
+  assert.doesNotMatch((await emit("sqlite", { decimal: "decimal.js" })).code, /nonFinite: \[/);
+});

@@ -28,7 +28,7 @@
 // those oids are arrays, cached in a WeakMap keyed by the app's object. A row value the module knows
 // the fields of has the kind of its column whatever its oid: `record` is one oid for every shape of
 // row, and a built-in catalog table's row type is below 10000 too.
-import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
+import { civilFromDays, coerce, coercePostgres, DecodeError, describe, elementKind, holdsArray, holdsJsonArray, holdsRareKind, instantOfDate, isLevel, isRareKind, isRowKind, ParameterError, rowFields, rowKind, rowLabel, postgresInterval, postgresTypesFor, postgresYear, readsExactJson, scalarKind, textDecoder, utf8, wholeArrayKind, withFraction, stale, type withinDimensions, type Columns, type Decoder, type JsonElements, type Kind } from "./values.ts";
 import { bareName, holdsWholeArrays, type EngineType } from "./engine-type.ts";
 import { lastOfEach, namesInResult, rowOf, type RowBuilder } from "./row.ts";
 import { arrayLiteral, asByteaHex, driversOf, EFFECT_SQL, knexDriver, takeSignal, isJsonValue, isTime, jsonElements, takesFloat, jsonText, postgresText, vectorParameter, type AbortSignal, type AnyClient as Client, type Bound, type EffectSql, type Marks, type QueryModule, type Runtime, type DriverClient } from "./execute.ts";
@@ -81,12 +81,15 @@ function builtin(oid: number): { kind: Kind; delim: string } | undefined {
 }
 
 const builtinDecoders = new Map<number, Decoder>();
-function builtinDecoder(oid: number): Decoder | undefined {
-  let d = builtinDecoders.get(oid);
+const exactDecoders = new Map<number, Decoder>();
+/** A built-in type's decoder by its oid; `exact`, whether JSON is read with its numbers' texts (`exactJson`). */
+function builtinDecoder(oid: number, exact = false): Decoder | undefined {
+  const cache = exact ? exactDecoders : builtinDecoders;
+  let d = cache.get(oid);
   if (d === undefined) {
     const b = builtin(oid);
     if (!b) return undefined;
-    builtinDecoders.set(oid, (d = textDecoder(b.kind, b.delim)));
+    cache.set(oid, (d = textDecoder(b.kind, b.delim, exact)));
   }
   return d;
 }
@@ -197,7 +200,7 @@ export function installPostgresCatalog(c: typeof postgresCatalog): void {
  * oid: on a database whose columns differ from the ones the query was built against (in another
  * order, or one a migration added of the same type), it would decode another column's values.
  */
-async function fieldDecoders(fields: Field[], columns: Columns | undefined, key: object, load: Load, rename?: (name: string) => string, named = true): Promise<Decoder[]> {
+async function fieldDecoders(fields: Field[], columns: Columns | undefined, key: object, load: Load, rename?: (name: string) => string, named = true, exact = false): Promise<Decoder[]> {
   const declared = declaredColumn(fields, columns, rename, named);
   const created = fields.map((f, i) => [f, i] as const).filter(([f]) => f.oid >= FIRST_USER_OID);
   const known = learnedOf(key);
@@ -209,11 +212,11 @@ async function fieldDecoders(fields: Field[], columns: Columns | undefined, key:
   const kinds = await liveKindsOf(declared.map((c) => c?.[1]), key, load, fields.map((f) => f.oid));
   return fields.map((f, i) => {
     const column = declared[i];
-    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2]);
-    const b = builtinDecoder(f.oid);
+    if (column && (byModule(column[1]) || (f.oid >= FIRST_USER_OID && !known.has(f.oid)))) return textDecoder(kinds[i]!, column[2], exact);
+    const b = builtinDecoder(f.oid, exact);
     if (b) return b;
     const k = known.get(f.oid) ?? { kind: "text", delim: "," };
-    return textDecoder(k.kind, k.delim);
+    return textDecoder(k.kind, k.delim, exact);
   });
 }
 
@@ -419,8 +422,8 @@ class Pending {
 /** A value pg read in the binary format, which pg 8.23 cannot read (it corrupts an int8). */
 const BINARY = Symbol("binary");
 
-/** The decoder table for one query on a pg-family client, which never falls back to the client's own parsers. */
-function pgTypes(key: object) {
+/** The decoder table for one query on a pg-family client, which never falls back to the client's own parsers; `exact`, whether it reads JSON with its numbers' texts. */
+function pgTypes(key: object, exact = false) {
   const known = learnedOf(key);
   let binary = false;
   let pending = false;
@@ -430,10 +433,10 @@ function pgTypes(key: object) {
         binary = true;
         return () => BINARY;
       }
-      const b = builtinDecoder(oid);
+      const b = builtinDecoder(oid, exact);
       if (b) return b;
       const k = known.get(oid);
-      if (k) return textDecoder(k.kind, k.delim);
+      if (k) return textDecoder(k.kind, k.delim, exact);
       pending = true;
       return (text) => new Pending(oid, text);
     },
@@ -462,8 +465,8 @@ type PgResult = { rows: Record<string, unknown>[]; fields?: { name: string; data
  * Runs the query with Reylo's table through `run`, then decodes the values of the types the
  * database created that Reylo met for the first time, by the module's columns or the catalog.
  */
-async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, columns: Columns | undefined, load: Load): Promise<unknown[]> {
-  const types = pgTypes(key);
+async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, columns: Columns | undefined, load: Load, exact = false): Promise<unknown[]> {
+  const types = pgTypes(key, exact);
   const result = await run(types.table);
   const rows = Array.isArray(result) ? (result as Record<string, unknown>[]) : result.rows;
   if (types.sawBinary()) throw refuseBinary();
@@ -486,7 +489,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
     if (moduleColumns?.length) {
       // A row value's named row types in their live order (`liveKindsOf`).
       const kinds = rows.length ? await liveKindsOf(moduleColumns.map(([, kind]) => kind), key, load) : [];
-      const decoders = moduleColumns.map(([name, kind, delim], i) => [name, textDecoder(kinds[i] ?? kind, delim)] as const);
+      const decoders = moduleColumns.map(([name, kind, delim], i) => [name, textDecoder(kinds[i] ?? kind, delim, exact)] as const);
       for (const row of rows) {
         for (const [name, decode] of decoders) {
           const v = row[name];
@@ -501,7 +504,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
     const byField = new Map<string, Decoder>();
     if (result.fields && !Array.isArray(result)) {
       const fields = result.fields.map((f) => ({ name: f.name, oid: f.dataTypeID }));
-      const decoders = await fieldDecoders(fields, columns, key, load);
+      const decoders = await fieldDecoders(fields, columns, key, load, undefined, true, exact);
       fields.forEach((f, i) => byField.set(f.name, decoders[i]!));
     } else {
       const known = learnedOf(key);
@@ -515,7 +518,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
           if (!(v instanceof Pending) || byField.has(name)) continue;
           const k = known.get(v.oid);
           const column = byName.get(name);
-          byField.set(name, k ? textDecoder(k.kind, k.delim) : column ? textDecoder(column[1], column[2]) : textDecoder("text"));
+          byField.set(name, k ? textDecoder(k.kind, k.delim, exact) : column ? textDecoder(column[1], column[2], exact) : textDecoder("text"));
         }
       }
     }
@@ -524,7 +527,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
     for (const row of rows) {
       for (const name in row) {
         const v = row[name];
-        if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim))(v.text);
+        if (v instanceof Pending) row[name] = (byField.get(name) ?? textDecoder(known.get(v.oid)?.kind ?? "text", known.get(v.oid)?.delim, exact))(v.text);
       }
     }
     return rows;
@@ -538,7 +541,7 @@ async function pgFamily(key: object, run: (types: object) => Promise<PgResult>, 
  * server's text, by position: each decoded by Reylo's table, as on pg, under the module's names
  * where the result is still its columns (`namesInResult`), else under the result's.
  */
-async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { dialect: "postgres" }>, text: string, values: (string | null)[], columns: Columns | undefined): Promise<unknown[]> {
+async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { dialect: "postgres" }>, text: string, values: (string | null)[], columns: Columns | undefined, exact: boolean): Promise<unknown[]> {
   const load: Load = async (sql) => (await effect.text(sql, [])).values as (string | null)[][];
   return pgFamily(
     effect.key,
@@ -554,6 +557,7 @@ async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { di
     },
     columns,
     load,
+    exact,
   );
 }
 
@@ -567,7 +571,7 @@ const isNeonFunction = (c: AnyClient) => typeof c === "function" && typeof (c as
  * Runs a Postgres statement on pg's Client, PoolClient or Pool, or Neon's or @vercel/postgres's,
  * with Reylo's decoder table. pg's native client and a client set up to read binary are refused.
  */
-async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined): Promise<unknown[]> {
+async function queryPg(c: AnyClient, text: string, values: unknown[], columns: Columns | undefined, exact: boolean): Promise<unknown[]> {
   if (isPgNative(c)) throw refusePgNative();
   // pg's Pool, Neon's and @vercel/postgres's: query() checks a client out of the pool, and the
   // table goes with the query, so a `connect` listener's parsers do not apply either.
@@ -575,14 +579,14 @@ async function queryPg(c: AnyClient, text: string, values: unknown[], columns: C
   // for a binary parser, a write would have committed before its error.
   if (typeof c.getTypeParser === "function" ? c.binary : c.options?.binary) throw refuseBinary();
   const load: Load = async (sql) => (await c.query({ text: sql, rowMode: "array", types: asText })).rows;
-  return pgFamily(c, (types) => c.query({ text, values, types }), columns, load);
+  return pgFamily(c, (types) => c.query({ text, values, types }), columns, load, exact);
 }
 
 // pg-promise sends a { text, values, types } object to pg as it is, on the database, a task or a
 // transaction. Its `receive` event runs on every result, Reylo's too, and may rewrite the rows: on
 // the database Reylo reads it from the options and refuses; a task exposes no options, so a
 // receive that renamed the columns is caught by the rows' keys.
-async function pgPromise(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined): Promise<unknown[]> {
+async function pgPromise(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined, exact: boolean): Promise<unknown[]> {
   if (typeof db.$config?.options?.receive === "function") throw refuseReceive();
   if (db.$config?.options?.pgNative === true) throw refusePgNative();
   const run = (query: object) => (typeof db.result === "function" ? db.result(query) : db.query(query));
@@ -591,7 +595,7 @@ async function pgPromise(db: AnyClient, text: string, values: unknown[], columns
     return Array.isArray(r) ? r : r.rows;
   };
   // A task's or transaction's connection is not reachable, so what Reylo learns is kept per object.
-  const rows = await pgFamily(db, (types) => run({ text, values, types }), columns, load);
+  const rows = await pgFamily(db, (types) => run({ text, values, types }), columns, load, exact);
   const first = rows[0] as Record<string, unknown> | undefined;
   if (first && columns && columns.length && !columns.every(([name]) => Object.prototype.hasOwnProperty.call(first, name))) throw refuseReceive();
   return rows;
@@ -601,9 +605,9 @@ const refuseReceive = () =>
   new TypeError(`Reylo cannot run on this pg-promise database: its receive event rewrites every result, Reylo's rows too, so they would not have the types the query declares. Run Reylo's queries on a database initialized without receive (pgp({ ... }) with no receive), or on its pool (db.$pool).`);
 
 /** Neon's neon() before 1.0, a function called with (text, params, options), whose options take `types` (0.9 too, undocumented). */
-export function neonCallable(c: AnyClient & ((...args: unknown[]) => Promise<any>), text: string, values: unknown[], columns: Columns | undefined, signal?: AbortSignal): Promise<unknown[]> {
+export function neonCallable(c: AnyClient & ((...args: unknown[]) => Promise<any>), text: string, values: unknown[], columns: Columns | undefined, signal?: AbortSignal, exact = false): Promise<unknown[]> {
   const load: Load = async (sql) => (await c(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
-  return pgFamily(c, (types) => c(text, values, { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), columns, load);
+  return pgFamily(c, (types) => c(text, values, { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), columns, load, exact);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -615,6 +619,8 @@ const isPglite = (c: AnyClient) => typeof c.query === "function" && typeof c.exe
 const pgliteOids = new Map<string, Set<number>>();
 /** The parsers each statement's oids name, built once for each set of them. */
 const pgliteParsers = new WeakMap<Set<number>, Record<number, Decoder>>();
+/** The same, for a query that reads its JSON with its numbers' texts, whose text another module may share. */
+const pgliteExactParsers = new WeakMap<Set<number>, Record<number, Decoder>>();
 /** json[] and jsonb[], which every PGlite statement names. */
 const JSON_ARRAY_OIDS = [199, 3807];
 const PGLITE_STATEMENTS = 2000;
@@ -645,7 +651,7 @@ function hexOnToString(v: unknown): unknown {
  */
 const PGLITE_JSON_ELEMENTS: JsonElements = "text";
 
-async function pglite(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined): Promise<unknown[]> {
+async function pglite(db: AnyClient, text: string, values: unknown[], columns: Columns | undefined, exact: boolean): Promise<unknown[]> {
   // A statement met for the first time names every built-in type Reylo decodes, and every oid the
   // instance has a parser for (its arrays, and the app's); a later one names those its results had,
   // and json[] and jsonb[] always, whose elements the instance's parser would decode itself, leaving
@@ -653,12 +659,13 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
   // transaction has no table to read.
   let named = pgliteOids.get(text);
   builtinOids ??= [...Object.keys(SCALAR_OIDS).map(Number), ...ARRAY_OIDS.keys()];
-  let parsers = named && pgliteParsers.get(named);
+  const cache = exact ? pgliteExactParsers : pgliteParsers;
+  let parsers = named && cache.get(named);
   if (parsers === undefined) {
     const oids = named ? new Set([...named, ...JSON_ARRAY_OIDS]) : new Set([...builtinOids, ...Object.keys(db.parsers ?? {}).map(Number)]);
     parsers = {};
-    for (const oid of oids) parsers[oid] = builtinDecoder(oid) ?? keepText;
-    if (named) pgliteParsers.set(named, parsers);
+    for (const oid of oids) parsers[oid] = builtinDecoder(oid, exact) ?? keepText;
+    if (named) cache.set(named, parsers);
   }
   const result = await db.query(text, values.map(hexOnToString), { rowMode: "object", parsers });
   const rows: Record<string, unknown>[] = result.rows;
@@ -672,14 +679,14 @@ async function pglite(db: AnyClient, text: string, values: unknown[], columns: C
   const after = fields.map((f, i) => [f, i] as const).filter(([f, i]) => last.get(f.name) === i && (f.oid >= FIRST_USER_OID || !(f.oid in parsers) || (paired[i] !== undefined && isRowKind(paired[i]![1]))));
   if (after.length) {
     const load: Load = async (sql) => (await db.query(sql, [], { rowMode: "array", parsers: { 25: keepText } })).rows;
-    const decoders = await fieldDecoders(fields, columns, db, load);
+    const decoders = await fieldDecoders(fields, columns, db, load, undefined, true, exact);
     const kinds = fields.map((f, i) => paired[i]?.[1] ?? builtin(f.oid)?.kind ?? learnedOf(db).get(f.oid)?.kind ?? "text");
     readingRetyped(changed, () => {
       for (const [f, i] of after) {
         const decode = decoders[i]!;
         for (const row of rows) {
           const v = row[f.name];
-          if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined);
+          if (v !== null && v !== undefined) row[f.name] = typeof v === "string" ? decode(v) : coercePostgres(kinds[i]!, v, f.name, ",", Array.isArray(v) && holdsJsonArray(kinds[i]!) ? PGLITE_JSON_ELEMENTS : undefined, exact);
         }
       }
     });
@@ -704,7 +711,7 @@ const takesOwnParsers = (q: AnyClient) => typeof q.parsers === "function" && typ
 /** A postgres.js 4.2 query's rows, each value the server's text: every column's parser is Reylo's, which keeps it, and one function for every query, which postgres.js keeps its compiled row reader for. */
 const textRows = (q: AnyClient): Promise<(string | null)[][] & { columns?: { name: string; type: number }[] | null }> => q.values().parsers(() => keepText).transform(false);
 
-export async function postgresJs(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row?: RowBuilder, take?: (readOnly: boolean) => AbortSignal | undefined): Promise<unknown[]> {
+export async function postgresJs(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row?: RowBuilder, take?: (readOnly: boolean) => AbortSignal | undefined, exact = false): Promise<unknown[]> {
   // Prepared, as postgres.js prepares its own queries: its unsafe() prepares nothing by default,
   // so every run with a parameter took two round trips (Parse and Describe, then Bind and Execute)
   // where a statement prepared on the connection takes one. A client made with `prepare: false`,
@@ -725,7 +732,7 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   // give the server's names where the app's `transform.column` names them, so it keeps `.raw()`.
   if (columns !== undefined && takesOwnParsers(pending)) {
     const load: Load = async (sql) => await textRows(c.unsafe(sql));
-    return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true);
+    return await rawRows(await textRows(pending), columns, c, load, row, "Reylo cannot read this postgres.js client's rows: its query handed over no array of each value's text.", undefined, undefined, true, true, exact);
   }
   const raw = await pending.raw();
   // A row transform (`transform: { row }`) runs on `.raw()` rows too, and leaves them not an array of each value's bytes.
@@ -734,7 +741,7 @@ export async function postgresJs(c: AnyClient, text: string, params: unknown[], 
   // A `transform.column` renames the result's columns, and the module's names are matched under it.
   const rename = (c.options as { transform?: { column?: { from?: unknown } } } | undefined)?.transform?.column?.from;
   // A transaction or reserved connection keeps no options, so its renaming, if any, is out of reach.
-  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined, false, c.options !== undefined);
+  return await rawRows(raw, columns, c, load, row, transformed, undefined, typeof rename === "function" ? (rename as (name: string) => string) : undefined, false, c.options !== undefined, exact);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -753,7 +760,7 @@ const isDrizzleHttp = (c: AnyClient) => isDrizzleClass(c, "NeonHttpClient", "Htt
 const refuseDrizzleHttp = () =>
   new TypeError("Reylo cannot read the results of Drizzle's HTTP clients (neon-http, http and aurora), which name no column's type. Pass Drizzle's Pool or a Connection, from neon-ws for Neon.");
 
-async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row?: RowBuilder, take?: (readOnly: boolean) => AbortSignal | undefined): Promise<unknown[]> {
+async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row?: RowBuilder, take?: (readOnly: boolean) => AbortSignal | undefined, exact = false): Promise<unknown[]> {
   // Unnamed, so the server sends every column as text: only a statement the app named takes binary columns on its later runs.
   // The driver cancels a query on its signal, on a pooled connection alone (one from connect() would refuse it), and rejects at once, before the cancel lands: so only a statement that writes nothing (`readOnly`) takes it.
   const signal = c.isPooled !== false ? take?.(true) : undefined;
@@ -762,7 +769,7 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
   if (!Array.isArray(result?.rows) || !Array.isArray(described)) throw new TypeError("Reylo cannot read this client's results: its query() in buffer mode named no column's type.");
   const raw = Object.assign(result.rows as unknown[], { columns: described.map((f) => ({ name: f.name, type: f.oid })) });
   const load: Load = async (sql) => ((await c.query(sql, [], { mode: "buffer" })).rows as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
-  return await rawRows(raw, columns, c, load, row, "Reylo cannot read this client's rows: its query() in buffer mode handed over no array of each value's bytes.");
+  return await rawRows(raw, columns, c, load, row, "Reylo cannot read this client's rows: its query() in buffer mode handed over no array of each value's bytes.", undefined, undefined, false, true, exact);
 }
 
 /**
@@ -771,14 +778,14 @@ async function drizzlePostgres(c: AnyClient, text: string, params: unknown[], co
  * (postgres.js's from 4.2): each value by its column's decoder, the text the server wrote, or for
  * the columns `binary` names their binary form, which Reylo writes as that text first.
  */
-async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false, named = true): Promise<unknown[]> {
+async function rawRows(raw: unknown[] & { columns?: { name: string; type: number }[] | null }, columns: Columns | undefined, key: object, load: Load, row: RowBuilder | undefined, transformed: string, binary?: (oid: number) => boolean, rename?: (name: string) => string, text = false, named = true, exact = false): Promise<unknown[]> {
   const fields: Field[] = (raw.columns ?? []).map((f) => ({ name: f.name, oid: f.type }));
   const changed = retypedColumns(fields, columns, rename, named);
   if (!raw.length) return markRetyped([], changed);
   for (const r of raw) {
     if (!Array.isArray(r) || r.length !== fields.length || !r.every((v) => v === null || (text ? typeof v === "string" : v instanceof Uint8Array))) throw new TypeError(transformed);
   }
-  const decoders = await fieldDecoders(fields, columns, key, load, rename, named);
+  const decoders = await fieldDecoders(fields, columns, key, load, rename, named, exact);
   const read = fields.map((f, i): ((v: never) => unknown) => {
     const decode = decoders[i]!;
     if (text) return decode;
@@ -996,7 +1003,7 @@ function bunReadsRaw(): boolean {
  * reads, which a Date cannot hold. Undefined where Bun is older, or its client does not say whether
  * it prepares.
  */
-async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row: RowBuilder | undefined): Promise<unknown[] | undefined> {
+async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Columns | undefined, row: RowBuilder | undefined, exact = false): Promise<unknown[] | undefined> {
   const prepare = (c.options as { prepare?: unknown } | undefined)?.prepare;
   if (typeof prepare !== "boolean" || !bunReadsRaw()) return undefined;
   const pending = c.unsafe(text, params);
@@ -1008,7 +1015,7 @@ async function bunRaw(c: AnyClient, text: string, params: unknown[], columns: Co
   if (!Array.isArray(raw.columns)) throw new TypeError("Reylo cannot read this Bun.sql client's rows: its .raw() result describes no columns, which Bun 1.4.4 and later do.");
   const binary = prepare && params.length > 0 ? (oid: number) => BUN_BINARY.has(oid) : undefined;
   const load: Load = async (sql) => ((await c.unsafe(sql).raw()) as (BufferLike | null)[][]).map((r) => r.map((v) => (v === null ? null : textOf(v))));
-  return await rawRows(raw, columns, c, load, row, "Reylo cannot read this Bun.sql client's rows: they are not an array of each value's bytes.", binary);
+  return await rawRows(raw, columns, c, load, row, "Reylo cannot read this Bun.sql client's rows: they are not an array of each value's bytes.", binary, undefined, false, true, exact);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1209,7 +1216,7 @@ function slonikTag(c: AnyClient): SlonikTag {
 /** A template literal's strings for a tag: one empty string, frozen, with its raw form. */
 const EMPTY_TEMPLATE = Object.freeze(Object.assign([""], { raw: Object.freeze([""]) })) as unknown as TemplateStringsArray;
 
-export async function slonik(c: AnyClient, text: string, values: readonly unknown[], columns: Columns | undefined): Promise<unknown[]> {
+export async function slonik(c: AnyClient, text: string, values: readonly unknown[], columns: Columns | undefined, exact = false): Promise<unknown[]> {
   // An interceptor's transformRow or transformRowAsync renames the columns
   // (slonik-interceptor-field-name-transformation) or rewrites each row, which Reylo's types would
   // no longer describe. It is refused before the statement runs, since a write that committed and
@@ -1222,11 +1229,11 @@ export async function slonik(c: AnyClient, text: string, values: readonly unknow
   }
   const query = Object.freeze({ ...token, sql: text, values });
   const result = (await c.query(query)) as { rows: Record<string, unknown>[]; fields: { name: string; dataTypeId: number }[] };
-  return slonikRows(result.rows, result.fields, columns);
+  return slonikRows(result.rows, result.fields, columns, exact);
 }
 
 /** Slonik's rows in Reylo's representation, by each column's kind, or for a query defined by hand by its type's oid. */
-function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined): unknown[] {
+function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dataTypeId: number }[], columns: Columns | undefined, exact: boolean): unknown[] {
   const changed = retypedColumns(fields.map((f) => ({ name: f.name, oid: f.dataTypeId })), columns);
   markRetyped(rows, changed);
   if (!rows.length) return rows;
@@ -1240,25 +1247,25 @@ function slonikRows(rows: Record<string, unknown>[], fields: { name: string; dat
   const kept = lastOfEach(work);
   readingRetyped(changed, () => {
     for (const row of rows) {
-      for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim);
+      for (const [name, kind, delim] of kept) row[name] = slonikValue(kind, row[name], name, delim, exact);
     }
   });
   return rows;
 }
 
 /** A value as Slonik gave it: the server's text for every type Reylo's tag names, a value pg converted for the rest. */
-function slonikValue(kind: Kind, v: unknown, name: string, delim?: string): unknown {
+function slonikValue(kind: Kind, v: unknown, name: string, delim?: string, exact = false): unknown {
   if (v === null || v === undefined) return null;
-  if (typeof v === "string") return textDecoder(kind, delim)(v);
+  if (typeof v === "string") return textDecoder(kind, delim, exact)(v);
   // pg parses an array's text into an array, each element by the element type's parser, which
   // Reylo's tag passes through for the types it names.
   // An array of whole arrays, or of JSON, whose elements Reylo's tag leaves as their text, so that its levels are the array's.
-  if (Array.isArray(v) && (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json")) return coercePostgres(kind, v, name, delim, "text");
-  if (Array.isArray(v) && kind.endsWith("[]")) return v.map((e) => (Array.isArray(e) ? slonikValue(kind, e, name, delim) : slonikValue(elementKind(kind), e, name, delim)));
+  if (Array.isArray(v) && (wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json")) return coercePostgres(kind, v, name, delim, "text", exact);
+  if (Array.isArray(v) && kind.endsWith("[]")) return v.map((e) => (Array.isArray(e) ? slonikValue(kind, e, name, delim, exact) : slonikValue(elementKind(kind), e, name, delim, exact)));
   if (SLONIK_STRICT.test(kind)) {
     throw new DecodeError(`Column "${name}" reached Reylo already converted by Slonik's driver (${v instanceof Date ? "a Date" : typeof v}), which ignored the query's type parsers, as a custom driverFactory may: Reylo refuses it rather than return a value that may have been rounded.`);
   }
-  return coercePostgres(kind, v, name, delim);
+  return coercePostgres(kind, v, name, delim, undefined, exact);
 }
 
 const refuseSlonikRows = () =>
@@ -1325,21 +1332,21 @@ export const effectDriver: PostgresDriver = {
   run(c, { query, text, names, values }) {
     const effect = (c as Partial<EffectSql>)[EFFECT_SQL];
     if (effect?.dialect !== "postgres") return undefined;
-    return effectPostgres(effect, text, values.map((v, i) => postgresText(query, names[i]!, v)), query.columns);
+    return effectPostgres(effect, text, values.map((v, i) => postgresText(query, names[i]!, v)), query.columns, readsExactJson(query.nonFinite));
   },
 };
 
 /** Slonik, before every other query(): its query() takes only its sql tag's queries. */
 export const slonikDriver: PostgresDriver = {
   label: "a Slonik pool, connection or transaction",
-  run: (c, p) => (isSlonik(c) ? slonik(c, p.text, withJson(p).map(slonikParam), p.query.columns) : undefined),
+  run: (c, p) => (isSlonik(c) ? slonik(c, p.text, withJson(p).map(slonikParam), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
 };
 
 /** Drizzle's Postgres driver, which writes an array as its literal and binds a Uint8Array as bytea, as pg does; its HTTP clients name no column's type and are refused. */
 export const drizzlePostgresDriver: PostgresDriver = {
   label: "Drizzle's Postgres driver's Pool or Connection",
   run(c, p) {
-    if (isDrizzlePostgres(c)) return drizzlePostgres(c, p.text, withJson(p), p.query.columns, p.query.row, p.take);
+    if (isDrizzlePostgres(c)) return drizzlePostgres(c, p.text, withJson(p), p.query.columns, p.query.row, p.take, readsExactJson(p.query.nonFinite));
     if (isDrizzleHttp(c)) throw refuseDrizzleHttp();
     return undefined;
   },
@@ -1348,19 +1355,19 @@ export const drizzlePostgresDriver: PostgresDriver = {
 /** pg-promise's database, tasks and transactions. */
 export const pgPromiseDriver: PostgresDriver = {
   label: "a pg-promise database, task or transaction",
-  run: (c, p) => (typeof c.manyOrNone === "function" ? pgPromise(c, p.text, withJson(p), p.query.columns) : undefined),
+  run: (c, p) => (typeof c.manyOrNone === "function" ? pgPromise(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
 };
 
 /** PGlite and its transactions. */
 export const pgliteDriver: PostgresDriver = {
   label: "PGlite or its transaction",
-  run: (c, p) => (typeof c.manyOrNone !== "function" && isPglite(c) ? pglite(c, p.text, withJson(p), p.query.columns) : undefined),
+  run: (c, p) => (typeof c.manyOrNone !== "function" && isPglite(c) ? pglite(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
 };
 
 /** pg's Client, PoolClient and Pool, and Neon's and @vercel/postgres's, which are pg's shape. */
 export const pgDriver: PostgresDriver = {
   label: "query(text, values) as on pg, Neon's Pool and Client, and @vercel/postgres",
-  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns) : undefined),
+  run: (c, p) => (typeof c.query === "function" && typeof c.manyOrNone !== "function" && !isPglite(c) && !isNeonFunction(c) && (typeof c.getTypeParser === "function" || (typeof c.connect === "function" && typeof c.Client === "function")) ? queryPg(c, p.text, withJson(p), p.query.columns, readsExactJson(p.query.nonFinite)) : undefined),
 };
 
 /** Neon's neon() function: from 1.0 its query(text, params, options); before, the function itself, called with them. Its unsafe() builds a fragment for a template instead of running anything. */
@@ -1372,13 +1379,13 @@ export const neonDriver: PostgresDriver = {
       const load: Load = async (sql) => (await c.query(sql, [], { arrayMode: true, fullResults: true, types: asText })).rows;
       // Its fetchOptions go to the HTTP request, whose signal aborts it (`takeSignal`).
       const signal = p.take(true);
-      return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load);
+      return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load, readsExactJson(p.query.nonFinite));
     }
     // A function with unsafe() and no query() is Bun.sql's (whose transaction() aliases begin()),
     // postgres.js's, or a wrapper around one, and one with raw() and a client is a Knex instance,
     // whose call starts a query builder: never Neon's.
     if (typeof c.unsafe === "function" || typeof c.raw === "function") return undefined;
-    return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, p.take(true));
+    return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, p.take(true), readsExactJson(p.query.nonFinite));
   },
 };
 
@@ -1403,7 +1410,7 @@ export const postgresJsDriver: PostgresDriver = {
   run(c, { query, text, names, values, take }) {
     if (typeof c.query === "function" || typeof c.unsafe !== "function" || typeof c.typed !== "function" || typeof c.commitDistributed === "function") return undefined;
     const mapped = query.inputs ? values.map((v, i) => c.typed(postgresText(query, names[i]!, v), 705)) : values;
-    return postgresJs(c, text, mapped, query.columns, query.row, take);
+    return postgresJs(c, text, mapped, query.columns, query.row, take, readsExactJson(query.nonFinite));
   },
 };
 
@@ -1431,13 +1438,13 @@ export const bunPostgresDriver: PostgresDriver = {
       return { toJSON: () => value };
     };
     const mapped = values.map((v, i) => (isJsonValue(query, names[i]!, v) ? bunJson(v, i) : v));
-    return bunRaw(c, text, mapped, query.columns, query.row).then(async (rows) => rows ?? bunRows(await c.unsafe(text, mapped), query.columns, BUN_POSTGRES));
+    return bunRaw(c, text, mapped, query.columns, query.row, readsExactJson(query.nonFinite)).then(async (rows) => rows ?? bunRows(await c.unsafe(text, mapped), query.columns, BUN_POSTGRES));
   },
 };
 
 /** A Postgres column's text as its kind, with the non-finite numbers inside its JSON as numbers and an array held to its dimensions, as `.run()` gives them (`postgresRows`). */
-function postgresDecoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions): (v: string) => unknown {
-  const decode = textDecoder(kind, delim);
+function postgresDecoder(name: string, kind: Kind, delim: string | undefined, inJson: ((v: unknown) => unknown) | undefined, nestedArrays: boolean | undefined, dropped?: boolean, dimensions?: typeof withinDimensions, exact?: boolean): (v: string) => unknown {
+  const decode = textDecoder(kind, delim, exact);
   const numbers = inJson === undefined ? decode : (v: string) => inJson(decode(v));
   // A column a later one of its name replaces is never returned; an array of JSON has one dimension under allow_nested_arrays too.
   if (dropped || !(nestedArrays ? holdsJsonArray(kind) : holdsArray(kind))) return numbers;
