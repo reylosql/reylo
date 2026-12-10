@@ -123,6 +123,16 @@ pub enum Target {
     Braced,
 }
 
+/// One bare driver placeholder token in [`Rewritten::sql`]: byte offsets `(start, end)` of the
+/// token itself (`$1`, `?`, `?1`, `@p_1`, `{id:Int64}`), never including surrounding casts or
+/// wrappers, together with the parameter's name (`Placeholder::name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Token {
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+}
+
 /// A rewritten statement plus the map back to the author's text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rewritten {
@@ -131,6 +141,10 @@ pub struct Rewritten {
     pub order: Vec<String>,
     /// Per placeholder in text order: `(original start, original end, rewritten start, rewritten end)`.
     pub spans: Vec<(usize, usize, usize, usize)>,
+    /// Per placeholder in text order: exact byte offsets of the bare driver token in `sql`, kept
+    /// narrow even when `spans` is widened around casts, `to_vector(?)`, or `::rows` expansions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<Token>,
     /// Text the rewrite adds that the original does not hold, in text order: `(original offset,
     /// rewritten start, rewritten end)`, as the space written between a name and the placeholder
     /// right after it.
@@ -1154,6 +1168,7 @@ pub fn rewrite(sql: &str, lexed: &Lexed, target: Target) -> Rewritten {
 pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(&str, &str) -> String) -> Rewritten {
     let mut out = String::with_capacity(sql.len());
     let mut spans = Vec::with_capacity(lexed.placeholders.len());
+    let mut tokens = Vec::with_capacity(lexed.placeholders.len());
     let mut inserted = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut last = 0;
@@ -1182,6 +1197,7 @@ pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(
         let rs = out.len();
         out.push_str(&rendered);
         spans.push((p.start, p.end, rs, out.len()));
+        tokens.push(Token { start: rs, end: out.len(), name: p.name.clone() });
         last = p.end;
         if target == Target::Question {
             order.push(p.name.clone());
@@ -1191,7 +1207,7 @@ pub fn rewrite_with(sql: &str, lexed: &Lexed, target: Target, decorate: &dyn Fn(
     if target != Target::Question {
         order = lexed.params.clone();
     }
-    Rewritten { sql: out, order, spans, inserted }
+    Rewritten { sql: out, order, spans, tokens, inserted }
 }
 
 /// The first keywords of the statements SQLite and MySQL know that are not queries: DDL,

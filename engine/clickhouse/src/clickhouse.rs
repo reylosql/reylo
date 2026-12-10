@@ -483,7 +483,7 @@ impl Parameters {
             last = p.end;
         }
         out.push_str(&body[last..]);
-        Rewritten { sql: out, order: Vec::new(), spans, inserted: Vec::new() }
+        Rewritten { sql: out, order: Vec::new(), spans, tokens: Vec::new(), inserted: Vec::new() }
     }
 
     /// The server's text with each stand-in read back as the author wrote its parameter, where one
