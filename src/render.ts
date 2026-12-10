@@ -191,10 +191,7 @@ const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX
 function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined, root = false): JsonNumbers | undefined {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return undefined;
   const m = schema as Record<string, unknown>;
-  if (Array.isArray(m.anyOf)) {
-    const plan = unionPlan(m.anyOf, dialect, decimal, root);
-    return plan === false ? undefined : plan;
-  }
+  if (Array.isArray(m.anyOf)) return unionPlan(m.anyOf, dialect, decimal, root).at;
   const kinds = kindsOf(m);
   if (decimal !== undefined && !root && isDecimalSchema(m)) return decimal;
   if (kinds.includes("integer") && kinds.every((k) => k === "integer" || k === "null")) {
@@ -226,20 +223,32 @@ function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal |
 }
 
 /**
- * What a union's alternatives are read by (`schemaNumbers`), where they agree: an integer or null
- * reads as the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold to
- * 2^53, and on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an
- * integer or a float reads as neither, since a float's number past 2^53 is exact. A plan that reads
- * a decimal converts what it reaches, so it holds only where no alternative without it may hold a
- * number anywhere, which the same JSON number would be. `false` where they disagree, and nothing
- * beneath the union is read, so its type is JSON's (`schemaType`).
+ * What a union's alternatives are read by (`schemaNumbers`), `at`, and whether its decimals are read
+ * as their digits beneath it, `decimals`. A decimal's reading converts what it reaches, so it holds
+ * only where the alternatives' plans agree and no alternative without it may hold a number
+ * anywhere, which the same JSON number would be; else the union is read as it would be with no
+ * decimal read (`agreed`), each decimal beneath it the number JSON gives, and so typed (`schemaType`).
  */
-function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
+function unionPlan(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): { at: JsonNumbers | undefined; decimals: boolean } {
+  const at = agreed(alternatives, dialect, decimal, root);
+  if (at !== false) return { at, decimals: true };
+  const plain = agreed(alternatives, dialect, undefined, root);
+  return { at: plain === false ? undefined : plain, decimals: false };
+}
+
+/**
+ * The plan a union's alternatives agree on, `false` where they don't: an integer or null reads as
+ * the integer, and so does a 64-bit integer beside a narrower one, whose numbers hold to 2^53, and
+ * on SQLite beside a float, as an integer column that may hold a REAL reads; elsewhere an integer or
+ * a float reads as neither, since a float's number past 2^53 is exact. A plan that reads a decimal
+ * agrees only where no alternative without a plan may hold a number anywhere.
+ */
+function agreed(alternatives: unknown[], dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean): JsonNumbers | undefined | false {
   const plans = alternatives.map((s) => schemaNumbers(s, dialect, decimal, root));
   const read = alternatives.flatMap((s, i) => (plans[i] !== undefined ? [plans[i]] : !admitsNumber(s) || integerOnly(s) || (dialect === "sqlite" && floatOnly(s)) ? [] : [undefined]));
   if (!read.length) return undefined;
   const first = read[0];
-  if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return false;
+  if (first === undefined || !read.every((at) => at !== undefined && JSON.stringify(at) === JSON.stringify(first))) return decimal === undefined ? undefined : false;
   if (holdsDecimal(first) && alternatives.some((s, i) => plans[i] === undefined && holdsNumber(s))) return false;
   return first;
 }
@@ -285,8 +294,8 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
   if (Array.isArray(m.anyOf)) {
     const shared = besideObjects || objectAlternatives(m) > 1;
     const plan = decimal === undefined ? undefined : unionPlan(m.anyOf, decimal.dialect, decimal.at, root);
-    const reading = plan === false ? undefined : decimal;
-    const read = typeof plan === "string" && holdsDecimal(plan) && !root;
+    const reading = plan?.decimals === false ? undefined : decimal;
+    const read = plan?.decimals === true && typeof plan.at === "string" && holdsDecimal(plan.at) && !root;
     return union(m.anyOf.map((s) => (read && nonFiniteText(s) ? "never" : schemaType(s, shared, input, reading, root))));
   }
   if (Array.isArray(m.enum)) return union(m.enum.map(literalType));

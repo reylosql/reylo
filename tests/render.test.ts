@@ -331,6 +331,10 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const objects = checked({ type: "array", items: { anyOf: [object({ kind: { enum: ["amount"] }, price: decimal }), object({ kind: { enum: ["id"] }, price: int4 }), { type: "string" }] } });
   assert.equal(renderType(objects), '({ kind: "amount"; price: number } | { kind: "id"; price: number } | string)[]');
   assert.deepEqual(jsonNumbers(objects), { items: false, flat: true });
+  // Where it isn't read, what the union read without it still is: a 64-bit integer beside it is still refused past 2^53.
+  const guarded = checked({ type: "array", items: { anyOf: [object({ price: decimal, id: int8 }), object({ count: int4 }), { type: "string" }] } });
+  assert.equal(renderType(guarded), "({ price: number; id: number } | { count: number } | string)[]");
+  assert.deepEqual(jsonNumbers(guarded), { items: { keys: [["id", "integer"]] }, flat: true });
   // Beside null, text or an object holding no number it is read.
   const alone = checked({ type: "array", items: { anyOf: [decimal, { type: "null" }, { type: "string" }, object({ s: { type: "string" } })] } });
   assert.equal(renderType(alone), "(string | null | { s: string })[]");

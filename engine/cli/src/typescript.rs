@@ -827,8 +827,8 @@ fn schema_type_at(schema: &Value, beside_objects: bool, input: bool, decimal: Op
         let shared = beside_objects || object_alternatives(schema) > 1;
         // A union's decimals are typed as their digits only where its plan reads them (`union_plan`).
         let plan = decimal.map(|d| union_plan(any_of, d.dialect, Some(d.at), root));
-        let reading = if matches!(plan, Some(None)) { None } else { decimal };
-        let read = !root && matches!(&plan, Some(Some(Some(at @ Value::String(_)))) if plan_holds_decimal(at));
+        let reading = if matches!(plan, Some((_, false))) { None } else { decimal };
+        let read = !root && matches!(&plan, Some((Some(at @ Value::String(_)), true)) if plan_holds_decimal(at));
         return union(any_of.iter().map(|s| if read && non_finite_text(s) { "never".into() } else { schema_type_at(s, shared, input, reading, root) }).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
@@ -2420,6 +2420,9 @@ mod tests {
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
         let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
         assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | string)[]");
+        let guarded = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "n": { "type": "integer", "format": "int32" } }, "required": ["n"], "additionalProperties": false }, { "type": "string" }] } });
+        assert_eq!(schema_type(&guarded, false, false, digits), "({ p: number; id: number } | { n: number } | string)[]");
+        assert_eq!(crate::ts_module::union_plan(items(&guarded["items"]["anyOf"]), Dialect::Postgres, Some("decimal"), false), (Some(json!({ "keys": [["id", "integer"]] })), false));
         let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });
         assert_eq!(schema_type(&alone, false, false, digits), "(string | null)[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);

@@ -266,7 +266,7 @@ fn is_unsafe_int(n: Option<&Value>) -> bool {
 fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
     let m = schema.as_object()?;
     if let Some(any_of) = m.get("anyOf").and_then(Value::as_array) {
-        return union_plan(any_of, dialect, decimal, root).flatten();
+        return union_plan(any_of, dialect, decimal, root).0;
     }
     if let Some(decimal) = decimal.filter(|_| !root && is_decimal_schema(schema)) {
         return Some(Value::String(decimal.into()));
@@ -336,12 +336,21 @@ fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root:
     None
 }
 
-/// What a union's alternatives are read by (src/render.ts, `unionPlan`), where they agree: an
+/// What a union's alternatives are read by (src/render.ts, `unionPlan`), and whether its decimals
+/// are read as their digits beneath it: where the plans that read them don't agree, the union is
+/// read as it would be with no decimal read, each decimal beneath it the number JSON gives.
+pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> (Option<Value>, bool) {
+    if let Some(at) = agreed(alternatives, dialect, decimal, root) {
+        return (at, true);
+    }
+    (agreed(alternatives, dialect, None, root).flatten(), false)
+}
+
+/// The plan a union's alternatives agree on (src/render.ts, `agreed`), `None` where they don't: an
 /// integer or null reads as the integer, and so does a 64-bit integer beside a narrower one, and on
-/// SQLite beside a float; a plan that reads a decimal only where no alternative without it may hold a
-/// number anywhere. `None` where they disagree, and nothing beneath the union is read; `Some(None)`
-/// where it holds nothing to read.
-pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
+/// SQLite beside a float; a plan that reads a decimal only where no alternative without a plan may
+/// hold a number anywhere. `Some(None)` where it holds nothing to read.
+fn agreed(alternatives: &[Value], dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Option<Value>> {
     let plans: Vec<Option<Value>> = alternatives.iter().map(|s| schema_numbers(s, dialect, decimal, root)).collect();
     let mut read: Vec<Option<&Value>> = Vec::new();
     for (s, plan) in alternatives.iter().zip(&plans) {
@@ -354,10 +363,10 @@ pub(crate) fn union_plan(alternatives: &[Value], dialect: Dialect, decimal: Opti
         }
     }
     let Some(first) = read.first() else { return Some(None) };
-    let first = (*first)?;
+    let Some(first) = *first else { return if decimal.is_none() { Some(None) } else { None } };
     let first_text = first.to_string();
     if !read.iter().all(|at| at.is_some_and(|v| v.to_string() == first_text)) {
-        return None;
+        return if decimal.is_none() { Some(None) } else { None };
     }
     if plan_holds_decimal(first) && alternatives.iter().zip(&plans).any(|(s, plan)| plan.is_none() && holds_number(s)) {
         return None;
