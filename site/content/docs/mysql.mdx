@@ -340,7 +340,7 @@ What MySQL 8.4 returns for `TIME` and `AVG()`:
 <Pairs>
 
 - `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
-- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
+- `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `[1.666666666]`
 
 </Pairs>
 
