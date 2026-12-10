@@ -218,9 +218,9 @@ test("parameters take what every driver binds, whatever Reylo returns", () => {
   assert.equal(renderParamType(my("varbinary"), "mysql"), "Uint8Array");
   // A JSON value, built by the statement or read from a column, is parsed: the JSON the database wrote.
   assert.equal(renderType(checked(object({ id: int4 })), "mysql"), "{ id: number }");
-  // A non-finite decimal or float is the text Postgres writes inside a document (`{"n": "NaN"}`).
-  const nonFinite = { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] };
-  assert.equal(renderType(checked(object({ b: { type: "string", format: "hex" }, n: nonFinite })), "postgres"), '{ b: string; n: number | "NaN" | "Infinity" | "-Infinity" }');
+  // A non-finite float is the text Postgres writes inside a document (`{"n": "NaN"}`); a decimal's is a decimal column's text.
+  const nonFinite = (format: string) => ({ anyOf: [{ type: "number", format }, { enum: ["NaN", "Infinity", "-Infinity"] }] });
+  assert.equal(renderType(checked(object({ b: { type: "string", format: "hex" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: string; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
 });
 
 test("the run time leaves a document as its database wrote it, NaN's text included, and holds each Postgres array in it to one level", () => {
