@@ -1984,7 +1984,8 @@ test("sqlite: SQLite Wasm's oo1 Database answers at once, its statements read ro
     assert.deepEqual(kind.runSync(db, { r: -(2 ** 63) }), { kind: "integer" });
     assert.deepEqual(real.runSync(db, { r: 1.5 }), { r: 1.5 });
     const older = new Proxy(new sqlite3.oo1.DB(":memory:"), {
-      get: (target, key) => (key === "selectValue" ? (sql: string) => (sql === "select typeof(?)" ? "integer" : target.selectValue(sql)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]),
+      // It answers the probe, typeof(2^63), as SQLite Wasm before 3.55.0 does.
+      get: (target, key) => (key === "prepare" ? (sql: string) => target.prepare(sql === "select typeof(?)" ? "select 'integer' where ? is not null" : sql) : typeof target[key] === "function" ? target[key].bind(target) : target[key]),
     });
     try {
       assert.deepEqual(real.runSync(older, { r: 2 ** 40 }), { r: 2 ** 40 });

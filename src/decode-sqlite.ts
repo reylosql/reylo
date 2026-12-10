@@ -619,7 +619,14 @@ const sqliteWasmChecked = new WeakMap<object, boolean>();
 function sqliteWasmExact(db: Client): boolean {
   let exact = sqliteWasmChecked.get(db);
   if (exact === undefined) {
-    exact = db.selectValue("select typeof(?)", [2 ** 63]) === "real";
+    const st = db.prepare("select typeof(?)") as Statement;
+    try {
+      st.bind([2 ** 63]);
+      st.step();
+      exact = st.get([])[0] === "real";
+    } finally {
+      st.finalize();
+    }
     sqliteWasmChecked.set(db, exact);
   }
   return exact;
