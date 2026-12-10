@@ -59,12 +59,11 @@ Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its o
 
 ### Repeated parameters [#repeated-parameters]
 
-You can reuse a parameter name in the same statement when every use agrees on its type and nullability:
+You can reuse a parameter name in the same statement. Reylo takes the narrowest type among its uses, one whose values every other use accepts:
 
 ```sql dialect="postgres,mysql,sqlite"
-select id
-from users
-where (:min::nullable(int) is null or age > :min::nullable(int))
+-- email is nullable, so the comparison narrows :email to string (not null)
+update users set email = :email where id = :id and email <> :email
 ```
 
-Each use is typed by its cast where present, or by the database. Where a test like `:min is null` gives no type on its own, cast every use. If two uses disagree on type or nullability, the type check errors at the later use and names the fix.
+A repeated parameter accepts `null` only when every use accepts `null`. Tighter limits win within the same kind, such as `varchar(20)` beside `text` or `int` beside `bigint`. Uses of different kinds, differing casts, or incompatible limits error and name the fix. On Postgres, a test like `:min is null` still needs a cast at each use.

@@ -9,7 +9,7 @@ numeric_column.sql: many (ready: NUMERIC(int64 | float(11,52) | text(UTF-8, ill-
 values_alone.sql: many (p: float(11,52), q: int64) -> { column1: int64, column2: text(UTF-8, ill-formed, 'a' | 'c')?, column3: int64 | float(11,52) }
 values_one_row.sql: one () -> { column1: int64(1), column2: text(UTF-8, ill-formed, 'a') }
 values_positional.sql: many (name: text(UTF-8, ill-formed), meta: text(UTF-8, ill-formed)?, k: int64?, name2: text(UTF-8, ill-formed), meta2: text(UTF-8, ill-formed)?, k2: int64?) -> { name: TEXT(text(UTF-8, ill-formed) | bytes), meta: TEXT(text(UTF-8, ill-formed) | bytes)?, k: INTEGER(int64 | float(11,52) | text(UTF-8, ill-formed) | bytes)? }
-values_repeated_param.sql: many (x: unknown, y: unknown, z: unknown) -> {  } !! reylo3: The parameter :x takes null here and not at its first use: cast it here to its type alone, or its first use to nullable(…).
+values_repeated_param.sql: many (x: text(UTF-8, ill-formed), y: text(UTF-8, ill-formed), z: text(UTF-8, ill-formed)?) -> { name: TEXT(text(UTF-8, ill-formed) | bytes), nick: TEXT(text(UTF-8, ill-formed) | bytes)? }
 values_rows.sql: none (a: int64, b: text(UTF-8, ill-formed), c: int64, d: text(UTF-8, ill-formed)) -> {  }
 values_rows_returning.sql: many (a: text(UTF-8, ill-formed), n: text(UTF-8, ill-formed)?, b: text(UTF-8, ill-formed), m: text(UTF-8, ill-formed)?, c: text(UTF-8, ill-formed), u: text(UTF-8, ill-formed)) -> { id: INTEGER, name: TEXT(text(UTF-8, ill-formed) | bytes), nick: TEXT(text(UTF-8, ill-formed) | bytes)? }
 values_subquery.sql: many () -> { column1: int64 }
