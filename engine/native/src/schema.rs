@@ -1496,7 +1496,10 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
     for r in trig_rows {
         if let (Some(table), Some(name)) = (text(&r, 0), text(&r, 1)) {
             if !is_history_table(&table) {
-                triggers_by_table.entry(table).or_default().push(SchemaTrigger { name, definition: text_nonempty(&r, 2) });
+                triggers_by_table
+                    .entry(table.to_ascii_lowercase())
+                    .or_default()
+                    .push(SchemaTrigger { name, definition: text_nonempty(&r, 2) });
             }
         }
     }
@@ -1651,7 +1654,7 @@ pub fn read_sqlite(session: &mut crate::sqlite::Session) -> Result<SchemaDescrip
         let foreign_keys: Vec<ForeignKey> = fk_grouped.into_values().collect();
 
         let checks = if kind == TableKind::Table { sqlite_extract_checks(&create_sql) } else { Vec::new() };
-        let triggers = triggers_by_table.remove(&name).unwrap_or_default();
+        let triggers = triggers_by_table.remove(&name.to_ascii_lowercase()).unwrap_or_default();
         tables.push(SchemaTable {
             schema: None,
             name,
@@ -2032,12 +2035,17 @@ pub fn read_clickhouse(session: &mut crate::clickhouse::Session) -> Result<Schem
         };
         let mut columns = Vec::new();
         for c in table_cols {
-            let fallback_nullable = c
-                .declared_type
-                .as_deref()
-                .map(str::trim_start)
-                .is_some_and(|t| t.starts_with("Nullable(") || t.starts_with("LowCardinality(Nullable("));
-            let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| (unknown_type(), fallback_nullable, c.comment.clone()));
+            let (ty, nullable, comment) = analyzed.get(&c.name).cloned().unwrap_or_else(|| {
+                let parsed = c.declared_type.as_deref().and_then(crate::engines::clickhouse::types::parse);
+                let (ty, nullable) = match parsed.as_ref() {
+                    Some(named) => match crate::engines::clickhouse::types::slot(named) {
+                        Ok(s) => (s.ty, s.nullable),
+                        Err(_) => (unknown_type(), crate::engines::clickhouse::types::takes_null(named)),
+                    },
+                    None => (unknown_type(), false),
+                };
+                (ty, nullable, c.comment.clone())
+            });
             let generated = match c.default_kind.as_str() {
                 "MATERIALIZED" => Some(GeneratedKind::Stored),
                 "ALIAS" => Some(GeneratedKind::Virtual),

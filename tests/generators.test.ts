@@ -146,7 +146,7 @@ test("reylo generate runs configured SQLite generators with schema, queries, -g 
     create index posts_published_idx on posts (title)
       where published = 1 and title != 'x where y';
     create view active_users as select id, email from users;
-    create trigger posts_touch after insert on posts begin select 1; end;
+    create trigger posts_touch after insert on POSTS begin select 1; end;
   `);
   db.close();
 
