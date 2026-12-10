@@ -188,6 +188,7 @@ test("reylo generate typescript writes and maintains reylo/.cache/ for offline r
   const online = reylo(root, ["generate", "-g", "typescript", "src", "--out", "out.ts"]);
   assert.equal(online.status, 0, online.err);
   assert.equal(existsSync(join(root, "reylo", ".cache", "queries")), true);
+  assert.equal(existsSync(join(root, "reylo", ".cache", ".gitignore")), true);
   // Offline run with no DATABASE_URL regenerates from the cached entry.
   writeFileSync(join(root, ".env"), "");
   const offline = reylo(root, ["generate", "-g", "typescript", "src", "--out", "offline.ts"]);
