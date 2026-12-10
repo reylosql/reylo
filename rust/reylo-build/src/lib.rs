@@ -277,12 +277,20 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
             Some(own) => {
                 let written = &own.ty;
                 let encode = match shape.enumeration() {
+                    // The crate's enum, named through the traits the analysis's shape holds for the
+                    // field, so that an alias of an array of it binds as one; its values convert
+                    // by their variants' names.
                     Some(e) => {
-                        let from = conversions.between(e, &shape.leaf_of(written, &param.name)?)?.1;
-                        shape.encode_leaves(this, &|leaf, ty, v| match leaf {
+                        let index = declared_count;
+                        declared_count += 1;
+                        let leaf = enum_of(index, &param.name, &shape, written, &mut declared);
+                        let from = conversions.between(e, &leaf)?.1;
+                        let (ty, kind) = shape.innermost();
+                        let convert = |v: TokenStream| match kind {
                             types::Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(#from(#v))),
                             _ => quote!(#from(#v)),
-                        })
+                        };
+                        bind_shape(index, &shape, this, 0, &convert)
                     }
                     // Any other field the crate declares is bound as the parameter's own type, which
                     // its value converts into through a trait the module holds for the parameter
@@ -651,21 +659,7 @@ fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream,
         types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items)),
         types::Shape::Vec(element) => {
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
-            let message = format!("the parameter `{name}` is an array, and takes a `Vec`, not `{{Self}}`");
-            items.push(quote! {
-                #[doc(hidden)]
-                #[diagnostic::on_unimplemented(message = #message)]
-                trait #array {
-                    type Item;
-                    fn items(&self) -> &[Self::Item];
-                }
-                impl<T> #array for ::std::vec::Vec<T> {
-                    type Item = T;
-                    fn items(&self) -> &[T] {
-                        self
-                    }
-                }
-            });
+            items.push(nesting(index, name, depth, true));
             let inner = bind_declared(index, name, element, quote!(v), depth + 1, items);
             let element = match &**element {
                 types::Shape::Option(_) => inner,
@@ -677,6 +671,94 @@ fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream,
             let ident = format_ident!("__ReyloParam{}", index);
             quote!(#ident::bound(#v))
         }
+    }
+}
+
+/// The crate's enum a field declared for the enum parameter `name` of `shape` holds, as an alias the
+/// module writes, `__ReyloEnumN`, named through a trait for each `Option` and `Vec` of the shape: so an
+/// alias of an array of it names it too, and a field of another shape fails, naming the parameter.
+fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, items: &mut Vec<TokenStream>) -> syn::Type {
+    let mut ty = quote!(#written);
+    let mut level = shape;
+    let mut depth = 0;
+    loop {
+        match level {
+            types::Shape::Option(inner) => {
+                items.push(nesting(index, name, depth, false));
+                let option = format_ident!("__ReyloOption{}_{}", index, depth);
+                ty = quote!(<#ty as #option>::Inner);
+                level = inner;
+            }
+            types::Shape::Vec(inner) => {
+                items.push(nesting(index, name, depth, true));
+                let array = format_ident!("__ReyloArray{}_{}", index, depth);
+                ty = quote!(<#ty as #array>::Item);
+                level = inner;
+            }
+            types::Shape::Leaf { .. } => break,
+        }
+        depth += 1;
+    }
+    let alias = Ident::new(&format!("__ReyloEnum{index}"), syn::spanned::Spanned::span(written));
+    items.push(quote!(#[doc(hidden)] #[allow(dead_code)] type #alias = #ty;));
+    syn::parse_quote!(#alias)
+}
+
+/// The trait a field's array (`array`) or `Option` at `depth` of the parameter `name` is read through,
+/// which a value of another shape fails with the parameter's message.
+fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
+    if array {
+        let ident = format_ident!("__ReyloArray{}_{}", index, depth);
+        let message = format!("the parameter `{name}` is an array, and takes a `Vec`, not `{{Self}}`");
+        quote! {
+            #[doc(hidden)]
+            #[diagnostic::on_unimplemented(message = #message)]
+            trait #ident {
+                type Item;
+                fn items(&self) -> &[Self::Item];
+            }
+            impl<T> #ident for ::std::vec::Vec<T> {
+                type Item = T;
+                fn items(&self) -> &[T] {
+                    self
+                }
+            }
+        }
+    } else {
+        let ident = format_ident!("__ReyloOption{}_{}", index, depth);
+        let message = format!("the parameter `{name}` may be null, and takes an `Option`, not `{{Self}}`");
+        quote! {
+            #[doc(hidden)]
+            #[diagnostic::on_unimplemented(message = #message)]
+            trait #ident {
+                type Inner;
+                fn value(&self) -> ::core::option::Option<&Self::Inner>;
+            }
+            impl<T> #ident for ::core::option::Option<T> {
+                type Inner = T;
+                fn value(&self) -> ::core::option::Option<&T> {
+                    self.as_ref()
+                }
+            }
+        }
+    }
+}
+
+/// `v`, a reference to an enum field's value, bound by the analysis's `shape` through the traits
+/// `enum_of` wrote, each value at the bottom through `convert`.
+fn bind_shape(index: usize, shape: &types::Shape, v: TokenStream, depth: usize, convert: &dyn Fn(TokenStream) -> TokenStream) -> TokenStream {
+    match shape {
+        types::Shape::Option(inner) => {
+            let option = format_ident!("__ReyloOption{}_{}", index, depth);
+            let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
+            quote!(#option::value(#v).map(|v| #inner))
+        }
+        types::Shape::Vec(inner) => {
+            let array = format_ident!("__ReyloArray{}_{}", index, depth);
+            let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
+            quote!(#array::items(#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
+        }
+        types::Shape::Leaf { .. } => convert(v),
     }
 }
 

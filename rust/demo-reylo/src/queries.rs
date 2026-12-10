@@ -363,3 +363,13 @@ pub mod rename_nickname {
         pub nickname: crate::queries::MaybeName,
     }
 }
+
+/// An alias of an array of the crate's own enum, for an array of the Postgres enum type.
+pub type Moods = Vec<crate::queries::Mood>;
+
+#[reylo::query("select id from users where mood = any(:moods) order by id")]
+pub mod users_by_moods {
+    pub struct Params {
+        pub moods: crate::queries::Moods,
+    }
+}

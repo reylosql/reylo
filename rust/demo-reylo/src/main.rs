@@ -291,6 +291,9 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(rename_nickname::Query { nickname: cleared, id: 1 }.run(&mut *tx).await?, 1);
     assert_eq!(set_nickname::Query { nickname: Some("ada"), id: 1 }.run(&mut *tx).await?, 1);
     tx.rollback().await?;
-    println!("32. declared    {plain:?} {found:?}");
+    let moods: Moods = vec![Mood::Sad];
+    let sad = users_by_moods::Query { moods }.run(&pool).await?;
+    assert_eq!(sad.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+    println!("32. declared    {plain:?} {found:?} {sad:?}");
     Ok(())
 }
