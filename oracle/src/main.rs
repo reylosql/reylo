@@ -485,10 +485,20 @@ fn differing(base: &str, actual: &[String]) -> String {
     actual.iter().filter(|line| !base.contains(&line.as_str())).map(|line| format!("{line}\n")).collect()
 }
 
+/// A case file's text from its lines, each ended by a newline: nothing for no lines.
+pub(crate) fn text_of(lines: &[String]) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// Whether a case file's text holds exactly these lines, whatever ends its last one.
+pub(crate) fn holds(text: &str, lines: &[String]) -> bool {
+    text.lines().eq(lines.iter().map(String::as_str))
+}
+
 /// Compare a case's lines with its `expected.txt`, or write them there under `--bless`: on a series
 /// with its own `expected-<series>.txt`, write there the lines that differ from `expected.txt`.
 fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
-    let actual = lines.join("\n") + "\n";
+    let actual = text_of(lines);
     if bless {
         match on.series_expected(case) {
             Some(series) => fs::write(series, differing(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), lines)).expect("the series' expected file is writable"),
@@ -501,7 +511,7 @@ fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
         println!("{}: sound ({} statement(s), no expected.txt)", case.display(), lines.len());
         return true;
     };
-    if expected == actual {
+    if holds(&expected, lines) {
         println!("{}: ok ({} statement(s))", case.display(), lines.len());
         return true;
     }
@@ -1474,6 +1484,17 @@ mod tests {
         assert_eq!(out.notes, ["a.sql: column c0 typed real holds the INTEGER 0 with (): the bug"]);
     }
     use serde_json::json;
+
+    #[test]
+    fn a_case_with_every_statement_skipped_holds_its_empty_expectations() {
+        // Every statement of the case skipped on this server: no lines on either side.
+        assert_eq!(text_of(&[]), "");
+        assert!(holds("", &[]));
+        let lines = ["a.sql: one () -> { x: int }".to_string()];
+        assert!(holds("a.sql: one () -> { x: int }\n", &lines));
+        assert!(holds("a.sql: one () -> { x: int }", &lines), "a last line with no newline holds the same");
+        assert!(!holds("", &lines) && !holds("a.sql: one () -> { x: int }\n", &[]));
+    }
 
     #[test]
     fn a_series_file_holds_only_the_statements_it_answers_otherwise() {
