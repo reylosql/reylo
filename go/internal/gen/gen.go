@@ -27,7 +27,8 @@ const usage = `Usage: reylo generate <go-pgx | go-sql> [paths] [--url <url>]
 Writes a <name>.sql.go beside each .sql file, in the package of its directory, and a reylo.go
 with what the package's statements share: go-pgx for Postgres on pgx, go-sql for MySQL, SQLite
 and SQL Server on database/sql. A path is a directory (its .sql files), a directory followed by
-/... (every directory under it that holds .sql files), or a .sql file, which stands for its
+/... (every directory under it that holds .sql files, but the project's reylo/, which holds its
+schema and migrations), or a .sql file, which stands for its
 directory, since a package's files are written together; with none, the current directory, as
 //go:generate runs it:
 
@@ -185,6 +186,7 @@ func inputs(args []string) ([]*dir, error) {
 		args = []string{"."}
 	}
 	byPath := map[string]*dir{}
+	proj := newProjects()
 	add := func(path string) error {
 		path = filepath.Clean(path)
 		if byPath[path] != nil {
@@ -238,8 +240,16 @@ func inputs(args []string) ([]*dir, error) {
 			if err != nil || !e.IsDir() {
 				return err
 			}
+			if p == a {
+				return add(p)
+			}
+			// What go help packages leaves out of ./..., and the project's Reylo directory, which holds
+			// its schema and migrations; either is read when named.
 			base := e.Name()
-			if p != a && (strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules") {
+			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "vendor" || base == "testdata" || base == "node_modules" {
+				return filepath.SkipDir
+			}
+			if abs, err := filepath.Abs(p); err == nil && proj.isReyloDir(abs) {
 				return filepath.SkipDir
 			}
 			return add(p)
