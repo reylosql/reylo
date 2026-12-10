@@ -389,6 +389,23 @@ fn may_aggregate(f: &serde_json::Value, trust: &Trust) -> bool {
     trust.immutable.as_ref().is_none_or(|i| !i.listed.contains(name) || i.some_aggregate.contains(name))
 }
 
+/// Whether a call aggregates for certain: its syntax says so (`*`, DISTINCT, ORDER BY, FILTER,
+/// WITHIN GROUP), it is a built-in aggregate no user's overload shadows, or the catalog says every
+/// function of its name is one. A window call is its query's window, no aggregate of it.
+pub(crate) fn surely_aggregate(f: &serde_json::Value, trust: &Trust) -> bool {
+    if f.get("over").is_some_and(|o| !o.is_null()) {
+        return false;
+    }
+    let set = |key: &str| f.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_array().is_some_and(|a| !a.is_empty()) || v.is_object());
+    if set("agg_star") || set("agg_distinct") || set("agg_order") || set("agg_filter") || set("agg_within_group") {
+        return true;
+    }
+    let names: Vec<&str> = f.get("funcname").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|n| n.pointer("/node/String/sval").and_then(serde_json::Value::as_str)).collect();
+    let (["pg_catalog", name] | [name]) = names.as_slice() else { return false };
+    let arity = f.get("args").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+    (AGGREGATE_NAMES.iter().any(|list| list.contains(name)) && trust.aggregates(name, arity)) || trust.immutable.as_ref().is_some_and(|i| i.aggregates.contains(*name))
+}
+
 /// Every built-in aggregate a rule reads, by name.
 const AGGREGATE_NAMES: &[&[&str]] = &[FUNCTIONS, POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET];
 
@@ -4765,15 +4782,7 @@ impl Reader<'_> {
         if f.over.is_some() {
             return false;
         }
-        let Some(name) = builtin_name(&f.funcname) else { return false };
-        let aggregate = f.agg_star
-            || f.agg_distinct
-            || !f.agg_order.is_empty()
-            || f.agg_filter.is_some()
-            || f.agg_within_group
-            || (AGGREGATE_NAMES.iter().any(|list| list.contains(&name.as_str())) && self.trust.aggregates(&name, f.args.len()))
-            || self.trust.immutable.as_ref().is_some_and(|i| i.aggregates.contains(&name));
-        aggregate && self.scope.as_ref().and_then(|scope| scope.last()).is_some_and(|level| serde_json::to_value(f).is_ok_and(|call| level.may_read(&call)))
+        self.scope.as_ref().and_then(|scope| scope.last()).is_some_and(|level| serde_json::to_value(f).is_ok_and(|call| surely_aggregate(&call, self.trust) && level.may_read(&call)))
     }
 
     /// A cast's operand the rules name no type for, read as of the type the leaf probe describes
