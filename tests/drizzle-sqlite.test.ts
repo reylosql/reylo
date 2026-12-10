@@ -260,7 +260,8 @@ test("SQLite: the Drizzle guide's SQLite table names every column drizzle-orm bu
   });
   assert.deepEqual([...new Set(built)].sort(), Object.keys(COLUMNS).sort(), "a column drizzle-orm builds, named here");
 
-  const page = readFileSync(join(ROOT, "site/content/docs/drizzle.mdx"), "utf8");
+  // A checkout on Windows can hold the page with CRLF line endings, which the section's pattern reads as LF.
+  const page = readFileSync(join(ROOT, "site/content/docs/drizzle.mdx"), "utf8").replaceAll("\r\n", "\n");
   const section = /^### SQLite\n([\s\S]*?)^#/m.exec(page)?.[1] ?? "";
   const cells = [...section.matchAll(/^\| (.+?) \|/gm)].map((m) => m[1]!.replaceAll("`", ""));
   for (const [kind, builders] of Object.entries(COLUMNS)) {
