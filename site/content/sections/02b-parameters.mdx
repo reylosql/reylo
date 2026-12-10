@@ -66,4 +66,4 @@ You can reuse a parameter name in the same statement. Reylo takes the narrowest 
 update users set email = :email where id = :id and email <> :email
 ```
 
-A repeated parameter accepts `null` only when every use accepts `null`. Narrower types win the same way, such as `varchar(20)` beside `varchar(50)` or an enum beside `text`. If no use's type fits all the others, the type check errors at the later use and names the fix. On Postgres, a test like `:min is null` still needs a cast at each use.
+A repeated parameter accepts `null` only when every use accepts `null`. Tighter limits win within the same kind, such as `varchar(20)` beside `text` or `int` beside `bigint`. Uses of different kinds, differing casts, or incompatible limits error and name the fix. On Postgres, a test like `:min is null` still needs a cast at each use.
