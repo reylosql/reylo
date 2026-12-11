@@ -110,8 +110,8 @@ export declare namespace StandardWatchV1 {
   /** A client's types, `Types` where it declares none. */
   type TypesOf<W extends StandardWatchV1> = W["~standard"]["watch"] extends { readonly types?: infer T } ? ([NonNullable<T>] extends [never] ? Types : NonNullable<T> extends Types ? NonNullable<T> : Types) : Types;
 
-  /** Whether an output is a list: `true` where it is an array, `boolean` where it may be one. */
-  type OutputIsList<O> = [Extract<O, readonly unknown[]>] extends [never] ? false : [O] extends [readonly unknown[]] ? true : boolean;
+  /** Whether an output is a list: `true` where it is an array, `boolean` where it may be one or is not known. */
+  type OutputIsList<O> = unknown extends O ? boolean : [Extract<O, readonly unknown[]>] extends [never] ? false : [O] extends [readonly unknown[]] ? true : boolean;
 
   /** A query's `~standard.query`, where it is a Standard Query. */
   type QueryOf<Q> = Q extends { readonly "~standard": { readonly query: infer M } } ? M : {};

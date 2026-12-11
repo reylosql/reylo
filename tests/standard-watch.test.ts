@@ -291,11 +291,12 @@ async function types(db: DatabaseSync) {
   // A Standard Query with no cardinality whose output may be a list is a list to it too.
   const maybeList = null! as StandardQueryV1<{}, { id: number } | { id: number }[], "postgres">;
   const isList: StandardWatchV1.Infer<typeof diff, typeof maybeList>["isList"] = Math.random() > 0.5;
+  const unknownIsList: StandardWatchV1.Infer<typeof diff, StandardQueryV1<{}, unknown, "postgres">>["isList"] = Math.random() > 0.5;
   // A client may write its types as undefined, which is no types.
   const untyped = null! as { readonly "~standard": { readonly version: 1; readonly vendor: "u"; readonly watch: { readonly dialect: "postgres"; subscribe(): number; readonly types: undefined } } };
   const unknownResult: unknown = openCount.watch(untyped);
   // A client is typed against any Standard Query, a library's or a driver's own.
   const generic: StandardWatchV1.InferResult<typeof diff, StandardQueryV1<{ a: number }, { b: string }[], "postgres"> & Ordered> = Promise.resolve({} as Live<{ b: string }[]>);
-  return [rows, live, one, bound, boundLive, counted, generic, isList, unknownResult];
+  return [rows, live, one, bound, boundLive, counted, generic, isList, unknownIsList, unknownResult];
 }
 void types;
