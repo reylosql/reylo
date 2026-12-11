@@ -10112,7 +10112,7 @@ mod adversarial {
         assert!(!out.contains("changed outside"), "{out}");
         // A deploy waits for it, and says what holds it once its session's limit runs out.
         let set = |v: &str| format!("do $$ begin execute format('alter database %I set lock_timeout = {v}', current_database()); end $$");
-        p.exec(&set("'1s'")).await;
+        p.exec(&set("''1s''")).await;
         assert_eq!(p.migrate().await, 1);
         assert_has!(p.output(), &format!(r"another reylo migrate run \(process {pid}\) held this database past this session's lock_timeout \(1s\)"));
         p.exec(&set("default")).await;
