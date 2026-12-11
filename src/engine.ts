@@ -13,27 +13,18 @@
 // which is where the esbuild plugin asks the engine, so the child is never referenced again; a
 // timer is held and let go alike in every runtime.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { hostUrl, type HostUrl } from "./host-url.ts";
 import { NotMysql, Unreachable } from "./connection.ts";
 import { EngineCore, type Analysis, type Described, type Dialect, type Lexed, type Response } from "./engine-core.ts";
 import { nativeBinary } from "./native.ts";
+import { REYLO_VERSION } from "./version.ts";
 
 export type { EngineType } from "./engine-type.ts";
 export { reason, Unreachable } from "./connection.ts";
 export type { Analysis, Answer, DbError, Described, Diagnostic, Dialect, EngineIo, Lexed, MysqlDescribed, Need, Places, Response } from "./engine-core.ts";
 export { AnswerCache, DIAGNOSTIC, EngineCore } from "./engine-core.ts";
-
-/** The version of reylo, which the engine it runs must have: that of the package this module ships in. */
-export const REYLO_VERSION: string = (() => {
-  for (const at of ["../package.json", "./package.json"]) {
-    try {
-      return JSON.parse(readFileSync(new URL(at, import.meta.url), "utf8")).version;
-    } catch {}
-  }
-  throw new Error("reylo cannot find the package.json of its own package");
-})();
+export { REYLO_VERSION };
 
 /** An engine reylo cannot run: none installed, or one of another version than reylo's. Reported as the project's error. */
 export class MissingEngine extends Error {

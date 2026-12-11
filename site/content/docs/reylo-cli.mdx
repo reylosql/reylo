@@ -351,7 +351,7 @@ The `reylo/generator` entry point also exports `runGenerator()` for stream tests
 Generators in any language speak one-shot NDJSON JSON-RPC 2.0 over stdio. Reylo writes one request line to stdin and closes stdin:
 
 ```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"2026-12-10","reylo_version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"{{version}}","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
 ```
 
 Each request carries the full [`SchemaDescriptor`](/docs/protocol#schemadescriptor) and sorted [`QueryEntry`](/docs/protocol#queryentry-and-parameter-binding) payloads ([Protocol](/docs/protocol#reylo-generate-protocol)). Write your output files directly, then print one JSON-RPC response line on stdout:

@@ -18,18 +18,40 @@ import { Console } from "node:console";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Dialect, StatementDescriptor, Type } from "../spec/index.ts";
+import { REYLO_VERSION } from "./version.ts";
 
 export type * from "../spec/index.ts";
+export { REYLO_VERSION };
 
-/** Current generator protocol version date, bumped only on breaking wire changes. */
-export const PROTOCOL_VERSION = "2026-12-10" as const;
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function parseSemver(value: string): [number, number, number] | undefined {
+  const match = SEMVER.exec(value);
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * Whether a received protocol `version` is wire-compatible with `expected` (defaulting to the
+ * installed `REYLO_VERSION`): same `0.minor` before 1.0, same `major` from 1.0 onward.
+ */
+export function isCompatibleVersion(received: string, expected: string = REYLO_VERSION): boolean {
+  const got = parseSemver(received);
+  const want = parseSemver(expected);
+  if (!got || !want) return false;
+  return want[0] === 0 ? got[0] === 0 && got[1] === want[1] : got[0] === want[0];
+}
+
+function expectedVersionRange(expected: string): string {
+  const want = parseSemver(expected);
+  if (!want) return expected;
+  return want[0] === 0 ? `0.${want[1]}.x` : `${want[0]}.x`;
+}
 
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request. */
 export interface GenerateParams {
-  /** Protocol version date (bumped only on breaking wire changes). */
-  version: typeof PROTOCOL_VERSION;
-  /** Reylo CLI version (e.g. "0.12.0"). */
-  reylo_version: string;
+  /** Reylo version (e.g. "0.12.0"); follows semver compatibility (same `0.minor` pre-1.0, same `major` from 1.0). */
+  version: string;
   /** Database dialect and server version (RTD `Dialect`). */
   dialect: Dialect;
   /** Absolute path to the project root (directory of `.reylo.yaml` / `package.json`). */
@@ -334,14 +356,15 @@ export async function runGenerator(handler: GeneratorHandler, input: Readable, o
     }
     if (request.method === "generate") {
       const params = request.params as { version?: unknown } | null | undefined;
-      if (!params || typeof params !== "object" || Array.isArray(params) || params.version !== PROTOCOL_VERSION) {
+      const version = params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined;
+      if (typeof version !== "string" || !isCompatibleVersion(version, REYLO_VERSION)) {
         if (id !== undefined) {
           await writeLine(output, {
             jsonrpc: "2.0",
             id,
             error: {
               code: -32602,
-              message: `Unsupported generator protocol version: ${JSON.stringify(params && typeof params === "object" && !Array.isArray(params) ? params.version : undefined)} (expected "${PROTOCOL_VERSION}")`,
+              message: `Unsupported generator protocol version: ${JSON.stringify(version)} (expected ${expectedVersionRange(REYLO_VERSION)}, matching reylo ${REYLO_VERSION})`,
             },
           });
         }

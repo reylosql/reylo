@@ -7,8 +7,8 @@
 // migrations at run time.
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { REYLO_VERSION } from "./version.ts";
 
-const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown }).version;
 const packages = new Map<string, boolean>();
 
 /** Whether the file at `path`, a path with no query, is reylo's placeholder. */
@@ -21,7 +21,7 @@ export function isPlaceholder(path: string): boolean {
     const manifest = join(dir, "package.json");
     try {
       const read = existsSync(manifest) && (JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown; version?: unknown });
-      reylo = !!read && read.name === "reylo" && read.version === version;
+      reylo = !!read && read.name === "reylo" && read.version === REYLO_VERSION;
     } catch {
       reylo = false;
     }
