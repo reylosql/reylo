@@ -67,7 +67,7 @@ export declare namespace StandardWatchV1 {
     readonly output: unknown;
     /** How many rows the query returns, `Cardinality` where it is not known. */
     readonly cardinality: StandardQueryV1.Cardinality;
-    /** Whether the output is a list of rows: the cardinality is `"many"`, or, where it is not known, the output is an array. */
+    /** Whether the output is a list of rows: `true` where the cardinality is `"many"`, `boolean` where the query may return either, and, on a query that gives no cardinality, whether the output is an array. */
     readonly isList: boolean;
     /** Whether the query's order is total (`ordered: true`). */
     readonly ordered: boolean;
@@ -96,14 +96,14 @@ export declare namespace StandardWatchV1 {
   export type InferRequires<W extends StandardWatchV1, Q extends StandardTypedV1> = Infer<W, Q>["requires"];
 
   /** The arguments a client's options take: optional where they can be left out. */
-  export type OptionsArg<O> = undefined extends O ? [options?: O] : {} extends O ? [options?: O] : [options: O];
+  export type OptionsArg<O> = [O] extends [never] ? [] : undefined extends O ? [options?: O] : {} extends O ? [options?: O] : [options: O];
 
   /** A query's members, as the client's types read them. */
   export type Members<Q extends StandardTypedV1> = {
     readonly input: StandardTypedV1.InferInput<Q>;
     readonly output: StandardTypedV1.InferOutput<Q>;
     readonly cardinality: CardinalityOf<Q>;
-    readonly isList: [CardinalityOf<Q>] extends ["many"] ? true : [CardinalityOf<Q>] extends ["one" | "maybeOne" | "none"] ? false : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]] ? true : false;
+    readonly isList: QueryOf<Q> extends { readonly cardinality: infer C } ? ([C] extends ["many"] ? true : [C] extends ["one" | "maybeOne" | "none"] ? false : boolean) : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]] ? true : false;
     readonly ordered: QueryOf<Q> extends { readonly ordered: true } ? true : false;
   };
 

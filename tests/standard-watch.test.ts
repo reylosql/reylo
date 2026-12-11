@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { count, defineQuery, where, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
+import { batch, count, defineQuery, where, type Cardinality, type Query, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
 
 // A query is watched on any client that implements Standard Watch (`~standard.watch`): the client
 // owns its options, its live handle and which queries it refuses, and declares them as types read
@@ -48,7 +48,7 @@ type DiffHandlers<T> = T extends readonly (infer Row)[] ? { readonly onAdded?: (
 interface DiffTypes extends StandardWatchV1.Types {
   readonly options: DiffHandlers<this["output"]>;
   readonly result: Promise<Live<this["output"]>>;
-  readonly requires: [this["isList"], this["ordered"]] extends [true, false] ? NeedsATotalOrder : unknown;
+  readonly requires: this["isList"] extends false ? unknown : this["ordered"] extends true ? unknown : NeedsATotalOrder;
 }
 
 interface Live<T> {
@@ -105,6 +105,7 @@ const todos = defineQuery<{ owner: string }, { id: number; title: string }, "man
   key: ["id"],
   ordered: true,
   outer: { order: true },
+  readOnly: true,
   cardinality: "many",
 }) as ReturnType<typeof defineQuery<{ owner: string }, { id: number; title: string }, "many", "postgres">> & Ordered;
 
@@ -121,6 +122,7 @@ const unordered = defineQuery<{ owner?: string | null }, { id: number; title: st
   ],
   key: ["id"],
   outer: {},
+  readOnly: true,
   cardinality: "many",
 });
 
@@ -131,6 +133,7 @@ const openCount = defineQuery<{}, { open: number }, "one", "postgres">({
   text: "select count(*)::int as open from todos where not done",
   order: [],
   columns: [["open", "int"]],
+  readOnly: true,
   cardinality: "one",
 });
 
@@ -143,6 +146,7 @@ const squares = defineQuery<{ below?: number | null }, { n: number }, "many", "s
   inputs: { below: { type: { kind: "integer", bits: 64, label: "INTEGER" }, nullable: true } },
   columns: [["n", "int"]],
   outer: {},
+  readOnly: true,
   cardinality: "many",
 });
 
@@ -196,10 +200,12 @@ test("the client gets the query itself, its input as given, and its options as g
   const spy = { query: async () => ({ rows: [] }), "~standard": { version: 1, vendor: "spy", watch: { dialect: "postgres", subscribe: (...args: unknown[]) => (calls.push(args), "handle") } } } as const;
   assert.equal(openCount.watch(spy), "handle");
   assert.equal(todos.watch(spy, { owner: "ada" }, { x: 1 }), "handle");
+  assert.equal(openCount.bindParams().watch(spy), "handle");
   assert.equal(calls[0]![0], openCount);
   assert.deepEqual(calls.map(([, input, options]) => [input, options]), [
     [undefined, undefined],
     [{ owner: "ada" }, { x: 1 }],
+    [undefined, undefined],
   ]);
 });
 
@@ -237,6 +243,9 @@ test("a client without ~standard.watch, or for another database, is refused when
   const db = new DatabaseSync(":memory:");
   assert.throws(() => squares.watch(db as never), (e) => e instanceof TypeError && /takes a client that watches queries, one with ~standard\.watch/.test(e.message));
   assert.throws(() => todos.watch(pollClient(db) as never, { owner: "ada" }), (e) => e instanceof TypeError && /written for postgres, and the client watches sqlite queries/.test(e.message));
+  // A client runs the statement again as the data changes, so a statement that may write is refused.
+  const insert = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "insert into t default values", params: [], text: "insert into t default values", order: [], cardinality: "none" });
+  assert.throws(() => insert.watch(pollClient(db)), (e) => e instanceof TypeError && /takes a query that only reads/.test(e.message));
   assert.throws(() => (squares.bindClient(db) as unknown as { watch(): unknown }).watch(), /takes a client that watches queries/);
 });
 
@@ -273,6 +282,14 @@ async function types(db: DatabaseSync) {
   squares.bindClient(db).watch();
   // A count is one row, which the keyed client watches as a value.
   const counted: Live<number> = await unordered.extend(count()).watch(diff, { owner: "ada" }, { onChanged: (n) => n.toFixed() });
+  // A query that may return a list or one row is a list to a client that refuses an unordered one.
+  const either = null! as Query<{}, { id: number }, Cardinality, "postgres">;
+  // @ts-expect-error its cardinality is not known, so it may be an unordered list
+  await either.watch(diff);
+  // @ts-expect-error a query in a total order ends with its own order by, which takes no clauses
+  todos.extend(where`${todos.$id} > ${1}`);
+  // batch() takes a query and its parameters, as bindParams() returns them or written out.
+  await batch(null!, [{ query: squares, params: {} }]);
   // A client is typed against any Standard Query, a library's or a driver's own.
   const generic: StandardWatchV1.InferResult<typeof diff, StandardQueryV1<{ a: number }, { b: string }[], "postgres"> & Ordered> = Promise.resolve({} as Live<{ b: string }[]>);
   return [rows, live, one, bound, boundLive, counted, generic];
