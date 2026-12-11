@@ -97,7 +97,7 @@ const todos = defineQuery<{ owner: string }, { id: number; title: string }, "man
   params: ["owner"],
   text: "select id, title from todos where owner = $1 order by id",
   order: ["owner"],
-  inputs: { owner: { type: { kind: "text", label: "text" }, nullable: false } },
+  inputs: { owner: { type: { kind: "string", label: "text" }, nullable: false } },
   columns: [
     ["id", "int"],
     ["title", "text"],
@@ -115,7 +115,7 @@ const unordered = defineQuery<{ owner?: string | null }, { id: number; title: st
   params: ["owner"],
   text: "select id, title from todos where owner = coalesce($1, owner)",
   order: ["owner"],
-  inputs: { owner: { type: { kind: "text", label: "text" }, nullable: true } },
+  inputs: { owner: { type: { kind: "string", label: "text" }, nullable: true } },
   columns: [
     ["id", "int"],
     ["title", "text"],
