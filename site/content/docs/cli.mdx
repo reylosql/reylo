@@ -61,6 +61,9 @@ Commands:
     -- <command>           Run this command as a generator without .reylo.yaml
     --out <file>           The file to write (built-in generators)
     --url <url>            Use this database instead of the project's
+  lsp                      Serve the language server for .sql files
+    --dialect <name>       The dialect of files whose project names no database
+    --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
   run <sql>                Run SQL as written, recording nothing
@@ -296,6 +299,15 @@ What `reylo lint` checks:
 - **Locked tables.** Planning waits at most a second on a locked table. A statement whose table is locked is reported as an error, and `reylo lint` exits with 1.
 
 Missing-index warnings also show in your editor hover and `reylo generate -g typescript` doc comments without failing the type check. If a table is locked when it's planned, those omit the warning rather than wait more than a second.
+
+## `reylo lsp`
+
+Serves the language server [your editor](/docs/lsp) runs for `.sql` files:
+
+```sh
+reylo lsp
+reylo lsp --dialect postgres
+```
 
 ## `reylo migrate`
 

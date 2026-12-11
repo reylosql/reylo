@@ -55,6 +55,7 @@ export const pageGroups: PageList['groups'] = [
       { title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage', href: '/docs/typescript' },
       ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
       { title: 'Inference', href: '/docs/inference' },
+      { title: 'LSP', href: '/docs/lsp' },
       { title: 'CLI', href: '/docs/reylo/cli' },
       { title: 'Comparison', href: '/docs/compare' },
       { title: 'FAQ', href: '/docs/faq' },

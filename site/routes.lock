@@ -52,6 +52,7 @@
 /docs/hyperdrive
 /docs/inference
 /docs/kubernetes
+/docs/lsp
 /docs/migrate
 /docs/migrate/cli
 /docs/migrate/compare
