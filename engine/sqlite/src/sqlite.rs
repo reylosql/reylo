@@ -5379,13 +5379,13 @@ mod tests {
             let analysis = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
             analysis.columns.iter().map(|c| serde_json::to_value(&c.ty).unwrap()["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(kinds("select id, n, x, t, b, a from s"), "integer integer float text bytes unknown");
+        assert_eq!(kinds("select id, n, x, t, b, a from s"), "integer integer float string bytes unknown");
         assert_eq!(kinds("select id, n, t from loose"), "integer union union");
         assert_eq!(kinds("select a from desc_key"), "union");
         // A generated column keeps its affinity's union: SQLite before 3.51 never checks it.
         assert_eq!(kinds("select g from s"), "union");
         // Through subqueries, views and every arm of a compound, and no further.
-        assert_eq!(kinds("select n, t from (select n, t from s)"), "integer text");
+        assert_eq!(kinds("select n, t from (select n, t from s)"), "integer string");
         assert_eq!(kinds("select n from s union all select id from loose"), "integer");
         assert_eq!(kinds("select n from s union all select n from loose"), "union");
         assert_eq!(kinds("select n from s union all values (1)"), "union");
