@@ -2,7 +2,7 @@
 title: "Usage"
 ---
 
-{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
+{/* Usage is basic usage only: the first example, then one h2 per member of an imported query (.sql, .run(), .runSync(), .try(), .bindClient(), .bindParams(), .watch()). Anything else, such as tracing, goes in a section of its own or in the FAQ, never under Usage. */}
 
 ## Usage
 
@@ -1188,3 +1188,86 @@ const bound = getUser.bindParams({ id: 1 });
 ```
 
 Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](/docs/d1#batches) to run them atomically on Cloudflare D1.
+
+### `.watch()` [preview]
+
+To watch a query on a live-query client, call `.watch()`. Pass a client implementing `~standard.watch`, the query's parameters, and optional client options:
+
+```ts twoslash
+import type { StandardWatchV1 } from "reylo";
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+}
+declare const live: typeof db & StandardWatchV1<typeof import("./get_user.sql").default.dialect, PollTypes>;
+// ---cut---
+import getUser from "./get_user.sql";
+
+const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
+```
+
+Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](/docs/postgres#standard-query), while a polling client accepts any query. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
+
+#### Binding and dynamic queries
+
+Calling `.bindClient()` on a live-query client exposes `.watch()` on the returned function. Calling `.bindParams()` exposes `.watch()` on the bound query:
+
+```ts twoslash
+import type { StandardWatchV1 } from "reylo";
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+}
+declare const live: typeof db & StandardWatchV1<typeof import("./get_user.sql").default.dialect, PollTypes>;
+// ---cut---
+import getUser from "./get_user.sql";
+
+const get = getUser.bindClient(live);
+const stream = get.watch({ id: 1 }, { every: 5000 });
+
+const bound = getUser.bindParams({ id: 1 });
+const sameStream = bound.watch(live, { every: 5000 });
+```
+
+Dynamic queries built with `.extend()` support `.watch()` too, and `count()` narrows a list query to one row.
+
+#### Implementing a client
+
+Implement `StandardWatchV1` from `reylo` on a client's `"~standard"` object. Like Standard Schema, `StandardWatchV1` is type-only, so a library can copy it with no runtime dependency:
+
+```ts
+import type { StandardWatchV1 } from "reylo";
+
+interface PollTypes extends StandardWatchV1.Types {
+  readonly options: { readonly every?: number };
+  readonly result: AsyncIterable<this["output"]>;
+  // optional: a one-key object instead of unknown refuses a query at type-check time
+  // readonly requires: this["isList"] extends false ? unknown
+  //   : this["ordered"] extends true ? unknown
+  //   : { readonly "A watched list needs a total order": true };
+}
+
+const client: StandardWatchV1<"postgres", PollTypes> = {
+  "~standard": {
+    version: 1,
+    vendor: "poll",
+    watch: {
+      dialect: "postgres",
+      subscribe(query, input, options) {
+        // run query["~standard"].query: encode(input), then decode(rows), every `every` ms
+      },
+    },
+  },
+};
+```
+
+Inside `StandardWatchV1.Types`, a client reads query metadata through `this` and defines its own types:
+
+| Member | Role |
+| --- | --- |
+| `this["input"]`, `this["output"]` | Inferred parameter and decoded result types |
+| `this["cardinality"]`, `this["isList"]`, `this["ordered"]` | Row count, whether the result is a list (`boolean` when the cardinality is unknown), and total-order flag |
+| `options`, `result` | Caller options type and `.watch()` return type |
+| `requires` (optional) | `unknown` when accepted, or a one-key object naming why the type check refuses the query |
+
+Each call to `subscribe(query, input, options)` receives the query object, the caller's input, and options as passed. When the caller leaves the parameters out, `input` is `undefined`.
