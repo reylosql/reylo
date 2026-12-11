@@ -166,7 +166,12 @@ impl Servers {
     async fn check(&mut self, target: Target, case: &Path, statements: &[(String, String)], timeout_ms: u64) -> Result<Checked, String> {
         match tokio::time::timeout(CASE_LIMIT, self.checked(target, case, statements, timeout_ms)).await {
             Ok(checked) => checked,
-            Err(_) => Err(format!("its checks did not finish within {} minutes", CASE_LIMIT.as_secs() / 60)),
+            // The connection the case had may be in the middle of a reply: the next case makes one
+            // anew, as after a run that lost it.
+            Err(_) => {
+                self.answers(target).await;
+                Err(format!("its checks did not finish within {} minutes", CASE_LIMIT.as_secs() / 60))
+            }
         }
     }
 
