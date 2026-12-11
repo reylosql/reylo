@@ -583,9 +583,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   if (url && !dialect) error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, and for ClickHouse clickhouse+http:// or clickhouse+https://, the URL of its HTTP interface.`;
   const unusable = url && dialect === "sqlite" ? sqliteUrlProblem(url) : undefined;
   if (unusable) error ??= `Cannot read the SQLite URL ${url} (${urlSource}): ${unusable}.`;
-  // Either name, created or removed, changes the project, and on SQLite so do the package.json and
-  // pnpm-workspace.yaml that say which drivers each statement is prepared on too (src/sqlite-drivers.ts).
-  const watched = [...new Set([...(file ? [file] : []), ...both]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(packageDir(root), f)) : [])];
+  // Either name, created or removed, changes the project, and so does moving a project file that is
+  // refused below its manifest; on SQLite so do the package.json and pnpm-workspace.yaml that say
+  // which drivers each statement is prepared on too (src/sqlite-drivers.ts).
+  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : [])]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(packageDir(root), f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, config.dir ?? "reylo"), ".cache");

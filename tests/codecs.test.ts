@@ -348,6 +348,9 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     // The module passes the codecs' run time, which it alone imports.
     assert.match(code, /^import \{ defineSqliteQuery, codecRuntime, [\w, ]+ \} from "reylo\/module";$/m);
     assert.match(code, /, codecRuntime,/);
+    // The same process, as a watch build runs on, after the project file stops asking for the codec: the module decodes as the types the type check now declares.
+    writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
+    assert.doesNotMatch((await sqlModule(file, sql)).code, /codecs:/);
   } finally {
     for (const session of Session.opened()) await session.close();
   }
