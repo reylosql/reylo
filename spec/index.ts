@@ -60,7 +60,7 @@ export interface Bounded extends InclusivelyBounded {
   exclusive_max?: string;
 }
 
-/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a text's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
+/** How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a string's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling. */
 export interface Size {
   exact?: number;
   min?: number;
@@ -113,7 +113,7 @@ export interface DecimalType extends Base, Bounded {
   multiple_of?: string;
 }
 
-/** Text. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
+/** A string. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value. */
 export interface StringType extends Base {
   kind: "string";
   /** The character set the values are held in, by its IANA name, pinned to one mapping table (spec/README.md): every character is one it encodes. A Unicode encoding (UTF-8, UTF-16, UTF-32, CESU-8, GB18030) encodes every character, so it is written only beside `ill_formed`, or where a size counts its code units or bytes. */
@@ -498,7 +498,7 @@ export interface Field extends Slot {
 
 /** A struct's fields for every key a pattern matches, as JSON Schema's `patternProperties`: each such key holds a value in this slot. A key that a named field and a pattern both match holds a value both allow, and so does a key two patterns match. A pattern field is never optional and has no default, since it covers any number of keys. */
 export interface PatternField extends Slot {
-  /** The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`. */
+  /** The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`. */
   pattern: string;
   /** A short name for the field, as JSON Schema's `title`. */
   title?: string;

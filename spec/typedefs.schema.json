@@ -162,7 +162,7 @@
       }
     },
     "Size": {
-      "description": "How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a text's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling.",
+      "description": "How long a value is, in whole numbers of its kind's unit (bytes, elements, a map's keys, or a string's `unit`): `exact`, or `min`, `max` or both. A length is never exclusive, since a whole number has an inclusive spelling.",
       "type": "object",
       "properties": {
         "exact": {
@@ -325,7 +325,7 @@
       "unevaluatedProperties": false
     },
     "StringType": {
-      "description": "Text. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value.",
+      "description": "A string. With no `encoding`, its values are any valid Unicode text: sequences of Unicode scalar values. An `encoding` names the character set its values are held in, so every character is one that set can encode, and, with `ill_formed`, its values may be any sequence of that set's code units, valid or not. `code_points` narrows the characters further. How text compares, under a collation, is not part of its type, since how a source compares text changes no value.",
       "type": "object",
       "allOf": [
         {
@@ -1553,7 +1553,7 @@
       ],
       "properties": {
         "pattern": {
-          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a text's `pattern`.",
+          "description": "The keys this field covers: every key the pattern matches whole, in the dialect of a string's `pattern`.",
           "type": "string"
         },
         "title": {

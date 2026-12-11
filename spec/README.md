@@ -36,13 +36,13 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 ## Rules
 
-1. **A consumer reads `kind`, the fields its kind requires (a float's widths, an enum's `type` and `values`, a literal's `type` and `value`, a table's `cardinality` and `columns`, a `ref`'s `ref`), its optional bounds (an integer's `bits`, a time's `tick`, a duration's `max`), and the widening fields, and may ignore the rest.** When a source states no bound, it leaves that field out, which reads as unbounded: an integer of any size, a time of any step, or a duration of any part. That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it without changing which values it holds, as `title`, `comment`, `format`, and `ext` do (a reader ignores any unknown namespace inside `ext`). Each does so on its own, so any combination is valid, and a text's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
+1. **A consumer reads `kind`, the fields its kind requires (a float's widths, an enum's `type` and `values`, a literal's `type` and `value`, a table's `cardinality` and `columns`, a `ref`'s `ref`), its optional bounds (an integer's `bits`, a time's `tick`, a duration's `max`), and the widening fields, and may ignore the rest.** When a source states no bound, it leaves that field out, which reads as unbounded: an integer of any size, a time of any step, or a duration of any part. That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it without changing which values it holds, as `title`, `comment`, `format`, and `ext` do (a reader ignores any unknown namespace inside `ext`). Each does so on its own, so any combination is valid, and a string's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
      - `nullable` on a slot, and `optional` on a field and a parameter;
      - a tuple's `optional_elements` and `rest`;
      - `unsigned` on an integer;
      - `infinity` and `nan`;
      - `offset` on a time;
-     - `ill_formed` on text;
+     - `ill_formed` on a string;
      - `extra` on a struct, and `fragment` on XML;
      - `read_only` and `write_only` on a field, and a struct's pattern fields;
      - the parts a duration's `max` writes, each a part its values may carry;
@@ -63,7 +63,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 7. **Validity rules**, for what no shape can rule out, each a check a validator runs:
      - a side of a range takes one of `min` and `exclusive_min` (or `max` and `exclusive_max`), and a minimum is at most its maximum (bounds, sizes, scales);
      - a size's `exact` never sits beside its `min` or `max`, and its `min` never equals its `max`;
-     - a text's `ill_formed` and its size's `unit` appear only beside its `encoding`, and a Unicode encoding appears only beside one of them; its code points are sorted, disjoint, never adjacent, and at most 1114111;
+     - a string's `ill_formed` and its size's `unit` appear only beside its `encoding`, and a Unicode encoding appears only beside one of them; its code points are sorted, disjoint, never adjacent, and at most 1114111;
      - a tick is positive, and so are a float's widths;
      - an enum's or literal's type is a kind whose values have canonical text; an enum's values are two or more distinct values of that type, never both booleans, and a literal holds one value of that type; a union holds at most one enum or literal per type;
      - the `null` kind stands only in a nullable slot;
@@ -82,7 +82,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - a finite `integer`, `decimal`, or `float`: a JSON number, at any length;
      - a `boolean`: `true` or `false`;
      - an `array`, `tuple`, or `table`'s rows: a JSON array of each part's JSON;
-     - a `struct`, or a `map` whose keys are text: a JSON object of each field's or entry's JSON (any other `map` is an array of `[key, value]` pairs);
+     - a `struct`, or a `map` whose keys are strings: a JSON object of each field's or entry's JSON (any other `map` is an array of `[key, value]` pairs);
      - `null`: `null`;
      - a `union`: the chosen member's JSON;
      - an `enum` or a `literal`: the JSON of its `type`;

@@ -227,7 +227,7 @@ const UNICODE_ENCODINGS: &[&str] = &["UTF-8", "UTF-16", "UTF-32", "CESU-8", "GB1
 /// The greatest code point.
 pub const MAX_CODE_POINT: u32 = 0x10FFFF;
 
-/// Text: any valid Unicode text unless `encoding` names the character set its values are held in,
+/// A string: any valid Unicode text unless `encoding` names the character set its values are held in,
 /// `ill_formed` lets a value be any sequence of that set's code units, or `code_points` narrows the
 /// characters.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

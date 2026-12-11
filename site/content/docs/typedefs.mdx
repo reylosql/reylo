@@ -34,7 +34,7 @@ A slot is a column, a parameter, a field, or an element, key or value of a colle
 
 ```jsonc
 // Text that may be null
-{ "type": { "kind": "text" }, "nullable": true }
+{ "type": { "kind": "string" }, "nullable": true }
 ```
 
 ## Kinds
@@ -47,7 +47,7 @@ Every type has one of these kinds:
 | [`integer`](#integer) | A whole number |
 | [`float`](#float) | An IEEE 754 binary float |
 | [`decimal`](#decimal) | An exact decimal |
-| [`text`](#text) | Text |
+| [`string`](#string) | Text |
 | [`bytes`](#bytes) | Bytes |
 | [`uuid`](#uuid) | A 128-bit identifier |
 | [`enum`](#enum) | One of a list of values |
@@ -154,7 +154,7 @@ Its `precision` counts its digits, and its scale the digits after the point. A d
 
 </TypeDef>
 
-### `text`
+### `string`
 
 With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is an [I-Regexp](https://www.rfc-editor.org/rfc/rfc9485) every value matches whole. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
 
@@ -162,25 +162,25 @@ With no `encoding`, it's any valid Unicode text. An `encoding` names its charact
 
 ```jsonc
 // At most 255 code points
-{ "kind": "text", "size": { "max": 255 } }
+{ "kind": "string", "size": { "max": 255 } }
 
 // Any character but NUL, as Postgres's text holds
-{ "kind": "text", "code_points": [[1, 1114111]] }
+{ "kind": "string", "code_points": [[1, 1114111]] }
 
 // Text with an @ in it
-{ "kind": "text", "pattern": "[^@]+@[^@]+" }
+{ "kind": "string", "pattern": "[^@]+@[^@]+" }
 
 // Text meant to be an email address, by JSON Schema's format name
-{ "kind": "text", "format": "email" }
+{ "kind": "string", "format": "email" }
 
 // Text Latin-1 holds, as MySQL's latin1 stores it
-{ "kind": "text", "encoding": "windows-1252" }
+{ "kind": "string", "encoding": "windows-1252" }
 
 // At most 65,535 bytes of UTF-8
-{ "kind": "text", "encoding": "UTF-8", "size": { "unit": "byte", "max": 65535 } }
+{ "kind": "string", "encoding": "UTF-8", "size": { "unit": "byte", "max": 65535 } }
 
 // Bytes meant as UTF-8 that nothing checked, which may not be valid Unicode
-{ "kind": "text", "encoding": "UTF-8", "ill_formed": true }
+{ "kind": "string", "encoding": "UTF-8", "ill_formed": true }
 ```
 
 </TypeDef>
@@ -232,14 +232,14 @@ Its `type` is a kind with canonical text, and each entry in `values` writes its 
 
 ```jsonc
 // One of two strings
-{ "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "happy" }, { "value": "sad" }] }
+{ "kind": "enum", "type": { "kind": "string" }, "values": [{ "value": "happy" }, { "value": "sad" }] }
 
 // 1, 2, or "a"
 {
   "kind": "union",
   "members": [
     { "kind": "enum", "type": { "kind": "integer", "bits": 32 }, "values": [{ "value": "1" }, { "value": "2" }] },
-    { "kind": "literal", "type": { "kind": "text" }, "value": "a" }
+    { "kind": "literal", "type": { "kind": "string" }, "value": "a" }
   ]
 }
 ```
@@ -256,7 +256,7 @@ Its `type` is a kind with canonical text, with `value` written in that text. Whe
 
 ```jsonc
 // The string "user", as select 'user' as kind gives it
-{ "kind": "literal", "type": { "kind": "text" }, "value": "user" }
+{ "kind": "literal", "type": { "kind": "string" }, "value": "user" }
 
 // The literal true
 { "kind": "literal", "type": { "kind": "boolean" }, "value": "true" }
@@ -266,7 +266,7 @@ Its `type` is a kind with canonical text, with `value` written in that text. Whe
   "kind": "union",
   "members": [
     { "kind": "literal", "type": { "kind": "integer", "bits": 32 }, "value": "200" },
-    { "kind": "literal", "type": { "kind": "text" }, "value": "404" }
+    { "kind": "literal", "type": { "kind": "string" }, "value": "404" }
   ]
 }
 ```
@@ -394,7 +394,7 @@ Each element is a slot of its own, so it says whether it may be null. An array i
 { "kind": "array", "size": { "exact": 3 }, "element": { "type": { "kind": "float", "exponent_bits": 8, "mantissa_bits": 23 } } }
 
 // Members that never repeat
-{ "kind": "array", "distinct": true, "element": { "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "a" }, { "value": "b" }, { "value": "c" }] } } }
+{ "kind": "array", "distinct": true, "element": { "type": { "kind": "enum", "type": { "kind": "string" }, "values": [{ "value": "a" }, { "value": "b" }, { "value": "c" }] } } }
 ```
 
 </TypeDef>
@@ -408,11 +408,11 @@ Its `elements` are always there. Its `optional_elements` may be missing from the
 <TypeDef holds={["[1, \"a\"]", "[2, null]"]} types={{"clickhouse": ["a Tuple without names", "Point"]}}>
 
 ```jsonc
-// An integer, then text that may be null
-{ "kind": "tuple", "elements": [{ "type": { "kind": "integer", "bits": 32 } }, { "type": { "kind": "text" }, "nullable": true }] }
+// An integer, then a string that may be null
+{ "kind": "tuple", "elements": [{ "type": { "kind": "integer", "bits": 32 } }, { "type": { "kind": "string" }, "nullable": true }] }
 
 // Text, then any number of integers
-{ "kind": "tuple", "elements": [{ "type": { "kind": "text" } }], "rest": { "type": { "kind": "integer", "bits": 32 } } }
+{ "kind": "tuple", "elements": [{ "type": { "kind": "string" } }], "rest": { "type": { "kind": "integer", "bits": 32 } } }
 ```
 
 </TypeDef>
@@ -440,7 +440,7 @@ Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/
   "kind": "struct",
   "fields": [
     { "name": "id", "type": { "kind": "integer", "bits": 64 } },
-    { "name": "role", "optional": true, "default": "member", "comment": "What the user may do", "type": { "kind": "enum", "type": { "kind": "text" }, "values": [{ "value": "admin" }, { "value": "member" }] } }
+    { "name": "role", "optional": true, "default": "member", "comment": "What the user may do", "type": { "kind": "enum", "type": { "kind": "string" }, "values": [{ "value": "admin" }, { "value": "member" }] } }
   ]
 }
 
@@ -449,7 +449,7 @@ Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/
   "kind": "struct",
   "fields": [
     { "name": "id", "read_only": true, "type": { "kind": "integer", "bits": 64 } },
-    { "name": "password", "write_only": true, "type": { "kind": "text" } }
+    { "name": "password", "write_only": true, "type": { "kind": "string" } }
   ]
 }
 
@@ -458,9 +458,9 @@ Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/
   "kind": "struct",
   "fields": [
     { "name": "id", "type": { "kind": "integer", "bits": 64 } },
-    { "pattern": "x-.*", "type": { "kind": "text" } }
+    { "pattern": "x-.*", "type": { "kind": "string" } }
   ],
-  "extra": { "type": { "kind": "text" } }
+  "extra": { "type": { "kind": "string" } }
 }
 
 // A title on the struct and on a field, beside the database's name for the type
@@ -468,7 +468,7 @@ Each field is a slot with a `name`, or an [I-Regexp](https://www.rfc-editor.org/
   "kind": "struct",
   "title": "Mailing address",
   "label": "public.address",
-  "fields": [{ "name": "zip", "title": "ZIP code", "type": { "kind": "text" } }]
+  "fields": [{ "name": "zip", "title": "ZIP code", "type": { "kind": "string" } }]
 }
 ```
 
@@ -483,11 +483,11 @@ The key is a slot, as the value is, and the `size` counts the keys. A map whose 
 <TypeDef holds={["{ \"color\": \"red\", \"size\": null }"]} types={{"postgres": ["hstore"]}}>
 
 ```jsonc
-// Text keys to text that may be null
-{ "kind": "map", "key": { "type": { "kind": "text" } }, "value": { "type": { "kind": "text" }, "nullable": true } }
+// String keys to strings that may be null
+{ "kind": "map", "key": { "type": { "kind": "string" } }, "value": { "type": { "kind": "string" }, "nullable": true } }
 
 // At most 64 keys
-{ "kind": "map", "key": { "type": { "kind": "text" } }, "value": { "type": { "kind": "integer", "bits": 32 } }, "size": { "max": 64 } }
+{ "kind": "map", "key": { "type": { "kind": "string" } }, "value": { "type": { "kind": "integer", "bits": 32 } }, "size": { "max": 64 } }
 ```
 
 </TypeDef>
@@ -561,15 +561,15 @@ A union is flat, with two or more members, in the source's order. Readers try me
 <TypeDef holds={["12", "\"abc\""]} types={{"postgres": ["inet", "cidr"], "sqlite": ["any column outside a strict table"], "clickhouse": ["Variant"]}}>
 
 ```jsonc
-// An integer or text
-{ "kind": "union", "members": [{ "kind": "integer", "bits": 64 }, { "kind": "text" }] }
+// An integer or a string
+{ "kind": "union", "members": [{ "kind": "integer", "bits": 64 }, { "kind": "string" }] }
 
 // A cat or a dog, which its type field names
 {
   "kind": "union",
   "members": [
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "text" }, "value": "cat" } }, { "name": "meows", "type": { "kind": "boolean" } }] },
-    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "text" }, "value": "dog" } }, { "name": "barks", "type": { "kind": "boolean" } }] }
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "string" }, "value": "cat" } }, { "name": "meows", "type": { "kind": "boolean" } }] },
+    { "kind": "struct", "fields": [{ "name": "type", "type": { "kind": "literal", "type": { "kind": "string" }, "value": "dog" } }, { "name": "barks", "type": { "kind": "boolean" } }] }
   ]
 }
 ```
@@ -612,12 +612,12 @@ Every value carries its tag beside the value, even where the value is null. Unli
 <TypeDef holds={["{ \"tag\": \"num\", \"value\": 1 }"]} types={{}}>
 
 ```jsonc
-// A number or text, each tagged
+// A number or a string, each tagged
 {
   "kind": "tagged_union",
   "alternatives": [
     { "tag": "num", "type": { "kind": "integer", "bits": 32 }, "nullable": true },
-    { "tag": "str", "type": { "kind": "text" }, "nullable": true }
+    { "tag": "str", "type": { "kind": "string" }, "nullable": true }
   ]
 }
 ```
@@ -646,7 +646,7 @@ Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` ob
     "comment": {
       "kind": "struct",
       "fields": [
-        { "name": "body", "type": { "kind": "text" } },
+        { "name": "body", "type": { "kind": "string" } },
         { "name": "replies", "type": { "kind": "array", "element": { "type": { "kind": "ref", "ref": "#/types/comment" } } } }
       ]
     }
@@ -783,7 +783,7 @@ Unlike a [`json`](#json) value, a reader uses the value's type to interpret each
 | Finite `integer`, `decimal`, `float` | JSON number, at any length |
 | `boolean`, `null` | `true`, `false`, or `null` |
 | `array`, `tuple`, `table` | JSON array of parts |
-| `struct`, text-keyed `map` | JSON object (`[key, value]` array for non-text map keys) |
+| `struct`, string-keyed `map` | JSON object (`[key, value]` array for non-string map keys) |
 | `union`, `tagged_union` | The member's JSON, or `{ "tag": ..., "value": ... }` |
 | `enum`, `literal` | The JSON of its `type` |
 | `ref` | The JSON of the type it names |
