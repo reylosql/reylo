@@ -855,7 +855,7 @@ where user_id = @user_id::int
 
 </InferenceCard>
 
-An expression with no `as` has no name of its own. Your database makes one up, and it can differ by driver. Add an `as` to get rows back, as in the [query above](#aggregates). A column read as it is, like `select id`, already has a name and keeps its rows.
+An expression without an `as` alias has no column name, and generated names differ by database and driver. Add an `as` to get rows back, as in the [query above](#aggregates). A column read as it is, like `select id`, already has a name and keeps its rows.
 
 - Where such a value may be null and the query may also match no row, `null` stands for both. Name the column to tell them apart.
 - Among several columns, a made-up name like `count(*)` or `?column?` is a type error. Name the column with `as`.
