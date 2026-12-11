@@ -45,14 +45,15 @@ pub struct Server {
 }
 
 /// `url` with its database named `db`.
-/// The TCP port the server the URL names listens on, where it is given or the default.
+/// The TCP port the server the URL names listens on, where it is given or the default: none for a
+/// named instance, a pipe or LocalDB, whose port the URL doesn't say.
 fn port_of(url: &str) -> Option<u16> {
     Connection::parse(url).ok()?.server.port()
 }
 
 pub async fn connect(url: &str) -> Result<Server, String> {
-    if port_of(url) == Some(1433) {
-        return Err("port 1433 is SQL Server's own; the oracle runs only on a throwaway server on another port".into());
+    if matches!(port_of(url), Some(1433) | None) {
+        return Err("the oracle runs only on a throwaway server at a port of its own, not SQL Server's own 1433, nor a named instance, a pipe or LocalDB".into());
     }
     let (admin, version) = reylo_engine::sqlserver::open(&with_database(url, "master")).await.map_err(|f| f.to_string())?;
     let version = version.split('.').next().and_then(|v| v.parse().ok()).unwrap_or(0);

@@ -842,6 +842,9 @@ fn cannot_connect(dialect: Dialect, url: &str, base: &Path, source: &str, why: &
     if dialect == Dialect::Sqlite {
         let p = project::sqlite_path(url, base).unwrap_or_else(|_| url.to_string());
         format!("Cannot open the database {p} ({source}){suffix}")
+    } else if dialect == Dialect::Sqlserver {
+        // A SQL Server connection, in either spelling, as the engine shows it.
+        format!("Cannot connect to the database at {} ({source}){suffix}", reylo_engine_core::url::sqlserver::shown(url))
     } else {
         // Strip credentials, query strings and fragments; apply last host/port/dbname query overrides
         // matching `Session.where()` in `src/analyze.ts`.

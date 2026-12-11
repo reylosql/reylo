@@ -178,6 +178,10 @@ pub fn redact(url: &str) -> String {
         return reylo_engine_core::url::sqlserver::shown(url);
     }
     let url = &without_query_password(url).0;
+    // Settings with no scheme, a connection string's of another database's, may hold a password anywhere.
+    if !url.contains("://") && url.contains('=') {
+        return "the connection settings".to_string();
+    }
     let Some(s) = url.find("://") else { return url.to_string() };
     let host = s + 3;
     let end = url[host..].find(['?', '#']).map_or(url.len(), |i| host + i);

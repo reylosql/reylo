@@ -567,14 +567,16 @@ fn truth(key: &str, value: &str) -> Result<bool, String> {
 fn from_connection_string(text: &str) -> Result<Connection, String> {
     use Keyword as K;
     let pairs = pairs(text)?;
+    // The setting right after a password may be the password's own tail, where a `;` in it went
+    // unquoted: a message never shows its keyword or its value.
+    let after_password = |n: usize| n > 0 && keyword(&pairs[n - 1].key) == Some(K::Password);
+    let hidden = "the setting after the password is no setting Reylo can read: quote a password that holds a ;, as Password=\"a;b\"";
     // The last of a keyword written twice, under any of its names, as SqlClient reads it.
-    let mut settings: Vec<(Keyword, &Pair)> = vec![];
+    let mut settings: Vec<(Keyword, usize)> = vec![];
     for (n, pair) in pairs.iter().enumerate() {
         let Some(k) = keyword(&pair.key) else {
-            // After a password, what reads as a keyword may be the password's own tail, where a `;`
-            // in it went unquoted: it is never shown.
-            if n > 0 && keyword(&pairs[n - 1].key) == Some(K::Password) {
-                return Err("the setting after the password is no keyword of SQL Server's connection strings: quote a password that holds a ;, as Password=\"a;b\"".to_string());
+            if after_password(n) {
+                return Err(hidden.to_string());
             }
             return Err(format!(
                 "{} is not a keyword of SQL Server's connection strings, so Reylo can't read {}: an ADO.NET connection string is SQL Server's, and every other database is named by its URL",
@@ -583,40 +585,44 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
             ));
         };
         settings.retain(|(other, _)| *other != k);
-        settings.push((k, pair));
+        settings.push((k, n));
     }
-    let get = |k: Keyword| settings.iter().find(|(other, _)| *other == k).map(|(_, p)| *p);
-    let refused = |p: &Pair, why: &str| Err(format!("{}={} is not a setting Reylo can connect with: {why}", p.key, p.value));
-    for (k, p) in &settings {
+    let get = |k: Keyword| settings.iter().find(|(other, _)| *other == k).map(|(_, n)| (*n, &pairs[*n]));
+    // Why a setting's value can't be read, or `hidden` for the setting after the password.
+    let wrong = |n: usize, why: String| if after_password(n) { hidden.to_string() } else { why };
+    let truth_of = |n: usize, p: &Pair| truth(&p.key, &p.value).map_err(|why| wrong(n, why));
+    let refused = |n: usize, p: &Pair, why: &str| Err(wrong(n, format!("{}={} is not a setting Reylo can connect with: {why}", p.key, p.value)));
+    for (k, n) in &settings {
+        let p = &pairs[*n];
         match k {
-            K::AttachDbFilename => return refused(p, "Reylo reads a database the server already has attached; attach it, and name it with Database="),
-            K::FailoverPartner | K::FailoverPartnerSpn => return refused(p, "Reylo connects to the one server Server= names, and fails over to no partner"),
-            K::ServerSpn => return refused(p, "Reylo signs in with the server's own name"),
-            K::ServerCertificate => return refused(p, "Reylo checks the server's certificate against the system's roots; trust a self-signed one with TrustServerCertificate=true"),
-            K::EnclaveAttestationUrl | K::AttestationProtocol => return refused(p, "Reylo reads no column under Always Encrypted"),
-            K::ColumnEncryptionSetting if !p.value.eq_ignore_ascii_case("disabled") => return refused(p, "Reylo reads no column under Always Encrypted"),
-            K::Driver => return refused(p, "it is ODBC's; write the connection string as Microsoft.Data.SqlClient takes it"),
-            K::UserInstance | K::ContextConnection | K::Replication if truth(&p.key, &p.value)? => return refused(p, "Reylo opens an ordinary session"),
-            K::NetworkLibrary if !p.value.eq_ignore_ascii_case("dbmssocn") => return refused(p, "Reylo connects over TCP, or a named pipe as np:\\\\host\\pipe\\sql\\query"),
+            K::AttachDbFilename => return refused(*n, p, "Reylo reads a database the server already has attached; attach it, and name it with Database="),
+            K::FailoverPartner | K::FailoverPartnerSpn => return refused(*n, p, "Reylo connects to the one server Server= names, and fails over to no partner"),
+            K::ServerSpn => return refused(*n, p, "Reylo signs in with the server's own name"),
+            K::ServerCertificate => return refused(*n, p, "Reylo checks the server's certificate against the system's roots; trust a self-signed one with TrustServerCertificate=true"),
+            K::EnclaveAttestationUrl | K::AttestationProtocol => return refused(*n, p, "Reylo reads no column under Always Encrypted"),
+            K::ColumnEncryptionSetting if !p.value.eq_ignore_ascii_case("disabled") => return refused(*n, p, "Reylo reads no column under Always Encrypted"),
+            K::Driver => return refused(*n, p, "it is ODBC's; write the connection string as Microsoft.Data.SqlClient takes it"),
+            K::UserInstance | K::ContextConnection | K::Replication if truth_of(*n, p)? => return refused(*n, p, "Reylo opens an ordinary session"),
+            K::NetworkLibrary if !p.value.eq_ignore_ascii_case("dbmssocn") => return refused(*n, p, "Reylo connects over TCP, or a named pipe as np:\\\\host\\pipe\\sql\\query"),
             _ => {}
         }
     }
     let server = match get(K::DataSource) {
-        Some(p) => data_source(&p.value)?,
+        Some((n, p)) => data_source(&p.value).map_err(|why| wrong(n, why))?,
         None => return Err(format!("{} names no server: add Server=host, Server=host,port or Server=host\\instance", redacted(text))),
     };
-    let database = get(K::InitialCatalog).map(|p| p.value.clone()).filter(|d| !d.is_empty());
+    let database = get(K::InitialCatalog).map(|(_, p)| p.value.clone()).filter(|d| !d.is_empty());
     let integrated = match get(K::IntegratedSecurity) {
-        Some(p) if p.value.eq_ignore_ascii_case("sspi") => true,
-        Some(p) => truth(&p.key, &p.value)?,
+        Some((_, p)) if p.value.eq_ignore_ascii_case("sspi") => true,
+        Some((n, p)) => truth_of(n, p)?,
         None => false,
     };
-    let user = get(K::UserId).map_or("", |p| p.value.as_str()).to_string();
-    let password = get(K::Password).map_or("", |p| p.value.as_str()).to_string();
+    let user = get(K::UserId).map_or("", |(_, p)| p.value.as_str()).to_string();
+    let password = get(K::Password).map_or("", |(_, p)| p.value.as_str()).to_string();
     let login = match (get(K::Authentication), integrated) {
-        (Some(p), true) => return Err(format!("{}={} and Integrated Security=true each name a sign-in: keep one", p.key, p.value)),
+        (Some((n, p)), true) => return Err(wrong(n, format!("{}={} and Integrated Security=true each name a sign-in: keep one", p.key, p.value))),
         (_, true) => Login::Integrated,
-        (Some(p), false) => match entra(&p.value)? {
+        (Some((n, p)), false) => match entra(&p.value).map_err(|why| wrong(n, why))? {
             Some(method) => Login::Entra { method, user, password, tenant: None },
             None => sql_login(user, password, text)?,
         },
@@ -624,32 +630,33 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
     };
     let encrypt = match get(K::Encrypt) {
         None => Encrypt::Mandatory,
-        Some(p) => match p.value.trim().to_ascii_lowercase().as_str() {
+        Some((n, p)) => match p.value.trim().to_ascii_lowercase().as_str() {
             "true" | "yes" | "mandatory" => Encrypt::Mandatory,
             "false" | "no" | "optional" => Encrypt::Optional,
             "strict" => Encrypt::Strict,
-            _ => return Err(format!("{}={} is not true, false or strict", p.key, p.value)),
+            _ => return Err(wrong(n, format!("{}={} is not true, false or strict", p.key, p.value))),
         },
     };
-    let number = |k: Keyword| -> Result<Option<u32>, String> { get(k).map(|p| p.value.trim().parse::<u32>().map_err(|_| format!("{}={} is not a number", p.key, p.value))).transpose() };
-    let flag = |k: Keyword| -> Result<bool, String> { get(k).map(|p| truth(&p.key, &p.value)).transpose().map(|b| b.unwrap_or(false)) };
+    let number = |k: Keyword| -> Result<Option<u32>, String> { get(k).map(|(n, p)| p.value.trim().parse::<u32>().map_err(|_| wrong(n, format!("{}={} is not a number", p.key, p.value)))).transpose() };
+    let flag = |k: Keyword| -> Result<bool, String> { get(k).map(|(n, p)| truth_of(n, p)).transpose().map(|b| b.unwrap_or(false)) };
     let read_only = match get(K::ApplicationIntent) {
         None => false,
-        Some(p) => match p.value.trim().to_ascii_lowercase().as_str() {
+        Some((n, p)) => match p.value.trim().to_ascii_lowercase().as_str() {
             "readonly" => true,
             "readwrite" => false,
-            _ => return Err(format!("{}={} is not ReadOnly or ReadWrite", p.key, p.value)),
+            _ => return Err(wrong(n, format!("{}={} is not ReadOnly or ReadWrite", p.key, p.value))),
         },
     };
     let ip_preference = match get(K::IpAddressPreference) {
         None => IpPreference::Ipv4First,
-        Some(p) => match p.value.trim().to_ascii_lowercase().as_str() {
+        Some((n, p)) => match p.value.trim().to_ascii_lowercase().as_str() {
             "ipv4first" => IpPreference::Ipv4First,
             "ipv6first" => IpPreference::Ipv6First,
             "useplatformdefault" => IpPreference::PlatformDefault,
-            _ => return Err(format!("{}={} is not IPv4First, IPv6First or UsePlatformDefault", p.key, p.value)),
+            _ => return Err(wrong(n, format!("{}={} is not IPv4First, IPv6First or UsePlatformDefault", p.key, p.value))),
         },
     };
+    let text_of = |k: Keyword| get(k).map(|(_, p)| p.value.clone()).filter(|v| !v.is_empty());
     Ok(Connection {
         spelling: Spelling::ConnectionString,
         server,
@@ -657,9 +664,9 @@ fn from_connection_string(text: &str) -> Result<Connection, String> {
         login,
         encrypt,
         trust_server_certificate: flag(K::TrustServerCertificate)?,
-        host_name_in_certificate: get(K::HostNameInCertificate).map(|p| p.value.clone()).filter(|h| !h.is_empty()),
-        application_name: get(K::ApplicationName).map(|p| p.value.clone()).filter(|a| !a.is_empty()),
-        workstation: get(K::WorkstationId).map(|p| p.value.clone()).filter(|w| !w.is_empty()),
+        host_name_in_certificate: text_of(K::HostNameInCertificate),
+        application_name: text_of(K::ApplicationName),
+        workstation: text_of(K::WorkstationId),
         read_only,
         multi_subnet_failover: flag(K::MultiSubnetFailover)?,
         ip_preference,
@@ -791,8 +798,9 @@ fn from_url(url: &str) -> Result<Connection, String> {
     let Some(rest) = url.split_once("://").map(|(_, rest)| rest) else {
         return Err(format!("{} is no URL: write it as sqlserver://user:password@host:port/database", redacted(url)));
     };
+    // A `#` is a password's or a database's, as the `mssql` package's URLs and Reylo's have read
+    // it: a SQL Server URL has no fragment.
     let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let base = &base[..base.find('#').unwrap_or(base.len())];
     let host_start = base.rfind('@').map_or(0, |at| at + 1);
     let (authority, path) = base[host_start..].split_once('/').map_or((&base[host_start..], ""), |(a, p)| (a, p));
     let credentials = &base[..host_start.saturating_sub(1)];
@@ -979,6 +987,10 @@ mod tests {
             "Driver={ODBC Driver 18};Server=h;UID=sa;PWD={Tr0ub;S3cret}",
             "Server=h S3cret=x;Integrated Security=true",
             "Server=h;User ID=sa;Password=a;S3cret=b",
+            "Server=h;User ID=sa;Password=p;timeout=S3cret",
+            "Server=h;User ID=sa;Password=p;net=S3cret",
+            "Server=h;User ID=sa;Password=p;Encrypt=S3cret",
+            "Server=h;User ID=sa;Password=p;Server=S3cret x",
             "sqlserver://sa:2026?S3cret@db/app",
             "sqlserver://sa:x#S3cret@db/app",
         ] {
@@ -1005,6 +1017,9 @@ mod tests {
         let refused = Connection::parse("sqlserver://localhost:1433;database=app;user=sa;password=S3cret;encrypt=true").unwrap_err();
         assert!(refused.starts_with("sqlserver://localhost:1433 is written as ;key=value settings"), "{refused}");
         assert!(!refused.contains("S3cret"));
+        // A `#` is the password's or the database's own.
+        let c = Connection::parse("sqlserver://sa:Abc#123@db:1433/sales#prod").unwrap();
+        assert_eq!((c.login, c.database.as_deref()), (Login::SqlServer { user: "sa".into(), password: "Abc#123".into() }, Some("sales#prod")));
     }
 
     #[test]

@@ -530,22 +530,33 @@ export class Session {
     const { dialect, url, root } = this.project;
     if (!url) return "";
     if (dialect === "sqlite") return sqlitePath(url, root);
-    if (dialect === "sqlserver") return this.#sqlserver(url)?.name ?? "";
+    if (dialect === "sqlserver") return this.#sqlserver(url).name;
     return serverName(url, dialect);
   }
 
-  /** A SQL Server connection, in either spelling, as the engine reads it (engine/core/src/url/sqlserver.rs): the name the cache keeps its analyses under, and how a message shows it. */
-  #sqlserver(url: string): { name: string; shown: string } | undefined {
-    if (this.#engine instanceof MissingEngine) return undefined;
+  /**
+   * A SQL Server connection, in either spelling, as the engine reads it (engine/core/src/url/sqlserver.rs):
+   * the name the cache keeps its analyses under, and how a message shows it. Where the engine can't name
+   * it, nothing is named, so that no two databases share an entry's name.
+   */
+  #sqlserver(url: string): { name: string; shown: string } {
+    if (this.#engine instanceof MissingEngine) throw new Error(this.#engine.message);
     const read = this.#engine.call({ op: "connection", url });
-    return read.status === "connection" ? read : undefined;
+    if (read.status !== "connection") throw new Error(`Cannot read the SQL Server connection (${this.project.urlSource}): ${read.status === "error" ? read.message : `unexpected ${read.status}`}`);
+    return read;
   }
 
   /** The database as a person names it: host, port and database, the SQLite file, or a SQL Server connection with no password. */
   where(): string {
     const { dialect, url, root } = this.project;
     if (dialect === "sqlite") return sqlitePath(url ?? "", root);
-    if (dialect === "sqlserver") return this.#sqlserver(url ?? "")?.shown ?? "the database";
+    if (dialect === "sqlserver") {
+      try {
+        return this.#sqlserver(url ?? "").shown;
+      } catch {
+        return "the database";
+      }
+    }
     try {
       const u = new URL(url ?? "");
       // A database `?dbname=` names, whatever the path says, the last as the engine reads it.
