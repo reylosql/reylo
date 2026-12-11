@@ -1,15 +1,9 @@
-// The installed `reylo` package version, read once from its own `package.json`.
+// The installed `reylo` package version, resolved statically from `package.json` so bundlers
+// inline Reylo's own version rather than reading a downstream package's manifest at run time.
 // `scripts/build.ts` enforces that `package.json`, `Cargo.toml` (`[workspace.package].version`),
-// and `go/internal/engine/engine.go` (`Version`) always hold the same version.
-import { readFileSync } from "node:fs";
+// and `go/internal/engine/engine.go` (`Version`) always hold the same version, and writes the
+// literal into `dist/reylo/src/version.js`.
+import pkg from "../package.json" with { type: "json" };
 
-/** The version of this `reylo` package, read from its own `package.json`. */
-export const REYLO_VERSION: string = (() => {
-  for (const at of ["../package.json", "./package.json"]) {
-    try {
-      const version = (JSON.parse(readFileSync(new URL(at, import.meta.url), "utf8")) as { version?: unknown }).version;
-      if (typeof version === "string") return version;
-    } catch {}
-  }
-  throw new Error("reylo cannot find the package.json of its own package");
-})();
+/** The version of this `reylo` package. */
+export const REYLO_VERSION: string = pkg.version;

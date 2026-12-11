@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
 import { isCompatibleVersion, REYLO_VERSION, runGenerator, type GenerateParams } from "../src/generator.ts";
 import { mysqlDatabase, mysqlLive, postgresDatabase, pgLive, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
@@ -131,6 +132,36 @@ test("runGenerator handles generate, unknown methods, parse errors and handler t
   );
   const errResp = JSON.parse(errChunks.join("").trim()) as { id: number; error: { code: number; message: string } };
   assert.deepEqual(errResp, { jsonrpc: "2.0", id: 7, error: { code: -32000, message: "cannot write" } });
+});
+
+test("bundled third-party generator preserves Reylo's version regardless of its own package.json", async () => {
+  const pkgDir = mkdtempSync(join(tmpdir(), "reylo-gen-bundled-"));
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "my-custom-gen", version: "9.9.9", type: "module" }));
+  const entry = join(pkgDir, "entry.ts");
+  const out = join(pkgDir, "dist", "index.mjs");
+  writeFileSync(
+    entry,
+    `import { defineGenerator } from ${JSON.stringify(join(import.meta.dirname, "..", "src", "generator.ts"))};
+defineGenerator((params) => ({ files: [params.version] }));
+`,
+  );
+  await esbuild({ entryPoints: [entry], outfile: out, bundle: true, platform: "node", format: "esm" });
+  const req = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "generate",
+    params: {
+      version: REYLO_VERSION,
+      dialect: { name: "sqlite", version: "3.53.0" },
+      root: pkgDir,
+      schema: { dialect: { name: "sqlite", version: "3.53.0" }, tables: [] },
+      queries: [],
+    },
+  });
+  const res = spawnSync(process.execPath, [out], { cwd: pkgDir, input: `${req}\n`, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const parsed = JSON.parse(res.stdout.trim()) as { id: number; result?: { files: string[] }; error?: { message: string } };
+  assert.deepEqual(parsed, { jsonrpc: "2.0", id: 1, result: { files: [REYLO_VERSION] } });
 });
 
 test("reylo generate runs configured SQLite generators with schema, queries, -g selection, scoping and error guards", () => {
