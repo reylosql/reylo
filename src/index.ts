@@ -167,7 +167,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    *
    * @preview A new release may change it.
    */
-  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? (OrderOf<this> extends true ? never : Cs) : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
+  extend<const Cs extends readonly [Clause<Row, "rows" | "count">, ...Clause<Row, "rows" | "count">[]]>(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? Cs : never) : never): Cs extends readonly [...unknown[], infer Last] ? Counted<Last, Query<Params, number, "one", D, E>, this> : this;
   /**
    * Watches the statement on a client that keeps a query's result live (Standard Watch,
    * `~standard.watch`): the parameters as `.run()` takes them, then the client's own options, and

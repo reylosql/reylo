@@ -564,8 +564,13 @@ async function effectPostgres(effect: Extract<EffectSql[typeof EFFECT_SQL], { di
 /** A decoder table that keeps every value its text: the catalog's rows, whatever the app registered. */
 const asText = { getTypeParser: () => (x: string) => x };
 
-/** Neon's neon(), a function in every version, with transaction(): an object with a query() and a transaction() is somebody's own. */
-const isNeonFunction = (c: AnyClient) => typeof c === "function" && typeof (c as AnyClient).transaction === "function";
+/**
+ * Neon's neon(), a function in every version, with transaction(): an object with a query() and a
+ * transaction() is somebody's own. A function with postgres.js's typed() or Bun.sql's
+ * commitDistributed() is one of theirs, or a client that adds members to one, a query() and a
+ * transaction() among them, and runs as theirs: each driver is known by the members it has.
+ */
+const isNeonFunction = (c: AnyClient) => typeof c === "function" && typeof (c as AnyClient).transaction === "function" && typeof (c as AnyClient).typed !== "function" && typeof (c as AnyClient).commitDistributed !== "function";
 
 /**
  * Runs a Postgres statement on pg's Client, PoolClient or Pool, or Neon's or @vercel/postgres's,
@@ -1381,9 +1386,8 @@ export const neonDriver: PostgresDriver = {
       const signal = p.take(true);
       return pgFamily(c, (types) => c.query(p.text, withJson(p), { fullResults: true, arrayMode: false, types, ...(signal ? { fetchOptions: { signal } } : {}) }), p.query.columns, load, readsExactJson(p.query.nonFinite));
     }
-    // A function with unsafe() and no query() is Bun.sql's (whose transaction() aliases begin()),
-    // postgres.js's, or a wrapper around one, and one with raw() and a client is a Knex instance,
-    // whose call starts a query builder: never Neon's.
+    // A function with unsafe() and no query() is a wrapper around postgres.js or Bun.sql, and one
+    // with raw() and a client is a Knex instance, whose call starts a query builder: never Neon's.
     if (typeof c.unsafe === "function" || typeof c.raw === "function") return undefined;
     return neonCallable(c as never, p.text, withJson(p).map(asByteaHex), p.query.columns, p.take(true), readsExactJson(p.query.nonFinite));
   },

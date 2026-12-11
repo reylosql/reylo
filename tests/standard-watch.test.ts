@@ -286,8 +286,6 @@ async function types(db: DatabaseSync) {
   const either = null! as Query<{}, { id: number }, Cardinality, "postgres">;
   // @ts-expect-error its cardinality is not known, so it may be an unordered list
   await either.watch(diff);
-  // @ts-expect-error a query in a total order ends with its own order by, which takes no clauses
-  todos.extend(where`${todos.$id} > ${1}`);
   // batch() takes a query and its parameters, as bindParams() returns them or written out.
   await batch(null!, [{ query: squares, params: {} }]);
   // A client is typed against any Standard Query, a library's or a driver's own.

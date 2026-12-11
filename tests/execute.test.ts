@@ -592,13 +592,13 @@ test("postgres.js: a statement with parameters is prepared on its connection and
   }
 });
 
-// A client that keeps postgres.js's members and adds its own, a query() for Standard Queries among
-// them, is postgres.js to Reylo: each driver is known by the members it has.
+// A client that keeps postgres.js's members and adds its own, a query() for Standard Queries and a
+// transaction() among them, is postgres.js to Reylo: each driver is known by the members it has.
 test("postgres.js: a client that adds members of its own to postgres.js's, a query() among them, runs as postgres.js", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_execute_superset");
   const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :n::int8 as n", params: ["n"], columns: [["n", "int8"]] };
   try {
-    const client = Object.assign(own.sql, { query: () => assert.fail("Reylo runs the statement through unsafe()") });
+    const client = Object.assign(own.sql, { query: () => assert.fail("Reylo runs the statement through unsafe()"), transaction: () => assert.fail("Reylo opens no transaction") });
     assert.deepEqual(plain((await execute(client, q, { n: 1 })) as object[]), [{ n: 1n }]);
     assert.deepEqual(await client.begin(async (tx: never) => plain((await execute(tx, q, { n: 2 })) as object[])), [{ n: 2n }]);
   } finally {
