@@ -10111,11 +10111,12 @@ mod adversarial {
         assert_has!(&out, &format!(r"✗ An interrupted run of 20261027110000_unique\.sql is still building index public\.t_x_idx \(process {pid}\)\n[\s\S]*Deploy, which waits for it:\n    reylo migrate deploy\n[\s\S]*select pg_cancel_backend\({pid}\);"));
         assert!(!out.contains("changed outside"), "{out}");
         // A deploy waits for it, and says what holds it once its session's limit runs out.
-        let set = |v: &str| format!("do $$ begin execute format('alter database %I set lock_timeout = {v}', current_database()); end $$");
-        p.exec(&set("''1s''")).await;
-        assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), &format!(r"another reylo migrate run \(process {pid}\) held this database past this session's lock_timeout \(1s\)"));
-        p.exec(&set("default")).await;
+        p.exec(&format!("alter database {} set lock_timeout = '300ms'", p.name)).await;
+        p.relock();
+        let opts = p.opts();
+        let e = reylo_migrate::deploy(&opts, &mut |_: &str| {}).await.expect_err("the build's session holds the run's lock");
+        assert!(e.to_string().contains(&format!("another reylo migrate run (process {pid}) held this database past this session's lock_timeout (300ms)")), "{e}");
+        p.exec(&format!("alter database {} reset lock_timeout", p.name)).await;
         // It ends, its index valid.
         db.exec("rollback").await.unwrap();
         db.close().await;
