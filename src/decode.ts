@@ -1408,7 +1408,7 @@ export const neonDriver: PostgresDriver = {
 export const postgresJsDriver: PostgresDriver = {
   label: "unsafe(text, values) as on postgres.js",
   run(c, { query, text, names, values, take }) {
-    if (typeof c.query === "function" || typeof c.unsafe !== "function" || typeof c.typed !== "function" || typeof c.commitDistributed === "function") return undefined;
+    if (typeof c.unsafe !== "function" || typeof c.typed !== "function" || typeof c.commitDistributed === "function") return undefined;
     const mapped = query.inputs ? values.map((v, i) => c.typed(postgresText(query, names[i]!, v), 705)) : values;
     return postgresJs(c, text, mapped, query.columns, query.row, take, readsExactJson(query.nonFinite));
   },
@@ -1429,7 +1429,7 @@ export const postgresJsDriver: PostgresDriver = {
 export const bunPostgresDriver: PostgresDriver = {
   label: "unsafe(text, values) as on Bun.sql",
   run(c, { query, text, names, values }) {
-    if (typeof c.query === "function" || typeof c.unsafe !== "function" || typeof c.commitDistributed !== "function") return undefined;
+    if (typeof c.unsafe !== "function" || typeof c.commitDistributed !== "function") return undefined;
     const raw = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
     const bunJson = (v: unknown, i: number) => {
       const written = jsonText(query, v, names[i]!);
