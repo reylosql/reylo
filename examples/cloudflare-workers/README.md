@@ -57,7 +57,7 @@ To deploy, with an account: `wrangler d1 create reylo-example`, put the `databas
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript@next vite @cloudflare/vite-plugin @cloudflare/vitest-plugin @cloudflare/workers-types @types/node vitest wrangler`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript@rc vite @cloudflare/vite-plugin @cloudflare/vitest-plugin @cloudflare/workers-types @types/node vitest wrangler`.
 
 ## Notes
 

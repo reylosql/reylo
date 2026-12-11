@@ -46,10 +46,10 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo pg` and `npm install -D @types/pg typescript@next`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo pg` and `npm install -D @types/pg typescript@rc`.
 
 ## Notes
 
 - pg requires `pg-native` inside a `try`, for `pg.native` only, and Rspack warns that it cannot resolve it. Rspack's `IgnorePlugin` leaves it out. Reylo refuses pg's native client in any case, since it ignores the type parsers a query passes.
 - The loader `builtin:swc-loader` strips the types and takes its syntax target from `target`, so the bundle keeps Node 24's syntax; `tsc` checks the types.
-- The `typescript` package is pinned to one nightly, `7.1.0-dev.20261118.1`: a range such as `^7.1.0-dev.20261118.1`, which `npm install -D typescript@next` writes, also takes every later nightly.
+- The `typescript` package is pinned to an exact 7.1 build, `7.1.0-dev.20261118.1`: a range such as `^7.1.1-rc`, which `npm install -D typescript@rc` writes, also takes newer releases.

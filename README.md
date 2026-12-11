@@ -50,7 +50,7 @@ const author = await getAuthor.run(db, { id: 1 });
 // { id: number; name: string; post_count: number } | null
 ```
 
-Reylo is powered by TypeScript [content mappers](https://github.com/microsoft/typescript-go/pull/4712), introduced in [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-beta/) (still in beta), which let you dynamically define static types for external file types and integrate them directly into TypeScript compilation.
+Reylo is powered by TypeScript [content mappers](https://github.com/microsoft/typescript-go/pull/4712), introduced in [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-rc/) (release candidate), which let you dynamically define static types for external file types and integrate them directly into TypeScript compilation.
 
 Reylo is the perfect option for the agent era:
 
@@ -66,7 +66,7 @@ Reylo is the perfect option for the agent era:
 
 To install Reylo, you'll need:
 
-- **TypeScript 7.1 (still in beta).** The first release with content mappers. Install it with `npm install -D typescript@next`.
+- **TypeScript 7.1.1-rc or later.** Install the release candidate with `npm install -D typescript@rc` (`7.1.0-beta` does not work).
 - **Node 24 or later.**
 - **A running dev database.** Postgres, MySQL 8.0.38 or later, a SQLite file, ClickHouse 25.11 or later (in preview), or SQL Server 2019 or later (in preview): Reylo reads your current schema from it.
 
@@ -74,7 +74,7 @@ Install Reylo, which brings its engine for your machine, and TypeScript 7.1:
 
 ```sh
 npm install reylo
-npm install -D typescript@next
+npm install -D typescript@rc
 ```
 
 Add Reylo to `tsconfig.json`, for `.sql` files and for its project file, `.reylo.yaml` or `.reylo.yml`:

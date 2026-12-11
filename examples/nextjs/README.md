@@ -56,7 +56,7 @@ app/page.tsx(24,40): error TS2551: Property 'authr' does not exist on type '{ id
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo postgres` and `npm install -D typescript@next`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo postgres` and `npm install -D typescript@rc`.
 - Drop `turbopack.root` from `next.config.ts`. Turbopack resolves nothing outside its root, and the `link:` dependency's real path is this repository's `dist/`, outside this directory; an app that installs `reylo` keeps the default root.
 
 ## Notes
