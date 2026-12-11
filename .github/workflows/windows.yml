@@ -183,15 +183,24 @@ jobs:
           Restart-Service 'MSSQL$SQLEXPRESS' -Force
           Set-Service SQLBrowser -StartupType Automatic
           Start-Service SQLBrowser
+          # The instance takes a while to answer after its restart, and LocalDB's first connection starts it.
           function Invoke-Sql($server, $sql) {
-            $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Integrated Security=true;TrustServerCertificate=true"
-            $c.Open()
+            for ($i = 1; ; $i++) {
+              try {
+                $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Integrated Security=true;TrustServerCertificate=true;Connect Timeout=60"
+                $c.Open()
+                break
+              } catch {
+                if ($i -ge 10) { throw }
+                Start-Sleep 5
+              }
+            }
             $cmd = $c.CreateCommand()
             $cmd.CommandText = $sql
             [void]$cmd.ExecuteNonQuery()
             $c.Close()
           }
-          foreach ($server in '.\SQLEXPRESS', '(localdb)\MSSQLLocalDB') {
+          foreach ($server in 'lpc:.\SQLEXPRESS', '(localdb)\MSSQLLocalDB') {
             Invoke-Sql $server "create database reylo_windows"
             Invoke-Sql $server "use reylo_windows; create table users (id int primary key, name nvarchar(100) not null)"
           }
